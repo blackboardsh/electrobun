@@ -40,7 +40,7 @@ const View = struct {
         var rearm = false;
         for (&deadlines) |*d| {
             if (d.view != self.handle) continue;
-            if (d.due == rpc_armed) rearm = true;
+            rearm = true;
             d.view = 0;
         }
         if (rearm) rearmRpc();
@@ -662,6 +662,7 @@ var deadlines: [128]Deadline = @splat(.{});
 const RpcAlarm = if (@import("builtin").is_test) TestAlarm else @import("timers.zig").Alarm(checkRpc);
 var rpc_armed: ?i64 = null;
 var rpc_dispatching = false;
+var rpc_rearm_pending = false;
 
 fn rpcNow() i64 {
     if (@import("builtin").is_test) return TestAlarm.time;
@@ -679,6 +680,20 @@ fn rearmRpc() void {
     RpcAlarm.arm(if (next) |due| @intCast(@max(0, due - rpcNow())) else null);
 }
 
+// A reply can launch another request in the same guest call. Retire the
+// slot immediately but share one alarm update across the turn. Until the
+// update runs the old alarm is early at worst; inserts still preempt it.
+fn deferRpcRearm() void {
+    if (rpc_rearm_pending or rpc_dispatching) return;
+    rpc_rearm_pending = if (@import("builtin").is_test) TestAlarm.post() else loop.tryPost(0, null, flushRpcRearm);
+    if (!rpc_rearm_pending) rearmRpc();
+}
+
+fn flushRpcRearm(_: ?*anyopaque) callconv(.c) void {
+    rpc_rearm_pending = false;
+    rearmRpc();
+}
+
 fn rpcDeadline(id: i32, text: []const u8, delay: i32) bool {
     const request = std.fmt.parseInt(i32, text, 10) catch return false;
     if (request <= 0 or delay < 0 or delay > 60000) return false;
@@ -687,7 +702,7 @@ fn rpcDeadline(id: i32, text: []const u8, delay: i32) bool {
         if (slot.view == id and slot.request == request) {
             if (delay != 0) return false;
             slot.view = 0;
-            if (slot.due == rpc_armed) rearmRpc();
+            if (slot.due == rpc_armed) deferRpcRearm();
             return true;
         }
         if (slot.view == 0) available = slot;
@@ -953,9 +968,13 @@ const TestAlarm = struct {
     var changes: usize = 0;
     var fired: usize = 0;
     var hits: usize = 0;
+    var posts: usize = 0;
+    var reject_post = false;
 
     fn setup() !void {
-        std.debug.assert(due == null and rpc_armed == null);
+        std.debug.assert(due == null and rpc_armed == null and !rpc_rearm_pending);
+        posts = 0;
+        reject_post = false;
         time = 0;
         changes = 0;
         fired = 0;
@@ -970,6 +989,13 @@ const TestAlarm = struct {
         changes += 1;
         due = if (ms) |delay| time + delay else null;
     }
+    fn post() bool {
+        posts += 1;
+        return !reject_post;
+    }
+    fn flush() void {
+        if (rpc_rearm_pending) flushRpcRearm(null);
+    }
     fn fire(at: i64) void {
         time = at;
         due = null;
@@ -977,6 +1003,7 @@ const TestAlarm = struct {
         checkRpc();
     }
     fn advance(end: i64) void {
+        flush();
         while (due) |at| {
             if (at > end) break;
             fire(at);
@@ -1004,6 +1031,7 @@ test "RPC deadlines use one earliest alarm and withdraw it on the final reply" {
     try t.expectEqual(1, command(27, 1, "3", 1));
     try t.expectEqual(5001, TestAlarm.due.?);
     try t.expectEqual(1, command(27, 1, "3", 0));
+    TestAlarm.flush();
     try t.expectEqual(60000, TestAlarm.due.?);
     TestAlarm.fire(5001); // A stale wake must rearm for the remaining deadline.
     try t.expectEqual(1, TestAlarm.hits);
@@ -1031,6 +1059,7 @@ test "RPC deadlines survive deletion of another view and stop on renderer loss" 
     removeForWindow(8);
     try t.expectEqual(1, TestAlarm.changes);
     try t.expectEqual(1, command(27, 2, "1", 0));
+    TestAlarm.flush();
     try t.expectEqual(100, TestAlarm.due.?);
     deliverLifecycle(&views[1], .{ .webviewId = 11, .sequence = 1, .phase = .@"renderer-gone", .documentEpoch = 0, .navigationId = 0, .url = "", .reason = "", .code = 0 });
     try t.expect(TestAlarm.due == null);
@@ -1071,4 +1100,50 @@ test "RPC deadlines tolerate reentrant cancellation, ID reuse and window removal
     try t.expectEqual(2, TestAlarm.hits);
     try t.expectEqual(2, TestAlarm.fired);
     try t.expect(lookup(1) == null and TestAlarm.due == null);
+}
+
+test "RPC deadlines coalesce a reply burst and preempt a queued update" {
+    const t = std.testing;
+    try TestAlarm.setup();
+    defer views[0].release();
+    for (0..256) |_| {
+        try t.expectEqual(1, command(27, 1, "1", 5000));
+        try t.expectEqual(1, command(27, 1, "1", 0));
+        try t.expectEqual(0, command(27, 1, "1", 0));
+    }
+    try t.expectEqual(1, TestAlarm.posts);
+    try t.expectEqual(1, TestAlarm.changes);
+    TestAlarm.flush();
+    try t.expectEqual(2, TestAlarm.changes);
+    try t.expect(TestAlarm.due == null);
+
+    try t.expectEqual(1, command(27, 1, "1", 50));
+    try t.expectEqual(1, command(27, 1, "1", 0));
+    try t.expectEqual(1, command(27, 1, "1", 100));
+    try t.expectEqual(1, command(27, 1, "2", 5));
+    try t.expectEqual(5, TestAlarm.due.?);
+    // The alarm can win the race against the queued update.
+    TestAlarm.fire(5);
+    try t.expectEqual(1, TestAlarm.hits);
+    TestAlarm.flush();
+    try t.expectEqual(100, TestAlarm.due.?);
+    TestAlarm.advance(100);
+    try t.expectEqual(2, TestAlarm.hits);
+    try t.expect(TestAlarm.due == null);
+}
+
+test "RPC deadlines ignore a canceled wake and fall back if the UI queue is full" {
+    const t = std.testing;
+    try TestAlarm.setup();
+    defer views[0].release();
+    try t.expectEqual(1, command(27, 1, "1", 10));
+    try t.expectEqual(1, command(27, 1, "1", 0));
+    try t.expectEqual(1, command(27, 1, "1", 100));
+    TestAlarm.fire(10);
+    TestAlarm.flush();
+    try t.expectEqual(0, TestAlarm.hits);
+    try t.expectEqual(100, TestAlarm.due.?);
+    TestAlarm.reject_post = true;
+    try t.expectEqual(1, command(27, 1, "1", 0));
+    try t.expect(!rpc_rearm_pending and TestAlarm.due == null);
 }
