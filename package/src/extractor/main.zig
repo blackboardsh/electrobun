@@ -3460,6 +3460,7 @@ fn registerWindowsUninstallEntry(
     manifest: WindowsUninstallManifest,
     app_dir: []const u8,
     uninstall_path: []const u8,
+    refresh_associations: bool,
 ) !void {
     const key = try windowsUninstallRegistryKey(allocator, manifest.identifier, manifest.channel);
     defer allocator.free(key);
@@ -3506,6 +3507,9 @@ fn registerWindowsUninstallEntry(
             reg_exe, "add", key, "/v", value.name, "/t", value.kind, "/d", value.data, "/f", "/reg:64",
         };
         try runWindowsCommandChecked(allocator, "register-uninstall-registry-entry", &argv);
+    }
+    if (refresh_associations) {
+        try @import("windows_associations.zig").apply(allocator, g_io, manifest.identifier, manifest.channel, display_name, app_dir, .install);
     }
     std.debug.print("Registered Windows uninstaller: {s}\n", .{key});
 }
@@ -4968,7 +4972,7 @@ fn installWindowsIntegration(
     try createWindowsShortcutFile(allocator, desktop_shortcut, target_path, working_dir, target_path);
     try createWindowsShortcutFile(allocator, start_menu_shortcut, target_path, working_dir, target_path);
     bootstrapTrace("windows integration: register uninstall entry");
-    try registerWindowsUninstallEntry(allocator, manifest, app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, manifest, app_dir, paths.uninstaller, true);
     bootstrapTrace("windows integration: complete");
 }
 
@@ -5279,10 +5283,10 @@ fn refreshWindowsUninstallRegistration(allocator: std.mem.Allocator) !void {
         // retain a fully usable retry entry if either manifest or registry
         // refresh fails after replacement.
         writeWindowsUninstallManifest(allocator, paths.manifest, old) catch {};
-        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller) catch {};
+        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller, false) catch {};
     };
     try writeWindowsUninstallManifest(allocator, paths.manifest, refreshed);
-    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller, true);
 }
 
 fn refreshWindowsUninstallRegistrationFromUpdate(
@@ -5363,7 +5367,7 @@ fn refreshWindowsUninstallRegistrationFromUpdate(
         // The new thin manager remains runnable with the old manifest. Restore
         // the previous generation and ARP entry so the operation can be retried.
         writeWindowsUninstallManifest(allocator, paths.manifest, old) catch {};
-        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller) catch {};
+        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller, false) catch {};
     };
 
     // The staged .exe is only an execution shim. Bind installed manager bytes
@@ -5371,7 +5375,7 @@ fn refreshWindowsUninstallRegistrationFromUpdate(
     try atomicCopyWindowsManager(allocator, paths.bundled_uninstaller, paths.uninstaller);
     manager_replaced = true;
     try writeWindowsUninstallManifest(allocator, paths.manifest, refreshed);
-    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller, true);
 }
 
 fn uninstallWindows(
@@ -5449,6 +5453,10 @@ fn uninstallWindows(
     defer allocator.free(worker_path);
     errdefer deleteFileIfExists(worker_path) catch {};
     const worker_dir = std.fs.path.dirname(worker_path) orelse return error.InvalidPath;
+
+    const display_name = try windowsDisplayName(allocator, manifest.name, manifest.channel);
+    defer allocator.free(display_name);
+    try @import("windows_associations.zig").apply(allocator, g_io, manifest.identifier, manifest.channel, display_name, paths.app_dir, .uninstall);
 
     var cleanup_error: ?anyerror = null;
     if (update_task_exists) {
@@ -5636,6 +5644,7 @@ fn cleanupWindowsUninstaller(
                 manifest,
                 paths.app_dir,
                 paths.uninstaller,
+                false,
             ) catch {};
         };
         try deleteWindowsUninstallEntry(allocator, manifest.identifier, manifest.channel);
@@ -5686,6 +5695,7 @@ fn cleanupWindowsUninstaller(
                 manifest,
                 paths.app_dir,
                 paths.uninstaller,
+                false,
             ) catch {};
         };
         try deleteWindowsUninstallEntry(allocator, manifest.identifier, manifest.channel);
@@ -5739,7 +5749,7 @@ fn restoreWindowsManagerForRetry(
     defer channel_dir.close(g_io);
     try atomicCopyWindowsManager(allocator, worker_path, paths.uninstaller);
     try writeWindowsUninstallManifest(allocator, paths.manifest, manifest);
-    try registerWindowsUninstallEntry(allocator, manifest, paths.app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, manifest, paths.app_dir, paths.uninstaller, false);
 }
 
 fn isSafeMacosComponent(value: []const u8) bool {
@@ -9682,6 +9692,10 @@ test "Windows update task identities are stable and channel scoped" {
     const canary = try windowsUpdateTaskName(std.testing.allocator, "com.example.app", "canary");
     defer std.testing.allocator.free(canary);
     try std.testing.expect(!std.mem.eql(u8, stable, canary));
+}
+
+test {
+    _ = @import("windows_associations.zig");
 }
 
 test "Windows uninstall registration reads the packaged app version" {
