@@ -5,6 +5,7 @@
 // remains the primary-target/default task.
 const nativeUnitTestFiles = [
 	"src/shared/menu-commands.test.ts",
+	"src/shared/ui-ime.test.ts",
 	"src/shared/cef-response-filter.test.ts",
 	"src/shared/cef-find-session.test.ts",
 	"src/shared/linux-cef-lifecycle.test.ts",
