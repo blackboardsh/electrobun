@@ -390,7 +390,7 @@ jobs:
             cmake \
             pkg-config \
             xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils xdotool x11-xserver-utils desktop-file-utils \
-            mesa-utils mesa-vulkan-drivers vulkan-tools
+            mesa-utils mesa-vulkan-drivers vulkan-tools libegl1 libegl-mesa0 libgl1-mesa-dri
 
       - name: Configure Namespace compiler and dependency cache
         if: matrix.platform == 'linux' || (runner.environment == 'self-hosted' && (matrix.os == 'macos-26' || matrix.os == 'windows-2022'))
@@ -516,6 +516,11 @@ jobs:
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          # Exercise the real staged GLSL on an offscreen Mesa context.
+          # Keep driver selection unchanged for desktop and scene checks.
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export HOP_TEST_GL=1 LIBGL_ALWAYS_SOFTWARE=1
+          fi
           node package/src/hop/native/test-presenters.mjs "package/dist/$sdk/spark-native/shaders"
 
       - name: Verify Spark X11 exposure recovery

@@ -250,6 +250,20 @@ test("X11 exposure checks follow the real guest, runner, shared bitmap header an
 	assert.deepEqual(targets(analyze(tree, tree, [windows]), "spark-x11-exposure"), []);
 });
 
+test("a shared opacity scene selects each real pixel reader, including when removed", () => {
+	const native = src + "hop/native/";
+	const scene = native + "component_opacity_test.h";
+	const tree = trackedFiles(scene, ...["component_linux_test.cpp", "component_windows_test.cpp",
+		"component_metal_test.mm", "test-presenters.mjs", "test-macos-presenters.sh"].map(name => native + name));
+	const absent = { files: new Map(), revision: "absent" };
+	for (const report of [analyze(absent, tree, [scene]), analyze(tree, absent, [scene])]) {
+		assert.deepEqual(targets(report, "spark-native-presenters"), ["linux", "win"]);
+		assert.deepEqual(targets(report, "spark-metal-presenters"), ["macos"]);
+		for (const name of ["component_linux_test.cpp", "component_windows_test.cpp", "component_metal_test.mm"])
+			assert.ok(report.testFiles.includes(native + name), name);
+	}
+});
+
 test("native pixel checks distinguish platform includes and retain both consumers of a shared header", () => {
 	const native = src + "hop/native/";
 	const runner = native + "test-presenters.mjs";
