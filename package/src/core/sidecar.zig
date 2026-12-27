@@ -11,6 +11,32 @@ const Registry = @import("streams.zig").Registry;
 const Status = @import("api.zig").Status;
 const Io = std.Io;
 const Child = std.process.Child;
+// Zig's Child.Term.exited is u8, but Windows returns a DWORD.
+pub const Term = if (builtin.os.tag == .windows) struct {
+    exited: u32,
+    pub fn success(self: @This()) bool {
+        return self.exited == 0;
+    }
+} else Child.Term;
+
+fn waitWindows(child: Child) ?Term {
+    const windows = std.os.windows;
+    const kernel32 = struct {
+        extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
+        extern "kernel32" fn GetExitCodeProcess(windows.HANDLE, *u32) callconv(.winapi) windows.BOOL;
+    };
+    // The pumps own all three pipes. The dedicated reaper owns the two
+    // remaining handles and cancellation uses the separate job handle.
+    std.debug.assert(child.stdin == null and child.stdout == null and child.stderr == null);
+    const handle = child.id.?;
+    defer windows.CloseHandle(handle);
+    defer windows.CloseHandle(child.thread_handle);
+    if (kernel32.WaitForSingleObject(handle, std.math.maxInt(u32)) != 0) return null;
+    var code: u32 = undefined;
+    if (!kernel32.GetExitCodeProcess(handle, &code).toBool()) return null;
+    return .{ .exited = code };
+}
+
 pub const Environment = manifest.Environment;
 pub const Output = enum { stdout, stderr };
 const String = []const u8;
@@ -140,7 +166,7 @@ pub const Supervisor = struct {
 
     /// Backpressure is intentional. Drain both outputs while waiting if the
     /// child can produce more than fits in its bounded buffers.
-    pub fn wait(self: *Supervisor, id: u64, timeout: Io.Timeout, term: *Child.Term) Status {
+    pub fn wait(self: *Supervisor, id: u64, timeout: Io.Timeout, term: *Term) Status {
         self.mutex.lockUncancelable(self.io);
         const instance = self.find(id) orelse {
             self.mutex.unlock(self.io);
@@ -234,7 +260,7 @@ const Instance = struct {
     tree: Tree = undefined,
     tree_mutex: sync.Mutex = .init,
     done: Io.Event = .unset,
-    term: ?Child.Term = null,
+    term: ?Term = null,
     waiters: usize = 0,
     idle: sync.Condition = .init,
 
@@ -261,8 +287,7 @@ const Instance = struct {
         var child = spawned;
         const s = self.supervisor;
         if (builtin.os.tag == .windows) {
-            // Cancellation uses the job handle, independently of Child.wait.
-            self.term = child.wait(s.io) catch null;
+            self.term = waitWindows(child);
         } else {
             self.tree.waitForExit() catch self.tree.terminate();
         }
@@ -373,7 +398,7 @@ test "supervised process policy, binary stdio, independent instances and forced 
     try t.expect(a != b);
     try t.expectEqual(Status.invalid_handle, foreign.cancel(a));
     var n: usize = 99;
-    var term: Child.Term = undefined;
+    var term: Term = undefined;
     try t.expectEqual(Status.would_block, s.wait(a, timeoutMs(10), &term));
     try t.expectEqual(Status.ok, s.write(a, "a\x00b", &n));
     try t.expectEqual(@as(usize, 3), n);

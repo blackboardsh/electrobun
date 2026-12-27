@@ -171,9 +171,14 @@ export fn electrobunSidecarWait(id: u64, timeout_ms: u32, kind: ?*u32, code: ?*u
     const status = acquire(false);
     if (status != .ok) return status;
     defer drop();
-    var term: std.process.Child.Term = undefined;
+    var term: sidecar.Term = undefined;
     const result = supervisor.wait(id, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(timeout_ms) } }, &term);
     if (result != .ok) return result;
+    if (@import("builtin").os.tag == .windows) {
+        kind.?.* = 1;
+        code.?.* = term.exited;
+        return .ok;
+    }
     kind.?.* = switch (term) {
         .exited => 1,
         .signal => 2,
@@ -325,6 +330,19 @@ test "sidecar ABI enforces manifest policy, delivers binary stdio and interrupts
     }
     try t.expectEqual(Status.ok, electrobunSidecarRelease(id));
     try t.expectEqual(Status.invalid_handle, electrobunSidecarCancel(id));
+
+    if (@import("builtin").os.tag == .windows) {
+        inline for (.{ 256, 0xC0000005 }) |expected| {
+            const request = std.fmt.comptimePrint(
+                \\{{"name":"reader","args":["exit={d}"]}}
+            , .{expected});
+            try t.expectEqual(Status.ok, electrobunSidecarStart(request, request.len, &id));
+            try t.expectEqual(Status.ok, electrobunSidecarWait(id, 5000, &kind, &code));
+            try t.expectEqual(1, kind);
+            try t.expectEqual(expected, code);
+            try t.expectEqual(Status.ok, electrobunSidecarRelease(id));
+        }
+    }
 
     const Worker = struct {
         fn run(handle: u64, status: *Status) void {
