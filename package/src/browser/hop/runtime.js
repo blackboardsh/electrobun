@@ -191,7 +191,7 @@ export function prepare(runtime, compiled, files, onFault) {
       fields: event === 'frame' ? undefined : snapshot() })
   }
   function bind(commands) {
-    view = createSurface(runtime, root, (id) => send(handlers.get(id)))
+    view = createSurface(runtime, root, (id) => send(handlers.get(id)), repaint)
     ui = view.ui
     copy = view.copy
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
@@ -325,7 +325,7 @@ function blit(canvas, buffer, p, stride, x, y, width, height) {
 
 // A document surface has its own UI instance and a shared graphics device.
 // No application Worker or template bindings are needed for a static page.
-export function createSurface(runtime, root, dispatch = () => {}) {
+export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
   const hardware = document.createElement('canvas')
   const software = document.createElement('canvas')
   hardware.hidden = software.hidden = true
@@ -335,7 +335,12 @@ export function createSurface(runtime, root, dispatch = () => {}) {
   const state = deviceState(graphics?.device)
   const view = surface(runtime.module, runtime.font, dispatch, (...args) => gpu.upload(...args))
   const { ui } = view
+  // Only app windows own a repaint loop. Advance the engine clock for
+  // animations on either renderer and sleep between caret changes.
+  const motion = invalidate && window.matchMedia('(prefers-reduced-motion: reduce)')
+  let wake
   function suspend() {
+    clearTimeout(wake)
     // Older engines cannot invalidate glyph coordinates after texture loss.
     presentedScale = undefined
     if (gpu && !ui.suspendRenderer) return
@@ -345,6 +350,8 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     hardware.width = hardware.height = software.width = software.height = 0
   }
   function paint(w, h, scale) {
+    clearTimeout(wake)
+    if (motion) ui.setFrameTime?.(performance.now() / 1000, motion.matches)
     if (graphics && state?.lost) {
       gpu?.dispose()
       gpu = graphics = null
@@ -394,6 +401,11 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     }
     syncCursor(root,ui)
     semantics?.update()
+    if (invalidate && root.isConnected) {
+      const delay = ui.nextFrameDelay?.()
+      if (delay === 0) invalidate()
+      else if (delay > 0) wake = setTimeout(invalidate, delay)
+    }
     return n ? 'WebGPU' : 'CPU'
   }
 
@@ -406,6 +418,7 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     suspend,
     enableAccessibility(repaint, fail, tabPanels) { semantics = accessibility(root, ui, view.copy, repaint, fail, tabPanels) },
     dispose() {
+      clearTimeout(wake)
       semantics?.dispose()
       gpu?.dispose()
       hardware.remove()
@@ -523,7 +536,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
   root.style.cssText = 'position:absolute;inset:0;overflow:hidden'
   const handlers = new Map()
   const signals = new Map()
-  const view = createSurface(runtime, root, id => invoke(handlers.get(id)))
+  const view = createSurface(runtime, root, id => invoke(handlers.get(id)), repaint)
   const { ui, copy } = view
   const fields = Array.from(html.matchAll(/<(?:input|textarea|select|file-tree|virtual-list)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   const decoder = new TextDecoder()
