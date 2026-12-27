@@ -41,6 +41,21 @@ int main() {
         assert(guard.attempts == 2);
         hopInstallDefaultMenu();
         assert(NSApp.mainMenu == bar && app.numberOfItems == 1);
+        // A running programmatic app has a bar with an empty app submenu.
+        NSMenu *shell = [[NSMenu alloc] initWithTitle:@""];
+        NSString *title = NSProcessInfo.processInfo.processName;
+        NSMenuItem *root = [shell addItemWithTitle:title action:nil keyEquivalent:@""];
+        NSMenu *empty = [[NSMenu alloc] initWithTitle:title];
+        root.submenu = empty;
+        NSApp.mainMenu = shell;
+        hopInstallDefaultMenu();
+        hopInstallDefaultMenu();
+        assert(NSApp.mainMenu == shell && shell.numberOfItems == 1);
+        assert(root.submenu == empty && empty.numberOfItems == 1);
+        NSMenuItem *fallback = [empty itemAtIndex:0];
+        assert(fallback.action == @selector(terminate:) && fallback.target == nil);
+        assert([fallback.keyEquivalent isEqualToString:@"q"]);
+        assert(fallback.keyEquivalentModifierMask == NSEventModifierFlagCommand);
         NSMenu *custom = [[NSMenu alloc] initWithTitle:@"Custom"];
         NSMenuItem *original = [custom addItemWithTitle:@"App" action:nil keyEquivalent:@""];
         original.submenu = [[NSMenu alloc] initWithTitle:@"App"];

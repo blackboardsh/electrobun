@@ -48,15 +48,28 @@ extern "C" void hopSampleColor(void (*callback)(int32_t)) {
     }];
 }
 
-// A programmatic AppKit app starts without a menu nib. Use the responder
-// chain so Core's applicationShouldTerminate: delegate can still veto quit.
+// After launch AppKit may already have created a single, empty application
+// submenu. Fill it in place. Desktop skips this fallback when the guest has
+// requested a menu, including an intentionally empty one.
 extern "C" void hopInstallDefaultMenu() {
-    if (!NSApp || !NSThread.isMainThread || NSApp.mainMenu.numberOfItems) return;
+    if (!NSApp || !NSThread.isMainThread) return;
     NSMenu *bar = NSApp.mainMenu ?: [[NSMenu alloc] initWithTitle:@""];
-    NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleDisplayName"] ?:
-        NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
-    NSMenuItem *root = [bar addItemWithTitle:name action:nil keyEquivalent:@""];
-    root.submenu = [[NSMenu alloc] initWithTitle:name];
+    NSString *display = NSBundle.mainBundle.infoDictionary[@"CFBundleDisplayName"];
+    NSString *bundle = NSBundle.mainBundle.infoDictionary[@"CFBundleName"];
+    NSString *process = NSProcessInfo.processInfo.processName;
+    NSString *name = display ?: bundle ?: process;
+    NSMenuItem *root;
+    if (bar.numberOfItems == 0) {
+        root = [bar addItemWithTitle:name action:nil keyEquivalent:@""];
+        root.submenu = [[NSMenu alloc] initWithTitle:name];
+    } else {
+        if (bar.numberOfItems != 1) return;
+        root = [bar itemAtIndex:0];
+        if (!root.submenu || root.submenu.numberOfItems != 0) return;
+        if (![root.title isEqualToString:display] && ![root.title isEqualToString:bundle] &&
+            ![root.title isEqualToString:process]) return;
+    }
+    // Keep Core's applicationShouldTerminate: delegate and quit vetoes.
     NSMenuItem *quit = [root.submenu addItemWithTitle:[@"Quit " stringByAppendingString:name]
                                                action:@selector(terminate:) keyEquivalent:@"q"];
     quit.keyEquivalentModifierMask = NSEventModifierFlagCommand;
