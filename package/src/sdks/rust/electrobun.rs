@@ -2646,9 +2646,6 @@ impl Core {
     /// Keep this opaque value in the trusted host. It needs no release.
     /// Returns [DesktopError::WouldBlock] while the document is unstable.
     pub fn webview_output_document(&self, view_id: u32) -> Result<u64, DesktopError> {
-        if view_id == 0 {
-            return Err(DesktopError::InvalidArgument);
-        }
         let guarded = self.guarded_webview_output()?;
         let mut document = 0;
         desktop_status(unsafe { (guarded.capture)(view_id, &mut document) }, 0)?;
@@ -2694,7 +2691,9 @@ impl Core {
         output: WebviewOutput<'_>,
         wake: Option<WebviewOutputWakeHandler>,
     ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
-        if view_id == 0 {
+        // Keep legacy immediate validation. Guarded calls use Core's view
+        // lookup, including InvalidHandle for a zero view ID.
+        if document.is_none() && view_id == 0 {
             return Err(DesktopError::InvalidArgument);
         }
         let (kind, path, settings) = match output {
@@ -11799,6 +11798,14 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
             core.webview_output_document(3),
             Err(DesktopError::InvalidHandle)
         );
+        assert_eq!(
+            core.webview_output_document(0),
+            Err(DesktopError::InvalidHandle)
+        );
+        assert!(matches!(
+            core.start_webview_output_for_document(0, 1, PngSnapshot { path: &png }, Some(wake)),
+            Err(DesktopError::InvalidHandle)
+        ));
         let original = core.webview_output_document(4).unwrap();
         assert_eq!(original, (1 << 53) + 1);
         let reload: unsafe extern "C" fn() = core.desktop_symbol("reloadSameURL").unwrap();
