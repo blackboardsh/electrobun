@@ -449,6 +449,45 @@ pub const WebviewOptions = struct {
     spell_check: bool = false,
 };
 
+pub const WebviewOutputWakeHandler = *const fn (token: u64) callconv(.c) void;
+pub const WebviewOutputKind = enum(u32) { print = 1, pdf = 2, snapshot = 4 };
+pub const WebviewOutputCapabilities = struct {
+    print: bool,
+    pdf: bool,
+    snapshot: bool,
+    print_settings: bool,
+    pdf_settings: bool,
+    /// Print success reports opening the dialog only, without submission status.
+    print_dialog_only: bool,
+};
+
+/// Dimensions and margins in points (72 per inch). Swap dimensions for landscape.
+pub const WebviewPageSettings = struct {
+    width: f64,
+    height: f64,
+    marginTop: f64,
+    marginRight: f64,
+    marginBottom: f64,
+    marginLeft: f64,
+
+    fn valid(self: WebviewPageSettings) bool {
+        for ([_]f64{ self.width, self.height }) |size| {
+            if (!std.math.isFinite(size) or size < 36 or size > 14400) return false;
+        }
+        for ([_]f64{ self.marginTop, self.marginRight, self.marginBottom, self.marginLeft }) |margin| {
+            if (!std.math.isFinite(margin) or margin < 0) return false;
+        }
+        return self.marginLeft + self.marginRight <= self.width - 1 and self.marginTop + self.marginBottom <= self.height - 1;
+    }
+};
+
+pub const WebviewOutputOptions = struct {
+    kind: WebviewOutputKind,
+    /// Absolute host path for PDF or viewport PNG. Existing files are never replaced.
+    path: ?[]const u8 = null,
+    settings: ?WebviewPageSettings = null,
+};
+
 pub const WebviewPolicy = struct {
     pub const Grant = enum { camera, microphone, geolocation };
 
@@ -1789,6 +1828,9 @@ pub const Core = struct {
     const ReleaseInstanceFn = *const fn () callconv(.c) u32;
     const ClaimInstanceFn = *const fn ([*]const u8, u32, *u32) callconv(.c) u32;
     const SetWebviewLifecycleWakeHandlerFn = *const fn (?WebviewLifecycleWakeHandler) callconv(.c) u32;
+    const WebviewOutputCapabilitiesFn = *const fn (u32, *u32) callconv(.c) u32;
+    const StartWebviewOutputFn = *const fn (u32, u32, ?[*:0]const u8, ?[*:0]const u8, ?WebviewOutputWakeHandler, *u64) callconv(.c) u32;
+    const WebviewOutputActionFn = *const fn (u32, u64) callconv(.c) u32;
     const ConfigureWebviewPolicyFn = *const fn (u32, [*:0]const u8, ?WebviewRequestWakeHandler) callconv(.c) u32;
     const ReplyWebviewRequestFn = *const fn (u32, u64, bool, [*:0]const u8) callconv(.c) u32;
     const ReadWebviewPayloadFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
@@ -1968,6 +2010,11 @@ pub const Core = struct {
         release_instance: ?ReleaseInstanceFn,
         claim_instance: ?ClaimInstanceFn,
         set_webview_lifecycle_wake_handler: ?SetWebviewLifecycleWakeHandlerFn,
+        webview_output_capabilities: ?WebviewOutputCapabilitiesFn,
+        start_webview_output: ?StartWebviewOutputFn,
+        read_webview_output: ?WebviewOutputActionFn,
+        cancel_webview_output: ?WebviewOutputActionFn,
+        release_webview_output: ?WebviewOutputActionFn,
         configure_webview_policy: ?ConfigureWebviewPolicyFn,
         read_webview_request: ?ReadWebviewPayloadFn,
         reply_webview_request: ?ReplyWebviewRequestFn,
@@ -2167,6 +2214,11 @@ pub const Core = struct {
                 .release_instance = lib.lookup(ReleaseInstanceFn, "electrobunReleaseInstance"),
                 .claim_instance = lib.lookup(ClaimInstanceFn, "electrobunClaimInstance"),
                 .set_webview_lifecycle_wake_handler = lib.lookup(SetWebviewLifecycleWakeHandlerFn, "electrobunSetWebviewLifecycleWakeHandler"),
+                .webview_output_capabilities = lib.lookup(WebviewOutputCapabilitiesFn, "electrobunWebviewOutputCapabilities"),
+                .start_webview_output = lib.lookup(StartWebviewOutputFn, "electrobunStartWebviewOutput"),
+                .read_webview_output = lib.lookup(WebviewOutputActionFn, "electrobunReadWebviewOutput"),
+                .cancel_webview_output = lib.lookup(WebviewOutputActionFn, "electrobunCancelWebviewOutput"),
+                .release_webview_output = lib.lookup(WebviewOutputActionFn, "electrobunReleaseWebviewOutput"),
                 .configure_webview_policy = lib.lookup(ConfigureWebviewPolicyFn, "electrobunConfigureWebviewPolicy"),
                 .read_webview_request = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewRequest"),
                 .reply_webview_request = lib.lookup(ReplyWebviewRequestFn, "electrobunReplyWebviewRequest"),
@@ -2618,6 +2670,73 @@ pub const Core = struct {
         }
 
         return webview_id;
+    }
+
+    /// Renderer-specific capabilities. A print operation opens the system
+    /// dialog. A snapshot captures the WebView viewport only.
+    pub fn webviewOutputCapabilities(self: *Core, webview_id: u32) !WebviewOutputCapabilities {
+        const query = self.symbols.webview_output_capabilities orelse return error.Unavailable;
+        var flags: u32 = 0;
+        try checkCoreStatus(query(webview_id, &flags));
+        return .{
+            .print = flags & 1 != 0,
+            .pdf = flags & 2 != 0,
+            .snapshot = flags & 4 != 0,
+            .print_settings = flags & 8 != 0,
+            .pdf_settings = flags & 16 != 0,
+            .print_dialog_only = flags & 32 != 0,
+        };
+    }
+
+    /// Trusted host only. Start one operation per view. Keep wake alive
+    /// through release. It can run inline or on another thread and should
+    /// only schedule a read. Read immediately after starting and on wakes.
+    pub fn startWebviewOutput(self: *Core, webview_id: u32, options: WebviewOutputOptions, wake: ?WebviewOutputWakeHandler) !u64 {
+        const start = self.symbols.start_webview_output orelse return error.Unavailable;
+        if (self.symbols.read_webview_output == null or self.symbols.cancel_webview_output == null or
+            self.symbols.release_webview_output == null) return error.Unavailable;
+
+        const path = options.path orelse "";
+        switch (options.kind) {
+            .print => if (path.len != 0) return error.InvalidArgument,
+            .pdf, .snapshot => {
+                const ext: []const u8 = if (options.kind == .pdf) ".pdf" else ".png";
+                if (!validAbsolutePath(path) or !std.ascii.endsWithIgnoreCase(path, ext)) return error.InvalidArgument;
+            },
+        }
+        var buffer: [513]u8 = undefined;
+        const json: ?[*:0]const u8 = if (options.settings) |settings| blk: {
+            if (options.kind == .snapshot or !settings.valid()) return error.InvalidArgument;
+            var writer = std.Io.Writer.fixed(buffer[0..512]);
+            std.json.Stringify.value(settings, .{}, &writer) catch return error.InvalidArgument;
+            buffer[writer.end] = 0;
+            break :blk buffer[0..writer.end :0].ptr;
+        } else null;
+        const destination = if (path.len != 0) try self.dupeZ(path) else null;
+        defer if (destination) |value| self.allocator.free(value);
+        var token: u64 = 0;
+        try checkCoreStatus(start(webview_id, @backingInt(options.kind), if (destination) |value| value.ptr else null, json, wake, &token));
+        if (token == 0) return error.ElectrobunCoreFailure;
+        return token;
+    }
+
+    /// Non-consuming. error.WouldBlock means pending. View removal invalidates
+    /// the token and may not wake the consumer.
+    pub fn readWebviewOutput(self: *Core, webview_id: u32, token: u64) !void {
+        const read = self.symbols.read_webview_output orelse return error.Unavailable;
+        try checkCoreStatus(read(webview_id, token));
+    }
+
+    /// Best effort. A completed export or submitted print cannot be recalled.
+    pub fn cancelWebviewOutput(self: *Core, webview_id: u32, token: u64) !void {
+        const cancel = self.symbols.cancel_webview_output orelse return error.Unavailable;
+        try checkCoreStatus(cancel(webview_id, token));
+    }
+
+    /// Release after any terminal result, including cancellation.
+    pub fn releaseWebviewOutput(self: *Core, webview_id: u32, token: u64) !void {
+        const release = self.symbols.release_webview_output orelse return error.Unavailable;
+        try checkCoreStatus(release(webview_id, token));
     }
 
     /// Create an empty sandbox, install the native policy, then navigate.
@@ -6489,4 +6608,101 @@ test "secret writes borrow disjoint binary buffers and deletion sends no data" {
     try t.expectEqual(0, try Secret.invoke(Stub.call, .set, value[0..2], &value));
     try t.expectError(error.NotFound, Secret.invoke(Stub.call, .delete, "ñ", null));
     try t.expectEqual(2, Stub.calls);
+}
+
+test "webview output validates destinations and page settings before asynchronous dispatch" {
+    const Stub = struct {
+        const pdf = if (builtin.os.tag == .windows) "C:/docs/🐇.PDF" else "/docs/🐇.PDF";
+        const png = if (builtin.os.tag == .windows) "C:/docs/a.png" else "/docs/a.png";
+        const handle = 0xfedcba9876543210;
+        const page: WebviewPageSettings = .{ .width = 612, .height = 792, .marginTop = 18, .marginRight = 20, .marginBottom = 22, .marginLeft = 24 };
+        var starts: usize = 0;
+        var wakes: usize = 0;
+        var state: u32 = 8;
+        fn query(id: u32, flags: *u32) callconv(.c) u32 {
+            if (id != 7) return 6;
+            flags.* = 1 | 2 | 16 | 32;
+            return 0;
+        }
+        fn wake(token: u64) callconv(.c) void {
+            std.debug.assert(token == handle);
+            wakes += 1;
+        }
+        fn start(id: u32, kind: u32, path: ?[*:0]const u8, json: ?[*:0]const u8, callback: ?WebviewOutputWakeHandler, token: *u64) callconv(.c) u32 {
+            std.debug.assert(id == 7);
+            starts += 1;
+            switch (kind) {
+                1 => {
+                    std.debug.assert(path == null and json == null);
+                    return 2;
+                },
+                2 => {
+                    std.debug.assert(std.mem.eql(u8, pdf, std.mem.span(path.?)));
+                    const settings = std.json.parseFromSlice(WebviewPageSettings, std.testing.allocator, std.mem.span(json.?), .{}) catch unreachable;
+                    defer settings.deinit();
+                    std.debug.assert(std.meta.eql(page, settings.value));
+                },
+                4 => {
+                    std.debug.assert(std.mem.eql(u8, png, std.mem.span(path.?)) and json == null);
+                    return 1;
+                },
+                else => unreachable,
+            }
+            token.* = handle;
+            callback.?(handle);
+            return 0;
+        }
+        fn read(id: u32, token: u64) callconv(.c) u32 {
+            return if (id == 7 and token == handle) state else 6;
+        }
+        fn cancel(id: u32, token: u64) callconv(.c) u32 {
+            std.debug.assert(id == 7 and token == handle);
+            state = 3;
+            return 0;
+        }
+        fn release(id: u32, token: u64) callconv(.c) u32 {
+            std.debug.assert(id == 7 and token == handle);
+            if (state == 8) return 8;
+            state = 6;
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.webview_output_capabilities = null;
+    try t.expectError(error.Unavailable, core.webviewOutputCapabilities(7));
+    core.symbols.webview_output_capabilities = Stub.query;
+    const caps = try core.webviewOutputCapabilities(7);
+    try t.expect(caps.print and caps.pdf and caps.print_dialog_only and caps.pdf_settings and !caps.print_settings and !caps.snapshot);
+    try t.expectError(error.InvalidHandle, core.webviewOutputCapabilities(8));
+    core.symbols.start_webview_output = Stub.start;
+    core.symbols.read_webview_output = Stub.read;
+    core.symbols.cancel_webview_output = Stub.cancel;
+    core.symbols.release_webview_output = null;
+    const options: WebviewOutputOptions = .{ .kind = .pdf, .path = Stub.pdf, .settings = Stub.page };
+    try t.expectError(error.Unavailable, core.startWebviewOutput(7, options, null));
+    core.symbols.release_webview_output = Stub.release;
+    for ([_]WebviewOutputOptions{
+        .{ .kind = .pdf },                                               .{ .kind = .pdf, .path = "relative.pdf" },
+        .{ .kind = .print, .path = Stub.pdf },                           .{ .kind = .snapshot, .path = Stub.pdf },
+        .{ .kind = .snapshot, .path = Stub.png, .settings = Stub.page }, .{ .kind = .pdf, .path = Stub.pdf ++ "\x00.pdf" },
+    }) |invalid| try t.expectError(error.InvalidArgument, core.startWebviewOutput(7, invalid, null));
+    for ([_]f64{ -1, 588, std.math.nan(f64), std.math.inf(f64) }) |margin| {
+        var invalid = options;
+        invalid.settings.?.marginRight = margin;
+        try t.expectError(error.InvalidArgument, core.startWebviewOutput(7, invalid, null));
+    }
+    try t.expectEqual(0, Stub.starts);
+    try t.expectError(error.Denied, core.startWebviewOutput(7, .{ .kind = .print }, null));
+    try t.expectError(error.Unavailable, core.startWebviewOutput(7, .{ .kind = .snapshot, .path = Stub.png }, null));
+    const token = try core.startWebviewOutput(7, options, Stub.wake);
+    try t.expectEqual(Stub.handle, token);
+    try t.expectEqual(1, Stub.wakes);
+    try t.expectError(error.WouldBlock, core.readWebviewOutput(7, token));
+    try t.expectError(error.WouldBlock, core.releaseWebviewOutput(7, token));
+    try core.cancelWebviewOutput(7, token);
+    try t.expectError(error.Cancelled, core.readWebviewOutput(7, token));
+    try core.releaseWebviewOutput(7, token);
+    try t.expectError(error.InvalidHandle, core.readWebviewOutput(7, token));
 }
