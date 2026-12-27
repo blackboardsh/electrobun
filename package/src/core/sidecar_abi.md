@@ -104,17 +104,24 @@ initialization. Earlier subprocesses can inherit the endpoint, so each
 request socket must also match the runtime PID and UID. Inherited descriptors
 can still interfere with availability. The launcher refuses automatic
 child reaping (SIGCHLD ignored or SA_NOCLDWAIT). Cleanup requires the launcher
-to survive the runtime. It excludes simultaneous group kills such as a
-forced second Ctrl+C and helpers that deliberately leave their groups.
+to survive the runtime. It excludes simultaneous group kills such as
+a second Ctrl+C or expiry of the existing ten-second SIGINT shutdown timer,
+and helpers that deliberately leave their groups.
 
-macOS uses kqueue process events. Paired Linux requires kernel 5.3 or newer,
-headers defining `SYS_pidfd_open` and permission to call `pidfd_open` under
-the process's seccomp policy. If unavailable, helper starts fail closed.
-These requirements do not apply to unmarked applications.
+macOS uses kqueue process events. Linux uses `pidfd_open` where available.
+When seccomp is active or cannot be ruled out, the launcher avoids probing
+that syscall because a filter could terminate it. In this case, or on older
+kernels and headers, each active helper uses one blocking `waitid(WNOWAIT)`
+observer with a 128 KiB stack and one eventfd (at most 16 observers). The
+launcher joins the observer after signalling the group and before reaping
+the leader. Resource exhaustion fails that start independently. The sandbox
+must permit spawning, waiting, signalling, threading and eventfd creation.
 
 Run `python3 test-sidecar-owner.py /path/to/launcher /path/to/libElectrobunSidecars.dylib`
 from this directory with matching binaries (use the `.so` on Linux).
 The fixture builds disposable C hosts and copies the supplied binaries into
 private bundles. It covers legacy and standalone launch, mismatched metadata,
 closed standard streams, descriptor pressure, host crash, cancellation,
-fork-only inheritance and the real launcher's restart barrier.
+fork-only inheritance and the real launcher's restart barrier. Linux runs
+the transport fixture with automatic selection and again with the blocking
+observer forced, including natural exit and cancellation of concurrent helpers.

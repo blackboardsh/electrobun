@@ -7,6 +7,9 @@
 #define _DARWIN_C_SOURCE 1
 #include <sys/event.h>
 #else
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/syscall.h>
 #endif
 #include <errno.h>
@@ -75,17 +78,6 @@ int eb_owner_pair(int fds[2], unsigned char *cookie) {
     struct sigaction policy;
     if (sigaction(SIGCHLD,NULL,&policy) || policy.sa_handler == SIG_IGN ||
         (policy.sa_flags & SA_NOCLDWAIT)) return -1;
-#ifdef __linux__
-#ifdef SYS_pidfd_open
-    // Reject unsupported kernels and seccomp policies before any helper
-    // can start. Only paired bundles require Linux 5.3+.
-    int probe = syscall(SYS_pidfd_open, getpid(), 0);
-    if (probe < 0) return -1;
-    close(probe);
-#else
-    return -1;
-#endif
-#endif
     if (pair(fds)) return -1;
     // Prepublish proof before runtime spawn: no blocking hello, and a stale
     // environment entry can never cause us to close a recycled descriptor.
@@ -210,13 +202,84 @@ int eb_owner_start(int fd, const void *request, uint32_t len, int fds[4]) {
     return status < 0 ? 4 : status;
 }
 
+#ifdef __linux__
+// A seccomp filter may kill the launcher for even probing pidfd_open.
+// Use the conservative path when the owner thread's policy is unknown.
+static int allow_pidfd(void) {
+#if defined(SYS_pidfd_open) && !defined(EB_TEST_FORCE_WAITID)
+    int fd = private_fd(open("/proc/thread-self/status", O_RDONLY|O_CLOEXEC));
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return strstr(buf, "\nSeccomp:\t0\n") != NULL;
+#else
+    return 0;
+#endif
+}
+
+// The owner compacts its helper array on every exit. Keep the observer's
+// immutable arguments at a stable address until the thread has joined.
+struct observer {
+    pthread_t thread;
+    pid_t pid;
+    int event;
+};
+
+static void *await_exit(void *arg) {
+    struct observer *watch = arg;
+    siginfo_t info;
+    while (waitid(P_PID, watch->pid, &info, WEXITED|WNOWAIT) && errno == EINTR) {}
+    uint64_t one = 1;
+    while (write(watch->event, &one, sizeof one) < 0 && errno == EINTR) {}
+    return NULL;
+}
+#endif
+
 struct helper {
     int control;
     pid_t pid;
 #ifndef __APPLE__
-    int pidfd;
+    int exit_fd;
+    struct observer *watch;
 #endif
 };
+
+#ifdef __linux__
+static int observe_exit(struct helper *child, int use_pidfd) {
+    child->watch = NULL;
+#ifdef SYS_pidfd_open
+    if (use_pidfd) {
+        int fd = syscall(SYS_pidfd_open, child->pid, 0);
+        if (fd >= 0) return private_fd(fd);
+        if (errno != ENOSYS && errno != EPERM && errno != EACCES && errno != EINVAL)
+            return -1;
+    }
+#else
+    (void)use_pidfd;
+#endif
+    int event = private_fd(eventfd(0, EFD_CLOEXEC));
+    if (event < 0) return -1;
+    struct observer *watch = malloc(sizeof *watch);
+    pthread_attr_t attr;
+    if (watch && !pthread_attr_init(&attr)) {
+        watch->pid = child->pid;
+        watch->event = event;
+        int rc = pthread_attr_setstacksize(&attr, 128 * 1024);
+        if (!rc) rc = pthread_create(&watch->thread, &attr, await_exit, watch);
+        pthread_attr_destroy(&attr);
+        if (!rc) {
+            child->watch = watch;
+            return event;
+        }
+    }
+    free(watch);
+    close(event);
+    return -1;
+}
+#endif
 
 // Only this launcher thread reaps helper PIDs. The launcher's main thread
 // waits on the specific app PID. No signal handler installation or polling.
@@ -232,16 +295,23 @@ static void finish(int queue, struct helper child) {
     siginfo_t info = {0};
     int rc;
     do { rc = waitid(P_PID, child.pid, &info, WEXITED|WNOWAIT|WNOHANG); } while (rc && errno == EINTR);
+    // Keep the leader unreaped until we have signalled its group and
+    // the observer can no longer wait on a potentially recycled PID.
+    if (!rc) kill(-child.pid, SIGKILL);
+#ifdef __linux__
+    if (child.watch) {
+        pthread_join(child.watch->thread, NULL);
+        free(child.watch);
+    }
+#endif
     if (!rc) {
-        // Keep the leader unreaped until we have signalled its group.
-        kill(-child.pid, SIGKILL);
         int status;
         pid_t result;
         do { result = waitpid(child.pid, &status, 0); } while (result < 0 && errno == EINTR);
         if (result == child.pid) transfer(child.control, &status, sizeof status, 1);
     }
 #ifndef __APPLE__
-    if (child.pidfd >= 0) close(child.pidfd);
+    if (child.exit_fd >= 0) close(child.exit_fd);
 #endif
     close(child.control);
 }
@@ -277,7 +347,7 @@ static int next_event(int queue, int fd, struct helper *children, int used) {
     struct pollfd watches[1+2*LIMIT] = {{fd,POLLIN,0}};
     for (int i=0; i<used; ++i) {
         watches[1+i*2] = (struct pollfd){children[i].control,POLLIN,0};
-        watches[2+i*2] = (struct pollfd){children[i].pidfd,POLLIN,0};
+        watches[2+i*2] = (struct pollfd){children[i].exit_fd,POLLIN,0};
     }
     int n;
     do { n = poll(watches, 1+2*used, -1); } while (n < 0 && errno == EINTR);
@@ -315,7 +385,7 @@ static int read_until(int main_fd, int request_fd, void *buf, size_t len, int64_
     return 0;
 }
 
-static int start_one(int queue, int fd, pid_t host, struct helper *child, launch_fn launch) {
+static int start_one(int backend, int fd, pid_t host, struct helper *child, launch_fn launch) {
     int control;
     int received = receive(fd,&control,1);
     if (received == -2) return -1;
@@ -334,7 +404,7 @@ static int start_one(int queue, int fd, pid_t host, struct helper *child, launch
     child->control = control;
     int ready;
 #ifdef __APPLE__
-    ready = !observe(queue,control,0) && !observe(queue,-1,child->pid);
+    ready = !observe(backend,control,0) && !observe(backend,-1,child->pid);
     // A very short-lived helper may exit before NOTE_EXIT registration.
     if (!ready) {
         siginfo_t info = {0};
@@ -343,18 +413,13 @@ static int start_one(int queue, int fd, pid_t host, struct helper *child, launch
         ready = !rc && info.si_pid == child->pid ? 2 : 0;
     }
 #else
-    (void)queue;
-#ifdef SYS_pidfd_open
-    child->pidfd = private_fd(syscall(SYS_pidfd_open, child->pid, 0));
-#else
-    child->pidfd = -1;
-#endif
-    ready = child->pidfd >= 0;
+    child->exit_fd = observe_exit(child, backend);
+    ready = child->exit_fd >= 0;
 #endif
     int accepted = ready && !publish(control,0,pipes,3);
     for (int i = 0; i < 3; i++) close(pipes[i]);
     if (!accepted || ready == 2) {
-        finish(queue,*child);
+        finish(backend,*child);
         return 0;
     }
     return 1;
@@ -365,27 +430,30 @@ reject:
 }
 
 void eb_owner_loop(int fd, pid_t host, launch_fn launch) {
-    int queue = -1;
 #ifdef __APPLE__
-    queue = private_fd(kqueue());
-    if (queue < 0) return;
-    if (observe(queue,fd,0)) { close(queue); return; }
+    int backend = private_fd(kqueue());
+    if (backend < 0) return;
+    if (observe(backend,fd,0)) { close(backend); return; }
+#else
+    int backend = allow_pidfd();
 #endif
     struct helper children[LIMIT];
     int used = 0;
     for (;;) {
-        int i = next_event(queue, fd, children, used);
+        int i = next_event(backend, fd, children, used);
         if (i < 0) break;
         if (i < used) {
-            finish(queue,children[i]);
+            finish(backend,children[i]);
             children[i] = children[--used];
         } else {
-            int added = start_one(queue,fd,host,used == LIMIT ? NULL : children+used,launch);
+            int added = start_one(backend,fd,host,used == LIMIT ? NULL : children+used,launch);
             if (added < 0) break;
             used += added;
         }
     }
-    for (int i = 0; i < used; ++i) finish(queue,children[i]);
-    if (queue >= 0) close(queue);
+    for (int i = 0; i < used; ++i) finish(backend,children[i]);
+#ifdef __APPLE__
+    close(backend);
+#endif
 }
 #pragma GCC visibility pop

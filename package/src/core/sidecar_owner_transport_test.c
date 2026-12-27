@@ -102,6 +102,22 @@ static void run_client(int endpoint,unsigned char *cookie,int mask) {
         assert(waitpid(descendant,&result,0)==descendant && WIFEXITED(result) && WEXITSTATUS(result)==0);
         partial_request(endpoint);
         ping(first);
+        // Keep the control socket open, so only the exit notification can
+        // complete status(). Removing a middle slot must leave the former
+        // last helper's observer valid, including during cancellation.
+        int third[4], status;
+        assert(!eb_owner_start(endpoint,"b",1,second));
+        assert(!eb_owner_start(endpoint,"c",1,third));
+        ping(second);
+        ping(third);
+        close(second[0]);
+        assert(!eb_owner_status(second[3],&status) && WIFEXITED(status) && WEXITSTATUS(status)==0);
+        for (int i=1;i<4;i++) close(second[i]);
+        ping(third);
+        eb_owner_cancel(third[3]);
+        assert(!eb_owner_status(third[3],&status) && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+        for (int i=0;i<4;i++) close(third[i]);
+        ping(first);
         restrict_fds();
         int fill[64],count=0,fd;
         while ((fd=open("/dev/null",O_RDONLY))>=0) fill[count++]=fd;
@@ -120,11 +136,14 @@ static void run_client(int endpoint,unsigned char *cookie,int mask) {
         assert(eb_owner_start(endpoint,"e",1,second)==4);
         ping(first);
     }
-    eb_owner_cancel(first[3]);
+    // Losing the shared endpoint must also wake the owner and join a
+    // blocked observer, even while the per-helper channel is still open.
+    if (mask==7) close(endpoint);
+    else eb_owner_cancel(first[3]);
     int status;
-    assert(!eb_owner_status(first[3],&status) && WIFSIGNALED(status));
+    assert(!eb_owner_status(first[3],&status) && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
     for (int i=0;i<4;i++) close(first[i]);
-    close(endpoint);
+    if (mask!=7) close(endpoint);
 }
 
 static void scenario(int mask) {
@@ -150,6 +169,7 @@ static void scenario(int mask) {
     eb_owner_loop(sockets[0],client,launch);
     int status;
     assert(waitpid(client,&status,0)==client && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(waitpid(-1,&status,WNOHANG)==-1 && errno==ECHILD);
 }
 
 int main(int argc,char **argv) {

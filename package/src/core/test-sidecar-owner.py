@@ -88,9 +88,13 @@ if __name__ == "__main__":
         src = Path(__file__).resolve().parent
         cc = os.environ.get("CC", "cc")
         subprocess.run([cc, src / "sidecar_owner_fixture.c", "-o", root / "fixture", "-ldl"], check=True)
-        subprocess.run([cc, src / "sidecar_owner_transport_test.c", src / "sidecar_owner.c",
-                        src / "sidecar_spawn.c", "-o", root / "transport"], check=True)
-        subprocess.run([root / "transport"], check=True, timeout=20)
+        variants = {"transport": []}
+        if sys.platform == "linux":
+            variants["transport-waitid"] = ["-DEB_TEST_FORCE_WAITID"]
+        for name, flags in variants.items():
+            subprocess.run([cc, "-pthread", *flags, src / "sidecar_owner_transport_test.c",
+                            src / "sidecar_owner.c", src / "sidecar_spawn.c", "-o", root / name], check=True)
+            subprocess.run([root / name], check=True, timeout=20)
         for case in ("legacy", "oversized", "missing", "unsupported", "normal", "external",
                      "replaced", "downgrade", "restart", "crash", "fork"):
             exercise(root / case, Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), case)
