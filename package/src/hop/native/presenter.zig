@@ -9,6 +9,7 @@ extern fn thunderUISoftware(u32) bool;
 extern fn thunderUIInit(u32, *anyopaque, bool) bool;
 extern fn thunderAtlas(u32, u32, u32, u32, u32, u32, [*]const u8) void;
 extern fn thunderUIRender(u32, u32, u32, f32, [*]const u8, usize, bool) bool;
+extern fn thunderUIBitmapRegions(u32, u32, u32, [*]const u8, usize, [*]const [4]u32, usize) usize;
 extern fn thunderUIMetalRender(u32, u32, u32, f32, [*]const u8, usize, [*]const [6]usize, usize, [*]const [2]u32, usize) bool;
 extern fn thunderUIRelease(u32) void;
 const Slot = struct {
@@ -205,15 +206,22 @@ fn draw(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
 fn drawRaster(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
     const surface = &slots[slot].surface;
     const image = try surface.draw(engine, w, h, scale);
-    // Spark's native bridge expects a complete frame, including on forced
-    // repaints where the document and all retained pixels are unchanged.
-    if (!thunderUIRender(slot, w, h, scale, image.px.ptr, image.px.len, true)) {
+    const regions = surface.damage.rects();
+    // Native exposure can force a repaint even with no document change.
+    // In that case submit the whole frame to restore the layer contents.
+    const transferred = if (@import("builtin").os.tag == .macos and regions.len != 0 and thunderUISoftware(slot))
+        thunderUIBitmapRegions(slot, w, h, image.px.ptr, image.px.len, regions.ptr, regions.len)
+    else if (thunderUIRender(slot, w, h, scale, image.px.ptr, image.px.len, true))
+        image.px.len
+    else
+        0;
+    if (transferred == 0) {
         surface.invalidate();
         return error.RasterPresent;
     }
     if (slots[slot].queue.counters) |p| {
-        p.frame_bytes += image.px.len;
+        p.frame_bytes += transferred;
         p.cpu += 1;
-        for (surface.damage.rects()) |rect| p.dirty_pixels += @as(u64, rect[2]) * rect[3];
+        for (regions) |rect| p.dirty_pixels += @as(u64, rect[2]) * rect[3];
     }
 }
