@@ -2,21 +2,32 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { extname, join, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 
-export function runWindowsSigningPowerShell(script) {
+export function runWindowsSigningPowerShell(script, { verification = false, environment = process.env, spawn = spawnSync } = {}) {
 	// CI invokes Node through pwsh, whose module paths can hide Windows
 	// PowerShell's Certificate provider. Let powershell.exe build its own paths
 	// for certificate creation, Authenticode verification, and trust cleanup.
-	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
-	const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+	const env = Object.fromEntries(Object.entries(environment).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
+	let executable = "powershell.exe";
+	// Starting Windows PowerShell can take tens of seconds per check on
+	// hosted ARM runners. Only opt in for read-only Authenticode queries.
+	// Leave certificate provisioning, disposal and the provider probe on 5.1.
+	if (verification && environment.GITHUB_ACTIONS === "true" && environment.ELECTROBUN_WINDOWS_SIGNING_PWSH === "1") {
+		const root = environment.ProgramW6432 || environment.ProgramFiles;
+		assert.match(root ?? "", /^[a-z]:[\\/]/i, "Missing native Program Files directory for PowerShell 7");
+		executable = win32.join(root, "PowerShell", "7", "pwsh.exe");
+	}
+	const result = spawn(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
 		Buffer.from(`$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; ${script}`, "utf16le").toString("base64")],
 		{ env, encoding: "utf8", windowsHide: true, timeout: 120_000 });
 	assert.equal(result.error, undefined, `PowerShell failed: ${result.error?.message}`);
 	assert.equal(result.status, 0, `PowerShell failed:\n${result.stdout}\n${result.stderr}`);
 	return result.stdout.trim();
 }
+
+const verifyWithPowerShell = script => runWindowsSigningPowerShell(script, { verification: true });
 
 const quote = value => `'${String(value).replaceAll("'", "''")}'`;
 
@@ -69,7 +80,7 @@ export function windowsSigningTargets(root) {
 // One synchronous pass over artifacts from one completed build. Never retain
 // results across lifecycle stages: installed files can change at the same path.
 export function verifyWindowsSigningGroups(groups, { directory, signtoolPath, thumbprint },
-	{ spawn = spawnSync, powerShell = runWindowsSigningPowerShell, log = console.log } = {}) {
+	{ spawn = spawnSync, powerShell = verifyWithPowerShell, log = console.log } = {}) {
 	assert.ok(groups.length, "no signing groups");
 	for (const { files, label } of groups) assert.ok(files.length, `${label}: no PE signing targets found`);
 	const verificationRoot = join(directory, `verify-${randomBytes(6).toString("hex")}`);
@@ -131,7 +142,7 @@ Write-Output $count`);
 }
 
 export function verifyWindowsTamperRejected(path, { directory, signtoolPath },
-	{ spawn = spawnSync, powerShell = runWindowsSigningPowerShell } = {}) {
+	{ spawn = spawnSync, powerShell = verifyWithPowerShell } = {}) {
 	const modified = join(directory, "tampered.exe");
 	const bytes = readFileSync(path);
 	// DOS header bytes are Authenticode-covered. Avoid the PE checksum and

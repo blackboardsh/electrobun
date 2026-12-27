@@ -3,7 +3,39 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { verifyWindowsSigningGroups, verifyWindowsTamperRejected } from "./windows-signing-test.mjs";
+import { runWindowsSigningPowerShell, verifyWindowsSigningGroups, verifyWindowsTamperRejected } from "./windows-signing-test.mjs";
+
+test("only opted-in Actions verification uses native PowerShell 7, without retrying failed checks", () => {
+	const environment = {
+		GITHUB_ACTIONS: "true", ELECTROBUN_WINDOWS_SIGNING_PWSH: "1", PsModulePath: "inherited",
+		ProgramW6432: "C:\\Program Files", ProgramFiles: "C:\\Program Files (x86)",
+	};
+	const pwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+	const calls = [];
+	const script = "Write-Output '雪'";
+	const run = (verification, changes = {}, result = { status: 0, stdout: "雪\r\n" }) =>
+		runWindowsSigningPowerShell(script, {
+			verification, environment: { ...environment, ...changes },
+			spawn(exe, args, { env }) {
+				calls.push(exe);
+				assert.deepEqual(args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+				assert.ok(Buffer.from(args[3], "base64").toString("utf16le").endsWith(script));
+				assert.ok(!Object.keys(env).some(key => key.toLowerCase() === "psmodulepath"));
+				return result;
+			},
+		});
+	assert.equal(run(true), "雪");
+	run(true, { ProgramW6432: undefined, ProgramFiles: "C:\\Program Files" });
+	run(false);
+	run(true, { GITHUB_ACTIONS: undefined });
+	run(true, { ELECTROBUN_WINDOWS_SIGNING_PWSH: undefined });
+	assert.deepEqual(calls, [pwsh, pwsh, "powershell.exe", "powershell.exe", "powershell.exe"]);
+	calls.length = 0;
+	assert.throws(() => run(true, { ProgramW6432: "relative" }), /Program Files/);
+	assert.throws(() => run(true, {}, { error: new Error("missing shell") }), /missing shell/);
+	assert.throws(() => run(true, {}, { status: 1, stderr: "Wrong publisher" }), /Wrong publisher/);
+	assert.deepEqual(calls, [pwsh, pwsh]);
+});
 
 test("positive signing groups use one tool pass and check the same files for the exact publisher", t => {
 	const root = mkdtempSync(join(tmpdir(), "electrobun signing '雪-"));
