@@ -13,7 +13,7 @@ test.skipIf(process.platform !== "win32")("Windows Save As validates shell optio
 		compileNativeCppHarness({ root, source: join(root, "src/native/win/save_as_test.cpp"), executable });
 		const options = { cwd, windowsHide: true, timeout: 90_000 };
 		execFileSync(executable, [], options);
-		if (process.env.GITHUB_ACTIONS === "true") {
+		if (process.env["GITHUB_ACTIONS"] === "true") {
 			execFileSync(executable, ["--private-desktop"], options);
 		}
 	} finally {
