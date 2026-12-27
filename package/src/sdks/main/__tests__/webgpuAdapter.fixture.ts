@@ -3,7 +3,7 @@ import * as ffi from "bun:ffi";
 
 const callbacks = new Map<number, (...args: any[]) => void>();
 const callbackArgs = new Map<number, string[]>();
-const legacy = process.env.ELECTROBUN_TEST_WGPU_LEGACY === "1";
+const legacy = process.env["ELECTROBUN_TEST_WGPU_LEGACY"] === "1";
 let callbackId = 100;
 mock.module("bun:ffi", () => ({
 	...ffi,
@@ -60,7 +60,7 @@ const readback = {
 		expect(arguments.length).toBe(3);
 		return jobs.push({ offset: Number(offset), size: Number(size), status: 0, copies: 0, frees: 0 });
 	},
-	wgpuBufferReadbackCopyShim(handle: number, pointer: number, capacity: bigint) {
+	wgpuBufferReadbackCopyShim(handle: number, pointer: number, capacity: bigint): number {
 		const job = jobs[handle - 1]!;
 		job.copies++;
 		if (job.frees || Number(capacity) < job.size) return 4;

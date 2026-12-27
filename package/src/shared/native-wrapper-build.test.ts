@@ -32,6 +32,7 @@ test("one CPU builds each shared GTK and CEF object serially", async () => {
 		busy = true;
 		await nextTurn();
 		const name = sources[built.length];
+		if (name === undefined) throw new Error(`Unexpected wrapper source: ${source}`);
 		const folder = name === "webview_html" || name.startsWith("wgpu_") ? "shared" : "linux";
 		expect(source).toBe(`src/native/${folder}/${name}.cpp`);
 		built.push(object);

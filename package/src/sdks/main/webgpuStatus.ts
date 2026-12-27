@@ -1,8 +1,8 @@
 import { JSCallback, ptr, type Pointer } from "bun:ffi";
 
 type Symbols = {
-	wgpuBufferMapStatusCallbackShim(): Pointer | null;
-	wgpuQueueWorkDoneStatusCallbackShim(): Pointer | null;
+	wgpuBufferMapStatusCallbackShim(): Pointer | bigint | null;
+	wgpuQueueWorkDoneStatusCallbackShim(): Pointer | bigint | null;
 };
 type Notify = (status: number, requestId: number) => void;
 
