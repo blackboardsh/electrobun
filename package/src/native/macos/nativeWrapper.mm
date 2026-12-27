@@ -40,6 +40,7 @@ static bool wgpuDebugEnabled() {
 #include "notifications.h"
 #include "login_item.h"
 #include "screen_api.h"
+#include "system_appearance.h"
 #include "menu_builder.h"
 #include "dock.h"
 #include "window_geometry.h"
@@ -677,6 +678,7 @@ extern "C" void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handle
 
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::MacDisplayChanges g_displayChanges(g_eventLoopStopping);
+static electrobun::MacAppearanceChanges g_appearanceChanges(g_eventLoopStopping);
 
 typedef struct {
 } MenuItemConfig;
@@ -8081,6 +8083,7 @@ static void closeFileDrags(NSWindow *owner) {
   closeFileDrags(nil);
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
+  g_appearanceChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
 
@@ -8380,6 +8383,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       [NSApp finishLaunching];
       CefRunMessageLoop();
       g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
@@ -8391,6 +8395,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     retainObjCObject(delegate);
     [app run];
     g_displayChanges.set(nullptr);
+    g_appearanceChanges.set(nullptr);
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
@@ -8411,6 +8416,7 @@ extern "C" void stopEventLoop() {
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -8422,6 +8428,7 @@ extern "C" void stopEventLoop() {
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -10932,6 +10939,14 @@ extern "C" const char *getPrimaryDisplay(void) {
 
 extern "C" void freeDisplayJSON(const char *json) {
   electrobun::freeMacOSDisplayJSON(json);
+}
+
+extern "C" uint32_t getSystemAppearance(uint32_t *available, uint32_t *flags, uint32_t *accentRGBA) {
+  return g_appearanceChanges.get(available, flags, accentRGBA);
+}
+
+extern "C" uint32_t setSystemAppearanceChangeHandler(electrobun::MacAppearanceChanges::Handler handler) {
+  return g_appearanceChanges.set(handler);
 }
 
 extern "C" uint32_t setDisplayChangeHandler(electrobun::MacDisplayChanges::Wake handler) {
