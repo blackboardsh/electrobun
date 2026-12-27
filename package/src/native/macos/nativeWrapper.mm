@@ -7773,6 +7773,16 @@ private:
   IMPLEMENT_REFCOUNTING(MacCEFContextReady);
 };
 
+// Defer until creation/removal callbacks unwind. DoClose owns the final
+// native detach; retain the child through the forced close request.
+static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
+  if (!browser) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    (void)child;
+    if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
+  });
+}
+
 @implementation CEFWebViewImpl {
 }
 
@@ -7906,17 +7916,35 @@ private:
       CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();
       extra_info->SetBool("sandbox", sandbox);
 
-      self.browser = CefBrowserHost::CreateBrowserSync(
-          window_info, self.client, CefString("about:blank"), browserSettings,
+      // CreateBrowserSync can reenter removal via OnAfterCreated. Keep both
+      // references local until we know this view still owns the result.
+      CefRefPtr<ElectrobunClient> client = self.client;
+      if (!client || self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
+      auto browser = CefBrowserHost::CreateBrowserSync(
+          window_info, client, CefString("about:blank"), browserSettings,
           extra_info, requestContext);
-      NSLog(@"DEBUG CEF: Browser created successfully");
-
-      if (self.browser) {
-        if (self.requestedPageZoom > 0) {
-          self.client->SetPageZoom(self.browser, self.requestedPageZoom);
+      if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) {
+        client->PrepareForBrowserClose();
+        NSView *child = nil;
+        if (self.isOSRMode) {
+          [self.osrView removeFromSuperview];
+          self.osrView = nil;
+          self.nsView = nil;
+        } else if (browser && browser->IsValid()) {
+          child = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+          [child setHidden:YES];
         }
-        if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
-        publishBrowserAssets(self.browser->GetIdentifier(), assets);
+        closeDetachedBrowser(browser, child);
+        return;
+      }
+
+      self.browser = browser;
+      if (browser) {
+        if (self.requestedPageZoom > 0) {
+          client->SetPageZoom(browser, self.requestedPageZoom);
+          if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
+        }
+        publishBrowserAssets(browser->GetIdentifier(), assets);
 
         if (self.isOSRMode) {
           // In OSR mode, pass browser reference to the OSR view for event
@@ -8076,14 +8104,7 @@ private:
   CefRefPtr<CefBrowser> browser = self.browser;
   self.browser = nullptr;
   self.client = nullptr;
-  if (browser) {
-    // Explicit removal cannot be cancelled by beforeunload. Keep the native
-    // child alive through the request, then DoClose owns its final detach.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      (void)child;
-      if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
-    });
-  }
+  closeDetachedBrowser(browser, child);
 }
 
 - (BOOL)canGoBack {
