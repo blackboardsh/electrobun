@@ -121,6 +121,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/views_url.h"
 #include "../shared/webview_html.h"
 #include "../shared/webview_init.h"
+#include "../shared/webview_output_cef.h"
 #include "../shared/webview_resources_cef.h"
 
 using namespace electrobun;
@@ -1084,6 +1085,8 @@ void releaseObjCObject(id objcObject) {
 // Keep this registry exclusive to WebKit and CEF.
 static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
     nil;
+
+static void trackBrowserView(AbstractView *view);
 
 // OSR (Off-Screen Rendering) View for transparent CEF windows
 @interface CEFOSRView : NSView {
@@ -3200,9 +3203,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
   // Add to global tracking map
   if (globalAbstractViews) {
-    if (globalAbstractViews[@(self.webviewId)]) revokeViewAssets(self.webviewId);
-    webviewHTML.attach(self.webviewId, (__bridge const void *)self);
-    globalAbstractViews[@(self.webviewId)] = self;
+    trackBrowserView(self);
   }
 
   return self;
@@ -6356,6 +6357,7 @@ public:
     }
   }
 
+  CefWebviewOutput output;
   electrobun::CefWebviewResources resources;
   bool bootstrapPending = true;
   bool requestedBeforeBootstrap = false;
@@ -6406,6 +6408,7 @@ public:
 
   void PrepareForBrowserClose() {
     owner_detached_ = true;
+    output.retire();
     resources.revoke();
     SetOSRView(nil);
   }
@@ -6701,6 +6704,7 @@ public:
       }
     }
 
+    if (shouldAllow && frame->IsMain()) output.invalidate(browser);
     // Fire will-navigate event with allowed status
     if (webview_event_handler_) {
       std::string eventData = "{\"url\":\"" + escapedUrl + "\",\"allowed\":" +
@@ -6751,6 +6755,7 @@ public:
     const bool bootstrap = !browser->IsPopup() && std::exchange(bootstrapPending, false)
                            && requestedBeforeBootstrap && (url.empty() || url == "about:blank");
     if (!bootstrap && IsLiveLifecycleSource()) {
+      output.commit(browser, frame);
       lifecycle_.commit(webview_id_, url);
       resources.commit(browser, frame);
     }
@@ -6775,6 +6780,7 @@ public:
     if (!frame->IsMain()) return;
     ApplyRequestedPageZoom(browser);
     std::string url = frame->GetURL().ToString();
+    output.loaded(browser, frame);
     if (IsLiveLifecycleSource()) lifecycle_.finish(webview_id_, url, httpStatusCode);
     if (webview_event_handler_) {
       char *urlCopy = strdup(url.c_str());
@@ -6791,6 +6797,7 @@ public:
 
   void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    ErrorCode error, const CefString &text, const CefString &url) override {
+    if (frame->IsMain()) output.invalidate(browser);
     if (frame->IsMain() && !browser->IsPopup()) resources.revoke();
     if (frame->IsMain() && IsLiveLifecycleSource())
       lifecycle_.fail(webview_id_, url.ToString(), error, error == ERR_ABORTED);
@@ -6798,6 +6805,7 @@ public:
 
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
                                  int error, const CefString &text) override {
+    output.invalidate(browser);
     if (!browser->IsPopup()) resources.revoke();
     if (!IsLiveLifecycleSource()) return;
     const char *reason = status == TS_PROCESS_OOM ? "out-of-memory" :
@@ -6880,6 +6888,7 @@ public:
   // Life Span Handler
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    output.attach(browser);
     resources.attach(browser);
   }
 
@@ -6908,6 +6917,7 @@ public:
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    output.close(browser);
     revokeBrowserAssets(browser->GetIdentifier());
     if (!browser->IsPopup()) resources.revoke();
     NSLog(@"[CEF] OnBeforeClose: browser %d, webview %u",
@@ -7440,11 +7450,30 @@ void RemoteDevToolsClosed(void *ctx, int target_id) {
 
 @end
 
+static void trackBrowserView(AbstractView *view) {
+  NSNumber *key = @(view.webviewId);
+  AbstractView *previous = globalAbstractViews[key];
+  if (previous) revokeViewAssets(view.webviewId);
+  webviewHTML.attach(view.webviewId, (__bridge const void *)view);
+  globalAbstractViews[key] = view;
+  // Worker decode can still be pending when the host reuses an ID, even
+  // across renderers. Publish the new owner before invoking cancellation.
+  if (previous != view && [previous isKindOfClass:CEFWebViewImpl.class]) {
+    auto client = ((CEFWebViewImpl *)previous).client;
+    if (client) client->output.retire();
+  }
+}
+
 bool ElectrobunClient::IsLiveLifecycleSource() const {
   if (owner_detached_ || g_eventLoopStopping.load()) return false;
   AbstractView *owner = globalAbstractViews[@(webview_id_)];
   return [owner isKindOfClass:CEFWebViewImpl.class] && !owner.isRemoved &&
          ((CEFWebViewImpl *)owner).client.get() == this;
+}
+
+static void closeAllWebviewOutputs() {
+  CefWebviewOutput::stop();
+  electrobun::closeWebviewOutputs();
 }
 
 bool initializeCEF() {
@@ -8006,9 +8035,7 @@ static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
 
   // Add to global tracking map
   if (globalAbstractViews) {
-    if (globalAbstractViews[@(self.webviewId)]) revokeViewAssets(self.webviewId);
-    webviewHTML.attach(self.webviewId, (__bridge const void *)self);
-    globalAbstractViews[@(self.webviewId)] = self;
+    trackBrowserView(self);
   } else {
     NSLog(@"CEFWebViewImpl: ERROR - globalAbstractViews is nil when trying to "
           @"add webview %u",
@@ -8080,6 +8107,7 @@ static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  if (self.client) self.client->output.retire();
   revokeViewAssets(self.webviewId, (__bridge const void *)self);
   webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self cancelPendingResize];
@@ -8278,7 +8306,7 @@ static void closeGPUInteractions(NSWindow *owner) {
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
   g_appearanceChanges.set(nullptr);
-  electrobun::closeWebviewOutputs();
+  closeAllWebviewOutputs();
   g_powerChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
@@ -8577,7 +8605,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       CefRunMessageLoop();
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
-      electrobun::closeWebviewOutputs();
+      closeAllWebviewOutputs();
       g_powerChanges.set(nullptr);
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
@@ -8591,7 +8619,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     [app run];
     g_displayChanges.set(nullptr);
     g_appearanceChanges.set(nullptr);
-    electrobun::closeWebviewOutputs();
+    closeAllWebviewOutputs();
     g_powerChanges.set(nullptr);
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
@@ -8614,7 +8642,7 @@ extern "C" void stopEventLoop() {
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
-      electrobun::closeWebviewOutputs();
+      closeAllWebviewOutputs();
       closeWebviewDownloads(nil);
       g_powerChanges.set(nullptr);
       closeGPUInteractions(nil);
@@ -8629,7 +8657,7 @@ extern "C" void stopEventLoop() {
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
-      electrobun::closeWebviewOutputs();
+      closeAllWebviewOutputs();
       closeWebviewDownloads(nil);
       g_powerChanges.set(nullptr);
       closeGPUInteractions(nil);
@@ -10575,8 +10603,9 @@ extern "C" void showNotification(const char *title, const char *body,
   });
 }
 
-// Trusted host document output. Other renderers do not inherit WK capabilities.
-static uint32_t accessOutputWebview(uint32_t viewId, uint32_t (^operation)(WKWebView *)) {
+// Trusted host output. Windowless and popup CEF browsers never participate.
+static uint32_t accessOutputWebview(uint32_t viewId,
+    uint32_t (^operation)(WKWebView *, CEFWebViewImpl *)) {
   if (g_eventLoopStopping.load()) return 9;
   __block uint32_t status = 9;
   runOnMainThreadSyncVoid(^{
@@ -10584,9 +10613,17 @@ static uint32_t accessOutputWebview(uint32_t viewId, uint32_t (^operation)(WKWeb
       if (g_eventLoopStopping.load()) return;
       AbstractView *owner = globalAbstractViews[@(viewId)];
       if (!owner || owner.isRemoved) { status = 6; return; }
-      if (![owner isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
-      WKWebView *view = ((WKWebViewImpl *)owner).webView;
-      status = view ? operation(view) : 8;
+      if ([owner isKindOfClass:WKWebViewImpl.class]) {
+        WKWebView *view = ((WKWebViewImpl *)owner).webView;
+        status = view ? operation(view, nil) : 8;
+        return;
+      }
+      if (![owner isKindOfClass:CEFWebViewImpl.class]) { status = 1; return; }
+      CEFWebViewImpl *cef = (CEFWebViewImpl *)owner;
+      auto client = cef.client;
+      if (cef.isOSRMode || !client) { status = 1; return; }
+      status = client->output.available(cef.browser);
+      if (!status) status = operation(nil, cef);
     }
   });
   return status;
@@ -10595,24 +10632,50 @@ static uint32_t accessOutputWebview(uint32_t viewId, uint32_t (^operation)(WKWeb
 extern "C" uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t viewId, uint32_t *flags) {
   if (!flags) return 5;
   *flags = 0;
-  return accessOutputWebview(viewId, ^uint32_t(WKWebView *) {
-    *flags = 1 | 2 | 4 | 8; // print panel with settings, default PDF and PNG viewport
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *) {
+    *flags = view ? (1 | 2 | 4 | 8) : CefWebviewOutput::capabilities;
     return 0;
+  });
+}
+
+static uint32_t startViewOutput(uint32_t viewId, uint64_t document, uint32_t kind,
+    const EBPageSettings *settings, uint64_t token, EBWebviewOutputDone done) {
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *cef) {
+    if (view) return electrobun::startWebviewOutput(view, kind, settings, token, done,
+        []() { return NSPrintPanel.printPanel; }, document);
+    if (!token || !done) return 5;
+    if (kind != CefWebviewOutput::capabilities || settings) return 1;
+    auto client = cef.client;
+    auto browser = cef.browser;
+    if (!client || !browser) return 6;
+    auto host = browser->GetHost();
+    if (!host || !cef.nsView || host->GetWindowHandle() != (__bridge void *)cef.nsView) return 1;
+    NSView *child = cef.nsView;
+    NSWindow *window = child.window;
+    // An ordered window may be covered. Capture only the browser surface,
+    // without consulting desktop pixels or bringing the window forward.
+    if (!window.isVisible || window.isMiniaturized || cef.pendingHidden ||
+        child.isHiddenOrHasHiddenAncestor || child.alphaValue <= 0 ||
+        (child.layer && child.layer.opacity <= 0) || NSIsEmptyRect(child.visibleRect)) return 1;
+    const NSSize pixels = [child convertRectToBacking:child.bounds].size;
+    if (!(pixels.width > 0 && pixels.width <= 16384 &&
+          pixels.height > 0 && pixels.height <= 16384)) return 4;
+    return client->output.start(browser, kind, settings, token, done, document,
+        static_cast<uint32_t>(ceil(pixels.width)), static_cast<uint32_t>(ceil(pixels.height)));
   });
 }
 
 extern "C" uint32_t electrobunNativeStartWebviewOutput(uint32_t viewId, uint32_t kind,
     const EBPageSettings *settings, uint64_t token, EBWebviewOutputDone done) {
-  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view) {
-    return electrobun::startWebviewOutput(view, kind, settings, token, done);
-  });
+  return startViewOutput(viewId, 0, kind, settings, token, done);
 }
 
 extern "C" uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t viewId, uint64_t *document) {
   if (!document) return 5;
   *document = 0;
-  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view) {
-    return electrobun::getWebviewOutputDocument(view, document);
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *cef) {
+    return view ? electrobun::getWebviewOutputDocument(view, document)
+                : cef.client->output.document(cef.browser, document);
   });
 }
 
@@ -10620,13 +10683,11 @@ extern "C" uint32_t electrobunNativeStartWebviewOutputForDocument(uint32_t viewI
     uint64_t document, uint32_t kind, const EBPageSettings *settings, uint64_t token,
     EBWebviewOutputDone done) {
   if (!document) return 5;
-  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view) {
-    return electrobun::startWebviewOutput(view, kind, settings, token, done,
-        []() { return NSPrintPanel.printPanel; }, document);
-  });
+  return startViewOutput(viewId, document, kind, settings, token, done);
 }
 
 extern "C" void electrobunNativeCancelWebviewOutput(uint64_t token) {
+  CefWebviewOutput::cancel(token);
   runOnMainThreadAsyncVoid(^{ electrobun::cancelWebviewOutput(token); });
 }
 

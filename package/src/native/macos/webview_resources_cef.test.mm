@@ -360,6 +360,153 @@ public:
   bool closed = false;
 };
 
+// Opt-in window-server probe. Only the two synthetic windows are ordered.
+// The cover stays in front throughout capture, including a same-URL reload.
+namespace viewport {
+static constexpr uint32_t viewID = 78;
+static constexpr const char *url = "views://fixture/viewport.html";
+static NSWindow *target, *cover;
+static CEFWebViewImpl *page;
+static uint64_t first, second;
+static std::atomic<unsigned> deliveries;
+static unsigned stage;
+
+static void done(uint64_t token, uint32_t status, const uint8_t *data, uint32_t length) {
+  @autoreleasepool {
+    assert(token == deliveries.load() + 1);
+    if (token == 1 || token == 3) {
+      assert(status == 0 && data && length > 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8));
+      NSData *bytes = [NSData dataWithBytes:data length:length];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        assert(target.isVisible && cover.isVisible && cover.parentWindow == target);
+        assert(NSContainsRect(cover.frame, target.frame));
+        NSBitmapImageRep *image = [NSBitmapImageRep imageRepWithData:bytes];
+        assert(image.pixelsWide >= 160 && image.pixelsHigh >= 100);
+        NSColor *pixel = [[image colorAtX:image.pixelsWide / 2 y:image.pixelsHigh / 2]
+            colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        assert(pixel && pixel.greenComponent < .2); // The cover is green.
+        if (token == 1) assert(pixel.redComponent > .8 && pixel.blueComponent < .2);
+        else assert(pixel.blueComponent > .8 && pixel.redComponent < .2);
+        ++deliveries;
+      });
+    } else {
+      assert(status == 3 && !data && !length);
+      ++deliveries;
+    }
+  }
+}
+
+static uint32_t capture(uint64_t token, uint64_t ticket) {
+  return electrobunNativeStartWebviewOutputForDocument(viewID, ticket, 4, nullptr, token, done);
+}
+
+static void step() {
+  uint64_t ticket = 0;
+  uint32_t flags = 0;
+  auto frame = !stage && page.browser && page.browser->IsValid()
+      ? page.browser->GetMainFrame() : nullptr;
+  if (!stage && frame && frame->IsValid() && frame->GetURL().ToString() == url &&
+      !electrobunNativeGetWebviewOutputDocument(viewID, &first)) {
+    assert(first && !electrobunNativeWebviewOutputCapabilities(viewID, &flags) && flags == 4);
+    EBPageSettings settings{};
+    assert(electrobunNativeStartWebviewOutput(viewID, 1, nullptr, 9, done) == 1);
+    assert(electrobunNativeStartWebviewOutput(viewID, 2, nullptr, 9, done) == 1);
+    assert(electrobunNativeStartWebviewOutput(viewID, 4, &settings, 9, done) == 1);
+    assert(capture(9, 0) == 5 && capture(9, first) == 1); // Unordered.
+    [target orderFront:nil];
+    [page setHidden:YES];
+    assert(capture(9, first) == 1);
+    [page setHidden:NO];
+    stage = 1;
+  } else if (stage == 1) {
+    [target addChildWindow:cover ordered:NSWindowAbove];
+    [cover orderWindow:NSWindowAbove relativeTo:target.windowNumber];
+    stage = 2;
+  } else if (stage == 2) {
+    assert(!capture(1, first) && capture(9, first) == 8);
+    stage = 3;
+  } else if (stage == 3 && deliveries == 1) {
+    assert(!electrobunNativeStartWebviewOutput(viewID, 4, nullptr, 2, done));
+    std::thread([] { electrobunNativeCancelWebviewOutput(2); }).join();
+    assert(deliveries == 2);
+    [page reload];
+    stage = 4;
+  } else if (stage == 4 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket) &&
+             ticket != first) {
+    assert(ticket && capture(9, first) == 3);
+    second = ticket;
+    stage = 5;
+  } else if (stage == 5) {
+    assert(!capture(3, second));
+    stage = 6;
+  } else if (stage == 6 && deliveries == 3) {
+    assert(!capture(4, second));
+    // Inject the UI callback before CEF can return the frame. Unlike the
+    // real reload above, this also tests cancellation during navigation
+    // without depending on which asynchronous operation finishes first.
+    auto navigation = CefRequest::Create();
+    navigation->SetURL(url);
+    assert(!page.client->OnBeforeBrowse(page.browser, page.browser->GetMainFrame(),
+                                        navigation, false, false));
+    assert(deliveries == 4 && capture(9, second) == 3);
+    [page reload];
+    stage = 7;
+  } else if (stage == 7 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket)) {
+    assert(ticket && ticket != second && !capture(5, ticket));
+    WKWebViewImpl *replacement = [WKWebViewImpl new];
+    replacement.webviewId = viewID;
+    trackBrowserView(replacement);
+    assert(deliveries == 5);
+    webviewRemove(page);
+    assert(globalAbstractViews[@(viewID)] == replacement);
+    webviewRemove(replacement);
+    assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 6 && !ticket);
+    assert(capture(9, second) == 6);
+    [target removeChildWindow:cover];
+    [target orderOut:nil];
+    [cover orderOut:nil];
+    stage = 8;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      CefQuitMessageLoop();
+    });
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                 dispatch_get_main_queue(), ^{ step(); });
+}
+
+static int run() {
+  [NSApp finishLaunching];
+  globalAbstractViews = [NSMutableDictionary new];
+  webviewHTMLReady.store(true);
+  useCEF = true;
+  const NSRect bounds = NSMakeRect(0, 0, 160, 100);
+  target = [[NSWindow alloc] initWithContentRect:bounds styleMask:NSWindowStyleMaskBorderless
+                                         backing:NSBackingStoreBuffered defer:NO];
+  target.contentView = [[ContainerView alloc] initWithFrame:bounds];
+  [target center];
+  cover = [[NSWindow alloc] initWithContentRect:target.frame styleMask:NSWindowStyleMaskBorderless
+                                        backing:NSBackingStoreBuffered defer:NO];
+  cover.backgroundColor = NSColor.greenColor;
+  cover.opaque = YES;
+  page = (CEFWebViewImpl *)initWebview(viewID, target, "cef", url, 0, 0, 160, 100, false, "",
+      nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+  assert(page);
+  dispatch_async(dispatch_get_main_queue(), ^{ step(); });
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    fprintf(stderr, "CEF viewport timeout at stage %u\n", stage);
+    abort();
+  });
+  CefRunMessageLoop();
+  assert(stage == 8 && deliveries == 5);
+  page = nil;
+  cover = target = nil;
+  CefShutdown();
+  puts("PASS macOS CEF viewport, occlusion, same-URL reload, cancellation and replacement");
+  return 0;
+}
+} // namespace viewport
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     g_electrobunIdentifier = std::string("dev.electrobun.asset-probe.") + NSUUID.UUID.UUIDString.UTF8String;
@@ -368,7 +515,10 @@ int main(int argc, char **argv) {
     g_electrobunIdentifier.clear();
     g_electrobunChannel.clear();
     [ElectrobunNSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    const char *output = getenv("ELECTROBUN_CEF_OUTPUT_TEST");
+    const bool viewportTest = output && !strcmp(output, "1");
+    [NSApp setActivationPolicy:(viewportTest ? NSApplicationActivationPolicyAccessory
+                                            : NSApplicationActivationPolicyProhibited)];
     CefSettings settings;
     settings.no_sandbox = true;
     settings.windowless_rendering_enabled = true;
@@ -382,6 +532,7 @@ int main(int argc, char **argv) {
     CefMainArgs args(argc, argv);
     g_app = new ElectrobunApp();
     if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
+    if (viewportTest) return viewport::run();
     const char *bench = getenv("ELECTROBUN_CEF_ASSET_BENCH");
     const bool benchmark = bench && !strcmp(bench, "1");
     fixtureAssets = std::make_shared<MacCEFAssets>(70, true, false, nullptr);
@@ -476,6 +627,8 @@ int main(int argc, char **argv) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       assert([NSFileManager.defaultManager changeCurrentDirectoryPath:original]);
       assert(checkedRoot.load() && rootWindow.contentView);
+      uint32_t flags = 42;
+      assert(electrobunNativeWebviewOutputCapabilities(74, &flags) == 1 && !flags); // OSR
       webviewRemove(rootView);
       assert(probe->closed && !assetsForBrowser(probe->browserId));
       assert(!closing.client && !closing.browser && !closing.nsView && !globalAbstractViews[@72]);

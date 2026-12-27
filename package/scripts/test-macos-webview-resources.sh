@@ -19,6 +19,10 @@ ln -s "$V/zig-asar/libasar.dylib" "$C/MacOS/"
 for bundle in "$C" "$H"; do
   name=Fixture
   if [[ "$bundle" == "$H" ]]; then name="Fixture Helper"; fi
+  policy=LSBackgroundOnly
+  if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 && "$bundle" == "$C" ]]; then
+    policy=LSUIElement
+  fi
   cat >"$bundle/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>$name</string>
@@ -26,10 +30,21 @@ for bundle in "$C" "$H"; do
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>LSBackgroundOnly</key><true/>
+<key>$policy</key><true/>
 </dict></plist>
 PLIST
 done
+
+# ELECTROBUN_CEF_OUTPUT_TEST=1 requires a disposable logged-in GUI session.
+# The page changes color on a same-URL reload underneath an opaque green cover.
+if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 ]]; then
+  cat >"$D/viewport.html" <<'HTML'
+<!doctype html><html><head><script>
+document.documentElement.style.background = sessionStorage.painted ? 'blue' : 'red';
+sessionStorage.painted = 'yes';
+</script></head><body></body></html>
+HTML
+fi
 
 # After initWebview, switch only the fixture process to another package.
 # Its deferred custom preload and renderer must both use the original tree.

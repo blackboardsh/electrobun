@@ -76,9 +76,8 @@ static NSMutableDictionary<NSNumber *, EBWebviewOutput *> *webviewOutputs() {
   // Same-URL reloads are also new main documents.
   [self invalidateOutput];
   // Main-queue only. Never recycle a ticket, even if a view ID is reused.
-  static uint64_t serial = 0;
   self.committedDocument = self.isLiveLifecycleSource;
-  if (self.committedDocument && serial != UINT64_MAX) self.documentID = ++serial;
+  if (self.committedDocument) self.documentID = electrobun::nextOutputDocument();
   [super webView:view didCommitNavigation:navigation];
 }
 
