@@ -21,6 +21,7 @@ import {
 import * as Utils from "./core/Utils";
 import { Sidecar, SidecarError } from "./core/Sidecar";
 export type { SidecarOptions, SidecarExit, SidecarStatus } from "./core/Sidecar";
+export { encodeSidecarFrame, SidecarFrameDecoder, SidecarRPC, SidecarRPCError, type SidecarFrame } from "./core/SidecarProtocol";
 import type {
 	MessageBoxOptions,
 	MessageBoxResponse,
