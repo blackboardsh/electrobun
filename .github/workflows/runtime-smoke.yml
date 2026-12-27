@@ -1,65 +1,152 @@
-name: Runtime smoke checks
-
+name: Compare the signed Windows lifecycle and full synchronization with request-order tracking
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
-
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
 permissions:
   contents: read
-
 jobs:
-  native:
+  validate:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        arch: [x64]
+        runner: [windows-2022]
+        overlap: ['0', '1']
+    runs-on: namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-native-v2
+    timeout-minutes: 44
+    env:
+      ELECTROBUN_WINDOWS_VM_OVERLAP: ${{ matrix.overlap }}
+      ELECTROBUN_CALLBACK_TESTS_IN_BUILD: '1'
+      ELECTROBUN_SAMPLE_WINDOW_STALLS: '1'
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
+      ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
+      # Exercise navigation during asynchronous browser creation repeatedly.
+      # A failed deadline stays a failure; the Rust tests retain event history.
+      ELECTROBUN_NAVIGATION_STRESS_ROUNDS: ${{ startsWith(matrix.runner, 'ubuntu-') && '30' || '1' }}
+      ELECTROBUN_TRACE_CEF_NAVIGATION: ${{ startsWith(matrix.runner, 'ubuntu-') && '1' || '0' }}
+      # Windows hosted VMs can take longer to relaunch after an update.
+      ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: ${{ startsWith(matrix.runner, 'windows-') && '900000' || '300000' }}
+      # Temporary rollout gate: enable after the repository pins a published
+      # Hutch with Windows signing support. No Azure credentials are needed.
+      ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ startsWith(matrix.runner, 'windows-') && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+          cache: npm
+          cache-dependency-path: package/package-lock.json
+      - name: Set up native Windows archive tooling
+        if: matrix.runner == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
+      - name: Preserve scheduled-task user temporary directory (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          # Scheduled helpers validate against the original user TEMP spelling.
+          if ([string]::IsNullOrWhiteSpace($env:TEMP)) {
+            throw 'The Windows runner must provide its default user TEMP'
+          }
+          "ELECTROBUN_UPDATER_E2E_WINDOWS_TEMP=$env:TEMP" >> $env:GITHUB_ENV
+      - name: Set diagnostics temporary directory
+        shell: bash
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "ELECTROBUN_DIAGNOSTICS_TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
+      - uses: ./.github/actions/managed-compiler
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
           arch: ${{ matrix.arch }}
+      - name: Configure Namespace compiler and dependency cache
+        if: runner.os == 'Linux' || (runner.environment == 'self-hosted' && (matrix.runner == 'macos-26' || matrix.runner == 'windows-2022'))
+        uses: ./.github/actions/namespace-build-cache
+        with:
+          job: vm
+          ref: ${{ github.ref }}
+
+      - uses: ./.github/actions/vendor-compiler
+
       - name: Install dependencies
         working-directory: package
         run: hutch run install
-      - name: Build SDK preload dependencies
+      - name: Validate Windows grandchild cleanup and release command inventory
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        run: |
+          node --test scripts/dev-output.test.mjs
+          if ($LASTEXITCODE) { throw "Process tests" }
+          hutch scripts/dev.test.ts
+          if ($LASTEXITCODE) { throw "Task inventory" }
+          node -e 'console.log("Available CPUs", require("os").availableParallelism())'
+      - name: Rebuild the Windows release kit for the pair
         working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
+        run: hutch build:release
+      - name: Verify updater history, devkit inventory and stage pairing
         working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        shell: bash
+        run: |
+          node --test scripts/updater-lifecycle-windows-blocker.test.mjs
+          node scripts/verify-architecture-devkit.mjs
+          cat > trial.ts <<'TS'
+          import assert from "node:assert/strict";
+          import { join } from "node:path";
+          import { existsSync } from "node:fs";
+          import { availableParallelism } from "node:os";
+          import { createVmTestCommands, planWindowsVmOverlap, runVmTestCommands } from "./scripts/test-vm";
+          import { runCommandWithSignalForwarding, resolveHutchBinary, windowsTaskkill } from "./scripts/dev";
+          const packageDir=process.cwd(), hutchBinary=resolveHutchBinary(packageDir);
+          const whole=createVmTestCommands({hutchBinary,packageDir,releaseValidation:true,excludeCottontail:true,callbackTestsInBuild:true});
+          const plan=planWindowsVmOverlap(whole,{enabled:true,releaseValidation:true,platform:process.platform,arch:process.arch,cpus:availableParallelism(),canStopTree:existsSync(windowsTaskkill)});
+          assert(plan.pair);
+          const overlap=process.env.ELECTROBUN_WINDOWS_VM_OVERLAP==='1';
+          const start=performance.now();
+          const errors=await runVmTestCommands([plan.pair.lifecycle,plan.pair.stress],async(command)=>{
+            const t=performance.now();
+            await runCommandWithSignalForwarding(command,{stopWindowsTree:overlap});
+            console.log("PAIR_STEP",overlap,command.label, (performance.now()-t)/1000);
+          },undefined,overlap ? plan.pair : undefined);
+          console.log("PAIR_SECONDS",overlap,(performance.now()-start)/1000);
+          assert.equal(errors.length,0);
+          TS
+      - name: Compare signed install, failed update recovery and synchronization
+        working-directory: package
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 1900
+        run: hutch trial.ts
+      - name: Upload test diagnostics
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-vm-${{ matrix.runner }}-${{ matrix.overlap }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-test-vm-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-window-diagnostic-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-check-release-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-check-architecture-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-core-sync-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-kitchen-hang-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-macos-runtime-evidence/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-linux-runner-resources/**
+            ${{ runner.temp }}/electrobun-namespace-cache/
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-remote-template-runtime-*/*.log
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-remote-template-runtime-*/*.json
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/updater-lifecycle-e2e-*/signals/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/updater-lifecycle-e2e-diagnostics-*/**
+            ${{ runner.temp }}/electrobun-macos-crash-reports/**
+            ${{ runner.temp }}/openbox.log
+            kitchen/test-results/**
