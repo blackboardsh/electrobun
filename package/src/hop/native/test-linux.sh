@@ -7,6 +7,6 @@ export ZIG
 node test-rpc.mjs
 node test-sockets.mjs
 sh test-applications.sh
-for module in timers launch lifecycle windows display_commands sessions storage updates insights sidecars views notifications trays; do
+for module in timers launch lifecycle windows display_commands save_as sessions storage updates insights sidecars views notifications trays; do
   "$ZIG" test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
 done
