@@ -19,6 +19,7 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:reflect"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -81,6 +82,7 @@ WindowFocusHandler :: proc "c" (u32)
 WindowBlurHandler :: proc "c" (u32)
 WindowKeyHandler :: proc "c" (u32, u32, u32, u32, u32)
 DecideNavigationHandler :: proc "c" (u32, cstring) -> u32
+WebviewLifecycleWakeHandler :: proc "c" (webview_id: u32)
 WebviewEventHandler :: proc "c" (u32, cstring, cstring)
 WebviewPostMessageHandler :: proc "c" (u32, cstring)
 StatusItemHandler :: proc "c" (u32, cstring)
@@ -1031,6 +1033,8 @@ SessionSetCookieFn :: proc "c" (cstring, cstring) -> bool
 InsightsTrackFn :: proc "c" (cstring, cstring) -> bool
 SessionRemoveCookieFn :: proc "c" (cstring, cstring, cstring) -> bool
 SetLaunchWakeHandlerFn :: proc "c" (LaunchWakeHandler) -> u32
+SetWebviewLifecycleWakeHandlerFn :: proc "c" (WebviewLifecycleWakeHandler) -> u32
+ReadWebviewLifecycleEventFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
 ReadLaunchEventFn :: proc "c" ([^]u8, u32, ^u32) -> u32
 GetLoginItemFn :: proc "c" (^u32) -> u32
 SetLoginItemFn :: proc "c" (bool, ^u32) -> u32
@@ -1209,6 +1213,8 @@ Symbols :: struct {
 	sessionClearCookies:                    CstringVoidFn,
 	sessionClearStorageData:                proc "c" (cstring, cstring),
 	electrobunSetLaunchWakeHandler:         SetLaunchWakeHandlerFn,
+	electrobunSetWebviewLifecycleWakeHandler: SetWebviewLifecycleWakeHandlerFn,
+	electrobunReadWebviewLifecycleEvent:    ReadWebviewLifecycleEventFn,
 	electrobunReadLaunchEvent:              ReadLaunchEventFn,
 	electrobunGetLoginItem:                  GetLoginItemFn,
 	electrobunSetLoginItem:                  SetLoginItemFn,
@@ -1239,6 +1245,7 @@ Core :: struct {
 	symbols:   Symbols,
 	display_registration: u64,
 	launch_registration: u64,
+	webview_lifecycle_registration: u64,
 	instance_primary: bool,
 	notification_registration: u64,
 	updater_configured: bool,
@@ -1283,6 +1290,9 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 coreClose :: proc(self: ^Core) {
 	if self.display_registration != 0 && self.display_registration == display_generation {
 		setDisplayChangeHandler(self, nil)
+	}
+	if self.webview_lifecycle_registration != 0 && self.webview_lifecycle_registration == webview_lifecycle_generation {
+		setWebviewLifecycleWakeHandler(self, nil)
 	}
 	if self.launch_registration != 0 && self.launch_registration == launch_generation {
 		setLaunchWakeHandler(self, nil)
@@ -3887,6 +3897,168 @@ readLaunchEvent :: proc(self: ^Core, dst: []u8) -> (n: int, status: CoreStatus) 
 	return int(size), status
 }
 
+WEBVIEW_LIFECYCLE_LIMIT :: 32768
+WebviewLifecyclePhase :: enum u32 {
+	Unknown = 0,
+	Started = 1,
+	Redirected = 2,
+	Committed = 3,
+	Finished = 4,
+	Failed = 5,
+	Blocked = 6,
+	RendererGone = 7,
+	Cancelled = 8,
+	Destroyed = 9,
+}
+WebviewLifecycleEvent :: struct {
+	webview_id: u32,
+	sequence: u64, // A gap indicates queue overflow.
+	navigation_id: u64,
+	document_epoch: u64,
+	phase: WebviewLifecyclePhase,
+	url: string,
+	code: i32,
+	reason: string,
+}
+
+@(private = "file")
+webview_lifecycle_generation: u64
+
+// Install once on the application thread before creating views. A producer
+// wake can be synchronous. Only schedule a drain by ID there, never wait or
+// run UI. Drain again after create returns. Replacement and nil clear queues.
+setWebviewLifecycleWakeHandler :: proc(self: ^Core, handler: WebviewLifecycleWakeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetWebviewLifecycleWakeHandler
+	if set == nil || (handler != nil && self.symbols.electrobunReadWebviewLifecycleEvent == nil) {
+		return .Unavailable
+	}
+	before := webview_lifecycle_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == webview_lifecycle_generation {
+		webview_lifecycle_generation += 1
+		self.webview_lifecycle_registration = handler != nil ? webview_lifecycle_generation : 0
+	}
+	return status
+}
+
+// Single reader per view. On Ok dst[:n] holds one native JSON event. A nil
+// or short buffer probes without consuming. Overflow can evict the probed
+// event, so prefer a reusable WEBVIEW_LIFECYCLE_LIMIT byte buffer.
+readWebviewLifecycleJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadWebviewLifecycleEvent
+	if read == nil { return 0, .Unavailable }
+	if webview_id == 0 { return 0, .InvalidHandle }
+	size: u32
+	capacity := min(len(dst), WEBVIEW_LIFECYCLE_LIMIT)
+	status = core_status(read(webview_id, raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > WEBVIEW_LIFECYCLE_LIMIT || (status == .Ok) != (int(size) <= capacity) {
+		return 0, .Failed
+	}
+	return int(size), status
+}
+
+// Drain until WouldBlock or InvalidHandle after Destroyed. RendererGone
+// requires removing the view and recreating it with a fresh ID. Strings
+// borrow dst until its next use. On BufferTooSmall n is the required size.
+readWebviewLifecycleEvent :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: WebviewLifecycleEvent, n: int, status: CoreStatus) {
+	n, status = readWebviewLifecycleJSON(self, webview_id, dst)
+	if status != .Ok { return {}, n, status }
+	ok: bool
+	event, ok = decode_webview_lifecycle(dst[:n], self.allocator)
+	if !ok || event.webview_id != webview_id { return {}, 0, .Failed }
+	return event, n, .Ok
+}
+
+// Borrow ordinary strings directly. Only escaped strings need a temporary
+// decode before copying back into the original token's storage.
+@(private = "file")
+lifecycle_string :: proc(data: []u8, token: json.Token, allocator: runtime.Allocator) -> (string, bool) {
+	if token.kind != .String { return "", false }
+	text := token.text[1:len(token.text)-1]
+	if !strings.contains(text, "\\") { return text, true }
+	decoded, err := json.unquote_string(token, .JSON, allocator)
+	if err != .None { return "", false }
+	defer delete(decoded, allocator)
+	if !valid_launch_text(decoded, len(text)) { return "", false }
+	buffer := data[token.offset:][:len(decoded)]
+	copy(buffer, decoded)
+	return string(buffer), true
+}
+
+// These flat Core records contain full-width unsigned counters. Avoid the
+// generic JSON tree's signed i64 numbers and unchecked narrowing conversions.
+@(private)
+decode_webview_lifecycle :: proc(data: []u8, allocator: runtime.Allocator) -> (event: WebviewLifecycleEvent, ok: bool) {
+	if !valid_launch_text(string(data), WEBVIEW_LIFECYCLE_LIMIT) { return {}, false }
+	tokens := json.make_tokenizer(string(data), .JSON, true)
+	first, start_err := json.get_token(&tokens)
+	if start_err != .None || first.kind != .Open_Brace { return {}, false }
+	Field :: enum { webviewId, sequence, navigationId, documentEpoch, phase, url, code, reason }
+	fields: [Field]json.Token
+	for i in 0..<len(fields) {
+		if i != 0 {
+			sep, err := json.get_token(&tokens)
+			if err != .None || sep.kind != .Comma { return {}, false }
+		}
+		key, key_err := json.get_token(&tokens)
+		colon, colon_err := json.get_token(&tokens)
+		value, value_err := json.get_token(&tokens)
+		if key_err != .None || key.kind != .String || colon_err != .None || colon.kind != .Colon || value_err != .None {
+			return {}, false
+		}
+		field, known := reflect.enum_from_name(Field, key.text[1:len(key.text)-1])
+		if !known || fields[field].kind != .Invalid { return {}, false }
+		fields[field] = value
+	}
+	last, last_err := json.get_token(&tokens)
+	_, end_err := json.get_token(&tokens)
+	if last_err != .None || last.kind != .Close_Brace || end_err != .EOF { return {}, false }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .sequence, .navigationId, .documentEpoch, .code:
+			if token.kind != .Integer || len(token.text) > 20 { return {}, false }
+			v, valid := strconv.parse_i128(token.text, 10)
+			if !valid { return {}, false }
+			if field == .code {
+				if v < i128(min(i32)) || v > i128(max(i32)) { return {}, false }
+				event.code = i32(v)
+				continue
+			}
+			if v < 0 || v > i128(max(u64)) { return {}, false }
+			#partial switch field {
+			case .webviewId:
+				if v == 0 || v > i128(max(u32)) { return {}, false }
+				event.webview_id = u32(v)
+			case .sequence: event.sequence = u64(v)
+			case .navigationId: event.navigation_id = u64(v)
+			case .documentEpoch: event.document_epoch = u64(v)
+			}
+		case .phase:
+			switch token.text {
+			case `"started"`: event.phase = .Started
+			case `"redirected"`: event.phase = .Redirected
+			case `"committed"`: event.phase = .Committed
+			case `"finished"`: event.phase = .Finished
+			case `"failed"`: event.phase = .Failed
+			case `"blocked"`: event.phase = .Blocked
+			case `"renderer-gone"`: event.phase = .RendererGone
+			case `"cancelled"`: event.phase = .Cancelled
+			case `"destroyed"`: event.phase = .Destroyed
+			case: return {}, false
+			}
+		case .url, .reason:
+			value, valid := lifecycle_string(data, token, allocator)
+			if !valid { return {}, false }
+			if field == .url { event.url = value } else { event.reason = value }
+		}
+	}
+	if event.sequence == 0 || (event.navigation_id == 0 && event.phase != .RendererGone && event.phase != .Destroyed) {
+		return {}, false
+	}
+	return event, true
+}
+
 setURLOpenHandler :: proc(self: ^Core, handler: URLOpenHandler) -> Error {
 	self.symbols.setURLOpenHandler(handler)
 	return ensure_last_call_succeeded(self)
@@ -4113,6 +4285,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
 		return true
 	case "electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved":
+		return true
+	case "electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent":
 		return true
 	case "electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent",
 	     "electrobunClaimInstance", "electrobunReleaseInstance":
