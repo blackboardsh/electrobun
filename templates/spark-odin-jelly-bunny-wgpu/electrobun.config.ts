@@ -8,6 +8,6 @@ export default {
 	},
 	build: {
 		mainProcess: "spark",
-		spark: { entrypoint: "main.ts" },
+		spark: { entrypoint: "main.ts", managedUpdateControls: true },
 	},
 } satisfies ElectrobunConfig;

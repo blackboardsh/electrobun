@@ -635,6 +635,7 @@ test("mobile examples have their native or Spark entrypoint and the expected UI"
 		const entry = native ? build.mobile.entrypoint : build.spark.entrypoint;
 		expect(entry).toBe(native ? (id === "mobile-zig" ? "src/main.zig" : "src/main.rs") : "main.ts");
 		expect(existsSync(join(root, entry))).toBe(true);
+		expect(build.spark?.managedUpdateControls).toBeUndefined();
 		expect(build.mobile?.webview).toBe(webview ? "index.html" : undefined);
 		for (const file of webview ? ["index.html"] : ["view.html", "style.css"]) {
 			expect(existsSync(join(root, file))).toBe(true);
@@ -653,6 +654,7 @@ test("JavaScript templates select Cottontail for UI and Bun otherwise, preservin
      if (name.startsWith("spark-")) {
        expect(config.build.mainProcess).toBe("spark");
        expect(config.build.spark.entrypoint).toBe("main.ts");
+       expect(config.build.spark.managedUpdateControls).toBe(true);
        expect(config.build.bun).toBeUndefined();
        expect(config.build.cottontail).toBeUndefined();
        continue;

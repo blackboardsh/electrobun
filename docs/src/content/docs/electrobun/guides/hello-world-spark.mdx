@@ -152,7 +152,7 @@ The cube lives in `cube.ts`. Thumper builds the scene and Thunder draws it into 
 const config = {
   build: {
     mainProcess: "spark",
-    spark: { entrypoint: "main.ts" },
+    spark: { entrypoint: "main.ts", managedUpdateControls: true },
     mac: { bundleThunder: false },
     win: { bundleThunder: false },
     linux: { bundleThunder: false },
@@ -173,7 +173,7 @@ export default {
   app: { name: "Sketch", identifier: "com.example.sketch", version: "1.0.0" },
   build: {
     mainProcess: "spark",
-    spark: { entrypoint: "main.ts", optimize: "releaseFast" },
+    spark: { entrypoint: "main.ts", managedUpdateControls: true, optimize: "releaseFast" },
   },
 } satisfies ElectrobunConfig;
 ```
@@ -220,7 +220,8 @@ hosting slot and [available compute credits](https://docs.electrobun.dev/dash/ac
    selecting **Build for Mac, Windows and Linux**.
 4. Review all six results. Publish to a **Prerelease group** first. Test
    downloads and launch on each target. Publish a higher version to that
-   group and verify the installed app updates and keeps its data.
+   group. In the installed app, open [Updates…](/electrobun/guides/spark-updates/#built-in-update-controls),
+   install the update and verify the app keeps its data.
 5. Review the audience before publishing to **Everyone**. Add the desired
    hosted downloads to your directory listing if you want a public page.
 

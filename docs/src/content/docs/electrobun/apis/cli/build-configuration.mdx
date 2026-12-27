@@ -287,6 +287,12 @@ value indicates failure. Register a callback with `onLaunch` and read
 | `go` | `build.go` | `go.mod`, package `./src/go` |
 | `odin` | `build.odin` | package containing `src/odin/main.odin` |
 
+For Spark desktop apps, `build.spark.managedUpdateControls` is an optional
+boolean. New desktop Spark templates set it to `true` to offer a native
+[Updates command](/electrobun/guides/spark-updates/#built-in-update-controls)
+in installed managed Canary and Stable builds with direct update authority.
+Omitting it or setting it to `false` leaves the UI to your app.
+
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
 

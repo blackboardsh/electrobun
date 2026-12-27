@@ -82,13 +82,15 @@ describe("sidecar plans", () => {
 		const wrong: SidecarConfig = { mainProcess: "rust", zig: {} };
 		// @ts-expect-error Headless Spark helpers ship Wasm only.
 		const native: SidecarConfig = { mainProcess: "spark", spark: { optimize: "releaseFast" } };
+		// @ts-expect-error A headless helper cannot provide desktop update controls.
+		const controls: SidecarConfig = { mainProcess: "spark", spark: { managedUpdateControls: true } };
 		// @ts-expect-error Keys combine a supported platform and architecture.
 		const unknown: SidecarConfig = { binary: { "windows-x64": "a.exe" } };
 		// @ts-expect-error The sidecar entrypoint must bundle to one file.
 		const extra: SidecarConfig = { mainProcess: "bun", bun: { sourcemap: "external" } };
 		// @ts-expect-error Hutch cannot produce bytecode for a Cottontail helper.
 		const bytecode: SidecarConfig = { mainProcess: "cottontail", cottontail: { bytecode: true } };
-		for (const tool of [mixed, wrong, native, unknown, extra, bytecode]) {
+		for (const tool of [mixed, wrong, native, controls, unknown, extra, bytecode]) {
 			expect(() => planSidecars({ tool }, target)).toThrow();
 		}
 	});

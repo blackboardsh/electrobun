@@ -45,6 +45,9 @@ for (const os of ["linux", "macos", "win"]) for (const arch of ["arm64", "x64"])
 			const folder = bundleSpark({ ...options, output, thunder, optimize });
 			const root = os === "macos" ? join(folder, "Contents") : folder;
 			const bin = join(root, os === "macos" ? "MacOS" : "bin");
+			const build = JSON.parse(readFileSync(join(root, "Resources/build.json"), "utf8"));
+			assert.equal(build.buildEnvironment, "dev");
+			assert.equal(build.managedUpdateControls, undefined);
 			const guest = join(bin, "spark-guest" + ext);
 			assert.equal(readFileSync(join(bin, "spark" + exe), "utf8"), (thunder ? "hop" : "hop-ui") + (fast ? "-fast" : "") + exe);
 			assert.equal(existsSync(guest), fast);

@@ -26,7 +26,7 @@ type SidecarLaunch = {
 
 // Only options that produce a standalone headless release artifact are supported.
 type SidecarOptions = {
-	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "sourcemap" | "bytecode">
+	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "managedUpdateControls" | "sourcemap" | "bytecode">
 		& (K extends "spark" ? { optimize?: "releaseSmall" } : {})
 		& (K extends "bun" | "cottontail" ? { sourcemap?: false | "inline" } : {})
 		& (K extends "cottontail" ? { bytecode?: false } : {});
@@ -245,6 +245,12 @@ export interface ElectrobunConfig {
 
 		/** Spark source or precompiled Wasm alongside view.html, style.css and an icon. */
 		spark?: {
+			/**
+			 * Offer native, user-initiated updates in installed managed Canary
+			 * and Stable desktop apps with direct update authority.
+			 * @default false
+			 */
+			managedUpdateControls?: boolean;
 			/**
 			 * Desktop guest packaging. releaseSmall ships Wasm. releaseFast
 			 * compiles trusted guest code to a stripped, target-native library.

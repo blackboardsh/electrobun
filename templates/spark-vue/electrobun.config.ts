@@ -11,7 +11,7 @@ export default {
 	},
 	build: {
 		mainProcess: "spark",
-		spark: { entrypoint: "main.ts", view: hmr ? "hmr.html" : "view.html" },
+		spark: { entrypoint: "main.ts", managedUpdateControls: true, view: hmr ? "hmr.html" : "view.html" },
 		copy: hmr ? {} : { dist: "views/mainview" },
 		watchIgnore: ["dist/**"],
 	},
