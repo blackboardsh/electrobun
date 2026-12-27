@@ -40,7 +40,7 @@ pub fn validJSON(a: A, value: Str) bool {
     };
 }
 
-fn validOrigin(origin: Str) bool {
+pub fn validOrigin(origin: Str) bool {
     if (origin.len > 280) return false;
     const https = std.mem.startsWith(u8, origin, "https://");
     if (!https and !std.mem.startsWith(u8, origin, "views://")) return false;

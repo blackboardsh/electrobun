@@ -763,6 +763,71 @@ their respective operations below except that the wake argument has type
 `void (*wake)(void)`. Hosts that use these entry points check their outstanding
 tokens for completion on wake and after registration, since completion can be
 inline. Each operation retains its own callback. Read and release rules are unchanged.
+## Bundled WebView resource streams
+
+```c
+uint32_t electrobunInstallWebviewResources(uint32_t viewId,
+    const char *origin, void (*wake)(uint32_t));
+uint32_t electrobunReadWebviewResourceEvent(uint32_t viewId,
+    uint8_t *dst, uint32_t capacity, uint32_t *length);
+uint32_t electrobunBeginWebviewResourceResponse(uint32_t viewId,
+    uint64_t requestId, uint32_t status, const char *mime, uint64_t total,
+    uint64_t *offset, uint64_t *length);
+uint32_t electrobunWriteWebviewResource(uint32_t viewId,
+    uint64_t requestId, const uint8_t *bytes, uint32_t length);
+uint32_t electrobunCancelWebviewResource(uint32_t viewId, uint64_t requestId);
+```
+
+Use this trusted-host API to supply resources to one bundled CEF document.
+It has no effect on OS URL associations or deep links. Create an empty
+sandboxed CEF view with bundled resources enabled and no custom preload.
+Before any load, install one exact lowercase origin such as `views://app`
+without a port, path or trailing slash. The host `internal` is reserved.
+If installation fails, remove the view. Other renderers or older wrappers
+without native initiator verification return unavailable. Do not fall back
+to a privileged bridge. This registration is exclusive with a WebView
+policy or independent navigation guard.
+
+Load the trusted local document. Wait until load completes before requesting
+resources. The renderer can deny early requests before native commit. Only
+GET subresources from that verified main frame, browser and origin may use
+the reserved prefix, for example `views://app/__electrobun_resource/media/42`.
+Child frames, downloads, navigations and opaque initiators are denied.
+Responses are visible to scripts running in the trusted document. Never load
+untrusted scripts into it. A subsequent main-document navigation, including
+a reload, permanently revokes access. Create a new view to resume. Renderer
+loss and removal invalidate outstanding work.
+
+The required wake receives a view ID on a producer thread. Schedule a drain
+on the host loop. Keep the callback alive until view removal. Read until
+would_block or closed into a reusable 32,768-byte buffer. Each ok result
+contains one UTF-8 JSON object with no trailing NUL. A size probe or short
+buffer returns buffer_too_small with the required size without consuming.
+
+```json
+{"kind":"request","requestId":7,"path":"media/42","range":"bytes=2-5"}
+```
+
+A path is a percent-decoded resource key relative to the prefix. Reject
+dot segments, empty components, encoded separators, queries and fragments.
+The encoded path is limited to 4096 bytes. Map keys to an explicit set
+of application assets. Never interpret a request as filesystem authority.
+The range is empty or a single bytes range of at most 64 ASCII bytes.
+
+Begin exactly once with status 200 or 400–599 except 416. Supply an ASCII
+MIME type/subtype of up to 127 bytes without parameters and the full byte
+length up to 2^53−1. Core handles bounded, open-ended and suffix ranges
+on successful responses, including 206 and 416. Send exactly the returned
+length starting at the returned offset. Zero needs no writes.
+
+Each successful write copies its entire 1–65,536 byte chunk. A would_block
+result accepts nothing. Retain the chunk and retry after a writable event.
+A cancelled event tells the producer to abandon incomplete work. Both events
+contain only kind and requestId. Cancel explicitly on producer failure.
+Core holds at most 256 KiB of unread body bytes per stream, with limits of
+8 streams per view and 32 total. Consumer cancellation, EOF and view teardown
+release buffers. Never expose these host calls or application paths to guests.
+
 ## WebView print dialogs, PDF and snapshots
 
 ```c

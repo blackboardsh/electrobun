@@ -191,6 +191,7 @@ const PendingHostTransportSend = struct {
 const WebviewState = struct {
     sandbox: bool = false,
     policy_eligible: bool = false,
+    has_custom_preload: bool = false,
     installing_policy: bool = false,
     guarded: bool = false,
     downloads: ?*downloads.Queue = null,
@@ -4151,6 +4152,7 @@ export fn createWebview(
     webview_registry.put(webview_id, .{
         .sandbox = sandbox,
         .policy_eligible = sandbox and url[0] == 0,
+        .has_custom_preload = custom_preload_script[0] != 0,
         .ptr = null,
         .window_id = window_id,
         .host_webview_id = if (host_webview_id == 0) null else host_webview_id,
@@ -4345,6 +4347,237 @@ export fn webviewReload(webview_id: u32) void {
     const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_reload = lookupNativeSymbol(WebviewReloadFn, "webviewReload") orelse return;
     webview_reload(webview);
+}
+
+const resources = @import("webview_resources.zig");
+var webview_resources: resources.Registry = .{ .allocator = allocator };
+
+// Calls originate on renderer and runtime threads. Hold the registry mutex
+// only for state changes; serialize wakes and tolerate a drain inside a wake.
+fn dispatchResourceWakes() void {
+    if (webview_resources.dispatch_thread != null) return;
+    while (webview_resources.nextNotice()) |notice| {
+        webview_resources.dispatch_thread = std.Thread.getCurrentId();
+        webview_resources.dispatch_view = switch (notice) {
+            .host => |n| n.view,
+            .native => 0,
+        };
+        webview_registry_mutex.unlock(coreIo());
+        notice.run();
+        webview_registry_mutex.lockUncancelable(coreIo());
+        webview_resources.dispatch_thread = null;
+        webview_resources.dispatch_view = 0;
+        webview_dispatch_complete.broadcast(coreIo());
+    }
+}
+
+fn removeResourceScope(id: u32) void {
+    webview_resources.remove(id);
+    detachUnusedWebviewEvents();
+    while (webview_resources.dispatch_view == id and webview_resources.dispatch_thread != std.Thread.getCurrentId())
+        webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+}
+
+export fn electrobunInstallWebviewResources(id: u32, origin: ?[*:0]const u8, wake: ?lifecycle.Wake) api.Status {
+    return installWebviewResources(id, origin, wake, lookupOptionalNativeSymbol);
+}
+
+fn installWebviewResources(id: u32, origin: ?[*:0]const u8, wake: ?lifecycle.Wake, comptime lookup: anytype) api.Status {
+    const target = policy.bounded(origin, 280) orelse return .invalid_argument;
+    if (wake == null or !std.mem.startsWith(u8, target, "views://") or !policy.validOrigin(target)) return .invalid_argument;
+    if (std.mem.eql(u8, target, "views://internal")) return .denied;
+    const install = lookup(resources.Install, "electrobunNativeInstallWebviewResources") orelse return .unavailable;
+    const attach = lookup(lifecycle.Setter, "setWebviewLifecycleHandler") orelse return .unavailable;
+    {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        if (webview_resources.closed) return .closed;
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.has_custom_preload or view.policy != null) return .denied;
+        if (view.renderer != .cef) return .unavailable;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+    }
+    const result = windowStatus(install(id, origin.?, nativeResourceOpen, nativeResourceRead, nativeResourceClose));
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (!view.installing_policy) return .denied;
+    view.installing_policy = false;
+    if (result != .ok) return result;
+    const status = webview_resources.add(id, target, wake.?);
+    if (status != .ok) return status;
+    if (webview_event_setter == null) {
+        webview_event_setter = attach;
+        attach(nativeWebviewLifecycle);
+    }
+    return .ok;
+}
+
+fn nativeResourceOpen(id: u32, origin: ?[*:0]const u8, trusted: bool, url: ?[*:0]const u8, range: ?[*:0]const u8, ready: ?resources.Ready, out: ?*u64) callconv(.c) api.Status {
+    const token = out orelse return .invalid_argument;
+    token.* = 0;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const status = webview_resources.open(id, origin, trusted, url, range, ready orelse return .invalid_argument, token);
+    if (status == .ok) dispatchResourceWakes();
+    return status;
+}
+
+fn nativeResourceRead(token: u64, headers: ?*resources.Headers, dst: ?[*]u8, cap: u32, out: ?*u32) callconv(.c) api.Status {
+    const length = out orelse return .invalid_argument;
+    length.* = 0;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.find(token) orelse return .invalid_handle;
+    const status = stream.read(headers, dst, cap, length);
+    if (stream.notify_host) dispatchResourceWakes();
+    return status;
+}
+
+fn nativeResourceClose(token: u64) callconv(.c) void {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    webview_resources.close(token);
+    dispatchResourceWakes();
+}
+
+export fn electrobunReadWebviewResourceEvent(id: u32, dst: ?[*]u8, cap: u32, out: ?*u32) api.Status {
+    const length = out orelse return .invalid_argument;
+    length.* = 0;
+    if (dst == null and cap != 0) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    return webview_resources.event(id, dst, cap, length);
+}
+
+export fn electrobunBeginWebviewResourceResponse(id: u32, token: u64, code: u32, mime: ?[*:0]const u8, total: u64, offset: ?*u64, length: ?*u64) api.Status {
+    const off = offset orelse return .invalid_argument;
+    const len = length orelse return .invalid_argument;
+    if (off == len) return .invalid_argument;
+    off.* = 0;
+    len.* = 0;
+    const content = policy.bounded(mime, 127) orelse return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.owned(id, token) orelse return .invalid_handle;
+    const status = stream.begin(code, content, total, off, len);
+    if (stream.notify_native) dispatchResourceWakes();
+    return status;
+}
+
+export fn electrobunWriteWebviewResource(id: u32, token: u64, bytes: ?[*]const u8, length: u32) api.Status {
+    if (bytes == null or length == 0 or length > resources.max_chunk) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.owned(id, token) orelse return .invalid_handle;
+    const status = stream.write(allocator, bytes.?[0..length]);
+    if (stream.notify_native) dispatchResourceWakes();
+    return status;
+}
+
+export fn electrobunCancelWebviewResource(id: u32, token: u64) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.owned(id, token) orelse return .invalid_handle;
+    webview_resources.abort(stream, false);
+    dispatchResourceWakes();
+    return .ok;
+}
+
+test "resource ABI requires fresh CEF view, wakes without locks and cancels on reload independently of observers" {
+    const t = std.testing;
+    const Native = struct {
+        const origin = "views://fixture";
+        const doc = origin ++ "/index.html";
+        const url = origin ++ "/__electrobun_resource/media";
+        var sink: ?lifecycle.Native = null;
+        var open: resources.Open = undefined;
+        var read: resources.Read = undefined;
+        var close: resources.Close = undefined;
+        var host_wakes: usize = 0;
+        var native_wakes: usize = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "setWebviewLifecycleHandler")) return attach;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeInstallWebviewResources")) return install;
+            return null;
+        }
+        fn install(id: u32, target: [*:0]const u8, start: resources.Open, pull: resources.Read, finish: resources.Close) callconv(.c) u32 {
+            if (lookupWebviewState(id) == null or !std.mem.eql(u8, std.mem.span(target), origin)) return 6;
+            open = start;
+            read = pull;
+            close = finish;
+            return 0;
+        }
+        fn attach(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn ready(_: u64) callconv(.c) void {
+            std.debug.assert(lookupWebviewState(74) != null);
+            native_wakes += 1;
+        }
+        fn wake(view: u32) callconv(.c) void {
+            std.debug.assert(lookupWebviewState(view) != null);
+            host_wakes += 1;
+        }
+    };
+    var state = std.mem.zeroes(WebviewState);
+    state.policy_eligible = true;
+    try webview_registry.put(74, state);
+    defer webviewRemove(74);
+    try t.expectEqual(api.Status.denied, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.sandbox = true;
+    try t.expectEqual(api.Status.unavailable, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.renderer = .cef;
+    try t.expectEqual(api.Status.invalid_argument, installWebviewResources(74, "https://app.test", Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.has_custom_preload = true;
+    try t.expectEqual(api.Status.denied, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.has_custom_preload = false;
+    try t.expectEqual(api.Status.ok, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.denied, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    Native.sink.?(74, 1, Native.doc, 0, null);
+    Native.sink.?(74, 3, Native.doc, 0, null);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Native.wake, Native.attach));
+    try t.expectEqual(api.Status.ok, electrobunSetWebviewLifecycleWakeHandler(null));
+    try t.expect(Native.sink != null);
+    var id: u64 = 0;
+    try t.expectEqual(api.Status.ok, Native.open(74, Native.origin, true, Native.url, "bytes=2-5", Native.ready, &id));
+    try t.expectEqual(1, Native.host_wakes);
+    var h: resources.Headers = undefined;
+    var out: [512]u8 = undefined;
+    var n: u32 = 0;
+    try t.expectEqual(api.Status.would_block, Native.read(id, &h, null, 0, &n));
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    var offset: u64 = 0;
+    var length: u64 = 0;
+    try t.expectEqual(api.Status.invalid_handle, electrobunBeginWebviewResourceResponse(75, id, 200, "text/plain", 8, &offset, &length));
+    try t.expectEqual(api.Status.ok, electrobunBeginWebviewResourceResponse(74, id, 200, "text/plain", 8, &offset, &length));
+    try t.expectEqual(1, Native.native_wakes);
+    try t.expectEqual(2, offset);
+    try t.expectEqual(4, length);
+    try t.expectEqual(api.Status.ok, Native.read(id, &h, null, 0, &n));
+    try t.expectEqual(206, h.status);
+    try t.expectEqualStrings("text/plain", std.mem.sliceTo(&h.mime, 0));
+    try t.expectEqual(api.Status.would_block, Native.read(id, null, &out, out.len, &n));
+    try t.expectEqual(api.Status.ok, electrobunWriteWebviewResource(74, id, "CDEF", 4));
+    try t.expectEqual(2, Native.native_wakes);
+    try t.expectEqual(api.Status.ok, Native.read(id, null, &out, out.len, &n));
+    try t.expectEqualStrings("CDEF", out[0..n]);
+    try t.expectEqual(api.Status.ok, Native.read(id, null, &out, out.len, &n));
+    try t.expectEqual(0, n);
+    Native.close(id);
+    try t.expectEqual(api.Status.invalid_handle, electrobunCancelWebviewResource(74, id));
+    try t.expectEqual(api.Status.ok, Native.open(74, Native.origin, true, Native.url, null, Native.ready, &id));
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    Native.sink.?(74, 1, Native.doc, 0, null);
+    Native.sink.?(74, 3, Native.doc, 0, null);
+    try t.expectEqual(api.Status.cancelled, Native.read(id, &h, null, 0, &n));
+    Native.close(id);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    try t.expectEqual(api.Status.closed, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    try t.expectEqual(api.Status.denied, Native.open(74, Native.origin, true, Native.url, null, Native.ready, &id));
+    webviewRemove(74);
+    try t.expect(Native.sink == null);
 }
 
 const policy = @import("webview_policy.zig");
@@ -4583,6 +4816,11 @@ fn shutdownWebviewEvents() void {
             break;
         } else break;
     }
+    webview_resources.closed = true;
+    while (webview_resources.scopes.count() != 0) {
+        var ids = webview_resources.scopes.keyIterator();
+        removeResourceScope(ids.next().?.*);
+    }
     while (policy_count != 0) {
         var views = webview_registry.valueIterator();
         while (views.next()) |view| {
@@ -4711,6 +4949,7 @@ test "strict WebView policies survive observer detach and reject stale, mixed-vi
     defer {
         for (50..54) |id| webviewRemove(@intCast(id));
         shutdownWebviewEvents();
+        webview_resources.closed = false;
     }
     var state = std.mem.zeroes(WebviewState);
     state.sandbox = true;
@@ -4806,6 +5045,7 @@ fn nativeWebviewLifecycle(id: u32, phase: u32, url: ?[*:0]const u8, code: i32, r
     const view = webview_registry.getPtr(id) orelse return;
     const event: lifecycle.Phase = @fromBackingInt(@intCast(phase));
     if (view.policy) |p| p.transition(event, url);
+    if (webview_resources.scopes.count() != 0) webview_resources.transition(id, event, url);
     var dismiss: ?view_output.Dismiss = null;
     if (webview_outputs.count != 0) switch (event) {
         .started, .committed, .failed, .cancelled, .@"renderer-gone" => {
@@ -4817,6 +5057,7 @@ fn nativeWebviewLifecycle(id: u32, phase: u32, url: ?[*:0]const u8, code: i32, r
         webview_events.record(id, event, url, code, reason);
         dispatchWebviewWakes();
     }
+    if (webview_resources.scopes.count() != 0) dispatchResourceWakes();
     if (dismiss) |d| {
         webview_registry_mutex.unlock(coreIo());
         dismissWebviewOutput(d);
@@ -4838,7 +5079,7 @@ fn setWebviewLifecycleConsumer(handler: ?lifecycle.Wake, setter: ?lifecycle.Sett
     if (webview_wake != handler) {
         webview_events.clear();
         webview_wake = handler;
-        if (policy_count == 0 and webview_outputs.count == 0) {
+        if (policy_count == 0 and webview_outputs.count == 0 and webview_resources.scopes.count() == 0) {
             if (webview_event_setter) |detach| detach(null);
             webview_event_setter = setter;
             if (setter) |attach| attach(nativeWebviewLifecycle);
@@ -4912,6 +5153,7 @@ export fn webviewRemove(webview_id: u32) void {
     webview_registry_mutex.lockUncancelable(coreIo());
     const removed = webview_registry.fetchRemove(webview_id);
     if (removed) |entry| if (entry.value.downloads) |q| releaseWebviewDownloads(q);
+    if (webview_resources.scopes.contains(webview_id)) removeResourceScope(webview_id);
     const output_cancel = if (webview_outputs.byView(webview_id)) |job| removeWebviewOutputLocked(job.token) else null;
     if (removed) |entry| if (entry.value.policy) |p| releaseWebviewPolicy(p);
     if (removed != null and webview_wake != null) {
@@ -6172,7 +6414,7 @@ const view_output = @import("webview_output.zig");
 var webview_outputs: view_output.Registry = .{};
 
 fn detachUnusedWebviewEvents() void {
-    if (webview_outputs.count == 0 and policy_count == 0 and webview_wake == null) {
+    if (webview_outputs.count == 0 and policy_count == 0 and webview_resources.scopes.count() == 0 and webview_wake == null) {
         if (webview_event_setter) |detach| detach(null);
         webview_event_setter = null;
     }
