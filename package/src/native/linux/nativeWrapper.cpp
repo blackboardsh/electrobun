@@ -89,6 +89,7 @@
 #include "../shared/linux_x11_geometry.h"
 #include "wayland_screen_capture.h"
 #include "window_resize_handles.h"
+#include "display_observer.h"
 
 using namespace electrobun;
 
@@ -126,6 +127,11 @@ static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::shortcuts::Controller shortcutController;
+static screens::Observer displayObserver;
+static screens::Observer::Wake displayWake = nullptr;
+static void deliverDisplayChange() {
+    if (!g_eventLoopStopping.load() && displayWake) displayWake();
+}
 
 // Thread that runs the UI event loop. GLib context ownership alone cannot
 // identify it: CefRunMessageLoop runs Chromium tasks (process messages,
@@ -11755,6 +11761,8 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     printf("[stopEventLoop] Initiating clean event loop exit\n");
 
     runOnMainThreadAsyncVoid([]() {
+        displayWake = nullptr;
+        displayObserver.stop();
         notificationController.stop();
         wayland_screen_capture::shutdown();
         if (g_cefInitialized.load()) {
@@ -12938,117 +12946,32 @@ ELECTROBUN_EXPORT bool isGlobalShortcutRegistered(const char* accelerator) {
  * =============================================================================
  */
 
-// Get all displays as JSON array
 ELECTROBUN_EXPORT const char* getAllDisplays() {
     waitForGTKInit();
     return dispatch_sync_main([]() -> const char* {
-        GdkDisplay* display = gdk_display_get_default();
-        if (!display) {
-            return strdup("[]");
-        }
-
-        int numMonitors = gdk_display_get_n_monitors(display);
-        GdkMonitor* primaryMonitor = gdk_display_get_primary_monitor(display);
-
-        std::ostringstream result;
-        result << "[";
-
-        for (int i = 0; i < numMonitors; i++) {
-            GdkMonitor* monitor = gdk_display_get_monitor(display, i);
-            if (!monitor) continue;
-
-            if (i > 0) result << ",";
-
-            // Get geometry (full bounds)
-            GdkRectangle geometry;
-            gdk_monitor_get_geometry(monitor, &geometry);
-
-            // Get work area (excludes panels/taskbars)
-            GdkRectangle workarea;
-            gdk_monitor_get_workarea(monitor, &workarea);
-
-            // Get scale factor
-            int scaleFactor = gdk_monitor_get_scale_factor(monitor);
-
-            // Check if primary
-            bool isPrimary = (monitor == primaryMonitor);
-
-            // Use monitor index as ID (GdkMonitor doesn't have a persistent ID)
-            result << "{";
-            result << "\"id\":" << i << ",";
-            result << "\"bounds\":{";
-            result << "\"x\":" << geometry.x << ",";
-            result << "\"y\":" << geometry.y << ",";
-            result << "\"width\":" << geometry.width << ",";
-            result << "\"height\":" << geometry.height;
-            result << "},";
-            result << "\"workArea\":{";
-            result << "\"x\":" << workarea.x << ",";
-            result << "\"y\":" << workarea.y << ",";
-            result << "\"width\":" << workarea.width << ",";
-            result << "\"height\":" << workarea.height;
-            result << "},";
-            result << "\"scaleFactor\":" << scaleFactor << ",";
-            result << "\"isPrimary\":" << (isPrimary ? "true" : "false");
-            result << "}";
-        }
-
-        result << "]";
-        return strdup(result.str().c_str());
+        return strdup(screens::json(gdk_display_get_default()).c_str());
     });
 }
 
-// Get primary display as JSON
 ELECTROBUN_EXPORT const char* getPrimaryDisplay() {
     waitForGTKInit();
     return dispatch_sync_main([]() -> const char* {
-        GdkDisplay* display = gdk_display_get_default();
-        if (!display) {
-            return strdup("{}");
-        }
+        return strdup(screens::json(gdk_display_get_default(), true).c_str());
+    });
+}
 
-        GdkMonitor* monitor = gdk_display_get_primary_monitor(display);
-        if (!monitor) {
-            // Fallback to first monitor if no primary is set
-            if (gdk_display_get_n_monitors(display) > 0) {
-                monitor = gdk_display_get_monitor(display, 0);
-            }
-            if (!monitor) {
-                return strdup("{}");
-            }
-        }
+ELECTROBUN_EXPORT void freeDisplayJSON(const char* json) {
+    free(const_cast<char*>(json));
+}
 
-        // Get geometry (full bounds)
-        GdkRectangle geometry;
-        gdk_monitor_get_geometry(monitor, &geometry);
-
-        // Get work area (excludes panels/taskbars)
-        GdkRectangle workarea;
-        gdk_monitor_get_workarea(monitor, &workarea);
-
-        // Get scale factor
-        int scaleFactor = gdk_monitor_get_scale_factor(monitor);
-
-        std::ostringstream result;
-        result << "{";
-        result << "\"id\":0,";
-        result << "\"bounds\":{";
-        result << "\"x\":" << geometry.x << ",";
-        result << "\"y\":" << geometry.y << ",";
-        result << "\"width\":" << geometry.width << ",";
-        result << "\"height\":" << geometry.height;
-        result << "},";
-        result << "\"workArea\":{";
-        result << "\"x\":" << workarea.x << ",";
-        result << "\"y\":" << workarea.y << ",";
-        result << "\"width\":" << workarea.width << ",";
-        result << "\"height\":" << workarea.height;
-        result << "},";
-        result << "\"scaleFactor\":" << scaleFactor << ",";
-        result << "\"isPrimary\":true";
-        result << "}";
-
-        return strdup(result.str().c_str());
+ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(screens::Observer::Wake wake) {
+    if (g_eventLoopStopping.load()) return wake ? 9 : 0;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return wake ? 1 : 0;
+    return dispatch_sync_main([wake]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return wake ? 9 : 0;
+        const auto status = displayObserver.set(wake ? deliverDisplayChange : nullptr);
+        if (!status) displayWake = wake;
+        return status;
     });
 }
 

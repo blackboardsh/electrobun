@@ -39,6 +39,16 @@ static void recordDrag(GtkWindow* window, GdkWindowEdge edge, gint button,
 #undef gtk_window_begin_resize_drag
 #undef gdk_cursor_new_from_name
 
+// Change one reported monitor property without changing the desktop itself.
+// Signal routing, GLib scheduling, snapshots and teardown use the real GDK.
+static int scaleOffset = 0;
+static int observedScale(GdkMonitor* monitor) {
+    return gdk_monitor_get_scale_factor(monitor) + scaleOffset;
+}
+#define gdk_monitor_get_scale_factor observedScale
+#include "../display_observer.h"
+#undef gdk_monitor_get_scale_factor
+
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
@@ -245,6 +255,41 @@ static void setWindowState(GtkWidget* window, std::initializer_list<const char*>
     }, "GTK did not observe the test window's native state change");
 }
 
+static void verifyDisplayChanges() {
+    using namespace electrobun::screens;
+    auto* display = gdk_display_get_default();
+    auto* monitor = gdk_display_get_monitor(display, 0);
+    require(monitor != nullptr, "Expected an X11 monitor");
+    require(json(display).find(json(display, true)) != std::string::npos,
+            "Primary monitor must use the same snapshot ID");
+    static Observer observer;
+    static int wakes = 0;
+    auto wake = +[] { ++wakes; };
+    require(observer.set(wake) == 0, "Cannot subscribe to monitors");
+    auto notify = [&] { g_object_notify(G_OBJECT(monitor), "scale-factor"); };
+    notify();
+    pump();
+    require(wakes == 0, "Initial or unchanged display state woke the app");
+    ++scaleOffset;
+    notify();
+    notify();
+    pump();
+    require(wakes == 1, "Scale change did not coalesce");
+    ++scaleOffset;
+    notify();
+    observer.stop();
+    pump();
+    require(wakes == 1, "Pending monitor event survived detach");
+    observer.set(+[] { ++wakes; observer.stop(); });
+    ++scaleOffset;
+    notify();
+    pump();
+    scaleOffset = 0;
+    notify();
+    pump();
+    require(wakes == 2, "Reentrant display detach was not final");
+}
+
 int main(int argc, char** argv) {
     if (!gtk_init_check(&argc, &argv)) {
         std::fprintf(stderr, "Cannot initialize GTK; set DISPLAY to an X11 server.\n");
@@ -258,6 +303,7 @@ int main(int argc, char** argv) {
     GtkWidget* content = gtk_drawing_area_new();
     gtk_container_add(GTK_CONTAINER(window), content);
     try {
+        verifyDisplayChanges();
         electrobun::attachGtkWindowResizeHandles(window);
         electrobun::attachGtkWindowResizeHandles(window); // Installation is idempotent.
         gtk_widget_show_all(window);
