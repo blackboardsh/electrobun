@@ -28,6 +28,31 @@ test("architecture results accept all exact tests in Zig's source order and both
   assert.doesNotThrow(() => assertCoreArchitectureResults(passingOutput.replace("All 10 tests passed.", "10 passed; 0 skipped; 0 failed.")));
 });
 
+test("both Windows targets require the imported login declarations test after all ten Core tests", () => {
+  const output = [
+    ...passingLines.map(line => line.replace("/10 ", "/11 ")),
+    "11/11 login_windows.test_0...OK",
+    "All 11 tests passed.",
+    "",
+  ].join("\n");
+  assert.throws(() => assertCoreArchitectureResults(output, "native"));
+  for (const target of ["aarch64-windows-gnu", "x86_64-windows-gnu"]) {
+    assert.doesNotThrow(() => assertCoreArchitectureResults(output, target));
+    assert.doesNotThrow(() => assertCoreArchitectureResults(output.replaceAll("\n", "\r\n"), target));
+    for (const invalid of [
+      passingOutput,
+      output.replace("login_windows.test_0", "login_windows.test_1"),
+      output.replace("login_windows.test_0", "another_module.test_0"),
+      output.replace("test_0...OK", "test_0...SKIP"),
+      output.replace("test_0...OK", "test_0...FAIL"),
+      output.replace("11/11 login_windows.test_0...OK\n", ""),
+      output.replace("11/11 login_windows.test_0...OK", "11/11 login_windows.test_0...OK\n11/11 login_windows.test_0...OK"),
+      output.replace(CORE_ARCHITECTURE_TESTS[1], CORE_ARCHITECTURE_TESTS[0]),
+      output + "unexpected error\n",
+    ]) assert.throws(() => assertCoreArchitectureResults(invalid, target));
+  }
+});
+
 test("a passing summary cannot conceal missing, duplicated, unexpected or reordered test results", () => {
   for (const output of [
     "All 10 tests passed.\n",
