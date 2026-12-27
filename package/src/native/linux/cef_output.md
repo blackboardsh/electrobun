@@ -51,3 +51,35 @@ reject stale tickets and cancel in-flight captures.
 bash "$tests/run_cef_output.sh" standalone "$out" package/vendors/cef
 bash "$tests/run_cef_output.sh" wrapper "$out" package/dist
 ```
+
+## Optional retention comparison
+
+Use the same wrapper binary and container with Python 3 and read access
+to the test processes in `/proc`. Run the pixel checks first. Redirect
+stdout on the host when using a read-only container.
+
+```sh
+(cd "$tests" && python3 -B -m unittest -q test_cef_output_retention)
+python3 -B "$tests/cef_output_retention.py" "$out" package/dist --pairs 2
+```
+
+Two pairs launch fresh processes in control, capture, capture, control
+order and usually need about two minutes. Each trial uses a covered
+320×240 view, a stable document ticket and the same 64 scheduled actions.
+Only capture trials request PNGs. They check one worker callback per
+action and the PNG dimensions without decoding the pixels again.
+
+The JSON includes raw browser, renderer and whole app subtree samples at
+baseline, after one and 64 actions, at least 16.5 seconds after the last
+submission, after view removal and after CEF shutdown. Completed tokens
+must tolerate cancellation without a second callback. Each sampled process
+must exit. This checks observable behavior across the 15-second observer
+deadline without instrumenting the wrapper.
+
+`pairedDeltas` subtracts each trial's baseline, then subtracts the control
+change from the capture change. `oneToMany` isolates subsequent growth
+and `manyToDrained` shows changes during the deadline wait. Prefer PSS
+for whole app memory because summing RSS counts shared pages repeatedly.
+Restricted counters appear as `null`. These measurements include CEF,
+the compositor and allocator caches. They cannot isolate the internal
+DevTools agent or establish a leak on their own.

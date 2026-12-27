@@ -4,6 +4,8 @@
 #include "../../shared/webview_output.h"
 #include "cef_output_fixture.h"
 #include <glib.h>
+#include <cstdlib>
+#include <unistd.h>
 
 using namespace electrobun;
 struct AbstractView;
@@ -47,7 +49,87 @@ uint32_t capture(uint64_t token, uint64_t ticket = 0) {
     return electrobunNativeStartWebviewOutput(viewId, 4, nullptr, token, done);
 }
 
+// Opt-in retention trial driven by cef_output_retention.py. No changes to the
+// staged wrapper, and no allocations for decoding pixels in the browser. The
+// normal test independently checks decoded pixels on both pages.
+namespace retention {
+constexpr unsigned count = 64;
+bool enabled = false, capture = false;
+unsigned actions = 0;
+std::atomic<unsigned> replies{0};
+std::atomic<uint64_t> byteCount{0};
+gint64 begin = 0, next = 0, last = 0;
+
+void result(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t size) {
+    constexpr uint8_t header[] = {
+        137,80,78,71,13,10,26,10, 0,0,0,13, 'I','H','D','R',
+        0,0,1,64, 0,0,0,240, // 320 by 240
+    };
+    assert(std::this_thread::get_id() != ui && !status && token == replies + 1);
+    assert(bytes && size >= 33 && size <= 32u * 1024 * 1024 && !std::memcmp(bytes, header, sizeof(header)));
+    byteCount += size;
+    ++replies;
+}
+
+void sample(const char* phase) {
+    assert(replies == (capture ? actions : 0));
+    const auto now = g_get_monotonic_time();
+    std::printf("\nCEF_RETENTION %d %s %u %u %llu %lld %lld\n", int(getpid()), phase, actions,
+                replies.load(), (unsigned long long)byteCount.load(), (long long)(now - begin),
+                (long long)(last ? now - last : 0));
+    std::fflush(stdout);
+    // Synchronize only at settled measurement points. The parent samples
+    // the app's process tree before allowing the next action to begin.
+    assert(std::getchar() == '!');
+}
+
+gboolean tick() {
+    const auto now = g_get_monotonic_time();
+    if (now < next || (capture && replies != actions)) return G_SOURCE_CONTINUE;
+    if (stage == 10) {
+        sample("baseline");
+        stage = 11;
+    } else if (stage == 11 && actions == 1) {
+        sample("one");
+        stage = 12;
+    } else if (actions < count) {
+        uint64_t current = 0;
+        assert(!electrobunNativeGetWebviewOutputDocument(viewId, &current) && current == first);
+        ++actions;
+        last = now;
+        if (capture) {
+            assert(!electrobunNativeStartWebviewOutputForDocument(
+                viewId, first, 4, nullptr, actions, result));
+        }
+        next = now + (actions == 1 || actions == count ? 500000 : 100000);
+    } else if (stage == 12) {
+        sample("many");
+        // The final weak deadline is scheduled 15 seconds after submission.
+        next = last + 16500000;
+        stage = 13;
+    } else if (stage == 13) {
+        // Every completed token should already be retired. Cancellation
+        // must never deliver a second reply or touch a replacement job.
+        for (unsigned i = 1; i <= count; ++i) electrobunNativeCancelWebviewOutput(i);
+        sample("drained");
+        webviewRemove(page);
+        next = g_get_monotonic_time() + 1500000;
+        stage = 14;
+    } else if (stage == 14) {
+        uint64_t ticket = 1;
+        assert(electrobunNativeGetWebviewOutputDocument(viewId, &ticket) == 6 && !ticket);
+        sample("retired");
+        closeWindow(window);
+        stopEventLoop();
+        stage = 15;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+} // namespace retention
+
 gboolean step(gpointer) {
+    if (stage >= 10) return retention::tick();
     uint64_t ticket = 0;
     uint32_t flags = 0;
     if (!stage) {
@@ -70,6 +152,12 @@ gboolean step(gpointer) {
         assert(electrobunNativeStartWebviewOutput(viewId, 4, &settings, 9, done) == 1);
         assert(electrobunNativeStartWebviewOutputForDocument(viewId, 0, 4, nullptr, 9, done) == 5);
         cover();
+        if (retention::enabled) {
+            retention::begin = g_get_monotonic_time();
+            retention::next = retention::begin + 1500000;
+            stage = 10;
+            return G_SOURCE_CONTINUE;
+        }
         assert(!capture(1, first) && capture(9) == 8);
         stage = 2;
     } else if (stage == 2 && deliveries == 1) {
@@ -106,12 +194,24 @@ gboolean step(gpointer) {
 } // namespace
 
 int main() {
+    if (auto* trial = std::getenv("ELECTROBUN_TEST_CEF_RETENTION")) {
+        retention::enabled = true;
+        retention::capture = !std::strcmp(trial, "capture");
+        assert(retention::capture || !std::strcmp(trial, "control"));
+    }
     std::thread bootstrap([] {
         waitForGTKInit();
-        g_timeout_add(50, step, nullptr);
+        g_timeout_add(retention::enabled ? 20 : 50, step, nullptr);
     });
     startEventLoop("dev.electrobun.output", "Output", "test");
     bootstrap.join();
+    if (retention::enabled) {
+        assert(stage == 15 && !fixture::deliveries);
+        XCloseDisplay(fixture::display);
+        retention::sample("shutdown");
+        std::puts("PASS CEF retention trial");
+        return 0;
+    }
     assert(stage == 5 && fixture::deliveries == 5);
     XCloseDisplay(fixture::display);
     std::puts("PASS Linux CEF wrapper output, occlusion, same-URL replacement and teardown");
