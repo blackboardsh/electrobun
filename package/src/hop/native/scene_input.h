@@ -84,7 +84,12 @@ static uint32_t sceneKey(void *view, uint32_t code, uint32_t, uint32_t down, uin
             bit=32U<<i;
         }
     }
+    // A focused editor or modified shortcut may have owned the press.
+    // Only consume and wake for releases of keys held by this scene.
     if (down) sceneInput().keys |= bit;
-    else sceneInput().keys &= ~bit;
+    else {
+        if (!(sceneInput().keys & bit)) return 0;
+        sceneInput().keys &= ~bit;
+    }
     return 1;
 }

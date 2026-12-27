@@ -37,6 +37,12 @@ int main() {
     assert(sceneKey(nullptr, 0, 0, 0, 0, "", "ArrowLeft"));
     assert(sceneKey(nullptr, 49, 0, 0, 0, "", ""));
     assert(!thunderInput(2));
+    assert(!sceneKey(nullptr, 49, 0, 0, 0, "", " "));
+    assert(!sceneKey(nullptr, 13, 0, 0, 0, "", "w"));
+    assert(sceneKey(nullptr, 13, 0, 1, 0, "", "w"));
+    // Modifiers or editor focus may have changed after the owned press.
+    assert(sceneKey(nullptr, 13, 8, 0, 0, "", "W"));
+    assert(!thunderInput(2));
     const float vertices[] = {
         -1, -1, .5, 1, 1, 1, 0, 0, 1, 0, 1, 1,  -1, .5, 1, 1, 1, 0, 0, 1, 1, 1,
         1,  1,  .5, 1, 1, 1, 0, 0, 1, 1, 0, -1, 1,  .5, 1, 1, 1, 0, 0, 1, 0, 0,

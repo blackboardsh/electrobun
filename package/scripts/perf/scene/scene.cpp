@@ -168,9 +168,11 @@ static void schedulingPreflight() {
     check(thunderOverlayFrame(1, 2, 3, 1, 1) && callbacks[1] == 2, "child failed to resume");
     check(!thunderOverlayFrame(0, 7, 3, 1, 1) && callbacks[0] == 3, "child woke sibling");
     yieldFrame = true;
+    check(!thunderOverlayKey(0, 13, 0, 0, "w"), "editor release intercepted");
+    check(!thunderOverlayFrame(0, 7.5, 3, 1, 1) && callbacks[0] == 3, "unmatched key-up woke scene");
     check(thunderOverlayKey(0, 123, 0, 1, "ArrowLeft"), "key press");
     check(!thunderOverlayFrame(0, 8, 3, 1, 1) && callbacks[0] == 4 && thunderInput(2) == 1, "key wake");
-    check(thunderOverlayKey(0, 123, 0, 0, "ArrowLeft"), "key release");
+    check(thunderOverlayKey(0, 123, 8, 0, "ArrowLeft"), "key release");
     check(!thunderOverlayFrame(0, 9, 3, 1, 1) && callbacks[0] == 5 && !thunderInput(2), "release wake");
     sceneW = 2;
     check(!thunderOverlayFrame(0, 10, 2, 1, 1) && callbacks[0] == 6, "logical resize did not wake");
