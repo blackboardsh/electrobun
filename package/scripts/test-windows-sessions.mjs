@@ -42,6 +42,7 @@ if (process.platform !== "win32") {
     const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
     assert.match(output, /PASS: real WebView2 live\/offline partition isolation/);
     assert.match(output, /PASS: real hidden WGPU child remains hidden/);
+    assert.match(output, /PASS: WGPU reattachment isolates input and preserves the replacement frame/);
     console.log(output);
   } finally {
     const target = resolve(directory);

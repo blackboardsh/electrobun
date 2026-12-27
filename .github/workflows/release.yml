@@ -476,6 +476,11 @@ jobs:
           ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-macos-presenters.sh \
             "$PWD/package/dist/$sdk/spark-native/shaders" "$PWD/package/dist/$dawn"
 
+      - name: Verify macOS CEF resource ownership
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        timeout-minutes: 6
+        run: bash package/scripts/test-macos-webview-resources.sh
+
       - name: Verify Linux UI frame scheduling
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_ui_frame.sh') != '')
         run: bash package/src/native/linux/tests/run_ui_frame.sh
@@ -772,6 +777,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 controller ownership tests failed" }
           node scripts/run-bun-test.js ../kitchen/src/tests/webview2-initialization-state.test.ts ../kitchen/src/tests/webview2-stacking-state.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 presentation assertion tests failed" }
+
+      - name: Verify Windows sessions and UI reattachment
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-sessions.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
 
       - name: Test Windows release launcher identity and full exit status
         if: matrix.platform == 'win32'
