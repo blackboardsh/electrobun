@@ -402,7 +402,8 @@ featureEdges.push(
 		.map(name => [src + name, sceneIdle]),
 	[nativeBuild, sceneIdle],
 	...Array.from(presenterPlatforms.keys(), name => [name, nativePresenters]),
-	...["component_metal_test.mm", "component_bitmap_test.mm"].map(name => [src + "hop/native/" + name, metalPresenters]),
+	...["component_metal_test.mm", "component_bitmap_test.mm", "default_menu_macos_test.mm"]
+		.map(name => [src + "hop/native/" + name, metalPresenters]),
 	...["shader.py", "component_windows_shader.py", "component_linux_shader.py"].map(name => [src + "hop/native/" + name, stageShaders]),
 );
 for (const [name, { js, go = name, odin = name, spark }] of Object.entries(desktopFeatures)) {
