@@ -1,3 +1,4 @@
+import { createDownloads } from "./webviewDownloads";
 import { createWebviewPolicies } from "./webviewPolicy";
 import { createFileDrag } from "./fileDrag";
 import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
@@ -2623,6 +2624,21 @@ const saveDialogs = createSaveDialogs(
 	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
 );
 
+const downloadSymbols = optionalSymbols(coreFileName, {
+	electrobunConfigureWebviewDownloads: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewDownload: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunControlWebviewDownload: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const downloads = createDownloads(
+	() => trusted && supportsLifecycleWake(process.versions) ? downloadSymbols() : undefined,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+	saveDialogs.saveAs,
+);
+
 const policySymbols = optionalSymbols(coreFileName, {
 	electrobunConfigureWebviewPolicy: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
 	electrobunReadWebviewRequest: {
@@ -2640,6 +2656,7 @@ const webviewPolicy = createWebviewPolicies(
 );
 
 export const ffi = {
+	downloads,
 	webviewPolicy,
 	// Keep multi-format clipboard access out of the worker request proxy.
 	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
@@ -3195,6 +3212,7 @@ let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
 let lifecycleStopped = false;
 
 function stopViewLifecycle() {
+	downloads.stop();
 	webviewPolicy.stop();
 	lifecycleStopped = true;
 	viewLifecycle?.stop();

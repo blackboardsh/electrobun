@@ -1,3 +1,4 @@
+import type { WebviewDownloadHandler } from "../proc/webviewDownloads";
 import type { WebviewPolicy } from "../proc/webviewPolicy";
 import { ffi } from "../proc/native";
 import type { WindowContentLimits } from "../proc/windowDisplay";
@@ -16,6 +17,8 @@ ffi.request.setExitOnLastWindowClosed({
 export type WindowOptionsType<T = undefined> = {
 	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
 	policy?: WebviewPolicy;
+	/** Opt in before navigation. Requested downloads must be accepted or cancelled within 30s. */
+	onDownload?: WebviewDownloadHandler;
 	trafficLightOffset?: {
 		x: number;
 		y: number;
@@ -185,6 +188,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		{
 			rpc,
 			policy,
+			onDownload,
 			sandbox,
 			styleMask,
 			titleBarStyle,
@@ -198,9 +202,10 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			ffi.webviewPolicy.assertAvailable();
 			this.sandbox = true;
 		}
+		if (onDownload !== undefined) ffi.downloads.assertAvailable(onDownload);
 		const windowId = ffi.request.createWindow({
 			title: this.title,
-			url: policy === undefined ? this.url || "" : "",
+			url: policy === undefined && onDownload === undefined ? this.url || "" : "",
 			frame: {
 				width: this.frame.width,
 				height: this.frame.height,
@@ -283,6 +288,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			navigationRules: this.navigationRules,
 			sandbox: policy === undefined ? this.sandbox : sandbox ?? true,
 			...(policy === undefined ? {} : { policy }),
+			...(onDownload === undefined ? {} : { onDownload }),
 			startPassthrough: this.passthrough,
 			spellCheck: this.spellCheck,
 		};
@@ -290,7 +296,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		try {
 			this.webviewId = new BrowserView(viewOptions).id;
 		} catch (error) {
-			if (policy !== undefined) {
+			if (policy !== undefined || onDownload !== undefined) {
 				delete BrowserWindowMap[this.id];
 				ffi.request.closeWindow({ winId: this.id });
 			}

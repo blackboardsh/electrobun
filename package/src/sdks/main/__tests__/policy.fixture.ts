@@ -1,5 +1,6 @@
 import { mock } from "bun:test";
 import assert from "node:assert/strict";
+import { createDownloads } from "../proc/webviewDownloads";
 import { createWebviewPolicies } from "../proc/webviewPolicy";
 import type { Pointer } from "bun:ffi";
 
@@ -18,10 +19,21 @@ const webviewPolicy = createWebviewPolicies(() => remote ? undefined : ({
 	electrobunReplyWebviewRequest: () => 0,
 }), () => () => {}, () => ({ ptr: 1 as Pointer }));
 
+let downloadCode = 0;
+const downloads = createDownloads(() => remote ? undefined : ({
+	electrobunConfigureWebviewDownloads() {
+		calls.push("downloads");
+		return downloadCode;
+	},
+	electrobunReadWebviewDownload: () => 8,
+	electrobunControlWebviewDownload: () => assert.fail("unexpected control"),
+}), () => ({ ptr: 1 as Pointer }), async () => assert.fail("unexpected dialog"));
+
 mock.module("../proc/native", () => ({
 	onWebviewLifecycle: () => null,
 	ffi: {
 		webviewPolicy,
+		downloads,
 		request: {
 			setExitOnLastWindowClosed() {},
 			createWindow({ url }: { url: string }) {
@@ -88,7 +100,17 @@ code = 0;
 const grantsOnly = new BrowserView({ windowId: 5, url, policy: { origin, grants: ["camera"] } });
 grantsOnly.remove();
 assert.deepEqual(calls.splice(0), ["empty", "configure", "load", "remove"]);
+const downloadOptions = { ...options, onDownload() {} };
+const optedIn = new BrowserWindow(downloadOptions);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "load"]);
+assert.equal(optedIn.webview.acceptDownload(1, "fake"), "invalid_handle");
+optedIn.webview.remove();
+assert.deepEqual(calls.splice(0), ["remove"]);
+downloadCode = 1;
+assert.throws(() => new BrowserWindow(downloadOptions), /unavailable/);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "close"]);
 remote = true;
+assert.throws(() => new BrowserWindow({ url, onDownload() {} }), /unavailable/);
 assert.throws(() => new BrowserView(options), /unavailable/);
 assert.throws(() => new BrowserWindow(options), /unavailable/);
 assert.deepEqual(calls, []);

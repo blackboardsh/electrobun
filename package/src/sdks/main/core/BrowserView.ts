@@ -1,3 +1,4 @@
+import type { DownloadSaveOptions, DownloadStatus, WebviewDownloadHandler } from "../proc/webviewDownloads";
 import { prepareWebviewPolicy, type WebviewPolicy } from "../proc/webviewPolicy";
 import { DesktopError } from "../proc/windowDisplay";
 import { ffi, onWebviewLifecycle } from "../proc/native";
@@ -47,6 +48,8 @@ function isRpcResponsePacket(message: unknown): boolean {
 export type BrowserViewOptions<T = undefined> = {
 	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
 	policy?: WebviewPolicy;
+	/** Opt in before navigation. Requested downloads must be accepted or cancelled within 30s. */
+	onDownload?: WebviewDownloadHandler;
 	url: string | null;
 	html: string | null;
 	preload: string | null;
@@ -133,6 +136,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	hostResponseSendQueue: QueuedWebviewMessage[] = [];
 	flushingHostMessageSendQueue: boolean = false;
 	private policyEnabled = false;
+	private downloadsEnabled = false;
 	private hostMessageQueuedBytes = 0;
 	private hostMessageEnqueued = 0;
 	private hostMessageDrained = 0;
@@ -154,7 +158,11 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	constructor(options: Partial<BrowserViewOptions<T>> = defaultOptions) {
-		const { policy } = options;
+		const { policy, onDownload } = options;
+		if (onDownload !== undefined) {
+			ffi.downloads.assertAvailable(onDownload);
+			this.downloadsEnabled = true;
+		}
 		const prepared = policy === undefined ? undefined : prepareWebviewPolicy(policy, options);
 		if (prepared) {
 			ffi.webviewPolicy.assertAvailable();
@@ -197,10 +205,12 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		}
 		this.id = this.init() as number;
 		BrowserViewMap[this.id] = this;
-		if (prepared) {
+		if (prepared || onDownload !== undefined) {
 			try {
-				ffi.webviewPolicy.configure(this.id, prepared);
-				this.loadURL(prepared.url);
+				if (prepared) ffi.webviewPolicy.configure(this.id, prepared);
+				if (onDownload !== undefined) ffi.downloads.configure(this.id, this.windowId, onDownload);
+				const target = prepared?.url ?? this.url;
+				if (target && !this.html) this.loadURL(target);
 			} catch (error) {
 				this.remove();
 				throw error;
@@ -210,7 +220,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		// If HTML content was provided, load it after webview creation.
 		if (this.html) {
 			setTimeout(() => {
-				this.loadHTML(this.html!);
+				if (!this.isRemoved) this.loadHTML(this.html!);
 			}, 100);
 		}
 	}
@@ -225,8 +235,8 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			// todo: consider sending secretKey as base64
 			secretKey: this.secretKey.toString(),
 			partition: this.partition,
-			// Only pass URL if no HTML content is provided to avoid conflicts
-			url: this.html ? null : this.url,
+			// Defer navigation until all requested native controls are installed.
+			url: this.html || this.downloadsEnabled ? null : this.url,
 			preload: this.preload,
 			viewsRoot: this.viewsRoot,
 			allowedProtocols: this.allowedProtocols,
@@ -404,6 +414,33 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	 */
 	getPageZoom(): number {
 		return ffi.request.webviewGetPageZoom({ id: this.id }) as number;
+	}
+
+	/** Approve a pending request with an absolute, host-selected destination. */
+	acceptDownload(downloadId: number, destination: string): DownloadStatus {
+		if (this.isRemoved) return "invalid_handle";
+		return ffi.downloads.control(this.id, downloadId, "accept", destination);
+	}
+
+	/** Prompt in this view's window. Dismissal or failed preflight cancels the download. */
+	saveDownloadAs(downloadId: number, options?: DownloadSaveOptions): Promise<DownloadStatus> {
+		if (this.isRemoved) return Promise.resolve("invalid_handle");
+		return ffi.downloads.save(this.id, downloadId, options);
+	}
+
+	cancelDownload(downloadId: number): DownloadStatus {
+		if (this.isRemoved) return "invalid_handle";
+		return ffi.downloads.control(this.id, downloadId, "cancel");
+	}
+
+	pauseDownload(downloadId: number): DownloadStatus {
+		if (this.isRemoved) return "invalid_handle";
+		return ffi.downloads.control(this.id, downloadId, "pause");
+	}
+
+	resumeDownload(downloadId: number): DownloadStatus {
+		if (this.isRemoved) return "invalid_handle";
+		return ffi.downloads.control(this.id, downloadId, "resume");
 	}
 
 	// todo (yoav): move this to a class that also has off, append, prepend, etc.
@@ -605,6 +642,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			return;
 		}
 		this.isRemoved = true;
+		if (this.downloadsEnabled) ffi.downloads.remove(this.id);
 		this.resolveQueuedHostMessages();
 		// Drop JS-side references first so late callbacks cannot target a stale view.
 		delete BrowserViewMap[this.id];
@@ -644,7 +682,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		id: number,
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
-		if (options.policy !== undefined) throw new DesktopError("denied");
+		if (options.policy !== undefined || options.onDownload !== undefined) throw new DesktopError("denied");
 		return (
 			(BrowserViewMap[id] as BrowserView<T> | undefined) ??
 			BrowserView.adoptExisting(id, options)
@@ -655,7 +693,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		id: number,
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
-		if (options.policy !== undefined) throw new DesktopError("denied");
+		if (options.policy !== undefined || options.onDownload !== undefined) throw new DesktopError("denied");
 		const existing = BrowserViewMap[id] as BrowserView<T> | undefined;
 		if (existing) {
 			return existing;
