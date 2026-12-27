@@ -43,6 +43,17 @@ limit before publishing. The renderer receives no output path.
 
 ## Native checks
 
+With Docker, a staged devkit and the matching CEF vendor directory, run
+all three browser checks from the repository root with one command.
+
+```sh
+bash package/src/native/linux/tests/verify_cef_isolated.sh package/dist
+```
+
+Only the runtime image build uses the network. The CEF resource test,
+standalone capture test and wrapper test each use a private display and
+profile in a read-only container with no external network interface.
+
 Build the probes from the repository root with a staged Linux devkit and
 the matching CEF vendor files. The first command also builds the malformed
 reply and image bounds tests.

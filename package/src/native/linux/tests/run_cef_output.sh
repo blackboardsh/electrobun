@@ -11,10 +11,10 @@ cd "$work/bin"
 extra=()
 paths=()
 case "${1:-}" in
-  standalone)
+  resources|standalone)
     cef="$root"
-    "$out/decoder"
-    cp "$out/standalone" ./probe
+    if [[ "$1" == standalone ]]; then "$out/decoder"; fi
+    cp "$out/$1" ./probe
     # Chromium locates ICU data relative to the loaded library. Keep the
     # loader, resource and locale paths together in this private runtime.
     ln -s "$cef/Release/libcef.so" "$cef/Resources/"* "$cef/Release/"*.bin .
@@ -31,7 +31,7 @@ case "${1:-}" in
     libs="$root:$root/cef"
     extra=("LD_PRELOAD=$root/cef/libcef.so")
     ;;
-  *) echo "Expected standalone or wrapper" >&2; exit 2 ;;
+  *) echo "Expected resources, standalone or wrapper" >&2; exit 2 ;;
 esac
 test -r ./icudtl.dat && test -d ./locales || { echo "Missing CEF ICU data or locales" >&2; exit 1; }
 timeout --kill-after=5s 55s xvfb-run -a -s '-screen 0 800x600x24 -noreset' \

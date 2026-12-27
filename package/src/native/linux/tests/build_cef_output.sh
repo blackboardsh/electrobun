@@ -6,6 +6,11 @@ root="$(realpath "${3:?pass the CEF vendor or staged dist directory}")"
 mkdir -p "$out"
 cd "$(dirname "$0")"
 case "${1:-}" in
+  resources)
+    "${CXX:-c++}" -std=c++20 -UNDEBUG -I"$root" cef_resources_test.cpp \
+      "$root/build/libcef_dll_wrapper/libcef_dll_wrapper.a" \
+      -L"$root/Release" -lcef -pthread -ldl -o "$out/resources"
+    ;;
   standalone)
     cef="$root"
     "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -UNDEBUG \
@@ -19,5 +24,5 @@ case "${1:-}" in
       -pthread -L"$root" -lNativeWrapper_cef -Wl,--allow-shlib-undefined \
       $(pkg-config --cflags --libs gtk+-3.0 cairo x11) -o "$out/wrapper"
     ;;
-  *) echo "Expected standalone or wrapper" >&2; exit 2 ;;
+  *) echo "Expected resources, standalone or wrapper" >&2; exit 2 ;;
 esac
