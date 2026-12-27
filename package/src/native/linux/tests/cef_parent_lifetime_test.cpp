@@ -10,7 +10,9 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace electrobun;
 
@@ -39,6 +41,8 @@ void restoreWindow(void*);
 bool isWindowMinimized(void*);
 void closeWindow(void*);
 void requestWindowClose(void*);
+void webviewRemove(AbstractView*);
+void resizeWebview(AbstractView*, double, double, double, double, const char*);
 AbstractView* initWGPUView(uint32_t, void*, double, double, double, double, bool, bool, bool);
 void* wgpuViewGetNativeHandle(AbstractView*);
 void* wgpuViewGetNativeDisplay(AbstractView*);
@@ -52,6 +56,21 @@ void wgpuViewRemove(AbstractView*);
 namespace {
 constexpr unsigned rounds = 32;
 unsigned closed[rounds + 2]{};
+
+void checkRetiredHandle() {
+    // Model a retired handle with no readable storage. The real FFI must
+    // resolve the owner before even looking up the SDK id or pending frame.
+    const auto size = sysconf(_SC_PAGESIZE);
+    assert(size > 0);
+    auto* inaccessible = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(inaccessible != MAP_FAILED);
+    auto* handle = static_cast<AbstractView*>(inaccessible);
+    webviewRemove(handle);
+    webviewRemove(handle);
+    resizeWebview(handle, 0, 0, 10, 10, "[]");
+    wgpuViewSetFrame(handle, 0, 0, 10, 10);
+    assert(munmap(inaccessible, size) == 0);
+}
 
 void checkOSRInput() {
     X11OSRInput<int> input;
@@ -230,6 +249,7 @@ int main() {
     saveIcon("Resources/appIcon.png", 0x123456ff);
     saveIcon("second.png", 0xabcdefff);
     Parent sibling(1, false);
+    checkRetiredHandle();
     sibling.checkWindow();
     sibling.ping();
     unsigned leaked = 0;
