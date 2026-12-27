@@ -36,8 +36,21 @@ timeout --kill-after=5s 190s docker run --init --cidfile "$scratch/cid" \
   --mount "type=bind,src=$dist,dst=/kit,readonly" \
   "$image" bash -eu -o pipefail -c '
     test "$(id -u)" != 0
-    test "$(ls /sys/class/net)" = lo
+    test -d /sys/class/net/lo
+    # Some runner kernels add dormant tunnel devices to every namespace.
+    # They must be down (IFF_UP clear). Reject every other network device.
+    for nic in /sys/class/net/*; do
+      case "${nic##*/}" in
+        lo) ;;
+        tunl0|ip6tnl0)
+          flags=$(cat "$nic/flags")
+          (( (flags & 1) == 0 )) || { echo "Unexpected active tunnel $nic" >&2; exit 1; }
+          ;;
+        *) echo "Unexpected network device $nic" >&2; exit 1 ;;
+      esac
+    done
     for mode in resources standalone wrapper; do
+      echo "Checking isolated CEF $mode"
       root=/vendor
       if [[ "$mode" == wrapper ]]; then root=/kit; fi
       bash /probes/run_cef_output.sh "$mode" /probes "$root"
