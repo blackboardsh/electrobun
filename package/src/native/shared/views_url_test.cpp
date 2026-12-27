@@ -1,4 +1,5 @@
 #include "views_url.h"
+#include "mime_types.h"
 
 #include <cassert>
 #include <string>
@@ -22,7 +23,29 @@ static void expectError(const std::string& url, ViewsUrlPathError expected) {
     assert(error == expected);
 }
 
+static void expectMime(const std::string& url, std::string_view expected) {
+    std::string path;
+    assert(normalizeViewsRelativePath(url, path));
+    assert(electrobun::mimeTypeForPath(path) == expected);
+}
+
 int main() {
+    expectMime("views://", "text/html");
+    expectMime("views://icons.js/logo.PNG?cache=file.js#view.html", "image/png");
+    expectMime("appdata://data.json", "application/json");
+    expectMime("views://data.js%3F%23.json", "application/json");
+    expectMime("views://data.json%23old", "application/octet-stream");
+    expectMime("views://view.jsx", "text/jsx");
+    expectMime("views://widget.TsX", "text/tsx");
+    expectMime("views://bundle.min.mjs", "text/javascript");
+    expectMime("views://font.woff2", "font/woff2");
+    expectMime("views://module%2Ewasm", "application/wasm");
+    expectMime("views://folder.html/README", "application/octet-stream");
+    expectMime("views://folder.js/unknown.", "application/octet-stream");
+    expectMime("views://not.html.bak", "application/octet-stream");
+    assert(electrobun::getMimeTypeFromUrl("icon.svg?file=app.js") == "image/svg+xml");
+    assert(electrobun::getMimeTypeFromUrl("file.CSS#data.json") == "text/css");
+
     expectPath("views://", "index.html");
     expectPath("views:////nested//index.html/", "nested/index.html");
     expectPath("views://nested\\asset.js", "nested/asset.js");

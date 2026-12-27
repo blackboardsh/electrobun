@@ -1142,7 +1142,6 @@ static void EnsureDevToolsWindowClassRegistered() {
 
 // Forward declarations for functions defined later in the file
 std::string loadViewsFile(const std::string& path);
-std::string getMimeTypeForFile(const std::string& path);
 
 static std::string loadAppDataFile(const std::string& url) {
     const std::string relative = normalizeViewsRelativePath(url);
@@ -1201,7 +1200,7 @@ public:
         } else {
             content = loadViewsFile(path);
         }
-        mimeType_ = getMimeTypeForFile(path);
+        mimeType_ = electrobun::mimeTypeForPath(path);
 
         if (!content.empty()) {
             responseData_.assign(content.begin(), content.end());
@@ -2885,7 +2884,6 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
                              const std::wstring& uri, 
                              uint32_t webviewId);
 std::string loadViewsFile(const std::string& path);
-std::string getMimeTypeForFile(const std::string& path);
 void updateActiveWebviewForMousePosition(ContainerView* container, POINT mousePos);
 
 void log(const std::string& message) {
@@ -7908,7 +7906,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                 // ::log("[WebView2] Loaded views file content, creating response");
 
                                                 // Create response (simplified)
-                                                const std::string mimeType = getMimeTypeForFile(filePath);
+                                                const std::string mimeType = electrobun::mimeTypeForPath(filePath);
                                                 const bool isDocument =
                                                     mimeType == "text/html";
 
@@ -15651,7 +15649,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     } else {
         // Handle other file requests
         responseData = loadViewsFile(path);
-        mimeType = getMimeTypeForFile(path);
+        mimeType = electrobun::mimeTypeForPath(path);
         
         if (responseData.empty()) {
             responseData = "<html><body><h1>404 - Views file not found</h1><p>Path: " + path + "</p></body></html>";
@@ -15805,91 +15803,6 @@ std::string loadViewsFile(const std::string& path) {
         return "";
     }
     return content;
-}
-
-// Shared MIME type detection function
-// Based on Bun-compatible runtime file types and web development standards
-std::string getMimeTypeForFile(const std::string& path) {
-    // Web/Code Files (Bun native support)
-    if (path.find(".html") != std::string::npos || path.find(".htm") != std::string::npos) {
-        return "text/html";
-    } else if (path.find(".js") != std::string::npos || path.find(".mjs") != std::string::npos || path.find(".cjs") != std::string::npos) {
-        return "text/javascript";
-    } else if (path.find(".ts") != std::string::npos || path.find(".mts") != std::string::npos || path.find(".cts") != std::string::npos) {
-        return "text/typescript";
-    } else if (path.find(".jsx") != std::string::npos) {
-        return "text/jsx";
-    } else if (path.find(".tsx") != std::string::npos) {
-        return "text/tsx";
-    } else if (path.find(".css") != std::string::npos) {
-        return "text/css";
-    } else if (path.find(".json") != std::string::npos) {
-        return "application/json";
-    } else if (path.find(".xml") != std::string::npos) {
-        return "application/xml";
-    } else if (path.find(".md") != std::string::npos) {
-        return "text/markdown";
-    } else if (path.find(".txt") != std::string::npos) {
-        return "text/plain";
-    } else if (path.find(".toml") != std::string::npos) {
-        return "application/toml";
-    } else if (path.find(".yaml") != std::string::npos || path.find(".yml") != std::string::npos) {
-        return "application/x-yaml";
-    
-    // Image Files
-    } else if (path.find(".png") != std::string::npos) {
-        return "image/png";
-    } else if (path.find(".jpg") != std::string::npos || path.find(".jpeg") != std::string::npos) {
-        return "image/jpeg";
-    } else if (path.find(".gif") != std::string::npos) {
-        return "image/gif";
-    } else if (path.find(".webp") != std::string::npos) {
-        return "image/webp";
-    } else if (path.find(".svg") != std::string::npos) {
-        return "image/svg+xml";
-    } else if (path.find(".ico") != std::string::npos) {
-        return "image/x-icon";
-    } else if (path.find(".avif") != std::string::npos) {
-        return "image/avif";
-    
-    // Font Files
-    } else if (path.find(".woff") != std::string::npos) {
-        return "font/woff";
-    } else if (path.find(".woff2") != std::string::npos) {
-        return "font/woff2";
-    } else if (path.find(".ttf") != std::string::npos) {
-        return "font/ttf";
-    } else if (path.find(".otf") != std::string::npos) {
-        return "font/otf";
-    
-    // Media Files
-    } else if (path.find(".mp3") != std::string::npos) {
-        return "audio/mpeg";
-    } else if (path.find(".mp4") != std::string::npos) {
-        return "video/mp4";
-    } else if (path.find(".webm") != std::string::npos) {
-        return "video/webm";
-    } else if (path.find(".ogg") != std::string::npos) {
-        return "audio/ogg";
-    } else if (path.find(".wav") != std::string::npos) {
-        return "audio/wav";
-    
-    // Document Files
-    } else if (path.find(".pdf") != std::string::npos) {
-        return "application/pdf";
-    
-    // WebAssembly (Bun support)
-    } else if (path.find(".wasm") != std::string::npos) {
-        return "application/wasm";
-    
-    // Compressed Files
-    } else if (path.find(".zip") != std::string::npos) {
-        return "application/zip";
-    } else if (path.find(".gz") != std::string::npos) {
-        return "application/gzip";
-    }
-
-    return "application/octet-stream"; // default
 }
 
 /*

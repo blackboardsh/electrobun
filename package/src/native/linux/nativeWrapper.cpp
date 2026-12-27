@@ -684,7 +684,7 @@ public:
                 handle_request = false;
                 return false;
             }
-            mimeType_ = getMimeTypeFromUrl(fullPath);
+            mimeType_ = mimeTypeForPath(fullPath);
             handle_request = true;
             return true;
         }
@@ -718,31 +718,16 @@ public:
         }
         
         // If viewsRoot is set, try to read from that directory first
-        if (!viewsRootPath.empty()) {
-            if (readContainedFile(viewsRootPath, fullPath, data_)) {
-                    // Determine MIME type
-                    std::string mimeType = "application/octet-stream";
-                    if (fullPath.find(".html") != std::string::npos) mimeType = "text/html";
-                    else if (fullPath.find(".css") != std::string::npos) mimeType = "text/css";
-                    else if (fullPath.find(".js") != std::string::npos) mimeType = "text/javascript";
-                    else if (fullPath.find(".json") != std::string::npos) mimeType = "application/json";
-                    else if (fullPath.find(".png") != std::string::npos) mimeType = "image/png";
-                    else if (fullPath.find(".jpg") != std::string::npos || fullPath.find(".jpeg") != std::string::npos) mimeType = "image/jpeg";
-                    else if (fullPath.find(".svg") != std::string::npos) mimeType = "image/svg+xml";
-                    else if (fullPath.find(".woff") != std::string::npos) mimeType = "font/woff";
-                    else if (fullPath.find(".woff2") != std::string::npos) mimeType = "font/woff2";
-                    else if (fullPath.find(".ttf") != std::string::npos) mimeType = "font/ttf";
-                    mimeType_ = mimeType;
-                    
-                    handle_request = true;
-                    return true;
-            }
+        if (!viewsRootPath.empty() && readContainedFile(viewsRootPath, fullPath, data_)) {
+            mimeType_ = mimeTypeForPath(fullPath);
+            handle_request = true;
+            return true;
         }
 
-        // Build paths relative to current directory (bin)
-        char* cwd = g_get_current_dir();
-        gchar* resourcesDir = g_build_filename(cwd, "..", "Resources", nullptr);
-        gchar* asarPath = g_build_filename(resourcesDir, "app.asar", nullptr);
+        // All paths, including the missing-file case, release the GLib strings.
+        g_autofree gchar* cwd = g_get_current_dir();
+        g_autofree gchar* resourcesDir = g_build_filename(cwd, "..", "Resources", nullptr);
+        g_autofree gchar* asarPath = g_build_filename(resourcesDir, "app.asar", nullptr);
 
         // Check if ASAR archive exists
         if (g_file_test(asarPath, G_FILE_TEST_EXISTS)) {
@@ -776,50 +761,20 @@ public:
                 }
 
                 if (!data_.empty()) {
-
-                    // Determine MIME type
-                    std::string mimeType = "application/octet-stream";
-                    if (fullPath.find(".html") != std::string::npos) mimeType = "text/html";
-                    else if (fullPath.find(".css") != std::string::npos) mimeType = "text/css";
-                    else if (fullPath.find(".js") != std::string::npos) mimeType = "text/javascript";
-                    else if (fullPath.find(".json") != std::string::npos) mimeType = "application/json";
-                    else if (fullPath.find(".png") != std::string::npos) mimeType = "image/png";
-                    else if (fullPath.find(".jpg") != std::string::npos || fullPath.find(".jpeg") != std::string::npos) mimeType = "image/jpeg";
-                    else if (fullPath.find(".svg") != std::string::npos) mimeType = "image/svg+xml";
-                    else if (fullPath.find(".woff") != std::string::npos) mimeType = "font/woff";
-                    else if (fullPath.find(".woff2") != std::string::npos) mimeType = "font/woff2";
-                    else if (fullPath.find(".ttf") != std::string::npos) mimeType = "font/ttf";
-                    mimeType_ = mimeType;
-
-                    g_free(cwd);
-                    g_free(resourcesDir);
-                    g_free(asarPath);
-
+                    mimeType_ = mimeTypeForPath(fullPath);
                     handle_request = true;
                     return true;
-                } else {
-                    // Fall through to flat file reading
                 }
             }
         }
 
-        // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-        gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
-        if (readContainedFile(viewsDir, fullPath, data_)) {
-                mimeType_ = getMimeTypeFromUrl(fullPath);
-                g_free(cwd);
-                g_free(viewsDir);
-                handle_request = true;
-                return true;
-        }
-        
-        g_free(cwd);
-        g_free(viewsDir);
-        
-        handle_request = false;
-        return false;
+        // Fallback to flat files for non-ASAR builds or missing entries.
+        g_autofree gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
+        handle_request = readContainedFile(viewsDir, fullPath, data_);
+        if (handle_request) mimeType_ = mimeTypeForPath(fullPath);
+        return handle_request;
     }
-    
+
     void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& response_length, CefString& redirectUrl) override {
         response->SetStatus(200);
         response->SetMimeType(mimeType_);
@@ -6431,7 +6386,7 @@ static void handleAppDataURIScheme(WebKitURISchemeRequest* request, gpointer use
         return;
     }
     gchar* contents = static_cast<gchar*>(g_memdup2(data.data(), data.size()));
-    finishSchemeResponse(request, contents, data.size(), getMimeTypeFromUrl(relative).c_str());
+    finishSchemeResponse(request, contents, data.size(), mimeTypeForPath(relative));
 }
 
 // views:// URI scheme handler callback
@@ -6594,8 +6549,7 @@ static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_
     // Send response if file was found
     if (foundFile && fileContents) {
         // Determine MIME type using shared function
-        std::string mimeTypeStr = getMimeTypeFromUrl(fullPath);
-        const char* mimeType = mimeTypeStr.c_str();
+        const char* mimeType = mimeTypeForPath(fullPathString);
 
         GInputStream* stream = g_memory_input_stream_new_from_data(
             fileContents,
