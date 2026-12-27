@@ -692,7 +692,14 @@ jobs:
 
       - name: Test Windows release validation contract
         if: matrix.platform == 'win32'
-        run: node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs
+        run: node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs
+        working-directory: package
+
+      # This test installs and removes its own temporary signing identity.
+      # Use the signed updater opt-in and keep it out of the local contract suite.
+      - name: Test Windows signing certificate lifecycle
+        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        run: node --test scripts/windows-signing-test.test.mjs
         working-directory: package
 
       - name: Test Windows profile paths and WebView2 teardown
