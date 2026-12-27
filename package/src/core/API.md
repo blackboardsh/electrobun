@@ -601,3 +601,37 @@ that receiving view for the current registration lifetime. Revoke grants
 on replacement, detach or teardown. Validate outgoing guest access before
 passing paths to the OS. Core supplies paths to trusted hosts and does not
 authorize a guest to read siblings or export arbitrary files.
+
+## App secrets
+
+Trusted desktop hosts can call the synchronous C ABI below on a worker after
+native wrapper initialization. It is unavailable to guests and renderers.
+Do not expose a generic proxy to untrusted code.
+
+```c
+uint32_t electrobunSecret(uint32_t op, const uint8_t *key, uint32_t key_len,
+                          uint8_t *data, uint32_t data_len, uint32_t *used);
+```
+
+Keys are 1–256 UTF-8 bytes excluding NUL. All buffers must be disjoint and
+valid for the call. `used` is required and receives zero except on a successful
+read. Callers own all buffers and should wipe them after use.
+
+| op | data |
+| --- | --- |
+| 1 get | Exactly 2048 writable bytes. Only the first `*used` bytes contain the value. The remaining bytes are zero, including the whole buffer on failure. |
+| 2 set | 1–2048 borrowed binary bytes. Core leaves the input untouched. |
+| 3 delete | NULL and length zero. |
+
+This API has its own result codes. 0 means success, 1 unavailable, 2 denied,
+3 cancelled, 4 failed, 5 invalid argument, 8 would block, 10 missing item
+and 11 locked. No detailed error is returned via Core's last error.
+Handle missing OS support or an inaccessible store without plaintext fallback.
+
+Core verifies a stable or canary installation by matching package metadata
+and the installer record to the running executable's location. Unpackaged
+or unverifiable installations return unavailable. The service name is
+`Electrobun.v1.` plus lowercase SHA-256 hex of the identifier, a NUL byte
+and the channel. The account is lowercase SHA-256 hex of the key bytes.
+This keeps namespaces stable across updates. The hashes provide logical
+separation only. Access control depends on the OS store and its entitlements.

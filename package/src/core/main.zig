@@ -399,7 +399,7 @@ const NativeWrapperState = struct {
 // A borrowed FFI error must survive unrelated calls on other OS threads.
 // Inline storage also avoids leaking the final message when a thread exits.
 threadlocal var last_error: [2048]u8 = @splat(0);
-var native_wrapper_loaded = false;
+var native_wrapper_loaded = std.atomic.Value(bool).init(false);
 var native_wrapper_state: NativeWrapperState = undefined;
 var next_tray_id: u32 = 1;
 var next_window_id: u32 = 1;
@@ -2149,7 +2149,7 @@ fn resolveNativeWrapperPath() ![]u8 {
 }
 
 fn ensureNativeWrapperLoaded() bool {
-    if (native_wrapper_loaded) {
+    if (native_wrapper_loaded.load(.acquire)) {
         return true;
     }
 
@@ -2193,7 +2193,7 @@ fn ensureNativeWrapperLoaded() bool {
         .start_event_loop = start_event_loop,
         .force_exit = force_exit,
     };
-    native_wrapper_loaded = true;
+    native_wrapper_loaded.store(true, .release);
     return true;
 }
 
@@ -2215,6 +2215,30 @@ fn lookupOptionalNativeSymbol(comptime T: type, comptime name: [:0]const u8) ?T 
         return null;
     }
     return native_wrapper_state.lib.lookup(T, name);
+}
+
+const secrets = @import("secrets.zig");
+
+fn resolveSecretService() ?secrets.Service {
+    // Workers may use the published process-lifetime wrapper, never initialize
+    // the UI library concurrently or mutate Core's shared error state.
+    if (!native_wrapper_loaded.load(.acquire)) return null;
+    const call = native_wrapper_state.lib.lookup(secrets.Native, "electrobunNativeSecret") orelse return null;
+    return .{ .scope = secrets.currentScope(allocator, coreIo()) catch return null, .call = call };
+}
+
+export fn electrobunSecret(op: u32, key: ?[*]const u8, key_len: u32, data: ?[*]u8, data_len: u32, used: ?*u32) u32 {
+    return secrets.perform(op, key, key_len, data, data_len, used, in_native_event_loop, resolveSecretService);
+}
+
+test "secret ABI rejects native loop calls before accessing any store" {
+    const previous = in_native_event_loop;
+    in_native_event_loop = true;
+    defer in_native_event_loop = previous;
+    var used: u32 = 1;
+    var data: [2048]u8 = @splat(1);
+    try std.testing.expectEqual(@as(u32, 8), electrobunSecret(1, "key", 3, &data, data.len, &used));
+    try std.testing.expect(used == 0 and data[0] == 0);
 }
 
 fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {

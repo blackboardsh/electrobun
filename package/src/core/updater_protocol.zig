@@ -706,7 +706,7 @@ pub const Config = struct {
     }
 };
 
-fn inheritedEnvironment(a: A) !std.process.Environ.Map {
+pub fn inheritedEnvironment(a: A) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(a);
     errdefer env.deinit();
     // Copy only known keys: runtimes may change unrelated environment entries.
