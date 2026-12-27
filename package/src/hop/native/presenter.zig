@@ -96,6 +96,10 @@ fn Callbacks(comptime slot: u32) type {
             scenePointer(slot, engine, kind, x, y, a, b);
         }
         fn key(engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:0]const u8) bool {
+            if (@import("builtin").os.tag == .linux and slot == 0 and linux_update_menu) {
+                if (hopLinuxUpdateKey(mods, down, raw)) return true;
+                if (!slots[slot].overlay_scene) return false;
+            }
             return sceneKey(slot, engine, code, mods, down, raw);
         }
         fn frame(time: f64, w: f64, h: f64, scale: f64) bool {
@@ -123,6 +127,11 @@ const callbacks = blk: {
     for (0..slots.len) |i| list[i] = .{ .draw = Callbacks(i).paint, .release = Callbacks(i).dispose, .scene_pointer = Callbacks(i).pointer, .scene_key = Callbacks(i).key, .scene_frame = Callbacks(i).frame };
     break :blk list;
 };
+
+// Linux F10 is scoped to the primary Spark surface, after IME processing.
+pub var linux_update_menu = false;
+extern fn hopLinuxUpdateKey(u32, u32, [*:0]const u8) bool;
+extern fn hopLinuxRemoveUpdates() void;
 
 pub var overlay = false;
 extern fn thunderOverlayPointer(u32, u32, f64, f64, f64, f64) void;
@@ -203,7 +212,7 @@ fn attachSlot(slot: u32, id: u32, view: *anyopaque, handle: i32, passes: bool) b
     api.queue = &s.queue;
     if (!passes) {
         api.scene_pointer = null;
-        api.scene_key = null;
+        if (slot != 0 or !linux_update_menu) api.scene_key = null;
     }
     if (ui.host_electrobun.attachPresenter(id, view, api)) return true;
     release(slot);
@@ -211,6 +220,10 @@ fn attachSlot(slot: u32, id: u32, view: *anyopaque, handle: i32, passes: bool) b
 }
 fn release(slot: u32) void {
     const s = &slots[slot];
+    if (@import("builtin").os.tag == .linux and slot == 0 and linux_update_menu) {
+        hopLinuxRemoveUpdates();
+        linux_update_menu = false;
+    }
     if (s.previous_caret) |old| {
         if (ui.capi.engine(s.id)) |engine| engine.host_ticks_caret = old;
     }
