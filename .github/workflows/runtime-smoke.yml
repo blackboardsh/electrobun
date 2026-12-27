@@ -60,9 +60,11 @@ jobs:
           find build/matrix/bun-cef -name launcher -o -name main.js -o -name bun
       - name: Verify real cold-start launcher and lifecycle wrapper 3 times
         run: dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash .github/reproduce.sh
-      - name: Check browser and renderer resource isolation
+      - name: Verify WebKitGTK output and download contracts
         if: always()
-        run: bash package/src/native/linux/tests/run_cef_resources.sh
+        run: |
+          bash package/src/native/linux/tests/run_webkit_output.sh
+          node package/scripts/test-webkit-lifecycle.mjs
       - uses: actions/upload-artifact@v7
         if: always()
         with:
