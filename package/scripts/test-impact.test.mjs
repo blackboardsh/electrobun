@@ -907,6 +907,7 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 	assert.ok(removed.fallback.includes("Unknown, build or policy input: " + lock));
 
 	const namedInputs = [
+		[src + "native/linux/tests/cef_runtime.Dockerfile", src + "native/linux/tests/verify_cef_isolated.sh", "cef-isolated"],
 		[".github/workflows/windows-core-sync.yml", "package/scripts/build-windows-core-fixtures.mjs", "windows-core-fixtures"],
 		["package/scripts/perf/rpc/bridge.zig.part", "package/scripts/perf/rpc/bench.mjs", "spark-rpc"],
 		["package/scripts/perf/app/editor/view.html", "package/scripts/perf/app/studio.py", "spark-studio"],
@@ -918,10 +919,10 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 			writeFileSync(join(root, name), name === asset ? Buffer.from([0, 255]) : "throw Error('must never run');");
 		}
 	}
-	git("add", "--", ".github", "package/scripts");
+	git("add", "--", ".github", "package/scripts", "package/src/native/linux/tests");
 	git("commit", "-qm", "stage runtime inputs");
 	for (const [asset] of namedInputs) rmSync(join(root, asset));
-	git("add", "-u", "--", ".github", "package/scripts");
+	git("add", "-u", "--", ".github", "package/scripts", "package/src/native/linux/tests");
 	git("commit", "-qm", "remove runtime inputs");
 	const inputs = plan(root, "HEAD^");
 	for (const [asset, runner, suite] of namedInputs) {
@@ -1626,6 +1627,65 @@ test("Linux Spark idle checks follow the packaged guest and both host modes only
 		assert.equal(report.requiredCoverage, "full");
 	}
 	assert.deepEqual(targets(analyze(current, old, [hop + "thunder.mm", src + "native/win/nativeWrapper.cpp"]), "spark-scene-idle"), []);
+});
+
+test("isolated CEF probes follow both Linux release trees without selecting unrelated hosts", () => {
+	const linux = src + "native/linux/";
+	const dir = linux + "tests/";
+	const runner = dir + "verify_cef_isolated.sh";
+	const docker = dir + "cef_runtime.Dockerfile";
+	const workflow = ".github/workflows/release.yml";
+	const symbols = "package/scripts/linux-release-symbols.mjs";
+	const release = "package/scripts/package-release.js";
+	const sources = ["cef_output_fixture.h", "cef_output_test.cpp", "cef_output_wrapper_test.cpp",
+		"cef_resources_test.cpp", "build_cef_output.sh", "run_cef_output.sh"].map(name => dir + name);
+	const decoder = src + "native/shared/cef_viewport_png_test.cpp";
+	const inputs = [linux + "cef_process_helper_linux.cpp", linux + "cef_loader.cpp", linux + "nativeWrapper.cpp",
+		linux + "global_shortcuts.cpp", src + "native/shared/webview_html.cpp", src + "shared/cef-version.ts",
+		src + "shared/build-dependencies.ts", src + "shared/linux-wrapper-build.ts", "package/scripts/verify-linux-elf-abi.js"];
+	const old = { revision: "local", files: new Map([...trackedFiles(...sources, decoder).files,
+		...inputs.map(file => [file, ""]), [symbols, ""], [release, 'import "./linux-release-symbols.mjs"'],
+		["package/build.ts", ""], [workflow, "# bash " + runner],
+	]) };
+	const active = { revision: "release", inputPaths: new Set([docker]), files: new Map([...old.files,
+		[runner, ""], [workflow, "- name: Verify CEF\n  run: bash " + runner + " package/dist"],
+	]) };
+	for (const input of [...sources, decoder, runner, docker, ...inputs, workflow, release, symbols, "package/build.ts"]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "cef-isolated"), [], input);
+		for (const [a, b] of [[old, active], [active, old]]) {
+			const result = analyze(a, b, [input]);
+			assert.deepEqual(targets(result, "cef-isolated"), ["linux"], input);
+			assert.equal(result.recommendations.find(s => s.suite === "cef-isolated").revision, "release");
+			assert.ok(result.testFiles.includes(runner), input);
+			assert.equal(result.requiredCoverage, "full");
+			if ([...sources, decoder, runner, docker].includes(input)) {
+				assert.ok(result.fallback.length, input);
+				assert.deepEqual(result.recommendations.map(s => s.suite), ["cef-isolated"], input);
+			}
+		}
+	}
+	const local = { ...active, files: new Map(active.files).set(workflow, "if: hashFiles('" + runner + "')") };
+	assert.deepEqual(targets(analyze(local, local, [workflow]), "cef-isolated"), []);
+});
+
+test("shared viewport decoding reaches the Linux, Windows and macOS CEF fixtures", () => {
+	const native = src + "native/";
+	const decoder = native + "shared/cef_viewport_png.h";
+	const output = native + "shared/windows_cef_output_test.h";
+	const tree = trackedFiles(decoder, output, native + "shared/webview_output_cef.h",
+		native + "linux/nativeWrapper.cpp", native + "win/nativeWrapper.cpp", native + "macos/nativeWrapper.mm",
+		native + "macos/webview_resources_cef.test.mm", native + "shared/windows_cef_lifecycle_test.cpp",
+		"package/scripts/test-windows-cef-lifecycle.mjs", "package/scripts/test-macos-webview-resources.sh");
+	tree.files.set(native + "linux/tests/verify_cef_isolated.sh", "");
+	const all = analyze(tree, tree, [decoder]);
+	for (const [platform, suite] of [["linux", "cef-isolated"], ["win", "test:windows-cef-lifecycle"], ["macos", "macos-cef-resources"]]) {
+		assert.deepEqual(targets(all, suite), [platform]);
+	}
+	assert.ok(all.fallback.length);
+	const win = analyze(tree, tree, [output]);
+	assert.deepEqual(targets(win, "test:windows-cef-lifecycle"), ["win"]);
+	assert.deepEqual(targets(win, "macos-cef-resources"), []);
+	assert.deepEqual(targets(win, "cef-isolated"), []);
 });
 
 test("the Linux CEF VM command follows Kitchen, owner headers and the runner contract without widening the VM matrix", () => {
