@@ -54,6 +54,21 @@ for (const [platform, target, ext, core, exe] of [
     assert.equal(record.profile.machine.osVersion, "1.2");
     assert.notEqual(record.key, pairedRecord({...data, osVersion: "1.3"}, machine).key);
     assert.throws(() => pairedRecord(data, host), /platform/);
+    if (platform === "win32") for (const suite of ["spark-input", "spark-editor"]) {
+      const tagged = structuredClone({ ...data, suite });
+      const legacy = pairedRecord(tagged, machine);
+      assert.ok(!("ackMethod" in legacy.profile));
+      for (const sample of tagged.samples) sample.evidence = {ackMethod: "wm-gettext-v1"};
+      assert.throws(() => pairedRecord(tagged, machine), /Mixed Windows input/);
+      for (const sample of tagged.baseline.samples) sample.evidence = {ackMethod: "wm-gettext-v1"};
+      const current = pairedRecord(tagged, machine);
+      assert.equal(current.profile.ackMethod, "wm-gettext-v1");
+      assert.notEqual(current.key, legacy.key);
+      delete tagged.samples.at(-1).evidence.ackMethod;
+      assert.throws(() => pairedRecord(tagged, machine), /Mixed Windows input/);
+      for (const sample of [...tagged.samples, ...tagged.baseline.samples]) sample.evidence.ackMethod = "";
+      assert.throws(() => pairedRecord(tagged, machine), /Unknown Windows input/);
+    }
     for (const role of [data, data.baseline]) {
       for (const [file, hash] of Object.entries(role.binarySha256.releaseFast)) {
         delete role.binarySha256.releaseFast[file];

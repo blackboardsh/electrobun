@@ -34,10 +34,10 @@ on:
         type: boolean
         default: true
       studio_samples:
-        description: Measured rounds per Spark mode and kit
+        description: Rounds per mode and kit (4+controls adds five A/A runs with studio_baseline, excludes long idle)
         type: choice
         default: '4'
-        options: ['2', '4', '8']
+        options: ['2', '4', '8', '4+controls']
       windows_zig:
         description: Run only the isolated Windows Zig project concurrency experiment
         type: choice

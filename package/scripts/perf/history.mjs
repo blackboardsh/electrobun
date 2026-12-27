@@ -96,6 +96,17 @@ export function pairedRecord(report, {date, revision, platform, arch, kernel, cp
     idleSeconds: report.idleSeconds, settleSeconds: report.settleSeconds,
     requestedRenderer: report.requestedRenderer, metalTiming: !!report.metalTiming, workloadSha256,
   };
+  // Cached cross-process captions and UI-thread replies have different costs.
+  // Keep old reports readable, and never compare or pair different probes.
+  if (platform === "win32" && ["spark-input", "spark-editor"].includes(report.suite)) {
+    const methods = new Set([...report.samples, ...report.baseline.samples].map(s => s.evidence?.ackMethod));
+    assert.equal(methods.size, 1, "Mixed Windows input acknowledgement methods");
+    const [method] = methods;
+    if (method !== undefined) {
+      assert.equal(method, "wm-gettext-v1", "Unknown Windows input acknowledgement method");
+      profile.ackMethod = method;
+    }
+  }
   // Use actual settings and content. Kit paths, candidate revisions and
   // command spelling vary between checkouts of the same workload.
   const key = pairedKind + ":" + digest([profile, baseline]);

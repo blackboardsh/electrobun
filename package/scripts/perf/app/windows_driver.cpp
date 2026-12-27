@@ -50,12 +50,19 @@ struct Surface {
         check(SendMessageTimeoutW(view, message, key, data, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
                                   3000, &result) != 0, "Spark input timeout");
     }
-    std::wstring title() const {
+    std::wstring title(UINT timeout) const {
+        // The remote caption cache can tear as SetWindowTextW grows the
+        // string (e.g. probe 9 -> 10). Serialize with the owner's window proc.
+        check(owns(root) && valid(view) && IsChild(root, view), "Lost private Spark title target");
         wchar_t value[128]{};
-        check(owns(root), "Lost private Spark title target");
-        const auto length = GetWindowTextW(root, value, 128);
-        // Empty (including a read failure) also fails the sequence check.
-        return std::wstring(value, length);
+        DWORD_PTR copied = 0;
+        if (!SendMessageTimeoutW(root, WM_GETTEXT, 128, reinterpret_cast<LPARAM>(value),
+                                 SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, timeout, &copied) || copied >= 128) {
+            std::fprintf(stderr, "Spark WM_GETTEXT failed pid=%lu timeout_ms=%u error=%lu\n",
+                         pid, timeout, GetLastError());
+            return {}; // empty also fails the strict sequence check
+        }
+        return std::wstring(value, copied);
     }
 };
 
@@ -68,9 +75,7 @@ static void pauseProbe(HANDLE timer) {
           WaitForSingleObject(timer, 2000) == WAIT_OBJECT_0, "Probe timer");
 }
 
-// Failure-only comparison: GetWindowTextW reads another process's cached
-// caption, whereas WM_GETTEXT runs on its UI thread. Never accept the latter
-// as a replacement sample. Escape control characters in diagnostic output.
+// Escape control characters in diagnostic output.
 static std::string caption(const std::wstring& text) {
     std::string result;
     for (wchar_t c : text) {
@@ -92,21 +97,12 @@ static std::string caption(const std::wstring& text) {
                          "expected=\"%s\" observed=\"%s\"\n",
                  editor ? "editor" : "button", target.pid, sequence, elapsed,
                  caption(previous).c_str(), caption(expected).c_str(), caption(observed).c_str());
-    wchar_t reply[128]{};
-    DWORD_PTR copied = 0;
-    if (target.owns(target.root) && target.valid(target.view) && IsChild(target.root, target.view) &&
-        SendMessageTimeoutW(target.root, WM_GETTEXT, 128, reinterpret_cast<LPARAM>(reply),
-                            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, &copied) && copied < 128) {
-        std::fprintf(stderr, "Spark subsequent WM_GETTEXT=\"%s\"\n",
-                     caption(std::wstring(reply, copied)).c_str());
-    } else {
-        std::fprintf(stderr, "Spark subsequent WM_GETTEXT unavailable\n");
-    }
     throw observed == previous ? "Missing guest acknowledgement" : "Unexpected guest acknowledgement";
 }
 
 static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_point start) {
-    const auto initial = target.title();
+    std::puts("ack_method wm-gettext-v1");
+    const auto initial = target.title(500);
     if (initial != L"Spark probe 0") failReply(target, editor, 0, L"", L"Spark probe 0", initial, ms(start));
     const LPARAM point = MAKELPARAM(80, 80); // interior of the 410x290 button
     if (editor) {
@@ -132,11 +128,16 @@ static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_
             target.send(WM_LBUTTONDOWN, MK_LBUTTON, point);
             target.send(WM_LBUTTONUP, 0, point);
         }
+        bool polled = false;
         for (;;) {
-            const auto title = target.title();
-            if (title == expected) break;
+            const double remaining = 3000 - ms(sent);
+            if (remaining < 1)
+                failReply(target, editor, n, previous, expected, polled ? previous : L"<unread>", ms(sent));
+            const auto title = target.title(remaining > 500 ? 500 : static_cast<UINT>(remaining));
+            if (title == expected && ms(sent) < 3000) break;
             if (title != previous || ms(sent) >= 3000)
                 failReply(target, editor, n, previous, expected, title, ms(sent));
+            polled = true;
             pauseProbe(timer);
         }
         const double elapsed = ms(sent);

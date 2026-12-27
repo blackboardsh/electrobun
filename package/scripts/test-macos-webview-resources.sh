@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 V="${ELECTROBUN_VENDORS:-$PWD/vendors}"
 P="$PWD/src/native/macos"
+# Match build.ts, which names the Intel vendor directory macos-x64.
+arch="$(uname -m)"
+if [[ "$arch" == x86_64 ]]; then arch=x64; fi
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 C="$tmp/Fixture.app/Contents"
@@ -92,7 +95,7 @@ if [[ "${ELECTROBUN_CEF_ASSET_BENCH:-}" == 1 ]]; then
   "$V/zig-asar/zig-asar" pack "$tmp/archive" "$C/Resources/app.asar"
 fi
 xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
-  -I"$V/cef" -I"$V/wgpu/macos-$(uname -m)/include" "$P/webview_resources_cef.test.mm" "$P/../shared/webview_html.cpp" \
+  -I"$V/cef" -I"$V/wgpu/macos-$arch/include" "$P/webview_resources_cef.test.mm" "$P/../shared/webview_html.cpp" \
   "$V/zig-asar/libasar.dylib" -framework Cocoa -framework WebKit -framework QuartzCore \
   -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit \
   -F"$V/cef/Release" -framework 'Chromium Embedded Framework' \
