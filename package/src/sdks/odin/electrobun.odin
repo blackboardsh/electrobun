@@ -20,6 +20,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:reflect"
 import "core:strings"
+import "core:unicode/utf8"
 
 INSTALL_ROOT_NAME_ENVIRONMENT_VARIABLE :: "ELECTROBUN_INSTALL_ROOT_NAME"
 
@@ -967,6 +968,12 @@ GetCstringFn :: proc "c" () -> cstring
 CaptureScreenRegionFn :: proc "c" (f64, f64, u32, u32, rawptr, u64) -> bool
 CstringToBoolFn :: proc "c" (cstring) -> bool
 CstringVoidFn :: proc "c" (cstring)
+SidecarStartFn :: proc "c" ([^]u8, u32, ^u64) -> u32
+SidecarReadyFn :: proc "c" (u64, u32) -> u32
+SidecarReadFn :: proc "c" (u64, u32, [^]u8, u32, ^u32) -> u32
+SidecarWriteFn :: proc "c" (u64, [^]u8, u32, ^u32) -> u32
+SidecarCommandFn :: proc "c" (u64) -> u32
+SidecarWaitFn :: proc "c" (u64, u32, ^u32, ^u32) -> u32
 ListWindowIdsFn :: proc "c" ([^]u32, u32, ^u32) -> u32
 ClipboardCopyPNGFn :: proc "c" ([^]u8, uintptr) -> uintptr
 ClipboardWriteImageFn :: proc "c" (rawptr, u64)
@@ -1027,6 +1034,14 @@ Symbols :: struct {
 	centerWindow:                           WindowIdFn,
 	setWindowSize:                          SetWindowXYFn,
 	setWindowFrame:                         SetWindowFrameFn,
+	electrobunSidecarStart:                 SidecarStartFn,
+	electrobunSidecarReady:                 SidecarReadyFn,
+	electrobunSidecarRead:                  SidecarReadFn,
+	electrobunSidecarWrite:                 SidecarWriteFn,
+	electrobunSidecarCloseInput:            SidecarCommandFn,
+	electrobunSidecarWait:                  SidecarWaitFn,
+	electrobunSidecarCancel:                SidecarCommandFn,
+	electrobunSidecarRelease:               SidecarCommandFn,
 	electrobunListWindowIds:                ListWindowIdsFn,
 	getWindowContentSize:                   GetWindowPointFn,
 	getWindowContentOrigin:                 GetWindowPointFn,
@@ -1209,6 +1224,156 @@ coreClose :: proc(self: ^Core) {
 	g_quit_requested_user_handler = nil
 	dynlib.unload_library(self.symbols.__handle)
 	self.symbols.__handle = nil
+}
+
+// Additive Core statuses (core/api.zig). These are distinct from legacy Error.
+CoreStatus :: enum u32 {
+	Ok              = 0,
+	Unavailable     = 1,
+	Denied          = 2,
+	Cancelled       = 3,
+	Failed          = 4,
+	InvalidArgument = 5,
+	InvalidHandle   = 6,
+	BufferTooSmall  = 7,
+	WouldBlock      = 8,
+	Closed          = 9,
+}
+
+SidecarHandle :: distinct u64
+SidecarStream :: enum u32 { Stdin = 0, Stdout = 1, Stderr = 2 }
+SidecarExitKind :: enum u32 { None = 0, Exited = 1, Signal = 2, Stopped = 3, Unknown = 4 }
+SidecarExit :: struct {
+	kind: SidecarExitKind,
+	code: u32,
+}
+
+SidecarOptions :: struct {
+	name: string,
+	args: []string          `json:"args,omitempty"`,
+	env:  map[string]string `json:"env,omitempty"`,
+}
+
+@(private = "file")
+core_status :: proc(code: u32) -> CoreStatus {
+	if code > u32(CoreStatus.Closed) { return .Failed }
+	return CoreStatus(code)
+}
+
+// Require the entire lifecycle before starting a child. A partial or older
+// Core must never leave the caller with a handle that cannot be released.
+hasSidecarBindings :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunSidecarStart != nil && s.electrobunSidecarRead != nil &&
+	       s.electrobunSidecarWrite != nil && s.electrobunSidecarCloseInput != nil &&
+	       s.electrobunSidecarWait != nil && s.electrobunSidecarCancel != nil &&
+	       s.electrobunSidecarRelease != nil && s.electrobunSidecarReady != nil
+}
+
+@(private = "file")
+SIDECAR_REQUEST_LIMIT :: 64 * 1024
+
+@(private = "file")
+valid_sidecar_string :: proc(s: string) -> bool {
+	return len(s) <= SIDECAR_REQUEST_LIMIT && !strings.contains(s, "\x00") && utf8.valid_string(s)
+}
+
+// Worker only. Core resolves a declared helper name and enforces the manifest.
+// The caller owns one handle on success and must release it exactly once.
+startSidecar :: proc(self: ^Core, options: SidecarOptions) -> (SidecarHandle, CoreStatus) {
+	if !hasSidecarBindings(self) { return 0, .Unavailable }
+	if len(options.name) == 0 || !valid_sidecar_string(options.name) ||
+	   len(options.args) > 1024 || len(options.env) > 256 {
+		return 0, .InvalidArgument
+	}
+	for arg in options.args {
+		if !valid_sidecar_string(arg) { return 0, .InvalidArgument }
+	}
+	for key, value in options.env {
+		if !valid_sidecar_string(key) || !valid_sidecar_string(value) { return 0, .InvalidArgument }
+	}
+	// Use the calling worker's allocator. The application allocator may be
+	// thread-confined. Bound the encoded request including all JSON escapes.
+	storage, alloc_err := make([]u8, SIDECAR_REQUEST_LIMIT, context.allocator)
+	if alloc_err != nil { return 0, .Failed }
+	defer delete(storage)
+	builder := strings.builder_from_bytes(storage)
+	format := json.Marshal_Options{spec = .JSON}
+	if json.marshal_to_builder(&builder, options, &format) != nil { return 0, .InvalidArgument }
+
+	id: u64
+	status := core_status(self.symbols.electrobunSidecarStart(raw_data(storage), u32(len(builder.buf)), &id))
+	if status != .Ok { return 0, status }
+	if id == 0 { return 0, .Failed }
+	return SidecarHandle(id), .Ok
+}
+
+@(private = "file")
+sidecar_transfer :: proc(code, used: u32, size: int) -> (int, CoreStatus) {
+	status := core_status(code)
+	if status != .Ok { return 0, status }
+	if used == 0 || used > u32(size) { return 0, .Failed }
+	return int(used), .Ok
+}
+
+// Worker only. Sleep until a read or write can progress, or the stream ends.
+// Readiness does not reserve bytes. Retry the nonblocking operation on Ok.
+sidecarReady :: proc(self: ^Core, id: SidecarHandle, stream: SidecarStream) -> CoreStatus {
+	if self.symbols.electrobunSidecarReady == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarReady(u64(id), u32(stream)))
+}
+
+// Nonblocking. Read stdout and stderr independently until each reports Closed,
+// including after the process exits. WouldBlock means no bytes are ready yet.
+sidecarRead :: proc(self: ^Core, id: SidecarHandle, output: SidecarStream, dst: []u8) -> (int, CoreStatus) {
+	read := self.symbols.electrobunSidecarRead
+	if read == nil { return 0, .Unavailable }
+	if len(dst) == 0 || u64(len(dst)) > u64(max(u32)) || (output != .Stdout && output != .Stderr) {
+		return 0, .InvalidArgument
+	}
+	used: u32
+	code := read(u64(id), u32(output), raw_data(dst), u32(len(dst)), &used)
+	return sidecar_transfer(code, used, len(dst))
+}
+
+// Nonblocking. Retain any unwritten suffix for a later call. Core never keeps
+// the caller's buffer. A full input stream returns WouldBlock without spinning.
+sidecarWrite :: proc(self: ^Core, id: SidecarHandle, data: []u8) -> (int, CoreStatus) {
+	write := self.symbols.electrobunSidecarWrite
+	if write == nil { return 0, .Unavailable }
+	if len(data) == 0 || u64(len(data)) > u64(max(u32)) { return 0, .InvalidArgument }
+	used: u32
+	code := write(u64(id), raw_data(data), u32(len(data)), &used)
+	return sidecar_transfer(code, used, len(data))
+}
+
+sidecarCloseInput :: proc(self: ^Core, id: SidecarHandle) -> CoreStatus {
+	if self.symbols.electrobunSidecarCloseInput == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarCloseInput(u64(id)))
+}
+
+// Only a zero timeout is nonblocking. Positive timeouts are for workers.
+// WouldBlock means the process has not exited within this timeout.
+sidecarWait :: proc(self: ^Core, id: SidecarHandle, timeout_ms: u32) -> (SidecarExit, CoreStatus) {
+	wait := self.symbols.electrobunSidecarWait
+	if wait == nil { return {}, .Unavailable }
+	kind, code: u32
+	status := core_status(wait(u64(id), timeout_ms, &kind, &code))
+	if status != .Ok { return {}, status }
+	if kind < 1 || kind > 4 { return {}, .Failed }
+	return {SidecarExitKind(kind), code}, .Ok
+}
+
+// Cancel discards buffered output. The caller still owns the handle.
+sidecarCancel :: proc(self: ^Core, id: SidecarHandle) -> CoreStatus {
+	if self.symbols.electrobunSidecarCancel == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarCancel(u64(id)))
+}
+
+// Worker only. Stops a running process and joins its workers.
+sidecarRelease :: proc(self: ^Core, id: SidecarHandle) -> CoreStatus {
+	if self.symbols.electrobunSidecarRelease == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarRelease(u64(id)))
 }
 
 // The native core owns update I/O, preparation, and helper handoff. These
@@ -3222,6 +3387,10 @@ missing_symbol_name :: proc(table: ^$T) -> (name: string, missing: bool) {
 @(private = "file")
 optional_core_symbol :: proc(name: string) -> bool {
 	switch name {
+	case "electrobunSidecarStart", "electrobunSidecarReady", "electrobunSidecarRead", "electrobunSidecarWrite",
+	     "electrobunSidecarCloseInput", "electrobunSidecarWait", "electrobunSidecarCancel",
+	     "electrobunSidecarRelease":
+		return true
 	case "electrobunListWindowIds", "getWindowContentSize", "getWindowContentOrigin", "webviewFocus",
 	     "setTrayImage", "setTrayMenu", "notificationCapabilities", "setNotificationHandler",
 	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
