@@ -3664,6 +3664,7 @@ export fn getWindowFrame(
 }
 
 export fn getWindowContentSize(window_id: u32, width: *f64, height: *f64) void {
+    clearLastError();
     const GetWindowContentSizeFn = *const fn (WindowPtr, *f64, *f64) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const size = lookupNativeSymbol(GetWindowContentSizeFn, "getWindowContentSize") orelse return;
@@ -3671,6 +3672,7 @@ export fn getWindowContentSize(window_id: u32, width: *f64, height: *f64) void {
 }
 
 export fn getWindowContentOrigin(window_id: u32, x: *f64, y: *f64) void {
+    clearLastError();
     const GetWindowContentOriginFn = *const fn (WindowPtr, *f64, *f64) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const get_window_content_origin = lookupOptionalNativeSymbol(
@@ -4647,6 +4649,7 @@ fn nativeNotificationTrampoline(json: [*:0]const u8) callconv(.c) void {
 // Probe the actual wrapper without registering a handler or prompting the user.
 // Core forwards these optional symbols even when a legacy wrapper lacks them.
 export fn notificationCapabilities() i32 {
+    clearLastError();
     const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
     const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;
     const ShowFn = *const fn ([*:0]const u8) callconv(.c) bool;
@@ -4656,6 +4659,7 @@ export fn notificationCapabilities() i32 {
 }
 
 export fn setNotificationHandler(handler: ?WebviewPostMessageHandler) bool {
+    clearLastError();
     const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
     const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;
     const set_handler = lookupOptionalNativeSymbol(SetHandlerFn, "setNotificationHandler") orelse return false;
@@ -4667,6 +4671,7 @@ export fn setNotificationHandler(handler: ?WebviewPostMessageHandler) bool {
 }
 
 export fn showNotificationWithOptions(json: [*:0]const u8) bool {
+    clearLastError();
     const ShowFn = *const fn ([*:0]const u8) callconv(.c) bool;
     const show = lookupOptionalNativeSymbol(ShowFn, "showNotificationWithOptions") orelse return false;
     return show(json);
@@ -4780,13 +4785,23 @@ export fn clipboardWriteText(text: [*:0]const u8) void {
 }
 
 export fn clipboardReadImage(out_size: *u64) ?*const anyopaque {
+    clearLastError();
     const ClipboardReadImageFn = *const fn (*u64) callconv(.c) ?*const anyopaque;
     const clipboard_read_image = lookupNativeSymbol(ClipboardReadImageFn, "clipboardReadImage") orelse return null;
     return clipboard_read_image(out_size);
 }
 
+// The wrapper that allocated clipboardReadImage's result must release it.
+// Cleanup deliberately preserves the caller's pending operation error.
+export fn clipboardFreeImage(data: ?*const anyopaque) void {
+    const ptr = data orelse return;
+    const release = lookupOptionalNativeSymbol(*const fn (*const anyopaque) callconv(.c) void, "clipboardFreeImage") orelse return;
+    release(ptr);
+}
+
 // Keep ownership within the allocating wrapper, including Windows static CRT builds.
 export fn clipboardCopyPNG(dest: ?[*]u8, capacity: usize) usize {
+    clearLastError();
     const release = lookupOptionalNativeSymbol(*const fn (*const anyopaque) callconv(.c) void, "clipboardFreeImage") orelse return 0;
     var size: u64 = 0;
     const ptr = clipboardReadImage(&size) orelse return 0;
@@ -4802,6 +4817,7 @@ export fn clipboardCopyPNG(dest: ?[*]u8, capacity: usize) usize {
 }
 
 export fn clipboardWriteImage(data: ?*const anyopaque, size: u64) void {
+    clearLastError();
     const ClipboardWriteImageFn = *const fn (?*const anyopaque, u64) callconv(.c) void;
     const clipboard_write_image = lookupNativeSymbol(ClipboardWriteImageFn, "clipboardWriteImage") orelse return;
     clipboard_write_image(data, size);
