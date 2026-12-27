@@ -4137,6 +4137,17 @@ public:
         return false;
     }
 
+    // Event thread only. Dawn can retire a Vulkan swapchain on a later
+    // device tick, after SurfaceRelease and the last parent reference.
+    // Mesa still borrows the XCB connection then. Use GDK's long-lived
+    // Display just as GTK views do, keeping CEF input on its private one.
+    Display* presentationDisplay(Display* owner) const {
+        if (!connection) return owner;
+        // XFlush alone cannot order requests on different connections.
+        XSync(owner, False);
+        return connection->presentationDisplay;
+    }
+
     void setInputShape(Display* display, Window window, const std::vector<MaskRect>& masks) {
         if (!display || !window) {
             return;
@@ -6412,9 +6423,10 @@ void initializeGTK() {
             // Shared Display contract: XInitThreads must precede gtk_init/CEF
             // and every XOpenDisplay. Each X11Window owns its Display, ordinary
             // event/mutation work runs on the GLib main context, and OSR paint
-            // and cursor callbacks are the deliberate cross-thread users. Xlib
-            // serializes individual calls; Electrobun map locks only protect
-            // C++ lifetimes and are never held across Xlib/CEF/application
+            // and cursor callbacks also use the private Display. Dawn borrows
+            // GDK's Display for both CEF and GTK surfaces. Xlib serializes
+            // individual calls. Electrobun map locks only protect C++
+            // lifetimes and are never held across Xlib/CEF/application
             // callbacks. OSR's state mutex closes the parent/paint race.
             ensureXlibThreadSupport();
 
@@ -7318,12 +7330,18 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
             
             // Create X11 window
             ensureXlibThreadSupport();
-            Display* display = XOpenDisplay(nullptr);
+            // Pin the private connection to GDK's server even if DISPLAY
+            // changes after GTK startup. Preserve raw X11 window creation
+            // without a GDK X11 display, but never lend that socket to Dawn.
+            auto* gdk = gdk_display_get_default();
+            Display* presentation = gdk && GDK_IS_X11_DISPLAY(gdk)
+                ? gdk_x11_display_get_xdisplay(gdk) : nullptr;
+            Display* display = XOpenDisplay(presentation ? DisplayString(presentation) : nullptr);
             if (!display) {
                 printf("ERROR: Failed to open X11 display\n");
                 return nullptr;
             }
-            auto connection = std::make_shared<X11Connection>(display);
+            auto connection = std::make_shared<X11Connection>(display, presentation);
             
             int screen = DefaultScreen(display);
             Window root = RootWindow(display, screen);
@@ -8350,6 +8368,17 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeDisplay(AbstractView* abstractView) {
         if (gdkWindow) return gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
     }
     return nullptr;
+}
+
+// UI-core resolves both handles on the event thread before attaching.
+// NativeDisplay remains the owner connection for input and non-Dawn users.
+ELECTROBUN_EXPORT void* wgpuViewGetPresentationDisplay(AbstractView* abstractView) {
+    if (!isEventLoopThread() || g_eventLoopStopping.load()) return nullptr;
+    auto view = liveWGPUView(lookupWGPUView(abstractView));
+    Display* display;
+    Window window;
+    if (!view || !view->resolveX11DrawingSurface(display, window)) return nullptr;
+    return view->presentationDisplay(display);
 }
 
 // ----------------------- Native UI core host -----------------------
@@ -9432,7 +9461,8 @@ ELECTROBUN_EXPORT void* wgpuCreateSurfaceForView(void* wgpuInstance, AbstractVie
 
         WGPUSurfaceSourceXlibWindow xlibSource = {};
         xlibSource.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
-        xlibSource.display = display;
+        xlibSource.display = view->presentationDisplay(display);
+        if (!xlibSource.display) return nullptr;
         xlibSource.window = static_cast<uint64_t>(window);
 
         WGPUSurfaceDescriptor surfaceDesc = {};
@@ -9540,8 +9570,8 @@ ELECTROBUN_EXPORT void wgpuBufferReadbackFreeShim(void* jobPtr) {
     electrobun::wgpu::freeReadback(jobPtr);
 }
 
-// The event loop owns this session. Hold the view (and its CEF X11
-// connection) until Dawn has finished releasing the native surface.
+// The event loop keeps the view and XID through SurfaceRelease. Dawn can
+// still use the presentation connection after this session is gone.
 struct LinuxCube {
     std::shared_ptr<WGPUViewImpl> view;
     Display* display = nullptr;
@@ -9640,15 +9670,17 @@ ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
             return;
         }
 
-        stopWgpuTestForWindow(0);
-        if (activeCube || !cubeViewIsCurrent(view)) return;
-        activeCube = test;
         WGPUSurfaceSourceXlibWindow xlibSource = {};
         xlibSource.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
-        xlibSource.display = test->display;
+        xlibSource.display = view->presentationDisplay(test->display);
+        if (!xlibSource.display) return;
         xlibSource.window = static_cast<uint64_t>(test->window);
         WGPUSurfaceDescriptor surfaceDesc = {};
         surfaceDesc.nextInChain = &xlibSource.chain;
+
+        stopWgpuTestForWindow(0);
+        if (activeCube || !cubeViewIsCurrent(view)) return;
+        activeCube = test;
         test->session.reset(cube::start(lookupWgpuSymbol, surfaceDesc, /*preferOpaque=*/true));
         if (activeCube != test) return;
         if (!test->session || !cubeViewIsCurrent(view)) {

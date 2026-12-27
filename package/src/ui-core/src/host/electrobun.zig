@@ -37,6 +37,8 @@ const TextDragFn = *const fn (?*anyopaque, ?[*]const u8, usize, bool, usize, Tex
 const TextOffer = struct { bytes: []u8, move: bool };
 var next_text_drag: usize = 1;
 
+const HandleGetter = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
+
 const Native = struct {
     /// Synthetic input can call native clipboard/window-drag APIs. Dispatch
     /// input before acquiring capi.lock, just like real native input.
@@ -51,9 +53,11 @@ const Native = struct {
     setImeRect: *const fn (?*anyopaque, f64, f64, f64, f64) callconv(.c) void,
     getMetrics: *const fn (?*anyopaque, *f64, *f64, *f64) callconv(.c) void,
     /// macOS: the CAMetalLayer; Windows: the HWND; Linux: the X11 window XID
-    getNativeHandle: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
-    /// Linux: the Xlib Display* the view's window lives on
-    getNativeDisplay: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    getNativeHandle: HandleGetter,
+    /// Linux: the Xlib Display* borrowed by Dawn through deferred destruction.
+    getPresentationDisplay: ?HandleGetter,
+    /// Older wrappers only expose the window owner's Display*.
+    getNativeDisplay: ?HandleGetter,
     /// modal on macOS: returns after release, true if the window moved
     beginWindowDrag: *const fn (?*anyopaque) callconv(.c) bool,
     fileDrop: ?FileDropFn = null,
@@ -115,8 +119,9 @@ fn loadNative() ?Native {
         .setImeHandlers = sym(*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void, "wgpuViewSetUIImeHandlers"),
         .setImeRect = sym(@FieldType(Native, "setImeRect"), "wgpuViewSetImeRect") orelse return null,
         .getMetrics = sym(@FieldType(Native, "getMetrics"), "wgpuViewGetMetrics") orelse return null,
-        .getNativeHandle = sym(@FieldType(Native, "getNativeHandle"), "wgpuViewGetNativeHandle") orelse return null,
-        .getNativeDisplay = sym(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "wgpuViewGetNativeDisplay"),
+        .getNativeHandle = sym(HandleGetter, "wgpuViewGetNativeHandle") orelse return null,
+        .getPresentationDisplay = if (builtin.os.tag == .linux) sym(HandleGetter, "wgpuViewGetPresentationDisplay") else null,
+        .getNativeDisplay = sym(HandleGetter, "wgpuViewGetNativeDisplay"),
         .beginWindowDrag = sym(@FieldType(Native, "beginWindowDrag"), "wgpuViewBeginWindowDrag") orelse return null,
         .fileDrop = sym(FileDropFn, "wgpuViewSetUIFileDropHandler"),
         .textDrag = if (builtin.os.tag == .macos) sym(TextDragFn, "wgpuViewTextDrag") else null,
@@ -271,8 +276,10 @@ const SurfaceHandles = struct {
             return null;
         };
         if (builtin.os.tag == .macos or builtin.os.tag == .windows) return .{ .handle = handle };
-        const getDisplay = n.getNativeDisplay orelse {
-            std.log.err("ebui: native wrapper lacks wgpuViewGetNativeDisplay", .{});
+        // Fall back only for a missing symbol. A null result from the new
+        // getter means this view has no safe presentation connection.
+        const getDisplay = n.getPresentationDisplay orelse n.getNativeDisplay orelse {
+            std.log.err("ebui: native wrapper lacks an X11 display getter", .{});
             return null;
         };
         const display = getDisplay(v) orelse {
@@ -1603,6 +1610,27 @@ test "requesting a host frame preserves captures and does not schedule a readbac
     try std.testing.expectEqual(@as(usize, 2), h.requested);
 }
 
+test "Linux Dawn surfaces prefer the presentation display and support older wrappers" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Harness = struct {
+        var presentation: u8 = 0;
+        fn handle(view: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return view;
+        }
+        fn display(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return &presentation;
+        }
+    };
+    var owner: u8 = 0;
+    var fixture: Native = undefined;
+    fixture.getNativeHandle = Harness.handle;
+    fixture.getNativeDisplay = Harness.handle;
+    fixture.getPresentationDisplay = Harness.display;
+    try std.testing.expectEqual(@as(?*anyopaque, &Harness.presentation), SurfaceHandles.resolve(fixture, &owner).?.display);
+    fixture.getPresentationDisplay = null;
+    try std.testing.expectEqual(@as(?*anyopaque, &owner), SurfaceHandles.resolve(fixture, &owner).?.display);
+}
+
 test "host attach resolves native handles without holding the UI lock" {
     const Harness = struct {
         var dispatching = false;
@@ -1654,6 +1682,7 @@ test "host attach resolves native handles without holding the UI lock" {
     fixture.runOnMainThread = Harness.dispatch;
     fixture.setUIDestroyHandler = Harness.setDestroy;
     fixture.getNativeHandle = Harness.getHandle;
+    fixture.getPresentationDisplay = null;
     fixture.getNativeDisplay = Harness.getDisplay;
     native = fixture;
     // Exercise the exported attach entrypoint. A missing UI ID stops it after

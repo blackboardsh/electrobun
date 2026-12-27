@@ -3,6 +3,7 @@
 #include "../../shared/wgpu_cube_fake_exports.h"
 #include <X11/Xlib.h>
 #include <glib.h>
+#include <cstdlib>
 #include <utility>
 
 struct AbstractView;
@@ -14,6 +15,20 @@ void stopEventLoop();
 void wgpuToggleGPUTestShader(void*);
 void* wgpuViewGetNativeHandle(AbstractView*);
 void* wgpuViewGetNativeDisplay(AbstractView*);
+void* wgpuViewGetPresentationDisplay(AbstractView*);
+void* wgpuCreateSurfaceForView(void*, AbstractView*);
+}
+
+// The SDK resolves these along with InstanceCreateSurface. This fixture
+// only creates and releases surfaces through that API.
+EB_CUBE_FAKE_EXPORT WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue, WGPUQueueWorkDoneCallbackInfo) {
+    std::abort();
+}
+EB_CUBE_FAKE_EXPORT WGPUFuture wgpuBufferMapAsync(WGPUBuffer, WGPUMapMode, size_t, size_t, WGPUBufferMapCallbackInfo) {
+    std::abort();
+}
+EB_CUBE_FAKE_EXPORT WGPUWaitStatus wgpuInstanceWaitAny(WGPUInstance, size_t, WGPUFutureWaitInfo*, uint64_t) {
+    std::abort();
 }
 
 using namespace electrobun::cube::fake;
@@ -51,6 +66,17 @@ void expectReleaseBeforeDestroy(AbstractView* view, Display* sibling) {
     };
 }
 
+// Record the actual Xlib connection borrowed by the fake driver, which
+// may still need it on a later tick after wgpuSurfaceRelease.
+Display* borrowed;
+Window expectedWindow;
+void captureSurface(const WGPUSurfaceDescriptor* desc) {
+    assert(desc->nextInChain && desc->nextInChain->sType == WGPUSType_SurfaceSourceXlibWindow);
+    auto* xlib = reinterpret_cast<const WGPUSurfaceSourceXlibWindow*>(desc->nextInChain);
+    assert(xlib->window == expectedWindow && xlib->display && !borrowed);
+    borrowed = static_cast<Display*>(xlib->display);
+}
+
 AbstractView* replacement;
 AbstractView* removing;
 void* closing;
@@ -58,6 +84,8 @@ void* closing;
 
 EB_CUBE_FAKE_EXPORT void checkCubeReplacement(AbstractView* child, AbstractView* sibling) {
     auto* display = static_cast<Display*>(wgpuViewGetNativeDisplay(sibling));
+    // UI-core dispatches the presentation lookup to the native event loop.
+    std::thread([child] { assert(!wgpuViewGetPresentationDisplay(child)); }).join();
     gpu.delayDevice = true;
     wgpuRunGPUTest(child);
     until([] { return gpu.device.callback != nullptr; });
@@ -98,11 +126,23 @@ EB_CUBE_FAKE_EXPORT void checkCubeReplacement(AbstractView* child, AbstractView*
     assert(gpu.vertices[3] == 0.25f && gpu.vertices[4] == 0.75f && gpu.vertices[5] == 0);
 }
 
-EB_CUBE_FAKE_EXPORT void startParentCube(AbstractView* view, Display* sibling) {
+EB_CUBE_FAKE_EXPORT Display* startParentCube(AbstractView* view, Display* sibling) {
+    expectedWindow = reinterpret_cast<Window>(wgpuViewGetNativeHandle(view));
+    gpu.beforeSurfaceCreate = captureSurface;
+    auto instance = wgpuCreateInstance(nullptr);
+    auto surface = static_cast<WGPUSurface>(wgpuCreateSurfaceForView(instance, view));
+    assert(surface && borrowed && borrowed == wgpuViewGetPresentationDisplay(view));
+    wgpuSurfaceRelease(surface);
+    wgpuInstanceRelease(instance);
+    auto* sdkDisplay = std::exchange(borrowed, nullptr);
+
     wgpuRunGPUTest(view);
+    gpu.beforeSurfaceCreate = nullptr;
+    assert(borrowed == sdkDisplay);
     until([] { return gpu.width == 64 && gpu.height == 32; });
     nextFrame();
     expectReleaseBeforeDestroy(view, sibling);
+    return std::exchange(borrowed, nullptr);
 }
 
 EB_CUBE_FAKE_EXPORT void checkCubeStopped() {

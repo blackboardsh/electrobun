@@ -47,6 +47,7 @@ struct Object {
 };
 
 struct Fake {
+    void (*beforeSurfaceCreate)(const WGPUSurfaceDescriptor*) = nullptr;
     void (*beforeAdapterRequest)() = nullptr;
     void (*beforePresent)() = nullptr;
     void (*beforeSurfaceRelease)() = nullptr;
@@ -155,6 +156,7 @@ WGPUProc lookup(const char* name) {
     API(InstanceCreateSurface, [](WGPUInstance instance, const WGPUSurfaceDescriptor* desc) {
         live(instance);
         assert(desc);
+        if (gpu.beforeSurfaceCreate) gpu.beforeSurfaceCreate(desc);
         return create<WGPUSurface>("surface");
     });
     API(InstanceRequestAdapter, [](WGPUInstance instance, const WGPURequestAdapterOptions* options,
