@@ -1,4 +1,5 @@
 import { createFileDrag } from "./fileDrag";
+import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
 import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
 import { closeSync } from "node:fs";
@@ -2086,6 +2087,8 @@ const _ffiImpl = {
 				if (url) core_.symbols.loadURLInWebView(webviewId, toCString(url));
 			}
 
+			// A native wake may have fired before createWebview returned.
+			viewLifecycle?.schedule(webviewId);
 			return webviewId;
 		},
 		getWebviewPointer: (params: { id: number }): Pointer | null => {
@@ -2337,6 +2340,7 @@ const _ffiImpl = {
 			fileDrag.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
+			stopViewLifecycle();
 			stopLaunchEvents();
 			shutdownUpdater();
 			core_.symbols.quitGracefully(params.code, params.timeoutMs);
@@ -2757,6 +2761,7 @@ process.on("uncaughtException", (err) => {
 	fileDrag.stop();
 	saveDialogs.stop();
 	displayEvents.stop();
+	stopViewLifecycle();
 	stopLaunchEvents();
 	shutdownUpdater();
 	if (native) {
@@ -3140,6 +3145,42 @@ const getHTMLForWebviewSync = new JSCallback(
 );
 
 if (native) native_.symbols.setJSUtils(getMimeType, getHTMLForWebviewSync);
+
+const viewLifecycleSymbols = optionalSymbols(coreFileName, {
+	electrobunSetWebviewLifecycleWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewLifecycleEvent: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+
+let viewWake: JSCallback | undefined;
+let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
+let lifecycleStopped = false;
+
+function stopViewLifecycle() {
+	lifecycleStopped = true;
+	viewLifecycle?.stop();
+}
+
+export function onWebviewLifecycle(handler: WebviewLifecycleHandler): (() => void) | null {
+	if (!trusted || lifecycleStopped || !supportsLifecycleWake(process.versions)) return null;
+	const api = viewLifecycleSymbols();
+	if (!api) return null;
+	if (!viewLifecycle) {
+		process.once("exit", stopViewLifecycle);
+		viewLifecycle = webviewLifecycleObserver(wake => {
+			// Queued JS callbacks can outlive an unsubscribe. Keep the trampoline
+			// rooted and reuse it across subscriptions for this worker's lifetime.
+			viewWake ??= new JSCallback(wake, { args: ["u32"], returns: "void", threadsafe: true });
+			if (api.electrobunSetWebviewLifecycleWakeHandler(viewWake.ptr) !== 0) return;
+			return {
+				read: api.electrobunReadWebviewLifecycleEvent,
+				detach: () => api.electrobunSetWebviewLifecycleWakeHandler(null),
+			};
+		});
+	}
+	return viewLifecycle.subscribe(handler);
+}
 
 const launchSymbols = optionalSymbols(coreFileName, {
 	electrobunSetLaunchWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },

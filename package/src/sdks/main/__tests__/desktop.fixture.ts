@@ -9,6 +9,7 @@ const record = (name: string, result = false) => ({ id }: { id: number }) => {
 };
 let width = 512.5;
 mock.module("../proc/native", () => ({
+	onWebviewLifecycle: () => null,
 	native: null,
 	hasNotificationCallbacks: false,
 	ffi: {
@@ -39,6 +40,7 @@ mock.module("../events/eventEmitter", () => ({ default: { on() {} }, electrobunE
 mock.module("../core/WGPUView", () => ({ WGPUView: class {} }));
 
 const { BrowserView } = await import("../core/BrowserView");
+assert.equal(BrowserView.onLifecycle(() => {}), null);
 const { BrowserWindow } = await import("../core/BrowserWindow");
 const { GpuWindow } = await import("../core/GpuWindow");
 const { listWindowIds } = await import("../core/Utils");

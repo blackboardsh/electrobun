@@ -9,6 +9,7 @@ let unmounts = 0;
 let attach = true;
 const destroyed: number[] = [];
 mock.module("../proc/native", () => ({
+	onWebviewLifecycle: () => null,
 	ffi: { request: {
 		createWindow: () => 5,
 		createWGPUView: () => ++nextView,

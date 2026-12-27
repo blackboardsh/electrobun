@@ -1,4 +1,5 @@
-import { ffi } from "../proc/native";
+import { ffi, onWebviewLifecycle } from "../proc/native";
+import type { WebviewLifecycleHandler } from "../proc/webviewLifecycle";
 import electrobunEventEmitter from "../events/eventEmitter";
 import {
 	type ElectrobunRPCSchema,
@@ -588,6 +589,17 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		} catch (error) {
 			console.error(`Error removing webview ${this.id}:`, error);
 		}
+	}
+
+	/**
+	 * Observe native main-document events for all views in the trusted app.
+	 * Requires Bun 1.4.4+ or Cottontail. Subscribe before creating windows. Filter
+	 * by webviewId and check sequence gaps if you need to detect queue overflow.
+	 * On renderer-gone, remove the view and create a new one with a fresh ID.
+	 * Returns an unsubscribe function or null when native events are unavailable.
+	 */
+	static onLifecycle(handler: WebviewLifecycleHandler): (() => void) | null {
+		return onWebviewLifecycle(handler);
 	}
 
 	static getById(id: number) {

@@ -59,6 +59,7 @@ import { Insights, type InsightsConfig, type InsightsProperties } from "./core/I
 import { Installation } from "./core/Installation";
 import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
+export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
 export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
 export type { FileDragAction, FileDragResult, FileDropEvent, FileDropStatus } from "./proc/fileDrag";
 export type { SaveAsOptions, SaveAsResult } from "./proc/saveAs";
