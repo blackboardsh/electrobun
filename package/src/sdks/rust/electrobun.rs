@@ -1326,16 +1326,248 @@ pub type SaveAsWakeHandler = extern "C" fn(u64);
 const FILE_PATH_LIMIT: usize = 131072;
 type FileRequestActionFn = unsafe extern "C" fn(u32, u64) -> u32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebviewOutputCapabilities {
+    pub print_dialog: bool,
+    pub pdf: bool,
+    pub png_snapshot: bool,
+    pub print_page_settings: bool,
+    pub pdf_page_settings: bool,
+    /// Print success only confirms that the UI was launched. Cancellation
+    /// cannot dismiss a dialog once the platform has opened it.
+    pub print_dialog_launch_only: bool,
+}
+
+/// All lengths are points (72 per inch). Swap width and height for landscape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSettings {
+    pub width: f64,
+    pub height: f64,
+    pub margin_top: f64,
+    pub margin_right: f64,
+    pub margin_bottom: f64,
+    pub margin_left: f64,
+}
+
+impl PageSettings {
+    fn encode(self) -> Result<CString, DesktopError> {
+        let Self {
+            width,
+            height,
+            margin_top,
+            margin_right,
+            margin_bottom,
+            margin_left,
+        } = self;
+        if !(36.0..=14400.0).contains(&width)
+            || !(36.0..=14400.0).contains(&height)
+            || [margin_top, margin_right, margin_bottom, margin_left]
+                .iter()
+                .any(|&n| !n.is_finite() || n < 0.0)
+            || width - margin_left - margin_right < 1.0
+            || height - margin_top - margin_bottom < 1.0
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        CString::new(format!(r#"{{"width":{width:?},"height":{height:?},"marginTop":{margin_top:?},"marginRight":{margin_right:?},"marginBottom":{margin_bottom:?},"marginLeft":{margin_left:?}}}"#)).map_err(|_| DesktopError::InvalidArgument)
+    }
+}
+
+/// User-initiated output only. None selects the renderer's page defaults.
+/// File destinations must be absolute and must not already exist.
+pub enum WebviewOutput<'a> {
+    PrintDialog {
+        settings: Option<PageSettings>,
+    },
+    Pdf {
+        path: &'a str,
+        settings: Option<PageSettings>,
+    },
+    /// Visible viewport, even when another window occludes it.
+    PngSnapshot {
+        path: &'a str,
+    },
+}
+
+/// Permanent, thread-safe dispatcher. Enqueue the token only. A wake can
+/// occur before start returns. Keep the callback alive through release.
+pub type WebviewOutputWakeHandler = extern "C" fn(u64);
+
+#[must_use = "keep the output request until terminal completion"]
+pub struct WebviewOutputRequest<'core> {
+    request: FileRequest<'core>,
+    read: FileRequestActionFn,
+}
+
+fn output_destination(path: &str, extension: &str) -> Result<CString, DesktopError> {
+    if !path
+        .get(path.len().saturating_sub(extension.len())..)
+        .is_some_and(|s| s.eq_ignore_ascii_case(extension))
+    {
+        return Err(DesktopError::InvalidArgument);
+    }
+    host_destination(path)
+}
+
+fn host_destination(path: &str) -> Result<CString, DesktopError> {
+    if path.len() > FILE_PATH_LIMIT || !std::path::Path::new(path).is_absolute() {
+        return Err(DesktopError::InvalidArgument);
+    }
+    CString::new(path).map_err(|_| DesktopError::InvalidArgument)
+}
+
+impl Core {
+    /// Query support on this live WebView without initiating any output.
+    pub fn webview_output_capabilities(
+        &self,
+        view_id: u32,
+    ) -> Result<WebviewOutputCapabilities, DesktopError> {
+        let query: unsafe extern "C" fn(u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunWebviewOutputCapabilities")?;
+        let mut flags = 0;
+        desktop_status(unsafe { query(view_id, &mut flags) }, 0)?;
+        Ok(WebviewOutputCapabilities {
+            print_dialog: flags & 1 != 0,
+            pdf: flags & 2 != 0,
+            png_snapshot: flags & 4 != 0,
+            print_page_settings: flags & 8 != 0,
+            pdf_page_settings: flags & 16 != 0,
+            print_dialog_launch_only: flags & 32 != 0,
+        })
+    }
+
+    /// Trusted host only. Never accept paths or print commands directly from
+    /// a guest. One request owns the view's output slot until released.
+    pub fn start_webview_output(
+        &self,
+        view_id: u32,
+        output: WebviewOutput<'_>,
+        wake: Option<WebviewOutputWakeHandler>,
+    ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
+        if view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let (kind, path, settings) = match output {
+            WebviewOutput::PrintDialog { settings } => (1, None, settings),
+            WebviewOutput::Pdf { path, settings } => {
+                (2, Some(output_destination(path, ".pdf")?), settings)
+            }
+            WebviewOutput::PngSnapshot { path } => {
+                (4, Some(output_destination(path, ".png")?), None)
+            }
+        };
+        let settings = settings.map(PageSettings::encode).transpose()?;
+        let start: unsafe extern "C" fn(
+            u32,
+            u32,
+            *const c_char,
+            *const c_char,
+            Option<WebviewOutputWakeHandler>,
+            *mut u64,
+        ) -> u32 = self.desktop_symbol("electrobunStartWebviewOutput")?;
+        let read = self.desktop_symbol("electrobunReadWebviewOutput")?;
+        let cancel = self.desktop_symbol("electrobunCancelWebviewOutput")?;
+        let release = self.desktop_symbol("electrobunReleaseWebviewOutput")?;
+        let mut token = 0;
+        desktop_status(
+            unsafe {
+                start(
+                    view_id,
+                    kind,
+                    path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    settings.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    wake,
+                    &mut token,
+                )
+            },
+            0,
+        )?;
+        Ok(WebviewOutputRequest {
+            request: FileRequest::new(self, view_id, token, cancel, release)?,
+            read,
+        })
+    }
+}
+
+impl WebviewOutputRequest<'_> {
+    pub fn token(&self) -> u64 {
+        self.request.token
+    }
+
+    /// Check immediately after start, then on wakes. WouldBlock means
+    /// pending. All terminal results are repeatable until release.
+    pub fn read(&self) -> Result<(), DesktopError> {
+        self.request.call(self.read)
+    }
+
+    /// Best effort. Cannot retract a completed export or a submitted print.
+    pub fn cancel(&self) -> Result<(), DesktopError> {
+        self.request.call(self.request.cancel)
+    }
+
+    /// Releases the slot after a terminal result. WouldBlock keeps it live.
+    pub fn release(&mut self) -> Result<(), DesktopError> {
+        self.request.release()
+    }
+}
+
+struct FileRequest<'core> {
+    _core: &'core Core,
+    owner: u32,
+    token: u64,
+    cancel: FileRequestActionFn,
+    release: FileRequestActionFn,
+}
+
+impl<'core> FileRequest<'core> {
+    fn new(
+        core: &'core Core,
+        owner: u32,
+        token: u64,
+        cancel: FileRequestActionFn,
+        release: FileRequestActionFn,
+    ) -> Result<Self, DesktopError> {
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(Self {
+            _core: core,
+            owner,
+            token,
+            cancel,
+            release,
+        })
+    }
+    fn call(&self, action: FileRequestActionFn) -> Result<(), DesktopError> {
+        if self.token == 0 {
+            return Err(DesktopError::InvalidHandle);
+        }
+        desktop_status(unsafe { action(self.owner, self.token) }, 0)
+    }
+    fn release(&mut self) -> Result<(), DesktopError> {
+        let result = self.call(self.release);
+        if matches!(result, Ok(()) | Err(DesktopError::InvalidHandle)) {
+            self.token = 0;
+        }
+        result
+    }
+}
+
+impl Drop for FileRequest<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            let _ = self.call(self.cancel);
+            let _ = self.release();
+        }
+    }
+}
+
 /// One nonblocking request tied to its originating Core and window.
 /// Retain it until completion. Dropping it abandons the dialog.
 #[must_use = "dropping a Save As request cancels and releases it"]
 pub struct SaveAs<'core> {
-    _core: &'core Core,
-    window_id: u32,
-    token: u64,
+    request: FileRequest<'core>,
     read: unsafe extern "C" fn(u32, u64, *mut u8, u32, *mut u32) -> u32,
-    cancel: FileRequestActionFn,
-    release: FileRequestActionFn,
 }
 
 impl Core {
@@ -1384,14 +1616,9 @@ impl Core {
             Option<SaveAsWakeHandler>,
             *mut u64,
         ) -> u32 = self.desktop_symbol("electrobunSaveAs")?;
-        let mut request = SaveAs {
-            _core: self,
-            window_id,
-            token: 0,
-            read: self.desktop_symbol("electrobunReadSaveAs")?,
-            cancel: self.desktop_symbol("electrobunCancelSaveAs")?,
-            release: self.desktop_symbol("electrobunReleaseSaveAs")?,
-        };
+        let read = self.desktop_symbol("electrobunReadSaveAs")?;
+        let cancel = self.desktop_symbol("electrobunCancelSaveAs")?;
+        let release = self.desktop_symbol("electrobunReleaseSaveAs")?;
         let mut token = 0;
         desktop_status(
             unsafe {
@@ -1406,18 +1633,17 @@ impl Core {
             },
             0,
         )?;
-        if token == 0 {
-            return Err(DesktopError::InvalidResponse);
-        }
-        request.token = token;
-        Ok(request)
+        Ok(SaveAs {
+            request: FileRequest::new(self, window_id, token, cancel, release)?,
+            read,
+        })
     }
 }
 
 impl SaveAs<'_> {
     /// The dispatcher token, or zero after release.
     pub fn token(&self) -> u64 {
-        self.token
+        self.request.token
     }
 
     /// Return the selected absolute UTF-8 path only after successful completion.
@@ -1425,41 +1651,22 @@ impl SaveAs<'_> {
     /// another application event. Never spin on the UI thread.
     pub fn read(&self) -> Result<PathBuf, DesktopError> {
         use DesktopError::*;
-        if self.token == 0 {
+        if self.request.token == 0 {
             return Err(InvalidHandle);
         }
         read_file_path(|bytes, capacity, len| unsafe {
-            (self.read)(self.window_id, self.token, bytes, capacity, len)
+            (self.read)(self.request.owner, self.request.token, bytes, capacity, len)
         })
     }
 
     /// The first terminal outcome wins, even if cancellation races a selection.
     pub fn cancel(&self) -> Result<(), DesktopError> {
-        if self.token == 0 {
-            return Err(DesktopError::InvalidHandle);
-        }
-        desktop_status(unsafe { (self.cancel)(self.window_id, self.token) }, 0)
+        self.request.call(self.request.cancel)
     }
 
     /// Release a terminal result. Pending requests stay live on WouldBlock.
     pub fn release(&mut self) -> Result<(), DesktopError> {
-        if self.token == 0 {
-            return Err(DesktopError::InvalidHandle);
-        }
-        let result = desktop_status(unsafe { (self.release)(self.window_id, self.token) }, 0);
-        if matches!(result, Ok(()) | Err(DesktopError::InvalidHandle)) {
-            self.token = 0;
-        }
-        result
-    }
-}
-
-impl Drop for SaveAs<'_> {
-    fn drop(&mut self) {
-        if self.token != 0 {
-            let _ = self.cancel();
-            let _ = self.release();
-        }
+        self.request.release()
     }
 }
 
@@ -8892,6 +9099,201 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
             core.set_file_drop(42, Some(FileActions::Copy), None),
             Err(DesktopError::Unavailable)
         );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    const LETTER: PageSettings = PageSettings {
+        width: 612.,
+        height: 792.,
+        margin_top: 36.,
+        margin_right: 36.,
+        margin_bottom: 36.,
+        margin_left: 36.,
+    };
+
+    #[test]
+    fn webview_output_mock_checks_capabilities_settings_inline_wake_and_release() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static uint32_t result;
+    static uint64_t current;
+    EB_EXPORT uint32_t electrobunWebviewOutputCapabilities(uint32_t id,uint32_t *flags) {
+        *flags=1|2|4|16|32;
+        return id==4?0:6;
+    }
+    EB_EXPORT uint32_t electrobunStartWebviewOutput(uint32_t id,uint32_t kind,const char *path,
+                                                     const char *options,void (*wake)(uint64_t),uint64_t *token) {
+        if (current) return 8;
+        if (id!=4) return 6;
+        if (kind==1) {
+            if (path) return 5;
+            if (options) return 1;
+        } else if (kind==2) {
+            if (!path || strcmp(path,ROOT "doc.PDF") || !options ||
+                strcmp(options,"{\"width\":612.0,\"height\":792.0,\"marginTop\":36.0,\"marginRight\":36.0,\"marginBottom\":36.0,\"marginLeft\":36.0}")) return 5;
+        } else if (kind==4) {
+            if (!path || options) return 5;
+            if (!strcmp(path,ROOT "exists.png")) return 2;
+        } else return 5;
+        *token=current=UINT64_C(8589934592)+kind;
+        result=kind==2?0:8;
+        if (!result && wake) wake(*token);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewOutput(uint32_t id,uint64_t t) {
+        return id==4 && current==t ? result : 6;
+    }
+    EB_EXPORT uint32_t electrobunCancelWebviewOutput(uint32_t id,uint64_t t) {
+        if (id!=4 || current!=t) return 6;
+        if (result==8) {result=3;record("cancel\n");}
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseWebviewOutput(uint32_t id,uint64_t t) {
+        if (id!=4 || current!=t) return 6;
+        if (result==8) return 8;
+        current=0;record("release\n");return 0;
+    }
+    "#,
+        );
+        use WebviewOutput::*;
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        assert_eq!(
+            core.webview_output_capabilities(4).unwrap(),
+            WebviewOutputCapabilities {
+                print_dialog: true,
+                pdf: true,
+                png_snapshot: true,
+                print_page_settings: false,
+                pdf_page_settings: true,
+                print_dialog_launch_only: true,
+            }
+        );
+        assert_eq!(
+            core.webview_output_capabilities(5),
+            Err(DesktopError::InvalidHandle)
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let mut pdf = core
+            .start_webview_output(
+                4,
+                Pdf {
+                    path: &format!("{root}doc.PDF"),
+                    settings: Some(LETTER),
+                },
+                Some(wake),
+            )
+            .unwrap();
+        assert_eq!(WAKE.load(Ordering::Acquire), pdf.token());
+        assert_eq!(pdf.read(), Ok(()));
+        assert!(matches!(
+            core.start_webview_output(4, PrintDialog { settings: None }, None),
+            Err(DesktopError::WouldBlock)
+        ));
+        pdf.cancel().unwrap();
+        assert_eq!(pdf.read(), Ok(()));
+        pdf.release().unwrap();
+        assert_eq!(pdf.read(), Err(DesktopError::InvalidHandle));
+        drop(pdf);
+        assert!(matches!(
+            core.start_webview_output(
+                4,
+                PrintDialog {
+                    settings: Some(LETTER)
+                },
+                None
+            ),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.start_webview_output(
+                4,
+                PngSnapshot {
+                    path: &format!("{root}exists.png")
+                },
+                None
+            ),
+            Err(DesktopError::Denied)
+        ));
+        let mut png = core
+            .start_webview_output(
+                4,
+                PngSnapshot {
+                    path: &format!("{root}snapshot.png"),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(png.read(), Err(DesktopError::WouldBlock));
+        assert_eq!(png.release(), Err(DesktopError::WouldBlock));
+        png.cancel().unwrap();
+        assert_eq!(png.read(), Err(DesktopError::Cancelled));
+        drop(png);
+        drop(
+            core.start_webview_output(4, PrintDialog { settings: None }, None)
+                .unwrap(),
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "release\ncancel\nrelease\ncancel\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_output_validates_options_and_requires_all_symbols() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunStartWebviewOutput(uint32_t id,uint32_t kind,const char *path,
+                                                     const char *options,void (*wake)(uint64_t),uint64_t *token) {
+        record("unexpected start\n");return 4;
+    }
+    "#,
+        );
+        for settings in [
+            PageSettings {
+                width: f64::NAN,
+                ..LETTER
+            },
+            PageSettings {
+                height: 14401.,
+                ..LETTER
+            },
+            PageSettings {
+                margin_left: 576.,
+                ..LETTER
+            },
+            PageSettings {
+                margin_bottom: -1.,
+                ..LETTER
+            },
+        ] {
+            assert_eq!(settings.encode(), Err(DesktopError::InvalidArgument));
+        }
+        for path in ["relative.png", "/dir/doc.pdf", "C:/a\0b.png"] {
+            assert!(matches!(
+                core.start_webview_output(1, WebviewOutput::PngSnapshot { path }, None),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        assert_eq!(
+            core.webview_output_capabilities(1),
+            Err(DesktopError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_webview_output(1, WebviewOutput::PrintDialog { settings: None }, None),
+            Err(DesktopError::Unavailable)
+        ));
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
     }
