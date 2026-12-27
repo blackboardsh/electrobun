@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { wrapperKey } from "./key.mjs";
-import { restoreWrapper, stageWrapper } from "../../../package/scripts/cef-wrapper-cache.mjs";
+import { wrapperKey as probeWrapperKey } from "./key.mjs";
+import { restoreWrapper, stageWrapper, wrapperIdentity } from "../../../package/scripts/cef-wrapper-cache.mjs";
 import { macosCefRecipe, windowsCefRecipe } from "../../../package/scripts/cef-wrapper-recipe.ts";
+import { findVisualStudioInstallation } from "../../../package/scripts/windows-msvc-environment.mjs";
 import { MACOS_DEPLOYMENT_TARGET } from "../../../package/scripts/macos-release.js";
 import { CEF_VERSION, CHROMIUM_VERSION } from "../../../package/src/shared/cef-version.ts";
 
@@ -15,6 +16,25 @@ const windows = {
 };
 const mac = { ...windows, RUNNER_OS: "macOS", RUNNER_ARCH: "X64", CEF_IMAGE: "macos-15-intel" };
 const tool = (...argv) => argv.join(" ");
+function msvcProbe(overrides = {}, installation = "C:\\VS") {
+	return {
+		find: (arch, env) => findVisualStudioInstallation(arch, env, {
+			exists: () => true,
+			spawn: (command, args) => {
+				assert.ok(args.includes("Microsoft.VisualStudio.Component.VC.Tools.ARM64"));
+				return { status: 0, stdout: installation };
+			},
+		}),
+		load: (path, arch, env) => {
+			assert.equal(path, installation + "\\VC\\Auxiliary\\Build\\vcvarsall.bat");
+			assert.equal(arch, "arm64");
+			return { ...env, VSINSTALLDIR: installation + "\\", VSCMD_ARG_TGT_ARCH: "arm64",
+				VSCMD_ARG_HOST_ARCH: "x64", VCToolsInstallDir: "C:\\Tools", WindowsSdkDir: "C:\\SDK",
+				UCRTVersion: "10.0", UniversalCRTSdkDir: "C:\\SDK", ...overrides };
+		},
+	};
+}
+const wrapperKey = (env, run, root) => probeWrapperKey(env, run, root, msvcProbe());
 
 test("main and two release tags share only matching wrapper recipes", () => {
 	for (const host of [windows, mac]) {
@@ -37,6 +57,45 @@ test("main and two release tags share only matching wrapper recipes", () => {
 	assert.equal(wrapperKey({ ...windows, RUNNER_ARCH: "X64" }, tool), undefined);
 });
 
+test("the Windows cache follows the build's selected CMake, VS installation, toolset and SDK", () => {
+	const key = (probe, run = tool) => probeWrapperKey(windows, run, undefined, probe);
+	const baseline = key(msvcProbe());
+	assert.ok(baseline);
+	assert.notEqual(key(msvcProbe({}, "C:\\VS 2")), baseline);
+	for (const name of ["VCToolsVersion", "WindowsSDKVersion", "UCRTVersion", "VSCMD_ARG_HOST_ARCH",
+		"VCToolsInstallDir", "WindowsSdkDir", "UniversalCRTSdkDir"]) {
+		const changed = key(msvcProbe({ [name]: "new" }));
+		assert.ok(changed);
+		assert.notEqual(changed, baseline, name);
+		assert.equal(key(msvcProbe({ [name]: "" })), undefined, name);
+	}
+	for (const bad of [{ VSCMD_ARG_TGT_ARCH: "x64" }, { VSINSTALLDIR: "C:\\other" }, { CL: "/Od" }]) {
+		assert.equal(key(msvcProbe(bad)), undefined);
+	}
+	assert.equal(key({ find: () => undefined }), undefined);
+	const cmake = "C:\\Program Files\\CMake\\cmake.exe";
+	const selected = key(msvcProbe(), (cmd, arg) => {
+		if (cmd === "where.exe") return cmake + "\r\nC:\\other\\cmake.exe";
+		assert.equal(cmd, cmake);
+		assert.equal(arg, "--version");
+		return "cmake version 4";
+	});
+	assert.ok(selected);
+	assert.notEqual(selected, baseline);
+});
+
+test("mutable compiler and SDK overrides bypass the static cache before probing", () => {
+	for (const host of [windows, mac]) {
+		const platform = host === windows ? ["CL", "_CL_", "cL", "LINK", "_LINK_"]
+			: ["SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "ARCHFLAGS"];
+		for (const name of ["CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "AR",
+			"CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR", "CMAKE_CXX_COMPILER_LAUNCHER", ...platform]) {
+			assert.equal(wrapperKey({ ...host, [name]: "custom" }, assert.fail), undefined, name);
+			assert.equal(wrapperKey({ ...host, [name]: "" }, tool), wrapperKey(host, tool), name);
+		}
+	}
+});
+
 test("only the wrapper recipe, archive validation and target inputs invalidate a static library", t => {
 	const root = mkdtempSync(join(tmpdir(), "cef inputs "));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -46,6 +105,7 @@ test("only the wrapper recipe, archive validation and target inputs invalidate a
 		["scripts/cef-wrapper-cache.mjs", [windows, mac]],
 		["src/shared/cef-version.ts", [windows, mac]],
 		["src/shared/windows-build-target.ts", [windows]],
+		["scripts/windows-msvc-environment.mjs", [windows]],
 		["scripts/macos-release.js", [mac]],
 	];
 	for (const [name] of files) {
@@ -68,6 +128,17 @@ test("only the wrapper recipe, archive validation and target inputs invalidate a
 	assert.throws(() => wrapperKey(windows, tool, root), { code: "ENOENT" });
 });
 
+test("the staged wrapper also checks the effective build command and tool paths", () => {
+	const recipe = windowsCefRecipe("arm64", "cmake", true);
+	const id = (plan = recipe, cmake = "cmake", setup = "vcvarsall.bat") =>
+		wrapperIdentity("same-action-key", "same-cef", plan, cmake, setup);
+	assert.equal(id(), id({ ...recipe }));
+	assert.notEqual(id(), id({ ...recipe, configure: recipe.configure + " -DFLAG=1" }));
+	assert.notEqual(id(), id({ ...recipe, build: recipe.build + " --config Debug" }));
+	assert.notEqual(id(), id(recipe, "alternate-cmake"));
+	assert.notEqual(id(), id(recipe, "cmake", "other-vcvarsall.bat"));
+});
+
 test("desktop recipes select the pinned distribution, generator, deployment and wrapper-only build", () => {
 	const source = `https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION}`;
 	const cmake = "C:\\Program Files\\CMake\\bin\\cmake.exe";
@@ -86,7 +157,8 @@ test("desktop recipes select the pinned distribution, generator, deployment and 
 			const prefix = `cd vendors\\cef\\build && "${cmake}"`;
 			const platform = hasVcvars ? "" : arch === "arm64" ? " -A ARM64" : " -A x64";
 			assert.equal(win.configure, `${prefix} -G "${win.generator}"${platform} -DPROJECT_ARCH=${cpu} -DCEF_USE_SANDBOX=OFF -DCMAKE_BUILD_TYPE=Release ..`);
-			assert.equal(win.build, `${prefix} --build . --target libcef_dll_wrapper`);
+			const config = hasVcvars ? "" : " --config Release";
+			assert.equal(win.build, `${prefix} --build . --target libcef_dll_wrapper${config}`);
 		}
 	}
 });

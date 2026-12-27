@@ -37,6 +37,7 @@ export function windowsCefRecipe(arch: "arm64" | "x64", cmake: string, hasVcvars
 		url: `${source}${CEF_VERSION}%2Bchromium-${CHROMIUM_VERSION}_${windows.cef}_minimal.tar.bz2`,
 		generator,
 		configure: `${command} ${generatorArgs} -DPROJECT_ARCH=${projectArch} -DCEF_USE_SANDBOX=OFF -DCMAKE_BUILD_TYPE=Release ..`,
-		build: `${command} --build . --target ${target}`,
+		// Visual Studio is multi-config and ignores CMAKE_BUILD_TYPE.
+		build: `${command} --build . --target ${target}${hasVcvars ? "" : " --config Release"}`,
 	};
 }

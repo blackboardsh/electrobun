@@ -42,8 +42,9 @@ import { compileLinuxWrapper, linuxWrapperObjects } from "./src/shared/linux-wra
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
+import { findVisualStudioInstallation } from "./scripts/windows-msvc-environment.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
-import { restoreWrapper, stageWrapper } from "./scripts/cef-wrapper-cache.mjs";
+import { hasWrapperOverrides, restoreWrapper, stageWrapper, wrapperIdentity } from "./scripts/cef-wrapper-cache.mjs";
 import { macosCefRecipe, windowsCefRecipe } from "./scripts/cef-wrapper-recipe";
 import { systemTarBinary } from "./scripts/windows-tar.mjs";
 import { stageZigSdk } from "./scripts/stage-zig-sdk.mjs";
@@ -408,48 +409,17 @@ function findWindowsExecutable(name: string) {
 	}
 }
 
-function findVisualStudioInstallation() {
-	const vswherePath = join(
-		process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
-		"Microsoft Visual Studio",
-		"Installer",
-		"vswhere.exe",
-	);
-	const command = existsSync(vswherePath) ? vswherePath : "vswhere.exe";
-	const result = spawnSync(
-		command,
-		[
-			"-latest",
-			"-products",
-			"*",
-			"-requires",
-			WINDOWS_TARGET.vcComponent,
-			"-property",
-			"installationPath",
-		],
-		{ encoding: "utf8", stdio: "pipe" },
-	);
-	if (result.error || result.status !== 0) return "";
-	return String(result.stdout || "").trim();
-}
-
 async function findMsvcTools() {
 	if (OS !== "win") return;
 
 	try {
-		const vsInstallPath = findVisualStudioInstallation();
-		if (!vsInstallPath) {
+		const selected = findVisualStudioInstallation(ARCH);
+		if (!selected) {
 			console.log("Could not find Visual Studio installation path");
 			return;
 		}
 
-		VCVARSALL_PATH = join(
-			vsInstallPath,
-			"VC",
-			"Auxiliary",
-			"Build",
-			"vcvarsall.bat",
-		);
+		VCVARSALL_PATH = selected.vcvars;
 
 		if (!existsSync(VCVARSALL_PATH)) {
 			console.log("vcvarsall.bat not found at expected location");
@@ -581,7 +551,7 @@ async function checkDependencies() {
 			missingDeps.push("cmake");
 		}
 
-		if (!findVisualStudioInstallation()) missingDeps.push("visual-studio");
+		if (!findVisualStudioInstallation(ARCH)) missingDeps.push("visual-studio");
 
 		if (missingDeps.length > 0) {
 			// In CI we should not attempt interactive installs
@@ -606,7 +576,7 @@ async function checkDependencies() {
 				}
 
 				// Re-check Visual Studio
-				if (!findVisualStudioInstallation()) {
+				if (!findVisualStudioInstallation(ARCH)) {
 					newMissing.push("visual-studio");
 				}
 
@@ -1764,9 +1734,14 @@ async function vendorCEF() {
 	const archiveDir = join(process.cwd(), "..", ".ci-cef-wrapper");
 	const recipe = OS === "win" ? windowsCefRecipe(ARCH, CMAKE_BIN, !!VCVARSALL_PATH)
 		: OS === "macos" ? macosCefRecipe(ARCH) : undefined;
-	const identity = (key: string) => [key, expectedVersionString, recipe?.generator].join("/");
-	const restoreKey = process.env.ELECTROBUN_CEF_WRAPPER_KEY;
+	const identity = (key: string) => wrapperIdentity(key, expectedVersionString, recipe, CMAKE_BIN, VCVARSALL_PATH);
+	let restoreKey = process.env.ELECTROBUN_CEF_WRAPPER_KEY;
 	const seedKey = args["vendor-cef-only"] && process.env.ELECTROBUN_CEF_WRAPPER_SEED;
+	if ((restoreKey || seedKey) && (hasWrapperOverrides(OS, process.env) || (OS === "win" && !VCVARSALL_PATH))) {
+		if (seedKey) throw new Error("Cannot seed a CEF wrapper with an unverified toolchain");
+		console.warn("Skipping static CEF wrapper cache for an unverified toolchain");
+		restoreKey = undefined;
+	}
 
 	const CEF_VERSION_LINUX = CEF_VERSION;
 	const CHROMIUM_VERSION_LINUX = CHROMIUM_VERSION;
