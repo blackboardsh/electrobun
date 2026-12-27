@@ -83,6 +83,10 @@ test("delayed UI frame fixtures follow native headers and their real launch comm
 	const cases = [
 		["linux/ui_frame.h", "linux/tests/ui_frame_test.cpp", native + "linux/tests/run_ui_frame.sh",
 			"linux", ["spark-host", "linux-ui-frame"]],
+		["linux/x11_event_source.h", "linux/tests/x11_event_source_test.cpp", native + "linux/tests/run_x11_event_source.sh",
+			"linux", ["spark-host", "linux-x11-event-source"]],
+		[null, "linux/tests/cef_parent_lifetime_test.cpp", native + "linux/tests/run_cef_parent_lifetime.sh",
+			"linux", ["linux-cef-parent"]],
 		["shared/windows_ui_frame_schedule.h", "shared/windows_ui_frame_schedule_test.cpp",
 			"package/scripts/test-windows-ui-native.js", "win",
 			["test:windows-ui-native", "windows-native-harness", "test:vm", "architecture-checks"]],
@@ -98,6 +102,33 @@ test("delayed UI frame fixtures follow native headers and their real launch comm
 			assert.ok(r.testFiles.includes(command), input);
 			assert.equal(r.requiredCoverage, "full");
 		}
+	}
+});
+
+test("Windows pump tickets reach the CEF lifecycle harness through nested native headers", () => {
+	const pump = src + "native/shared/windows_cef_pump.h";
+	const runner = "package/scripts/test-windows-cef-lifecycle.mjs";
+	const tree = trackedFiles(pump, src + "native/shared/windows_cef_pump_test.h",
+		src + "native/shared/windows_cef_lifecycle_test.cpp", runner);
+	const r = analyze(tree, tree, [pump]);
+	assert.deepEqual(targets(r, "test:windows-cef-lifecycle"), ["win"]);
+	assert.ok(r.testFiles.includes(runner));
+});
+
+test("the shared HTML object reaches all three native wrappers and its behavioral tests", () => {
+	const native = src + "native/";
+	const object = native + "shared/webview_html.cpp";
+	const header = native + "shared/webview_html.h";
+	const parent = native + "linux/tests/run_cef_parent_lifetime.sh";
+	const unit = src + "shared/cef-find-session.test.ts";
+	const tree = trackedFiles(object, header, native + "shared/webview_html_test.cpp", unit, parent,
+		native + "macos/nativeWrapper.mm", native + "linux/nativeWrapper.cpp", native + "win/nativeWrapper.cpp");
+	for (const input of [object, header]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "test:vm"), ["linux", "macos", "win"]);
+		assert.deepEqual(targets(r, "linux-cef-parent"), ["linux"]);
+		assert.ok(r.testFiles.includes(unit));
+		assert.ok(r.testFiles.includes(parent));
 	}
 });
 

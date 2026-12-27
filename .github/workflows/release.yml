@@ -468,6 +468,14 @@ jobs:
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_ui_frame.sh') != '')
         run: bash package/src/native/linux/tests/run_ui_frame.sh
 
+      - name: Verify Linux X11 event source
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_x11_event_source.sh') != '')
+        run: bash package/src/native/linux/tests/run_x11_event_source.sh
+
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_cef_parent_lifetime.sh') != '')
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
+
       # A manual dispatch may build an old tag without the shared presenter.
       - name: Verify Spark native UI presenters
         if: runner.os != 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-presenters.mjs') != '')

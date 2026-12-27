@@ -329,6 +329,12 @@ jobs:
             fi
           '
 
+      # Release builds test the staged wrapper on both Linux architectures.
+      # Direct VM diagnostics build a separate devkit in this job.
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && !inputs.linux_updater_only
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
+
       - name: Prepare Windows desktop shell
         if: runner.os == 'Windows'
         shell: node scripts/ci-desktop-shell.mjs {0} 120
