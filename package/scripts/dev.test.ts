@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { throws } from "node:assert/strict";
+import { deepEqual, rejects, throws } from "node:assert/strict";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createDevCommands, parseDevArgs } from "./dev.ts";
@@ -7,8 +7,10 @@ import { createMatrixDevCommands } from "./dev-matrix.ts";
 import packageConfig from "../hutch.config.ts";
 import kitchenConfig from "../../kitchen/hutch.config.ts";
 import { createReleaseCheckCommands } from "./check-release.ts";
+import { createTestRunDiagnostics } from "./test-run-diagnostics.mjs";
 import {
 	createVmTestCommands,
+	planWindowsVmOverlap,
 	parseVmTestArgs,
 	releaseVmCoverage,
 	validateWindowDiagnosticReport,
@@ -686,6 +688,80 @@ assertArray(hiddenInstallerStage?.args ?? [], ["test:linux-hidden-installer"], "
 // standalone plans remain complete, while CI may independently omit Cottontail.
 assert(!parseVmTestArgs([]).releaseValidation, "Standalone VM validation remains full by default");
 assert(parseVmTestArgs(["--release-validation"]).releaseValidation, "Release validation is opt-in");
+{
+	const config = { enabled: true, platform: "win32", arch: "x64", cpus: 16,
+		releaseValidation: true, canStopTree: true } as const;
+	const serial = createVmTestCommands({ ...config, hutchBinary, packageDir, windowsSigning: true });
+	for (const disabled of [{ enabled: false }, { platform: "linux" }, { arch: "arm64" },
+		{ cpus: 7 }, { cpus: NaN }, { releaseValidation: false }, { canStopTree: false }]) {
+		const plan = planWindowsVmOverlap(serial, { ...config, ...disabled });
+		assert(plan.commands === serial && !plan.pair, "Unsupported workers must retain the original serial suite");
+	}
+	const { commands, pair } = planWindowsVmOverlap(serial, config);
+	assert(pair && pair.stress.args[0] === "test:core-synchronization", "Only full Core stress can overlap");
+	assert(pair.lifecycle.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1", "Signed lifecycle stays signed");
+	deepEqual(commands, serial.flatMap(stage => stage.label === "Release checks" ?
+		createReleaseCheckCommands({ packageDir, hutchBinary, suite: "release-vm" }) : [stage]));
+	throws(() => planWindowsVmOverlap(serial.filter(stage => stage.label !== "Release checks"), config));
+
+	const started = new Set();
+	let simultaneous = false, active = 0;
+	const errors = await runVmTestCommands(commands, async stage => {
+		assert(!started.has(stage), "A VM stage ran twice");
+		started.add(stage);
+		if (stage !== pair.stress && stage !== pair.lifecycle) {
+			assert(!active, "Another stage started before the pair finished");
+			return;
+		}
+		active++;
+		if (active === 2) simultaneous = true;
+		await Promise.resolve();
+		active--;
+		throw new Error(stage.label);
+	}, () => {}, pair);
+	assert(simultaneous && started.size === commands.length, "All checks must run despite failures in both workers");
+	deepEqual(new Set(errors.map(failure => failure.command)), new Set([pair.stress, pair.lifecycle]));
+	assert(errors.length === 2, "Each worker failure should be recorded exactly once");
+
+	const paired = [pair.lifecycle, pair.stress];
+	const logs = createTestRunDiagnostics("vm-overlap-fixture", paired);
+	try {
+		const failures = await runVmTestCommands(paired, command => logs.run(command, async (task, output) => {
+			output.onOutput("stdout", Buffer.from(task.label));
+			await Promise.resolve();
+			output.onOutput("stderr", Buffer.from(task.args[0]));
+			if (task === pair.stress) throw Object.assign(new Error("failed stress"), { status: 7 });
+		}), failure => logs.recordFailure(failure), pair);
+		logs.finish(failures);
+		const report = JSON.parse(readFileSync(logs.summaryPath, "utf8"));
+		assert(report.status === "failed", "A late failure must fail the pair");
+		deepEqual(report.stages.map(({ exitStatus }) => exitStatus), [0, 7]);
+		for (const stage of report.stages) {
+			assert(stage.finishedAt && stage.durationMs >= 0, "Both timings must be complete");
+			assert(readFileSync(stage.stdoutLog, "utf8") === stage.label, "Isolated stdout");
+			assert(readFileSync(stage.stderrLog, "utf8") === stage.args[0], "Isolated stderr");
+		}
+	} finally {
+		rmSync(logs.directory, { recursive: true, force: true });
+	}
+
+	started.clear();
+	await runVmTestCommands(commands, async stage => {
+		started.add(stage);
+		if (stage.label === pair.lifecycle.requires) throw new Error("devkit verification failed");
+	}, () => {}, pair);
+	assert(!started.has(pair.lifecycle) && started.has(pair.stress), "No stale launch, independent Core still runs");
+
+	let drained = false;
+	await rejects(runVmTestCommands(commands, async stage => {
+		if (stage === pair.lifecycle) throw Object.assign(new Error("interrupted"), { status: 130 });
+		if (stage === pair.stress) {
+			await new Promise<void>(resolve => setImmediate(resolve));
+			drained = true;
+		}
+	}, () => {}, pair), { status: 130 });
+	assert(drained, "Finish both process streams before reporting an interruption");
+}
 for (const flag of ["--macos-window-only", "--macos-intel-graphics-only", "--windows-gpu-only"]) {
 	let rejected = false;
 	try { parseVmTestArgs(["--release-validation", flag]); } catch { rejected = true; }
