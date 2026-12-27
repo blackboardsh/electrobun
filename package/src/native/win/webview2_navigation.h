@@ -24,6 +24,7 @@ struct WebView2Navigation {
     void begin(ICoreWebView2NavigationStartingEventArgs* args, const std::string& url, bool allowed) {
         // Legacy did-navigate keeps using the latest ID even after the
         // lifecycle stream has ended for this view.
+        output.ticket = 0; // Even a blocked attempt ends an outstanding Save As approval.
         if (allowed) output.invalidate();
         if (FAILED(args->get_NavigationId(&latestId)) || gone) {
             output.invalidate();
@@ -47,7 +48,7 @@ struct WebView2Navigation {
         output.invalidate();
         if (!gone && SUCCEEDED(args->get_NavigationId(&id)) && id == latestId &&
             SUCCEEDED(args->get_IsErrorPage(&errorPage)) && !errorPage) {
-            output.committed = id;
+            output.commit(id);
             if (pending) lifecycle::emit(viewId, lifecycle::committed, target.c_str());
         }
     }

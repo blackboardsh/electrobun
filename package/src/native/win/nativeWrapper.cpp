@@ -7769,7 +7769,7 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestReleaseController(uint32_t webview
 }
 
 template<class Action>
-static uint32_t withOutputDocument(uint32_t viewId, Action action) {
+static uint32_t withOutputDocument(uint32_t viewId, Action action, uint32_t unstable = 1) {
     // Retain before queuing so ID reuse cannot retarget an approved output.
     std::shared_ptr<WebView2View> view;
     {
@@ -7783,7 +7783,8 @@ static uint32_t withOutputDocument(uint32_t viewId, Action action) {
         if (view->isRemoved()) return 6;
         auto navigation = view->navigation;
         const auto browser = view->getWebView();
-        if (!navigation || navigation->gone || !navigation->output.observing || !browser) return 1;
+        if (!navigation || navigation->gone || !browser) return unstable;
+        if (!navigation->output.observing) return 1;
         return action(navigation->output, browser.Get());
     });
 }
@@ -7803,6 +7804,24 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
     return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
         return document.start(browser, kind, settings, token, done);
     });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(
+    uint32_t viewId, uint64_t* ticket) {
+    if (!ticket) return 5;
+    *ticket = 0;
+    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2*) {
+        return document.capture(ticket);
+    }, 8);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutputForDocument(
+    uint32_t viewId, uint64_t expected, uint32_t kind, const EBPageSettings* settings,
+    uint64_t token, EBWebviewOutputDone done) {
+    if (!expected) return 5;
+    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
+        return document.start(browser, kind, settings, token, done, expected);
+    }, 3);
 }
 
 extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
@@ -8406,6 +8425,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         auto current = navigation.lock();
                                         auto active = owner.lock();
                                         if (!current || !active || active->isRemoved()) return args->put_Cancel(TRUE);
+                                        current->output.ticket = 0;
                                         // Read the target URL for navigation rules
                                         wchar_t* uriWStr = nullptr;
                                         args->get_Uri(&uriWStr);
@@ -8500,12 +8520,17 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         printf("[WebView2] NavigationCompleted fired for webview %u\n", capturedWebviewId);
                                         UINT64 navigationId = 0;
                                         auto current = navigation.lock();
-                                        if (!current || FAILED(args->get_NavigationId(&navigationId)) ||
-                                            navigationId != current->latestId) {
+                                        if (!current) return S_OK;
+                                        if (FAILED(args->get_NavigationId(&navigationId))) {
+                                            current->output.invalidate();
                                             return S_OK;
                                         }
+                                        if (navigationId != current->latestId) return S_OK;
                                         BOOL isSuccess = FALSE;
-                                        if (FAILED(args->get_IsSuccess(&isSuccess))) return S_OK;
+                                        if (FAILED(args->get_IsSuccess(&isSuccess))) {
+                                            current->output.invalidate();
+                                            return S_OK;
+                                        }
                                         current->complete(args, isSuccess != FALSE);
                                         if (!isSuccess) return S_OK;
 

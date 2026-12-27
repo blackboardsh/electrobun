@@ -107,10 +107,27 @@ inline bool configure(ICoreWebView2PrintSettings* target, const EBPageSettings& 
 // invalidates the ticket even for a reload of exactly the same URL.
 struct Document {
     UINT64 committed = 0;
+    uint64_t ticket = 0;
     bool observing = false;
     std::shared_ptr<Operation> current;
 
+    // Navigation IDs are only unique within one controller. A delayed
+    // Save As response must also fail after view destruction and ID reuse.
+    void commit(UINT64 navigationId) {
+        static std::atomic<uint64_t> sequence{1};
+        auto next = sequence.load(std::memory_order_relaxed);
+        while (next && !sequence.compare_exchange_weak(next, next + 1, std::memory_order_relaxed)) {}
+        committed = navigationId;
+        ticket = next;
+    }
+
+    uint32_t capture(uint64_t* out) const {
+        *out = ticket;
+        return ticket ? 0 : 8;
+    }
+
     void invalidate() {
+        ticket = 0;
         committed = 0;
         if (auto op = std::exchange(current, {})) op->finish(3);
     }
@@ -118,7 +135,8 @@ struct Document {
     ~Document() { invalidate(); }
 
     uint32_t start(ICoreWebView2* view, uint32_t kind, const EBPageSettings* settings,
-                   uint64_t token, EBWebviewOutputDone done) try {
+                   uint64_t token, EBWebviewOutputDone done, uint64_t expected = 0) try {
+        if (expected && expected != ticket) return 3;
         if (!done || !token || (kind != dialog && kind != png && kind != pdf)) return 5;
         if (!view || !observing || (settings && kind != pdf)) return 1;
         if (!committed || (current && !current->finished.load())) return 8;
@@ -134,6 +152,9 @@ struct Document {
         ComPtr<IStream> stream;
         if (kind == png && FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return 4;
         auto op = std::make_shared<Operation>(token, done);
+        // COM setup above can reenter the STA. Check before publishing any
+        // operation, so a stale ticket never receives a completion callback.
+        if (expected && expected != ticket) return 3;
         if (committed != document || (current && !current->finished.load())) return 8;
         {
             std::lock_guard<std::mutex> lock(Operation::mutex);
