@@ -10,11 +10,31 @@ struct SceneInput {
     double x, y, width, height;
     uint32_t keys;
     float pixelWidth, pixelHeight, wheel;
-    bool secondary, reducedMotion;
+    bool secondary, reducedMotion, waiting;
 };
 #include "scene_slot.h"
 static SceneInput inputs[sceneSlots];
 static SceneInput &sceneInput() { return inputs[currentSlot]; }
+
+// Only the synchronous programmable frame may yield its own next tick.
+// A guest cannot select a slot, and present() may close the pass encoder
+// before the guest decides to wait. A missing hint preserves animation.
+#define THUNDER_SCENE_WAIT 1
+static unsigned activeOverlay = sceneSlots;
+struct OverlayTick {
+    unsigned previous = activeOverlay;
+    explicit OverlayTick(bool overlay) {
+        activeOverlay = overlay ? currentSlot : sceneSlots;
+        if (activeOverlay < sceneSlots) sceneInput().waiting = false;
+    }
+    ~OverlayTick() { activeOverlay = previous; }
+    OverlayTick(const OverlayTick&) = delete;
+};
+extern "C" bool thunderWaitForSceneInput() {
+    if (currentSlot >= sceneSlots || activeOverlay != currentSlot) return false;
+    sceneInput().waiting = true;
+    return true;
+}
 
 extern "C" float thunderInput(int32_t channel) {
 #ifdef _WIN32

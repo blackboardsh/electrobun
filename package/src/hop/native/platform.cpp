@@ -276,12 +276,9 @@ static void pointer(void *view, uint32_t kind, double x, double y, double button
     sceneInput().moved = true;
 }
 extern "C" void thunderOverlayPointer(unsigned slot,uint32_t kind,double x,double y,double button,double scroll) {
+    if (!thunderOverlayRequestFrame(slot)) return;
     SceneScope scope(slot);
     pointer(nullptr, kind,x,y,button,scroll,0);
-}
-extern "C" bool thunderOverlayKey(unsigned slot,uint32_t code,uint32_t mods,uint32_t down,const char *key) {
-    SceneScope scope(slot);
-    return sceneKey(nullptr,code,mods,down,0,"",key);
 }
 // Sample against the child surface even when the cursor is over another
 // window. Keep drag deltas and button state scoped to actual view events.

@@ -229,6 +229,15 @@ pub fn pollCaret(ui_id: u32) void {
     ui.tick(now() - hv.start);
 }
 
+/// Called with the UI lock held. Only the attached presenter can schedule
+/// its own scene callback. Leave the UI and any pending capture untouched.
+pub fn requestSceneFrame(ui_id: u32, queue: *frame_profile.FrameQueue) bool {
+    const hv = viewFor(ui_id) orelse return false;
+    if (hv.queue() != queue) return false;
+    hv.request(native orelse return false);
+    return true;
+}
+
 fn viewFor(ui_id: u32) ?*View {
     for (views.items) |v| if (v.ui_id == ui_id) return v;
     return null;
@@ -1520,6 +1529,31 @@ test "Dawn caret ownership ends on detach and excludes presenters and old wrappe
     _ = try register(&hv, ui, native.?);
     try h.step(&hv, ui, 0);
     try t.expect(!ui.host_ticks_caret and h.delay == null and h.immediate > 0);
+}
+
+test "scene requests coalesce without forcing UI redraw and expire on presenter replacement" {
+    const t = std.testing;
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{};
+    var hv = h.view(std.math.maxInt(u32));
+    var first = frame_profile.FrameQueue{};
+    var second = frame_profile.FrameQueue{};
+    hv.presenter = .{ .queue = &first, .draw = undefined, .release = undefined };
+    try views.append(gpa, &hv);
+    defer _ = views.pop();
+    try t.expect(!requestSceneFrame(hv.ui_id, &second));
+    try t.expect(requestSceneFrame(hv.ui_id, &first));
+    try t.expect(requestSceneFrame(hv.ui_id, &first));
+    try t.expect(h.immediate == 1 and !hv.force and !hv.capture_requested);
+    hv.presenter.?.queue = &second;
+    first.received();
+    try t.expect(!requestSceneFrame(hv.ui_id, &first));
+    try t.expect(requestSceneFrame(hv.ui_id, &second));
+    hv.presenter = null;
+    try t.expect(!requestSceneFrame(hv.ui_id, &second));
+    try t.expect(h.immediate == 2 and !hv.force);
 }
 
 test "requesting a host frame preserves captures and does not schedule a readback" {
