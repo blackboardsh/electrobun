@@ -71,9 +71,46 @@ static CefRefPtr<ElectrobunSchemeHandler> fixtureHandler(uint32_t id) {
   return new ElectrobunSchemeHandler(fixtureAssets);
 }
 
+// Use a disposable app identifier captured before any CEF threads start.
+// The loader must use this grant even after the process defaults are reset.
+static void checkAppData(const MacCEFGrant& grant) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *base = NSSearchPathForDirectoriesInDomains(
+      NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  NSString *app = [base stringByAppendingPathComponent:
+      [NSString stringWithUTF8String:grant->identifier.c_str()]];
+  assert([app.lastPathComponent hasPrefix:@"dev.electrobun.asset-probe."]);
+  assert(![files fileExistsAtPath:app]);
+  NSString *fixture = [app stringByAppendingPathComponent:@"test/fixture"];
+  assert([files createDirectoryAtPath:fixture withIntermediateDirectories:YES attributes:nil error:nil]);
+  NSString *file = [fixture stringByAppendingPathComponent:@"allowed.txt"];
+  NSString *outside = [app stringByAppendingPathComponent:@"outside.txt"];
+  assert([@"inside" writeToFile:file atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+  assert([@"outside" writeToFile:outside atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+  assert([files createSymbolicLinkAtPath:[fixture stringByAppendingPathComponent:@"escape.txt"]
+                     withDestinationPath:outside error:nil]);
+
+  CefRefPtr<ElectrobunSchemeHandler> handler = new ElectrobunSchemeHandler(grant);
+  auto request = CefRequest::Create();
+  request->SetURL("appdata://fixture/allowed.txt?query");
+  bool handled = false;
+  char bytes[16];
+  int count = 0;
+  const bool positive = handler->Open(request, handled, nullptr) && handled &&
+      handler->Read(bytes, sizeof(bytes), count, nullptr) && count == 6 && !memcmp(bytes, "inside", 6);
+  request->SetURL("appdata://fixture/escape.txt");
+  const bool escaped = handler->Open(request, handled, nullptr);
+  request->SetURL("appdata://fixture/%2e%2e%2Foutside.txt");
+  const bool traversed = handler->Open(request, handled, nullptr);
+  request->SetURL("views://fixture/index.html");
+  const bool views = handler->Open(request, handled, nullptr);
+  assert([files removeItemAtPath:app error:nil]);
+  assert(positive && !escaped && !traversed && !views);
+}
+
 // Keep the main queue unavailable until the worker finishes a packaged read.
 // A synchronous dispatch to main would time out instead of hanging the suite.
-static void checkWorkerAssets(bool benchmark) {
+static void checkWorkerAssets(bool benchmark, MacCEFGrant appData) {
   NSString *customRoot = [packagedResources() stringByAppendingPathComponent:
       @"app/views/fixture/__electrobun_resource"];
   assert(readViewsFileWithRoot("views://file", customRoot).length > 0);
@@ -86,11 +123,15 @@ static void checkWorkerAssets(bool benchmark) {
   dispatch_semaphore_t finished = dispatch_semaphore_create(0);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     @autoreleasepool {
+      if (!benchmark) checkAppData(appData);
       auto request = CefRequest::Create();
       request->SetURL("views://fixture/index.html");
       CefRefPtr<ElectrobunSchemeHandler> handler =
           new ElectrobunSchemeHandler(assetsForBrowser(browser));
       bool handled = false;
+      CefRefPtr<ElectrobunSchemeHandlerFactory> factory = new ElectrobunSchemeHandlerFactory();
+      auto detached = factory->Create(nullptr, nullptr, "views", request);
+      assert(detached && !detached->Open(request, handled, nullptr));
       assert(handler->Open(request, handled, nullptr) && handled);
       char bytes[8];
       int count = 0;
@@ -287,6 +328,11 @@ public:
 
 int main(int argc, char **argv) {
   @autoreleasepool {
+    g_electrobunIdentifier = std::string("dev.electrobun.asset-probe.") + NSUUID.UUID.UUIDString.UTF8String;
+    g_electrobunChannel = "test";
+    auto appData = std::make_shared<MacCEFAssets>(75, false, true, nullptr);
+    g_electrobunIdentifier.clear();
+    g_electrobunChannel.clear();
     [ElectrobunNSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     CefSettings settings;
@@ -305,7 +351,7 @@ int main(int argc, char **argv) {
     const char *bench = getenv("ELECTROBUN_CEF_ASSET_BENCH");
     const bool benchmark = bench && !strcmp(bench, "1");
     fixtureAssets = std::make_shared<MacCEFAssets>(70, true, false, nullptr);
-    checkWorkerAssets(benchmark);
+    checkWorkerAssets(benchmark, appData);
     if (benchmark) return runAssetBenchmark();
     setWebviewHTMLContent(6, "ignored before startup");
     assert(!getWebviewHTMLContent(6));
