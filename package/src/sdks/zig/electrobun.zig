@@ -1040,9 +1040,52 @@ pub const BrowserWindowRef = struct {
     }
 };
 
+pub const SessionNetworkRule = struct {
+    origin: []const u8,
+    method: ?enum { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS } = null,
+    action: enum { observe, block, setHeader },
+    name: ?enum { @"X-Electrobun-Client", @"X-Electrobun-Channel" } = null,
+    /// Non-secret identifiers only. Required for setHeader over HTTPS.
+    value: ?[]const u8 = null,
+};
+
+pub const SessionNetworkOptions = struct {
+    /// An explicit http://host:port only, without credentials.
+    proxy: ?[]const u8 = null,
+    /// Ordered by priority. Only the first match applies.
+    rules: []const SessionNetworkRule = &.{},
+};
+
+pub const SessionNetworkStats = struct {
+    /// Cumulative matches per rule. Null means the engine cannot count hits.
+    matches: []const ?u64,
+};
+
+fn networkPartition(partition: []const u8, buffer: *[57]u8) ![*:0]const u8 {
+    const name = if (std.mem.startsWith(u8, partition, "persist:")) partition[8..] else partition;
+    if (name.len == 0 or name.len > 48 or !std.ascii.isLower(name[0])) return error.InvalidArgument;
+    for (name) |ch| {
+        if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '-' and ch != '_') return error.InvalidArgument;
+    }
+    for ([_][]const u8{ "default", "system", "private" }) |reserved| {
+        if (std.mem.eql(u8, name, reserved)) return error.InvalidArgument;
+    }
+    @memcpy(buffer[0..partition.len], partition);
+    buffer[partition.len] = 0;
+    return buffer[0..partition.len :0].ptr;
+}
+
 pub const SessionPartition = struct {
     core: *Core,
     partition: []const u8,
+
+    pub fn configureNetwork(self: SessionPartition, options: SessionNetworkOptions) !void {
+        return self.core.configureSessionNetwork(self.partition, options);
+    }
+
+    pub fn readNetwork(self: SessionPartition) !std.json.Parsed(SessionNetworkStats) {
+        return self.core.readSessionNetwork(self.partition);
+    }
 
     pub fn getCookies(self: SessionPartition, filter: ?CookieFilter) ![]Cookie {
         const filter_json = try std.json.Stringify.valueAlloc(self.core.allocator, filter orelse CookieFilter{}, .{});
@@ -1955,6 +1998,8 @@ pub const Core = struct {
     const UnregisterGlobalShortcutFn = *const fn ([*:0]const u8) callconv(.c) bool;
     const UnregisterAllGlobalShortcutsFn = *const fn () callconv(.c) void;
     const IsGlobalShortcutRegisteredFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    const ConfigureSessionNetworkFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) u32;
+    const ReadSessionNetworkFn = *const fn ([*:0]const u8, [*]u8, u32, *u32) callconv(.c) u32;
     const SessionGetCookiesFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) ?[*:0]const u8;
     const SessionSetCookieFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const SessionRemoveCookieFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8) callconv(.c) bool;
@@ -2155,6 +2200,8 @@ pub const Core = struct {
         unregister_global_shortcut: UnregisterGlobalShortcutFn,
         unregister_all_global_shortcuts: UnregisterAllGlobalShortcutsFn,
         is_global_shortcut_registered: IsGlobalShortcutRegisteredFn,
+        configure_session_network: ?ConfigureSessionNetworkFn,
+        read_session_network: ?ReadSessionNetworkFn,
         session_get_cookies: SessionGetCookiesFn,
         session_set_cookie: SessionSetCookieFn,
         session_remove_cookie: SessionRemoveCookieFn,
@@ -2379,6 +2426,8 @@ pub const Core = struct {
                 .unregister_global_shortcut = lib.lookup(UnregisterGlobalShortcutFn, "unregisterGlobalShortcut") orelse return error.MissingCoreSymbol,
                 .unregister_all_global_shortcuts = lib.lookup(UnregisterAllGlobalShortcutsFn, "unregisterAllGlobalShortcuts") orelse return error.MissingCoreSymbol,
                 .is_global_shortcut_registered = lib.lookup(IsGlobalShortcutRegisteredFn, "isGlobalShortcutRegistered") orelse return error.MissingCoreSymbol,
+                .configure_session_network = lib.lookup(ConfigureSessionNetworkFn, "electrobunConfigureSessionNetwork"),
+                .read_session_network = lib.lookup(ReadSessionNetworkFn, "electrobunReadSessionNetwork"),
                 .session_get_cookies = lib.lookup(SessionGetCookiesFn, "sessionGetCookies") orelse return error.MissingCoreSymbol,
                 .session_set_cookie = lib.lookup(SessionSetCookieFn, "sessionSetCookie") orelse return error.MissingCoreSymbol,
                 .session_remove_cookie = lib.lookup(SessionRemoveCookieFn, "sessionRemoveCookie") orelse return error.MissingCoreSymbol,
@@ -4405,6 +4454,51 @@ pub const Core = struct {
     pub fn clipboardAvailableFormatsCsv(self: *Core) ![]u8 {
         const formats = self.symbols.clipboard_available_formats() orelse return try self.allocator.dupe(u8, "");
         return try self.allocator.dupe(u8, std.mem.span(formats));
+    }
+
+    /// Configure a named native profile before its first use. Immutable for
+    /// the process lifetime. On failure, do not retry using an unguarded view.
+    pub fn configureSessionNetwork(self: *Core, partition: []const u8, options: SessionNetworkOptions) !void {
+        const configure = self.symbols.configure_session_network orelse return error.Unavailable;
+        var key: [57]u8 = undefined;
+        const partition_z = try networkPartition(partition, &key);
+        if (options.rules.len > 64 or (options.proxy == null and options.rules.len == 0)) return error.InvalidArgument;
+        if (options.proxy) |proxy| {
+            if (!std.mem.startsWith(u8, proxy, "http://") or std.mem.indexOfScalar(u8, proxy, '@') != null or !validText(proxy)) return error.InvalidArgument;
+        }
+        for (options.rules) |rule| {
+            if (!validText(rule.origin)) return error.InvalidArgument;
+            if (rule.action == .setHeader) {
+                const value = rule.value orelse return error.InvalidArgument;
+                if (rule.name == null or !std.mem.startsWith(u8, rule.origin, "https://") or
+                    value.len == 0 or value.len > 64 or !validText(value)) return error.InvalidArgument;
+            } else if (rule.name != null or rule.value != null) return error.InvalidArgument;
+        }
+        // Core enforces canonical origins and the native profile's capabilities.
+        const buffer = try self.allocator.alloc(u8, 32769);
+        defer self.allocator.free(buffer);
+        var writer = std.Io.Writer.fixed(buffer[0..32768]);
+        const rules: ?[]const SessionNetworkRule = if (options.rules.len == 0) null else options.rules;
+        std.json.Stringify.value(.{ .proxy = options.proxy, .rules = rules }, .{ .emit_null_optional_fields = false }, &writer) catch return error.InvalidArgument;
+        buffer[writer.end] = 0;
+        try checkCoreStatus(configure(partition_z, buffer[0..writer.end :0].ptr));
+    }
+
+    /// Call deinit() on the owned snapshot. No request URLs or headers are exposed.
+    pub fn readSessionNetwork(self: *Core, partition: []const u8) !std.json.Parsed(SessionNetworkStats) {
+        const read = self.symbols.read_session_network orelse return error.Unavailable;
+        var key: [57]u8 = undefined;
+        var bytes: [2048]u8 = undefined;
+        var len: u32 = 0;
+        try checkCoreStatus(read(try networkPartition(partition, &key), &bytes, bytes.len, &len));
+        if (len == 0 or len > bytes.len) return error.ElectrobunCoreFailure;
+        const parsed = try std.json.parseFromSlice(SessionNetworkStats, self.allocator, bytes[0..len], .{});
+        errdefer parsed.deinit();
+        if (parsed.value.matches.len > 64) return error.ElectrobunCoreFailure;
+        for (parsed.value.matches) |count| {
+            if (count != null and count.? > (1 << 53) - 1) return error.ElectrobunCoreFailure;
+        }
+        return parsed;
     }
 
     pub fn sessionGetCookies(self: *Core, partition: []const u8, filter_json: []const u8) ![]Cookie {
@@ -7535,4 +7629,60 @@ test "webview resources install on a blank sandbox and retry only after writable
     try core.writeWebviewResource(id, request, bytes);
     try t.expectError(error.WouldBlock, core.readWebviewResourceEvent(id));
     try t.expectError(error.Closed, core.cancelWebviewResource(id, request));
+}
+
+test "session network omits absent fields and preserves nullable counters without making requests" {
+    const Stub = struct {
+        var calls: usize = 0;
+        fn configure(partition: [*:0]const u8, json: [*:0]const u8) callconv(.c) u32 {
+            std.debug.assert(std.mem.eql(u8, std.mem.span(partition), "persist:work-1"));
+            calls += 1;
+            const expected: []const u8 = switch (calls) {
+                1 =>
+                \\{"rules":[{"origin":"https://app.test","action":"block"},{"origin":"https://api.test","method":"GET","action":"setHeader","name":"X-Electrobun-Client","value":"desktop"}]}
+                ,
+                2 =>
+                \\{"proxy":"http://proxy.test:8080"}
+                ,
+                else => unreachable,
+            };
+            std.debug.assert(std.mem.eql(u8, expected, std.mem.span(json)));
+            return if (calls == 1) 1 else 0;
+        }
+        fn read(partition: [*:0]const u8, dst: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            const data =
+                \\{"matches":[null,0,9007199254740991]}
+            ;
+            std.debug.assert(std.mem.eql(u8, std.mem.span(partition), "persist:work-1"));
+            std.debug.assert(capacity >= data.len);
+            @memcpy(dst[0..data.len], data);
+            len.* = data.len;
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.configure_session_network = null;
+    core.symbols.read_session_network = null;
+    const session = Session.fromPartition(&core, "persist:work-1");
+    const options: SessionNetworkOptions = .{ .proxy = "http://proxy.test:8080" };
+    try t.expectError(error.Unavailable, session.configureNetwork(options));
+    try t.expectError(error.Unavailable, session.readNetwork());
+    core.symbols.configure_session_network = Stub.configure;
+    core.symbols.read_session_network = Stub.read;
+    for ([_][]const u8{ "", "persist:default", "system", "private", "1alpha", "mixedCase", "bad\x00value" }) |name|
+        try t.expectError(error.InvalidArgument, core.configureSessionNetwork(name, options));
+    try t.expectError(error.InvalidArgument, session.configureNetwork(.{}));
+    try t.expectError(error.InvalidArgument, session.configureNetwork(.{ .proxy = "http://user@proxy.test:8080" }));
+    try t.expectError(error.InvalidArgument, session.configureNetwork(.{ .rules = &.{.{ .origin = "http://app.test", .action = .setHeader, .name = .@"X-Electrobun-Client", .value = "desktop" }} }));
+    try t.expectEqual(0, Stub.calls);
+    try t.expectError(error.Unavailable, session.configureNetwork(.{ .rules = &.{
+        .{ .origin = "https://app.test", .action = .block },
+        .{ .origin = "https://api.test", .method = .GET, .action = .setHeader, .name = .@"X-Electrobun-Client", .value = "desktop" },
+    } }));
+    try session.configureNetwork(options);
+    const stats = try session.readNetwork();
+    defer stats.deinit();
+    try t.expectEqualSlices(?u64, &.{ null, 0, 9007199254740991 }, stats.value.matches);
 }
