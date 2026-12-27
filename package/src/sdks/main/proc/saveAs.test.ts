@@ -7,15 +7,15 @@ const token = 0xf000000000000007n;
 const path = resolve("測試 Ω.txt");
 function fixture(start = 0, sync = false) {
 	const calls: string[] = [];
-	let wake: (value: bigint) => void;
+	let wake: () => void;
 	let result = 8;
 	let bytes = new TextEncoder().encode(path);
 	const dialogs = createSaveDialogs(() => ({
-		electrobunSaveAs(id, dir, filename, hints, _wake, out) {
+		electrobunSaveAsWithWake(id, dir, filename, hints, _wake, out) {
 			calls.push("start", ...[dir, filename, hints].map(s => new TextDecoder().decode(s)));
 			if (start === 0) {
 				out[0] = token + BigInt(id);
-				if (sync) wake(out[0]);
+				if (sync) wake();
 			}
 			return start;
 		},
@@ -41,7 +41,7 @@ function fixture(start = 0, sync = false) {
 		complete(status: number, value = path) {
 			result = status;
 			bytes = new TextEncoder().encode(value);
-			wake(token + 1n);
+			wake();
 		},
 	};
 }
@@ -115,4 +115,15 @@ test("dismissal, native errors and malformed paths never expose a destination", 
 		expect(await result).toEqual({ status });
 		expect(f.calls.slice(4)).toEqual(["read", "release"]);
 	}
+});
+
+test("another dialog's wake leaves pending requests registered", async () => {
+	const f = fixture();
+	const pending = f.saveAs({ windowId: 1 });
+	f.complete(8);
+	await Promise.resolve();
+	expect(f.calls.slice(4)).toEqual(["read"]);
+	f.complete(0);
+	expect(await pending).toEqual({ status: "ok", path });
+	expect(f.calls.slice(4)).toEqual(["read", "read", "release"]);
 });

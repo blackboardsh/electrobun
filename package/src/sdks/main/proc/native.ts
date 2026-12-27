@@ -2564,7 +2564,7 @@ const _ffiImpl = {
 };
 
 const saveSymbols = optionalSymbols(coreFileName, {
-	electrobunSaveAs: {
+	electrobunSaveAsWithWake: {
 		args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
 		returns: FFIType.u32,
 	},
@@ -2577,7 +2577,7 @@ const saveSymbols = optionalSymbols(coreFileName, {
 });
 const saveDialogs = createSaveDialogs(
 	() => trusted ? saveSymbols() : undefined,
-	wake => new JSCallback(wake, { args: [FFIType.u64], returns: "void", threadsafe: true }),
+	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
 );
 
 export const ffi = {
