@@ -82,6 +82,7 @@
 #include "../shared/windows_resource_paths.h"
 #include "../shared/windows_dpi.h"
 #include "display_observer.h"
+#include "power.h"
 #include "appearance_observer.h"
 #include "windows_secret.h"
 #include "window_controls.h"
@@ -5885,6 +5886,8 @@ typedef struct {
 } WindowData;
 
 static DisplayObserver displayObserver;
+static PowerObserver powerObserver;
+static WindowsPowerRequests powerRequests({PowerCreateRequest, PowerSetRequest, PowerClearRequest, CloseHandle});
 static AppearanceObserver appearanceObserver;
 LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
 
@@ -9360,6 +9363,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     }
     g_saveAs.shutdown();
     appearanceObserver.set(g_hInstanceDll, nullptr);
+    powerObserver.set(g_hInstanceDll, nullptr);
     displayObserver.set(g_hInstanceDll, nullptr);
     g_hotkeys.join();
     g_shutdownComplete.store(true);
@@ -16324,6 +16328,32 @@ static std::string serializeWindowsDisplay(
     json << "\"isPrimary\":" << (monitor.primary ? "true" : "false");
     json << "}";
     return json.str();
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t getPowerState(
+    uint32_t* available, uint32_t* flags, uint32_t* batteryPercent) {
+    if (!available || !flags || !batteryPercent) return 5;
+    const auto sample = WindowsPower::read();
+    *available = sample.available;
+    *flags = sample.flags;
+    *batteryPercent = sample.percent;
+    return sample.available ? 0 : 1;
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t setPowerEventHandler(PowerObserver::Handler handler) {
+    if (!handler && !MainThreadDispatcher::message_window()) return 0;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return powerObserver.set(g_hInstanceDll, handler);
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t acquireSleepInhibitor(
+    uint32_t kind, const char* reason, uint64_t* outToken) {
+    return powerRequests.acquire(kind, reason, outToken);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t releaseSleepInhibitor(uint64_t token) {
+    return powerRequests.release(token);
 }
 
 extern "C" ELECTROBUN_EXPORT uint32_t getSystemAppearance(
