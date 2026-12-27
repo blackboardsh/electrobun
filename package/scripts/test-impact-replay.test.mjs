@@ -109,9 +109,14 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
 		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
 		[linux, "Verify Spark X11 exposure recovery", "linux/spark-x11-exposure"],
+		[linux, "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
+		["build (linux-x64)", "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
 		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
 		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
+		[mac, "Verify macOS CEF resource ownership", "macos/macos-cef-resources"],
+		[win, "Verify Windows sessions and UI reattachment", "win/test:windows-sessions"],
+		["build (windows-2025, win32, x64, win, win)", "Verify Windows sessions and UI reattachment", "win/test:windows-sessions"],
 		[linux, "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
 		["build (ubuntu-24.04-arm, linux, arm64, linux, linux)", "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
 		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
@@ -136,7 +141,14 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(win, "Test packaged Spark sidecars on legacy macOS tags"), null);
 	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
+	for (const job of [mac, win, "build (linux-arm64)", "build (ubuntu-24.04-arm, linux, arm64, linux, linux)"]) {
+		assert.equal(groupFor(job, "Verify Linux Spark scene idle and input"), null);
+	}
 	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);
+	assert.equal(groupFor(linux, "Verify macOS CEF resource ownership"), null);
+	assert.equal(groupFor(win, "Verify macOS CEF resource ownership"), null);
+	assert.equal(groupFor(mac, "Verify Windows sessions and UI reattachment"), null);
+	assert.equal(groupFor(linux, "Verify Windows sessions and UI reattachment"), null);
 	assert.equal(groupFor(mac, "Test Linux runtime symbol staging"), null);
 	assert.equal(groupFor(win, "Test Linux runtime symbol staging"), null);
 	assert.equal(groupFor(linux, "Archive original Linux runtime symbols"), null);
