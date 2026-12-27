@@ -166,7 +166,7 @@ function receiveStatus(status: number, requestId: number) {
 	STATUS_RESOLVERS.get(Number(requestId))?.(status === WGPUStatus_Success);
 }
 
-const makeStatusCallbackInfo = createWebgpuStatusWriter(webgpuStatusSymbols, receiveStatus);
+const makeStatusCallbackInfo = createWebgpuStatusWriter(() => webgpuStatusSymbols(), receiveStatus);
 
 function toBigInt(value: unknown, fallback = 0n) {
 	if (typeof value === "bigint") return value;
@@ -1826,24 +1826,30 @@ class GPUBuffer {
 			}
 
 			const start = performance.now();
-			const poll = () => {
-				if (done) return;
+			const stopped = () => {
+				if (done) return true;
 				if (this.ptr !== bufferPtr || !this._device.ptr) {
 					finish(false, bufferMapError("WebGPU buffer or device was destroyed", "AbortError"));
-					return;
+					return true;
 				}
+				return false;
+			};
+			const poll = () => {
+				if (stopped()) return;
 				try {
 					if (this._device.instancePtr) {
 						WGPUNative.symbols.wgpuInstanceProcessEvents(
 							this._device.instancePtr,
 						);
+						// Event processing can complete a map or retire its owner.
+						if (stopped()) return;
 					}
 					WGPUNative.symbols.wgpuDeviceTick(this._device.ptr);
 				} catch (error) {
 					finish(false, error instanceof Error ? error : undefined);
 					return;
 				}
-				if (done) return;
+				if (stopped()) return;
 				let state: number;
 				try {
 					state = WGPUNative.symbols.wgpuBufferGetMapState(bufferPtr);
@@ -1901,7 +1907,9 @@ class GPUBuffer {
 		const capacity = byteLengthOf.call(dst);
 		const readSize = size ?? capacity;
 		if (!readSize || !validBufferRange(this.size, offset, readSize) || readSize > capacity ||
-			!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) return Promise.resolve(0);
+			!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > Number.MAX_SAFE_INTEGER) {
+			return Promise.resolve(0);
+		}
 		if (this.mapState !== "unmapped") return Promise.resolve(2);
 
 		const native = webgpuReadbackSymbols();
@@ -1927,7 +1935,14 @@ class GPUBuffer {
 				catch { status = 2; }
 				resolve(status === 1 || status === 3 ? status : 2);
 			};
-			this._cancelReadback = () => finish(2);
+			// The native job must survive until a synchronous delivery returns,
+			// including when the driver reenters the host during unmap.
+			let copying = false;
+			let canceled = false;
+			this._cancelReadback = () => {
+				canceled = true;
+				if (!copying) finish(2);
+			};
 			const poll = (pump: boolean) => {
 				if (done) return;
 				if (!this.ptr || !this._device.ptr) return finish(2);
@@ -1941,10 +1956,14 @@ class GPUBuffer {
 					if (done) return;
 					if (!this._device.ptr) return finish(2);
 					const status = WGPUBridge.bufferReadbackStatus(job);
+					if (done) return;
 					if (status === 1) {
 						const available = byteLengthOf.call(dst);
 						if (available < readSize) return finish(2);
-						return finish(native.wgpuBufferReadbackCopyShim(job, ptr(dst), BigInt(available)));
+						copying = true;
+						const result = native.wgpuBufferReadbackCopyShim(job, ptr(dst), BigInt(available));
+						copying = false;
+						return finish(canceled || !this._device.ptr ? 2 : result);
 					}
 					if (status !== 0 || performance.now() >= deadline) return finish(status);
 					timer = setTimeout(poll, 5, true);

@@ -84,6 +84,7 @@ const symbols = {
 	wgpuBufferGetConstMappedRange: (_buffer: number, offset: bigint) => ffi.ptr(mappedMemory, Number(offset)),
 	wgpuBufferGetMapState: () => 2,
 	wgpuDeviceTick: () => {},
+	wgpuInstanceProcessEvents: () => {},
 	wgpuBufferUnmap: () => {},
 	wgpuBufferDestroy: () => {},
 	wgpuBufferRelease: () => {},
@@ -328,6 +329,21 @@ test("destroyed devices cannot complete a pending map successfully", async () =>
 	expect(buffer.mapState).toBe("unmapped");
 });
 
+test("reentrant device destruction during event processing prevents a stale tick", async () => {
+	const owner = new GPUDevice(11, 40);
+	const buffer = new GPUBuffer(29, 16, 1n, owner);
+	const events = spyOn(symbols, "wgpuInstanceProcessEvents").mockImplementationOnce(() => owner.destroy());
+	const tick = spyOn(symbols, "wgpuDeviceTick");
+	try {
+		await expect(buffer.mapAsync(1)).rejects.toMatchObject({ name: "AbortError" });
+		expect(tick).not.toHaveBeenCalled();
+		expect(buffer.mapState).toBe("unmapped");
+	} finally {
+		events.mockRestore();
+		tick.mockRestore();
+	}
+});
+
 test("unsafe map and read ranges fail before allocating or submitting a job", async () => {
 	const buffer = new GPUBuffer(29, 16, 1n, new GPUDevice(11, 40));
 	const dst = new Uint8Array(8);
@@ -437,6 +453,26 @@ test("typed readback releases completed, failed, throwing and invalid jobs", asy
 		status.mockReturnValueOnce(1);
 		copy.mockImplementationOnce(() => { throw new Error("copy failed"); });
 		expect(await buffer.readbackAsync(out)).toBe(2);
+		expect(jobs.at(-1)!.frees).toBe(1);
+	} finally {
+		status.mockRestore();
+		copy.mockRestore();
+	}
+});
+
+test("reentrant readback destruction defers native free until delivery returns", async () => {
+	if (legacy) return;
+	const buffer = new GPUBuffer(33, 16, 1n, device());
+	let freedDuringCopy: number | undefined;
+	const status = spyOn(bridge, "bufferReadbackStatus").mockReturnValueOnce(1);
+	const copy = spyOn(readback, "wgpuBufferReadbackCopyShim").mockImplementationOnce(() => {
+		buffer.destroy();
+		freedDuringCopy = jobs.at(-1)!.frees;
+		return 1;
+	});
+	try {
+		expect(await buffer.readbackAsync(new Uint8Array(4))).toBe(2);
+		expect(freedDuringCopy).toBe(0);
 		expect(jobs.at(-1)!.frees).toBe(1);
 	} finally {
 		status.mockRestore();
