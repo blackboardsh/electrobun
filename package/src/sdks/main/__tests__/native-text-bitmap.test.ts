@@ -11,21 +11,30 @@ import { rasterizeNativeText } from "../proc/nativeTextBitmap";
     const compileTimeoutMs = 60_000;
     let directory: string | undefined;
     let library: string;
+    let probe: string;
 
     beforeAll(() => {
         directory = mkdtempSync(join(tmpdir(), "electrobun-text-"));
         // Cold SDK compilation on Intel can exceed the runtime test's five-second
         // deadline. Give only fixture setup its own bounded compilation window.
         const source = fileURLToPath(new URL("../../../native/macos/ui_text.cpp", import.meta.url));
+        const test = fileURLToPath(new URL("../../../native/macos/ui_text_test.cpp", import.meta.url));
         library = join(directory, "text.dylib");
+        probe = join(directory, "text-probe");
         execFileSync("clang++", [
             "-std=c++20", "-dynamiclib", source, "-o", library,
             "-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "CoreFoundation",
         ], { timeout: compileTimeoutMs });
+        execFileSync("clang++", ["-std=c++20", "-UNDEBUG", test, library, "-o", probe],
+            { timeout: compileTimeoutMs });
     }, compileTimeoutMs + 5_000);
 
     afterAll(() => {
         if (directory) rmSync(directory, { recursive: true, force: true });
+    });
+
+    it("bounds native bitmap allocations and preserves single-line measurement", () => {
+        execFileSync(probe, [], { timeout: 4_000 });
     });
 
     it("preserves dimensions and visible pixels across repeated rasterization", () => {
