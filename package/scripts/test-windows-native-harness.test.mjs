@@ -115,6 +115,7 @@ test("manual workflow selects both native Windows hosts and needs no SDK build o
     "node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs",
     "node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs",
     "node scripts/test-windows-native-harness.mjs",
+    "node scripts/test-windows-ui-native.js",
   ]);
   assert.doesNotMatch(workflow, /submodules:|actions\/cache@|npm (?:ci|install)|build\.ts|dev:matrix|setup-zig|msvc-dev-cmd/);
   assert.match(workflow, /name: Retain native harness diagnostics\n\s+if: always\(\)/);

@@ -63,6 +63,9 @@ jobs:
           EXPECTED_ARCH: ${{ matrix.arch }}
           ELECTROBUN_NATIVE_HARNESS_LOG_DIR: ${{ runner.temp }}/electrobun-native-harness
         run: node scripts/test-windows-native-harness.mjs
+      - name: Exercise Windows UI handlers and timer replacement
+        working-directory: package
+        run: node scripts/test-windows-ui-native.js
       - name: Retain native harness diagnostics
         if: always()
         uses: actions/upload-artifact@v6

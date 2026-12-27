@@ -78,6 +78,47 @@ test("SDK projection, shader generators and their consuming native checks stay l
 	assert.deepEqual(chain, [header, stage, sdkTest]);
 });
 
+test("delayed UI frame fixtures follow native headers and their real launch commands", () => {
+	const native = src + "native/";
+	const cases = [
+		["linux/ui_frame.h", "linux/tests/ui_frame_test.cpp", native + "linux/tests/run_ui_frame.sh",
+			"linux", ["spark-host", "linux-ui-frame"]],
+		["shared/windows_ui_frame_schedule.h", "shared/windows_ui_frame_schedule_test.cpp",
+			"package/scripts/test-windows-ui-native.js", "win",
+			["test:windows-ui-native", "windows-native-harness", "test:vm", "architecture-checks"]],
+		[null, "macos/webview_focus.test.mm", "package/scripts/test-macos-webview-focus.mjs",
+			"macos", ["test:vm", "architecture-checks"]],
+	];
+	for (const [header, testName, command, os, suites] of cases) {
+		const inputs = [header, testName].filter(Boolean).map(name => native + name);
+		const tree = trackedFiles(...inputs, command);
+		for (const input of [...inputs, command]) {
+			const r = analyze(tree, tree, [input]);
+			for (const suite of suites) assert.deepEqual(targets(r, suite), [os], input + " " + suite);
+			assert.ok(r.testFiles.includes(command), input);
+			assert.equal(r.requiredCoverage, "full");
+		}
+	}
+});
+
+test("dynamic UI frame bindings reach every staged wrapper and the macOS Dawn check", () => {
+	const host = src + "ui-core/src/host/electrobun.zig";
+	const wgpu = src + "ui-core/src/render/wgpu.zig";
+	const verify = "package/scripts/verify-spark-devkit.mjs";
+	const testFile = "package/scripts/verify-spark-devkit.test.mjs";
+	const wrappers = ["macos/nativeWrapper.mm", "win/nativeWrapper.cpp", "linux/nativeWrapper.cpp"]
+		.map(name => src + "native/" + name);
+	const tree = trackedFiles(host, wgpu, verify, testFile, ...wrappers, src + "hop/native/test-macos-presenters.sh");
+	for (const input of [host, ...wrappers]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "spark-sdk"), ["linux"], input);
+		const proof = r.recommendations.find(r => r.suite === "spark-sdk").chain;
+		assert.ok(proof.some(file => wrappers.includes(file)), input);
+		assert.deepEqual(proof.slice(-2), [verify, testFile]);
+	}
+	assert.deepEqual(targets(analyze(tree, tree, [wgpu]), "spark-metal-presenters"), ["macos"]);
+});
+
 test("X11 exposure checks follow the real guest, runner, shared bitmap header and Linux view", () => {
 	const native = src + "hop/native/";
 	const folder = native + "fixture/exposure/";

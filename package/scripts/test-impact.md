@@ -68,7 +68,13 @@ steps. They do not imply that a job already runs in release CI.
   build arguments in the Linux x64 build. `spark-native-build` also records
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
-- `spark-metal-presenters` covers the two macOS pixel tests.
+- The UI host dynamically loads the frame timer. A host change reaches all
+  three wrappers and their staged export check. A GLib timer change reaches
+  the Spark host and both Linux release builds. Windows timer fixtures run
+  in the native diagnostic and desktop validation. AppKit timer coverage
+  shares the macOS WebView focus harness.
+- `spark-metal-presenters` covers the two macOS pixel tests and checks the
+  scheduling hook in the staged Dawn library even on a host without a GPU.
   `spark-native-presenters` follows the Linux and Windows fixtures separately
   through their shared launcher. A shared bitmap header or staged shader
   change reaches both. The Linux-only `spark-x11-exposure` runs the staged

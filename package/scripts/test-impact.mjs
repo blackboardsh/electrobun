@@ -71,7 +71,12 @@ function desktopBridge(file) {
 	const name = path.basename(file).split(".")[0];
 	return desktopHeaders.has(name) || /^(?:webview2?|webkit|cef|session)_(?:downloads?|output|resources|network)(?:_|$)/.test(name);
 }
-const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
+const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
+const linuxFrame = native + "linux/tests/run_ui_frame.sh";
+const macFocus = "package/scripts/test-macos-webview-focus.mjs";
+const winUi = "package/scripts/test-windows-ui-native.js";
+const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
+const uiHost = src + "ui-core/src/host/electrobun.zig";
 const macRunner = "package/scripts/test-macos-native.mjs";
 const winRunner = "package/scripts/test-windows-native-harness.mjs";
 const sparkRunner = src + "browser/hop/test-bindings.mjs";
@@ -137,6 +142,16 @@ featureEdges.push(
 	[sparkSockets, src + "hop/native/test-linux.sh"],
 	[src + "hop/native/component_device_test.zig", src + "hop/native/test-linux.sh"],
 	[src + "native/macos/spark_mask_hit_test.mm", sparkKitchen],
+	// The desktop UI host resolves its optional frame timer dynamically.
+	// The release kit checks each wrapper's exports even without a display.
+	...["linux/nativeWrapper.cpp", "win/nativeWrapper.cpp", "macos/nativeWrapper.mm"]
+		.flatMap(name => [[uiHost, native + name], [native + name, verifyDevkit]]),
+	[verifyDevkit, "package/scripts/verify-spark-devkit.test.mjs"],
+	[native + "macos/webview_focus.test.mm", macFocus],
+	[native + "macos/nativeWrapper.mm", macFocus],
+	[native + "shared/windows_ui_frame_schedule_test.cpp", winUi],
+	[native + "win/nativeWrapper.cpp", winUi],
+	[src + "ui-core/src/render/wgpu.zig", metalPresenters],
 	[src + "sdks/hop/starter/icon.png", sparkSidecars],
 	...[...nativeBuildInputs, src + "hop/native/build.zig", src + "hop/native/rpc.js",
 		src + "sdks/zig/thunder.zig"].map(name => [name, nativeBuild]),
@@ -434,6 +449,13 @@ export function analyze(base, head, changed) {
 				if (windowsContracts.has(file)) probe("test:windows-release-contract", ["win"]);
 				if (file === "package/scripts/windows-signing-test.test.mjs") probe("windows-signing-certificates", ["win"]);
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
+				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
+				if (file === macFocus) probe("test:vm", ["macos"]);
+				if (file === winUi) {
+					probe("windows-native-harness", ["win"]);
+					probe("test:windows-ui-native", ["win"]);
+					probe("test:vm", ["win"]);
+				}
 				if (file === nativePresenters) probe("spark-native-presenters", ["linux", "win"]);
 				if (file === x11Exposure) probe("spark-x11-exposure", ["linux"]);
 				if (file === sparkKitchen) probe("spark-kitchen");

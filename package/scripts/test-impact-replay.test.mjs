@@ -80,6 +80,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
 		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
 		[linux, "Verify Spark X11 exposure recovery", "linux/spark-x11-exposure"],
+		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
 		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
 		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
 		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],
@@ -100,6 +101,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(linux, "Test Windows release validation contract"), null);
 	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
+	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);
 	assert.equal(groupFor(win, "Verify Windows Kitchen signatures"), null);
 	assert.equal(groupFor(mac, "Test normal installer lifecycle on Windows"), null);
 	assert.equal(groupFor(mac, "Build for darwin-x64"), null);
