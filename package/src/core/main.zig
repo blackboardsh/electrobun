@@ -4053,6 +4053,14 @@ export fn endWindowMove() void {
     stop_window_move();
 }
 
+// Keep the existing createWebview ABI. The calling thread consumes the
+// override at entry so a failed creation cannot affect a subsequent view.
+threadlocal var next_webview_browser_accelerators_enabled = true;
+
+export fn setNextWebviewBrowserAcceleratorKeysEnabled(enabled: bool) void {
+    next_webview_browser_accelerators_enabled = enabled;
+}
+
 export fn createWebview(
     window_id: u32,
     host_webview_id: u32,
@@ -4077,6 +4085,8 @@ export fn createWebview(
     start_passthrough: bool,
     spell_check: bool,
 ) u32 {
+    const browser_accelerators_enabled = next_webview_browser_accelerators_enabled;
+    next_webview_browser_accelerators_enabled = true;
     clearLastError();
     _ = _host_bridge_handler;
     rememberDefaultWebviewCallbacks(
@@ -4187,6 +4197,12 @@ export fn createWebview(
     defer allocator.free(electrobun_preload_script);
 
     set_next_webview_flags(start_transparent, start_passthrough);
+    if (builtin.os.tag == .windows and !browser_accelerators_enabled) {
+        const SetNextWebviewBrowserAcceleratorsFn = *const fn (bool) callconv(.c) void;
+        if (lookupNativeSymbol(SetNextWebviewBrowserAcceleratorsFn, "setNextWebviewBrowserAcceleratorKeysEnabled")) |set_enabled| {
+            set_enabled(false);
+        }
+    }
 
     const callbacks = NativeWebviewCallbacks.init(builtin.os.tag, navigation_callback, webview_event_handler);
     const webview_ptr = init_webview(

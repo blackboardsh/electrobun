@@ -89,6 +89,7 @@ export type BrowserViewOptions<T = undefined> = {
 	// Enables macOS system spell checking for native WKWebView content.
 	// Unsupported renderers/platforms leave their behavior unchanged.
 	spellCheck: boolean;
+	browserAcceleratorKeysEnabled?: boolean;
 	// renderer:
 };
 
@@ -155,6 +156,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	startTransparent: boolean = false;
 	startPassthrough: boolean = false;
 	spellCheck: boolean = false;
+	browserAcceleratorKeysEnabled: boolean = true;
 	isRemoved: boolean = false;
 
 	get ptr(): Pointer | null {
@@ -208,6 +210,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		this.startTransparent = options.startTransparent ?? false;
 		this.startPassthrough = options.startPassthrough ?? false;
 		this.spellCheck = options.spellCheck ?? false;
+		this.browserAcceleratorKeysEnabled = options.browserAcceleratorKeysEnabled ?? true;
 
 		const target = prepared ?? stream;
 		if (target) {
@@ -267,6 +270,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			startTransparent: this.startTransparent,
 			startPassthrough: this.startPassthrough,
 			spellCheck: this.spellCheck,
+			browserAcceleratorKeysEnabled: this.browserAcceleratorKeysEnabled,
 			// transparent is looked up from parent window in native.ts
 		});
 	}
@@ -776,6 +780,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		view.startTransparent = options.startTransparent ?? false;
 		view.startPassthrough = options.startPassthrough ?? false;
 		view.spellCheck = options.spellCheck ?? false;
+		view.browserAcceleratorKeysEnabled = options.browserAcceleratorKeysEnabled ?? true;
 		view.isRemoved = false;
 		BrowserViewMap[id] = view as BrowserView<any>;
 		return view;

@@ -3992,6 +3992,7 @@ public:
 
     std::shared_ptr<WebView2Navigation> navigation;
     std::string partitionIdentifier;
+    bool browserAcceleratorKeysEnabled = true;
     const WebView2Network* network = nullptr;
     std::wstring networkFolder;
     std::string pendingUrl;
@@ -8020,7 +8021,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                  bool startTransparent,
                                                  bool startPassthrough,
                                                  bool transparent,
-                                                 bool sandbox) {
+                                                 bool sandbox,
+                                                 bool browserAcceleratorKeysEnabled) {
     // Check if WebView2 runtime is available
     LPWSTR versionInfo = nullptr;
     HRESULT result = GetAvailableCoreWebView2BrowserVersionString(nullptr, &versionInfo);
@@ -8046,6 +8048,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
     auto view = std::make_shared<WebView2View>(webviewId, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler, sandbox);
     view->partitionIdentifier = partitionStr;
+    view->browserAcceleratorKeysEnabled = browserAcceleratorKeysEnabled;
     view->network = networkProfiles.begin(partitionStr);
     view->hwnd = hwnd;
     view->parentWindow = hwnd;
@@ -8185,11 +8188,16 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 ctrl3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
                             }
 
-                            // Let WebView2 participate in Win32 non-client hit
-                            // testing for CSS app-region elements. Older runtimes
-                            // simply fail QueryInterface and retain the JS fallback.
                             ComPtr<ICoreWebView2Settings> settings;
                             if (webview && SUCCEEDED(webview->get_Settings(&settings)) && settings) {
+                                if (!view->browserAcceleratorKeysEnabled) {
+                                    ComPtr<ICoreWebView2Settings3> settings3;
+                                    if (SUCCEEDED(settings.As(&settings3)) && settings3) {
+                                        settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+                                    }
+                                }
+                                // Use native hit testing for CSS app-region
+                                // when the runtime supports it.
                                 ComPtr<ICoreWebView2Settings9> settings9;
                                 if (SUCCEEDED(settings.As(&settings9)) && settings9) {
                                     settings9->put_IsNonClientRegionSupportEnabled(TRUE);
@@ -9602,6 +9610,11 @@ static struct {
     bool startPassthrough;
 } g_nextWebviewFlags = {false, false};
 static AllowedProtocols g_nextAllowedProtocols = {true, false};
+static thread_local bool nextBrowserAcceleratorKeysEnabled = true;
+
+ELECTROBUN_EXPORT void setNextWebviewBrowserAcceleratorKeysEnabled(bool enabled) {
+    nextBrowserAcceleratorKeysEnabled = enabled;
+}
 
 ELECTROBUN_EXPORT void setNextWebviewFlags(bool startTransparent, bool startPassthrough) {
     g_nextWebviewFlags.startTransparent = startTransparent;
@@ -9638,6 +9651,8 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     g_nextWebviewFlags = {false, false};
     const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
     g_nextAllowedProtocols = {true, false};
+    const bool browserAcceleratorKeysEnabled = nextBrowserAcceleratorKeysEnabled;
+    nextBrowserAcceleratorKeysEnabled = true;
     if (renderer && strcmp(renderer, "cef") == 0 && partitionIdentifier &&
         networkProfiles.begin(partitionIdentifier)) return nullptr;
     {
@@ -9669,7 +9684,7 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                                               eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
                                               electrobunPreloadScript, customPreloadScript,
                                               startTransparent, startPassthrough,
-                                              transparent, sandbox);
+                                              transparent, sandbox, browserAcceleratorKeysEnabled);
         view = webview2View.get();
     }
 

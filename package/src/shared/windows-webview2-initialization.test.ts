@@ -23,6 +23,17 @@ const view = section("class WebView2View : public AbstractView", "ComPtr<ICoreWe
 const controllerCompletion = section("auto controllerCompletedHandler =", "const auto held = g_webview2TestHeldControllers.find(view->webviewId);");
 
 describe("Windows WebView2 asynchronous initialization source contracts", () => {
+	test("applies a view's browser accelerator opt-out before navigation", () => {
+		const init = section("ELECTROBUN_EXPORT AbstractView* initWebview(", "ELECTROBUN_EXPORT AbstractView* initWGPUView(");
+		precedes(init, "const bool browserAcceleratorKeysEnabled = nextBrowserAcceleratorKeysEnabled;", "nextBrowserAcceleratorKeysEnabled = true;");
+		expect(init).toContain("transparent, sandbox, browserAcceleratorKeysEnabled");
+
+		const creation = section("static std::shared_ptr<WebView2View> createWebView2View(", "// Create WebView2 environment");
+		precedes(creation, "view->browserAcceleratorKeysEnabled = browserAcceleratorKeysEnabled;", "MainThreadDispatcher::dispatch_sync(");
+		precedes(controllerCompletion, "if (!view->browserAcceleratorKeysEnabled)", "settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);");
+		precedes(controllerCompletion, "settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);", "// Navigate to URL or load pending HTML");
+	});
+
 	test("registers ownership before controller creation can enqueue initial navigation", () => {
 		const creation = section("// Store URL and scripts in view to survive async callbacks", "// Create WebView2 environment");
 		precedes(creation, "retainAbstractView(view);", "MainThreadDispatcher::dispatch_sync(");

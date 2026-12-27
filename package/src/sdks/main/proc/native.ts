@@ -346,6 +346,10 @@ const core = (() => {
 				args: [FFIType.bool, FFIType.bool],
 				returns: FFIType.void,
 			},
+			setNextWebviewBrowserAcceleratorKeysEnabled: {
+				args: [FFIType.bool],
+				returns: FFIType.void,
+			},
 			getWebviewPointer: {
 				args: [FFIType.u32],
 				returns: FFIType.ptr,
@@ -2096,6 +2100,7 @@ const _ffiImpl = {
 			startTransparent: boolean;
 			startPassthrough: boolean;
 			spellCheck: boolean;
+			browserAcceleratorKeysEnabled: boolean;
 		}): number => {
 			const {
 				windowId,
@@ -2121,6 +2126,9 @@ const _ffiImpl = {
 				allowedProtocols.appData,
 			);
 
+			core_.symbols.setNextWebviewBrowserAcceleratorKeysEnabled(
+				params.browserAcceleratorKeysEnabled,
+			);
 			const webviewId = core_.symbols.createWebview(
 				windowId,
 				hostWebviewId || 0,

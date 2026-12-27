@@ -59,6 +59,7 @@ export type WindowOptionsType<T = undefined> = {
 	passthrough: boolean;
 	// Enables macOS system spell checking for native WKWebView content.
 	spellCheck: boolean;
+	browserAcceleratorKeysEnabled?: boolean;
 	hidden?: boolean;
 	navigationRules: string | null;
 	// Sandbox mode: when true, disables RPC and only allows event emission
@@ -132,6 +133,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 	transparent: boolean = false;
 	passthrough: boolean = false;
 	spellCheck: boolean = false;
+	readonly browserAcceleratorKeysEnabled: boolean = true;
 	hidden: boolean = false;
 	trafficLightOffset: { x: number; y: number } = { x: 0, y: 0 };
 	navigationRules: string | null = null;
@@ -178,6 +180,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		this.transparent = options.transparent ?? false;
 		this.passthrough = options.passthrough ?? false;
 		this.spellCheck = options.spellCheck ?? false;
+		this.browserAcceleratorKeysEnabled = options.browserAcceleratorKeysEnabled ?? true;
 		this.hidden = options.hidden ?? false;
 		this.trafficLightOffset = {
 			x: options.trafficLightOffset?.x ?? 0,
@@ -300,6 +303,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			partition: partition ?? null,
 			startPassthrough: this.passthrough,
 			spellCheck: this.spellCheck,
+			browserAcceleratorKeysEnabled: this.browserAcceleratorKeysEnabled,
 		};
 
 		try {
