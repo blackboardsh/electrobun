@@ -1,0 +1,50 @@
+# Compare published Spark apps on CI
+
+The [performance workflow](../../../../.github/workflows/performance.yml)
+accepts a manual `studio_version` with an exact published beta version.
+Omit `studio_baseline` for a single build. To check variability, set both
+versions to the same beta. To compare two releases, keep the hardware,
+renderer and workload the same within each job.
+
+```sh
+# A/A control on the primary desktop runners
+gh workflow run performance.yml --ref main \
+  -f studio_version=2.0.9-beta.55 -f studio_baseline=2.0.9-beta.55 \
+  -f studio_platform=primary -f studio_workload=all \
+  -f studio_cpu=true -f studio_samples=4
+
+# Set CANDIDATE to a published beta version without the v prefix
+gh workflow run performance.yml --ref main \
+  -f "studio_version=${CANDIDATE:?}" -f studio_baseline=2.0.9-beta.55 \
+  -f studio_platform=macos-arm64 -f studio_workload=metal-editor \
+  -f studio_cpu=false -f studio_samples=8
+```
+
+- `studio_platform` selects `primary` (macos-arm64, linux-x64 and windows-x64),
+  `all` (also macos-x64, linux-arm64 and windows-arm64), or any one of these six.
+- `studio_workload=all` runs `startup` with five seconds idle, `input` and
+  `editor` in sequence. Select `idle` for 60 seconds per measured launch.
+  Select `metal-input` or `metal-editor` on one Mac with `studio_cpu=false`
+  for separate submission, GPU and available presentation timings.
+- `studio_samples` accepts 2, 4 or 8 measured rounds per kit and mode.
+  Each kit runs both releaseSmall and releaseFast with a warmup. Two kits
+  share the baseline compiler's guest and alternate in ABBA order.
+- `studio_cpu=true` forces software. Automatic rendering can fall back.
+  The Linux probe uses its own Xvfb software display. Older [Windows](windows.md)
+  kits can lack renderer markers and wait for evidence in automatic mode.
+  Prefer software for their interactive comparisons. A driver API alone
+  cannot identify physical hardware.
+
+Each job verifies the official index, target, byte count and SHA-256 before
+extracting the Core kit. It checks the manifest and native runtime architecture
+before running any kit code. The `studio-<target>-<attempt>` artifact contains
+`releases.json` with versioned URLs and digests plus one raw [Studio
+report](README.md) per workload. The summary shows measured medians, balanced
+candidate minus baseline changes, median absolute deviation and complete block
+counts. A missing timing remains unavailable. Guest acknowledgements can
+precede display presentation.
+
+Inspect `pairing.control` to confirm matching packaged binaries for A/A.
+Runner images, display settings and host load may differ across invocations.
+Keep any performance conclusion scoped to matched pairs. These manual results
+do not populate a shared historical baseline or alter release gates.
