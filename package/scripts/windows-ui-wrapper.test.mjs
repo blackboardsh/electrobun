@@ -19,7 +19,7 @@ function fixture(t) {
 	return { root, native, put };
 }
 
-test("automatic selection follows both compilation units and transitive quoted headers", t => {
+test("automatic selection follows every compilation unit and transitive quoted headers", t => {
 	const { root, native, put } = fixture(t);
 	const wrapper = put("src/native/win/nativeWrapper.cpp", [
 		'#include <Windows.h>', '#include "dawn/webgpu.h"', '#include "include/cef_app.h"',
@@ -28,6 +28,8 @@ test("automatic selection follows both compilation units and transitive quoted h
 	const html = put("src/native/shared/webview_html.cpp", '#include "html-only.h"');
 	const owned = [
 		wrapper, html,
+		put("src/native/shared/wgpu_cube.cpp", '#include "wgpu_cube.h"'),
+		put("src/native/shared/wgpu_cube.h", '#include "dawn/webgpu.h"'),
 		put("src/native/shared/webview_init.h", '# include "nested.h"'),
 		put("src/native/shared/nested.h", '#include "webview_init.h"'),
 		put("src/native/win/local.h", '#include "..\\shared\\nested.h"'),
@@ -61,6 +63,7 @@ test("explicit installed wrappers bypass source timestamps and implicit discover
 	put("dist/libNativeWrapper.dll", "", 300);
 	put("src/native/win/nativeWrapper.cpp", '#include "lost.h"');
 	put("src/native/shared/webview_html.cpp");
+	put("src/native/shared/wgpu_cube.cpp");
 	assert.throws(() => resolveWindowsUiWrapper(root), /lost\.h/);
 	assert.equal(resolveWindowsUiWrapper(root, installed), installed);
 });
