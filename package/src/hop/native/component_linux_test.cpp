@@ -1,10 +1,13 @@
 // Headless presenter ABI test. Run with either output of component_linux_shader.py:
 // c++ -std=c++17 -I<shader-dir> component_linux_test.cpp -o <test> && <test>
 // No DISPLAY, GPU or running GLib loop is used by the fake dynamic loader.
+// Also run staged GLSL on a real offscreen Mesa context (no X server):
+// LIBGL_ALWAYS_SOFTWARE=1 HOP_TEST_GL=1 <test>
 #include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
+#include "component_opacity_test.h"
 
 static void *load(const char *, int);
 static void *lookup(void *, const char *);
@@ -21,6 +24,7 @@ static int webkitFallbacks;
 extern "C" void thunderPrepareSoftwareUI() { ++webkitFallbacks; }
 #endif
 
+static void *offscreenEGL;
 static int handles[16];
 static Display *host = (Display *)&handles[0], *connection = (Display *)&handles[1];
 static const char *renderer = "hardware";
@@ -59,6 +63,38 @@ static void *lookup(void *library, const char *symbol) {
 #define FAKE(name, ...) if (!strcmp(symbol, #name)) return (void *)(+__VA_ARGS__)
 #define API(name, ...) if (!strcmp(symbol, #name)) { decltype(LinuxGL::name) f = __VA_ARGS__; return (void *)f; }
 #define EMPTY(name) if (!strcmp(symbol, #name)) return (void *)noop((decltype(LinuxGL::name))nullptr)
+    // Keep the existing X11 stubs, substituting a real pbuffer for the
+    // window's pixmap. EGL calls and all GL entry points use the driver.
+    if (offscreenEGL && !strncmp(symbol, "egl", 3)) {
+        API(eglGetPlatformDisplay, [](unsigned, void *, const intptr_t *) {
+            auto get = (decltype(LinuxGL::eglGetPlatformDisplay))dlsym(offscreenEGL, "eglGetPlatformDisplay");
+            assert(get);
+            return get(0x31dd /* EGL_PLATFORM_SURFACELESS_MESA */, nullptr, nullptr);
+        });
+        API(eglChooseConfig, [](void *d, const int *, void **configs, int size, int *count) {
+            auto choose = (decltype(LinuxGL::eglChooseConfig))dlsym(offscreenEGL, "eglChooseConfig");
+            assert(choose);
+            const int attrs[] = {0x3033, 1, 0x3040, 8, // PBUFFER_BIT, OPENGL_BIT
+                                 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038};
+            return choose(d, attrs, configs, size, count);
+        });
+        API(eglCreatePixmapSurface, [](void *d, void *config, Window, const int *) {
+            using Create = void *(*)(void *, void *, const int *);
+            auto create = (Create)dlsym(offscreenEGL, "eglCreatePbufferSurface");
+            assert(create);
+            const int size[] = {0x3057, 64, 0x3056, 64, 0x3038}; // EGL_WIDTH, EGL_HEIGHT
+            return create(d, config, size);
+        });
+        API(eglGetConfigAttrib, [](void *d, void *cfg, int attr, int *value) {
+            // Match the fake X11 visual. A surfaceless config has no X visual.
+            if (attr == 0x302e) { *value = 11; return 1u; }
+            auto get = (decltype(LinuxGL::eglGetConfigAttrib))dlsym(offscreenEGL, "eglGetConfigAttrib");
+            assert(get);
+            return get(d, cfg, attr, value);
+        });
+        return dlsym(offscreenEGL, symbol);
+    }
+
     FAKE(wgpuViewGetNativeHandle, [](void *) -> void * { return (void *)5; });
     FAKE(wgpuViewGetNativeDisplay, [](void *) -> void * { return host; });
     FAKE(g_timeout_add_full, [](int priority, unsigned ms, int (*fn)(void *), void *ctx, void (*freeJob)(void *)) {
@@ -208,6 +244,44 @@ static void *lookup(void *library, const char *symbol) {
 #undef EMPTY
 }
 
+static void opacityPixels() {
+    offscreenEGL = dlopen("libEGL.so.1", RTLD_NOW);
+    assert(offscreenEGL);
+    LinuxUI ui{};
+    ui.window = (void *)5;
+    ui.display = host;
+    auto &gl = ui.gpu;
+    bool driverless = false;
+    if (!gl.open(host, 5, driverless)) {
+        // The production presenter rejects llvmpipe for X11 presentation.
+        // Exercise its actual shader path on that context without changing
+        // the fallback decision or relying on pixels in the X11 window.
+        assert(driverless && gl.context && gl.glGetString && gl.glGetError);
+        LinuxGL::Current current(gl);
+        assert(gl.eglBindAPI(LinuxGL::openGL) && current.bind());
+        assert(gl.setup());
+    }
+    using ReadPixels = void (*)(int, int, int, int, unsigned, unsigned, void *);
+    auto readPixels = (ReadPixels)gl.eglGetProcAddress("glReadPixels");
+    assert(readPixels);
+    compareRectOpacityRGBA([&](const RectOpacityScene &scene, uint8_t *pixels) {
+        assert(componentNativeRender(&ui, 64, 64, 1, scene.prim, scene.bytes, false, nullptr, 0,
+                                     scene.layerCount ? scene.ops : nullptr, scene.layerCount));
+        assert(bool(gl.targets[1].id) == bool(scene.layerCount));
+        LinuxGL::Current current(gl);
+        assert(gl.eglBindAPI(LinuxGL::openGL) && current.bind());
+        // The RGBA8 source holds the unflipped image from the final blit.
+        gl.glBindFramebuffer(LinuxGL::framebuffer, gl.fbo);
+        readPixels(0, 0, 64, 64, LinuxGL::rgba, LinuxGL::byte, pixels);
+        assert(!gl.glGetError());
+    });
+    gl.close();
+    assert(!liveConnections && !pixmaps);
+    dlclose(offscreenEGL);
+    offscreenEGL = nullptr;
+    puts("Linux Thunder OpenGL opacity pixels passed");
+}
+
 static void pictureBudget() {
     auto *ui = (LinuxUI *)componentNativeCreate(1, handles);
     assert(ui && !componentNativeSoftware(ui));
@@ -312,6 +386,9 @@ int main() {
     assert(!pixmaps);
     regionTest = false;
     presented = 0;
+    const char *glTest = getenv("HOP_TEST_GL");
+    const bool pixels = glTest && !strcmp(glTest, "1");
+    if (pixels) assert(vs_main_glsl && fs_main_glsl && "Generate GLSL with Naga for the OpenGL test");
     if (!vs_main_glsl) return 0;
 
     eglAvailable = true;
@@ -370,4 +447,5 @@ int main() {
     failWait = false;
     renderer = "hardware";
     pictureBudget();
+    if (pixels) opacityPixels();
 }

@@ -9,6 +9,9 @@
 #endif
 #include <assert.h>
 #include <stdio.h>
+#if defined(_WIN32) && defined(HOP_TEST_WARP)
+#include "component_opacity_test.h"
+#endif
 using namespace component_windows;
 
 static void composition() {
@@ -236,7 +239,7 @@ static void warp() {
     heap.Type = D3D12_HEAP_TYPE_READBACK;
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    d.Width = 256;
+    d.Width = 64 * 256; // one aligned RGBA8 row per scanline
     d.Height = 1;
     d.Format = DXGI_FORMAT_UNKNOWN;
     d.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -254,32 +257,35 @@ static void warp() {
         instances[i][38] = 7;
         instances[i][28] = 0.5f;
     }
-    auto pixel = [&](Frame frame, unsigned count, unsigned channel, int expected) {
-        size_t len = count * sizeof(instances[0]);
+    auto render = [&](Frame frame, const void *data, size_t len, uint8_t *pixels) {
         assert(frame.validate(64, 64, len));
         assert(ui.prepareLayers(frame, 64, 64) && ui.prepareImages(frame));
-        assert(ui.record(color, frame, 64, 64, 1, instances, len));
+        assert(ui.record(color, frame, 64, 64, 1, data, len));
         transition(gpu.cmd, color, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
         src.pResource = color;
         dst.pResource = readback;
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Footprint = {Surface::format, 1, 1, 1, 256};
-        D3D12_BOX middle = {31,31,0,32,32,1};
-        gpu.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, &middle);
+        dst.PlacedFootprint.Footprint = {Surface::format, 64, 64, 1, 256};
+        gpu.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         transition(gpu.cmd, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
         assert(SUCCEEDED(gpu.cmd->Close()));
         ID3D12CommandList *lists[] = {gpu.cmd};
         gpu.queue->ExecuteCommandLists(1, lists);
         assert(gpu.sync());
-        D3D12_RANGE reads = {0,4}, writes = {};
+        D3D12_RANGE reads = {0,64*256}, writes = {};
         void *mapped = nullptr;
         assert(SUCCEEDED(readback->Map(0, &reads, &mapped)));
-        auto rgba = static_cast<const uint8_t *>(mapped);
+        memcpy(pixels, mapped, reads.End);
+        readback->Unmap(0, &writes);
+    };
+    auto pixel = [&](Frame frame, unsigned count, unsigned channel, int expected) {
+        uint8_t pixels[64*64*4];
+        render(frame, instances, count * sizeof(instances[0]), pixels);
+        auto rgba = pixels + (31 * 64 + 31) * 4;
         for (unsigned i = 0; i < 3; ++i)
             assert(abs(int(rgba[i]) - (i == channel ? expected : 0)) <= 1);
         assert(rgba[3] == 255);
-        readback->Unmap(0, &writes);
     };
     uint8_t texel[4] = {255,0,0,255};
     uintptr_t images[][6] = {{1,1,1,1,1,(uintptr_t)texel}};
@@ -305,6 +311,11 @@ static void warp() {
     instances[1][2] = instances[1][6] = 32;
     const uint32_t blur[][2] = {{2,2},{0,4},{64,64},{0x3f000000,1},{0x3f800000,0x3e800000}};
     pixel({nullptr,0,blur,5,0,0}, 2, 0, 191);
+    compareRectOpacityRGBA([&](const RectOpacityScene &scene, uint8_t *pixels) {
+        Frame frame{nullptr, 0, scene.layerCount ? scene.ops : nullptr, scene.layerCount, 0, 0};
+        render(frame, scene.prim, scene.bytes, pixels);
+        assert(bool(ui.layers[0].texture) == bool(scene.layerCount));
+    });
     drop(readback);
     drop(color);
     ui.disableGPU();

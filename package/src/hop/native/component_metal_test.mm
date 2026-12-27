@@ -4,6 +4,7 @@
 //   xcrun clang++ -std=c++20 -fobjc-arc -I"$out" -framework Cocoa -framework Metal -framework QuartzCore component_metal_test.mm -o "$out/test"
 //   "$out/test"
 #include "component_presenter.mm"
+#include "component_opacity_test.h"
 
 // Host just the Spark UI bridge. The scene view is never mounted here.
 @protocol SparkHostView
@@ -206,51 +207,26 @@ static int compareImageOpacity(MetalUI &m, TestLayer *layer) {
 static int compareRectOpacity(MetalUI &m, TestLayer *layer) {
     const unsigned w=m.timingID ? 1280 : 64, h=m.timingID ? 720 : 64;
     const unsigned repeats=m.timingID ? 8 : 1;
-    const uint32_t ops[][2]={{1,1},{2,0}};
-    for (int i=0;i<4;++i) @autoreleasepool {
-        float p[3][56]={};
-        for (auto &r:p) {
-            r[2]=r[6]=r[42]=w;
-            r[3]=r[7]=r[43]=h;
-            r[32]=r[35]=1;
-        }
-        if (i&1) p[0][14]=p[0][15]=1;
-        auto &r=p[1];
-        r[0]=7.25f; r[1]=9.5f; r[2]=46; r[3]=42;
-        r[4]=8.25f; r[5]=10.5f; r[6]=44; r[7]=40;
-        if (i) r[8]=r[9]=r[10]=r[11]=6.25f;
-        r[12]=.47f; r[13]=.23f; r[14]=.15f; r[15]=i&1 ? 1 : .68f;
-        if (i>=2) {
-            r[39]=1;
-            r[40]=13.25f; r[41]=12; r[42]=49; r[43]=47.75f;
-            r[44]=13.25f; r[45]=12; r[46]=35.75f; r[47]=35.75f;
-            r[48]=r[49]=r[50]=r[51]=9;
-        }
-        p[2][38]=7;
-        p[2][28]=i==3 ? .0625f : .45f;
-        auto draw=[&](bool folded) {
-            if (m.timingID) fprintf(stderr,"rect-opacity stream=%u case=%d folded=%d frames=%u..%u\n",
-                                    m.timingID,i,folded,m.frames+1,m.frames+repeats);
+    for (unsigned i=0;i<RectOpacityScene::cases;++i) @autoreleasepool {
+        RectOpacityScene scene(i,w,h);
+        auto draw=[&]() {
+            if (m.timingID) fprintf(stderr,"rect-opacity stream=%u case=%u folded=%d frames=%u..%u\n",
+                                    m.timingID,i,!scene.layerCount,m.frames+1,m.frames+repeats);
             for (unsigned k=0;k<repeats;++k) @autoreleasepool {
-                if (!m.thunderUIRender(w,h,1,p,(folded ? 2 : 3)*sizeof(*p),false,
-                                       nullptr,0,folded ? nullptr : ops,folded ? 0 : 2)) return false;
+                if (!m.thunderUIRender(w,h,1,scene.prim,scene.bytes,false,nullptr,0,
+                                       scene.layerCount ? scene.ops : nullptr,scene.layerCount)) return false;
             }
             return true;
         };
-        if (!draw(false) || !m.layers[0]) return 55;
+        if (!draw() || !m.layers[0]) return 55;
         auto expected=readback(m,layer);
-        r[31]=p[2][28];
-        for (int j=0;j<4;++j) {
-            r[16+j]=r[12+j];
-            r[12+j]*=r[31];
-        }
-        if (!draw(true) || m.layers[0]) return 56;
+        scene.fold();
+        if (!draw() || m.layers[0]) return 56;
         auto actual=readback(m,layer);
         if (expected.length!=w*h*4 || actual.length!=expected.length) return 57;
         const auto *a=static_cast<const uint8_t *>(actual.bytes);
         const auto *b=static_cast<const uint8_t *>(expected.bytes);
-        if (!b[(30*w+30)*4+2] || b[2]) return 58;
-        for (NSUInteger j=0;j<expected.length;++j) if (abs(a[j]-b[j])>1) return 59;
+        if (!scene.matches(b,a,2)) return 58; // BGRA8 drawable
     }
     return 0;
 }
