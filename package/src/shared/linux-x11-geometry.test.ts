@@ -232,10 +232,16 @@ describe("Linux X11 geometry integration", () => {
 			"queryParentPhysicalBounds",
 		);
 		const clientClass = source.slice(
-			source.indexOf("class ElectrobunClient"),
+			source.indexOf("class ElectrobunClient : public CefClient"),
 			source.indexOf("class CEFWebViewImpl : public AbstractView"),
 		);
 
+		// Geometry borrows the same display that the asynchronous CEF client
+		// retains beyond the lifetime of the parent window.
+		const createParent = balancedBlock(source, "void* createX11Window(");
+		expect(createParent).toContain("std::make_shared<X11Connection>(display)");
+		expect(createParent).toContain("x11win->connection = std::move(connection)");
+		expect(createParent).toContain("x11win->display = display;");
 		expect(cefClass).toMatch(/Display\s*\*\s*parentXDisplay/);
 		expect(createBrowser).toMatch(
 			/parentXDisplay\s*=\s*x11win->display/,
@@ -244,8 +250,11 @@ describe("Linux X11 geometry integration", () => {
 		expect(cefClass).not.toContain("gdk_x11_get_default_xdisplay");
 		expect(clientClass).not.toContain("gdk_x11_get_default_xdisplay");
 		expect(createBrowser).toMatch(
-			/SetParentWindowHandle\s*\(\s*x11win->window\s*,\s*x11win->display\s*\)/,
+			/SetParentWindowHandle\s*\(\s*x11win->window\s*,\s*x11win->connection->display\s*\)/,
 		);
+		expect(clientClass).toMatch(/std::shared_ptr<Display>\s+parent_display_\s*;/);
+		const setParent = balancedBlock(clientClass, "void SetParentWindowHandle");
+		expect(setParent).toMatch(/parent_display_\s*=\s*parent_display\s*;/);
 
 		const fullSizeAssignment = constructor.search(
 			/(?:this->)?fullSize\s*=\s*autoResize/,
@@ -269,7 +278,7 @@ describe("Linux X11 geometry integration", () => {
 		expect(createdFullSizeBranch).toContain("queryParentPhysicalBounds");
 	});
 
-	test("removes children before destroying either parent-window close path", () => {
+	test("detaches children before retiring the parent on both close paths", () => {
 		const processEvents = balancedBlock(source, "gboolean process_x11_events");
 		const deferredClose = processEvents.slice(
 			processEvents.indexOf("for (uint32_t windowId : windows_to_close)"),
@@ -283,10 +292,12 @@ describe("Linux X11 geometry integration", () => {
 			const removeChildren = closePath.indexOf(
 				"removeCEFViewsForParentWindow",
 			);
-			const destroyParent = closePath.indexOf("XDestroyWindow");
+			const retireParent = closePath.indexOf("connection->retireParent");
+			// Pending native child creation still uses the XID.
+			expect(closePath).not.toContain("XDestroyWindow(");
 
 			expect(removeChildren).toBeGreaterThan(-1);
-			expect(destroyParent).toBeGreaterThan(removeChildren);
+			expect(retireParent).toBeGreaterThan(removeChildren);
 			expectCallAfterLatestMutexScope(
 				closePath,
 				"removeCEFViewsForParentWindow",
@@ -294,7 +305,7 @@ describe("Linux X11 geometry integration", () => {
 			);
 			expectCallAfterLatestMutexScope(
 				closePath,
-				"XDestroyWindow",
+				"connection->retireParent",
 				"g_x11WindowsMutex",
 			);
 		}

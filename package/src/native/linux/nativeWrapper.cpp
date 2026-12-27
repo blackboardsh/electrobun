@@ -44,7 +44,8 @@
 #include "ui_focus.h"
 #include "ui_frame.h"
 #include "x11_event_source.h"
-#include "x11_osr_input.h"
+#include "x11_parent_connection.h"
+#include "cef_deferred_close.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_session_network.h"
@@ -349,31 +350,9 @@ GtkWidget* createApplicationMenuBar(const std::vector<MenuJsonValue>& items, Zig
 void applyApplicationMenuToWindow(GtkWidget* window);
 void initializeGTK();
 
-struct UIXim {
-    Display* display;
-    XIM im;
-    XIMStyle style;
-};
-
 class ElectrobunClient;
 using OSRInput = X11OSRInput<CefRefPtr<ElectrobunClient>>;
-
-// Each CEF parent opens a private connection. GPU children share its input
-// method until the last XIC has been destroyed. A CEF client can outlive
-// both during asynchronous browser creation or teardown. Keep only the
-// connection alive there, never the input method or source callback.
-struct X11Connection {
-    std::shared_ptr<Display> display;
-    UIXim xim{};
-    OSRInput osr;
-
-    explicit X11Connection(Display* d) : display(d, XCloseDisplay) {}
-    X11Connection(const X11Connection&) = delete;
-    X11Connection& operator=(const X11Connection&) = delete;
-    ~X11Connection() {
-        if (xim.im) XCloseIM(xim.im);
-    }
-};
+using X11Connection = X11ParentConnection<CefRefPtr<ElectrobunClient>>;
 
 // X11 Window structure to replace GTK windows
 struct X11Window {
@@ -1719,11 +1698,10 @@ public:
             g_browserIdToWebviewId[browser->GetIdentifier()] = webview_id_;
         }
         
-        // A view can be removed before asynchronous browser creation finishes.
-        // In that case the client owns the only safe reference and must close
-        // the new browser instead of leaving it orphaned.
+        // A view can disappear while creation is pending. Keep the browser
+        // in the shutdown barrier until a later turn can safely close it.
         if (g_shuttingDown.load() || owner_detached_.load()) {
-            browser->GetHost()->CloseBrowser(g_shuttingDown.load());
+            electrobun::deferCreatedBrowserClose(browser);
             return;
         }
 
@@ -5231,8 +5209,8 @@ public:
             client->DetachOwnerCallbacks();
         }
 
-        // Parent destruction and global shutdown cannot leave a close request
-        // queued behind the XDestroyWindow that invalidates the child XID.
+        // A retired parent or global shutdown cannot leave a cancellable
+        // close request holding the private X11 connection indefinitely.
         if (browser_to_close) {
             if (parentIsBeingDestroyed || g_shuttingDown.load()) {
                 browser_to_close->GetHost()->CloseBrowser(true);
@@ -7045,7 +7023,7 @@ static bool cefBrowsersFinishedClosing() {
 static gboolean drainCEFForShutdown(gpointer) {
     // OnBeforeClose removes the browser from g_liveCefBrowsers. Pending
     // CreateBrowser calls are also part of the barrier because OnAfterCreated
-    // must get a chance to immediately close them during shutdown.
+    // must get a chance to schedule their close during shutdown.
     if (!cefBrowsersFinishedClosing()) {
         return G_SOURCE_CONTINUE;
     }
@@ -7401,8 +7379,7 @@ gboolean process_x11_events(gpointer data) {
             // outside g_x11WindowsMutex.
             removeCEFViewsForParentWindow(closingWindow->window);
             removeWGPUViewsForParentWindow(closingWindow->window);
-            XDestroyWindow(closingWindow->display, closingWindow->window);
-            XFlush(closingWindow->display);
+            closingWindow->connection->retireParent(closingWindow->window);
         }
     }
     
@@ -12320,7 +12297,6 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 closingX11Window(*x11win);
                 // Store callback and window info before any cleanup
                 auto callback = x11win->closeCallback;
-                auto display = x11win->display;
                 auto x11_window = x11win->window;
                 
                 // Call the close callback BEFORE removing from maps.
@@ -12352,11 +12328,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                     }
                 }
                 
-                XDestroyWindow(display, x11_window);
-                XFlush(display);
-
-                // The parent drops its connection after the X11 source stops.
-                // Pending OSR and child teardown retain their own references.
+                retained->connection->retireParent(x11_window);
             }
         }
     });
