@@ -3853,6 +3853,14 @@ impl WgpuNative {
             Ok(queue)
         }
     }
+
+    fn release(&self, name: &str, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            if let Ok(release) = self.symbol::<unsafe extern "C" fn(*mut c_void)>(name) {
+                unsafe { release(ptr) };
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3865,23 +3873,57 @@ pub struct WgpuContext {
 }
 
 impl WgpuContext {
+    const EMPTY: Self = Self {
+        view_ptr: std::ptr::null_mut(),
+        instance_ptr: std::ptr::null_mut(),
+        surface_ptr: std::ptr::null_mut(),
+        adapter_ptr: std::ptr::null_mut(),
+        device_ptr: std::ptr::null_mut(),
+    };
+
+    fn release(&mut self, core: &Core, native: &WgpuNative) {
+        let owned = std::mem::replace(self, Self::EMPTY);
+        if !owned.surface_ptr.is_null() {
+            // The Windows wrapper must retire its bridge and HWND mapping
+            // before releasing the device. Other wrappers defer to Dawn.
+            let released = core
+                ._lib
+                .symbol::<unsafe extern "C" fn(*mut c_void) -> bool>("wgpuReleaseSurfaceForView")
+                .is_ok_and(|f| unsafe { f(owned.surface_ptr) });
+            if !released {
+                native.release("wgpuSurfaceRelease", owned.surface_ptr);
+            }
+        }
+        native.release("wgpuDeviceRelease", owned.device_ptr);
+        native.release("wgpuAdapterRelease", owned.adapter_ptr);
+        native.release("wgpuInstanceRelease", owned.instance_ptr);
+    }
+
     pub fn create_for_view(
         core: &Core,
         native: &WgpuNative,
         view_ptr: *mut c_void,
     ) -> Result<Self, String> {
-        let instance_ptr = native.create_instance()?;
-        let surface_ptr = core.wgpu_create_surface_for_view(instance_ptr, view_ptr)?;
-        let adapter_device =
-            core.wgpu_create_adapter_device_main_thread(instance_ptr, surface_ptr)?;
-
-        Ok(Self {
+        let mut ctx = Self {
             view_ptr,
-            instance_ptr,
-            surface_ptr,
-            adapter_ptr: adapter_device.adapter,
-            device_ptr: adapter_device.device,
-        })
+            instance_ptr: native.create_instance()?,
+            ..Self::EMPTY
+        };
+        ctx.surface_ptr = match core.wgpu_create_surface_for_view(ctx.instance_ptr, view_ptr) {
+            Ok(surface) => surface,
+            Err(err) => {
+                ctx.release(core, native);
+                return Err(err);
+            }
+        };
+        let (pair, status) = core.wgpu_adapter_device(ctx.instance_ptr, ctx.surface_ptr);
+        ctx.adapter_ptr = pair.adapter;
+        ctx.device_ptr = pair.device;
+        if let Err(err) = status {
+            ctx.release(core, native);
+            return Err(err);
+        }
+        Ok(ctx)
     }
 
     pub fn create_for_wgpu_view(
@@ -7806,6 +7848,27 @@ impl Core {
         instance: *mut c_void,
         surface: *mut c_void,
     ) -> Result<WgpuAdapterDevice, String> {
+        let (pair, status) = self.wgpu_adapter_device(instance, surface);
+        if let Err(err) = status {
+            // This entry point borrows instance and surface. Only the returned
+            // handles are ours. Context construction already holds Dawn.
+            if !pair.adapter.is_null() || !pair.device.is_null() {
+                let native = WgpuNative::load()
+                    .map_err(|cause| format!("{err} (could not release WGPU handles: {cause})"))?;
+                native.release("wgpuDeviceRelease", pair.device);
+                native.release("wgpuAdapterRelease", pair.adapter);
+            }
+            return Err(err);
+        }
+        Ok(pair)
+    }
+
+    // An adapter can be returned even when requesting its device fails.
+    fn wgpu_adapter_device(
+        &self,
+        instance: *mut c_void,
+        surface: *mut c_void,
+    ) -> (WgpuAdapterDevice, Result<(), String>) {
         let mut adapter_device = [0_usize; 2];
         unsafe {
             (self.symbols.wgpu_create_adapter_device_main_thread)(
@@ -7816,11 +7879,14 @@ impl Core {
         }
         let adapter = adapter_device[0] as *mut c_void;
         let device = adapter_device[1] as *mut c_void;
-        if device.is_null() {
-            Err(self.last_error())
-        } else {
-            Ok(WgpuAdapterDevice { adapter, device })
-        }
+        let status = self.ensure_last_call_succeeded().and_then(|()| {
+            if adapter.is_null() || device.is_null() {
+                Err("missing WGPU adapter or device".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        (WgpuAdapterDevice { adapter, device }, status)
     }
 
     pub fn wgpu_surface_configure_main_thread(
@@ -9074,6 +9140,13 @@ mod updater_tests {
     }
 
     fn load_fixture(extra_exports: &str) -> (FixtureDir, PathBuf, Core) {
+        load_fixture_with_overrides(extra_exports, &[])
+    }
+
+    fn load_fixture_with_overrides(
+        extra_exports: &str,
+        overrides: &[&str],
+    ) -> (FixtureDir, PathBuf, Core) {
         use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9196,7 +9269,7 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             .skip(1)
             .map(|part| part.split('"').next().unwrap())
         {
-            if !implemented.contains(&symbol) {
+            if !implemented.contains(&symbol) && !overrides.contains(&symbol) {
                 source.push_str(&format!("EB_EXPORT void {symbol}(void) {{}}\n"));
             }
         }
@@ -9246,6 +9319,67 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
         );
         let core = directory.client();
         (directory, log, core)
+    }
+
+    #[test]
+    fn wgpu_context_failure_releases_only_owned_handles() {
+        let (directory, log, core) = load_fixture_with_overrides(
+            r#"
+static int mode, instance, surface, adapter, device;
+EB_EXPORT void* wgpuCreateInstance(const void *unused) {
+    fixture_error = "";
+    return ++mode == 1 ? NULL : &instance;
+}
+EB_EXPORT void* wgpuCreateSurfaceForView(void *i, void *view) {
+    return i == &instance && view && mode != 2 ? &surface : NULL;
+}
+EB_EXPORT void wgpuCreateAdapterDeviceMainThread(void *i, void *s, void *out) {
+    void **pair = out;
+    if (i != &instance || s != &surface) return;
+    pair[0] = mode == 4 ? NULL : &adapter;
+    pair[1] = mode == 3 ? NULL : &device;
+    if (mode == 5) fixture_error = "request failed";
+}
+EB_EXPORT bool wgpuReleaseSurfaceForView(void *s) {
+    fixture_error = "";
+    if (mode == 3) return false;
+    record(s == &surface ? "W" : "!");
+    return true;
+}
+EB_EXPORT void wgpuSurfaceRelease(void *s) { record(s == &surface ? "S" : "!"); }
+EB_EXPORT void wgpuDeviceRelease(void *d) { record(d == &device ? "D" : "!"); }
+EB_EXPORT void wgpuAdapterRelease(void *a) { record(a == &adapter ? "A" : "!"); }
+EB_EXPORT void wgpuInstanceRelease(void *i) { record(i == &instance ? "I" : "!"); }
+EB_EXPORT void* wgpuDeviceGetQueue(void *unused) { return NULL; }
+"#,
+            &[
+                "wgpuCreateSurfaceForView",
+                "wgpuCreateAdapterDeviceMainThread",
+            ],
+        );
+        let lib = dynlib::DynamicLibrary::open(&directory.0.join(core_library_name())).unwrap();
+        let native = WgpuNative {
+            create_instance: lib.symbol("wgpuCreateInstance").unwrap(),
+            device_get_queue: lib.symbol("wgpuDeviceGetQueue").unwrap(),
+            _lib: lib,
+        };
+        let mut view = 0u8;
+        let ptr = std::ptr::addr_of_mut!(view).cast();
+        for trace in ["", "I", "SAI", "WDI", "WDAI"] {
+            fs::write(&log, "").unwrap();
+            let err = WgpuContext::create_for_view(&core, &native, ptr)
+                .err()
+                .unwrap();
+            if trace == "WDAI" {
+                assert_eq!(err, "request failed");
+            }
+            assert_eq!(fs::read_to_string(&log).unwrap(), trace);
+        }
+        fs::write(&log, "").unwrap();
+        let ctx = WgpuContext::create_for_view(&core, &native, ptr).unwrap();
+        assert_eq!(ctx.view_ptr, ptr);
+        assert!(!ctx.device_ptr.is_null());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
     }
 
     #[test]
