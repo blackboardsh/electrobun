@@ -477,7 +477,7 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	]) {
 		assert.match(matrix, new RegExp(`^          - os: ${runner}$`, "m"));
 	}
-	assert.match(buildJob, /^    needs: \[managed-services\]$/m);
+	assert.match(buildJob, /^    needs: \[managed-services, windows-core\]$/m);
 	assert.match(
 		buildJob,
 		/^    strategy:\n      fail-fast: false\n      matrix:/m,
