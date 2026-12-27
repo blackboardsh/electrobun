@@ -93,20 +93,10 @@ fn eq(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-// AssemblyScript references point past a little-endian byte length.
-// Copy strings before returning to Wasm, which may grow or reuse memory.
+const guest_string = @import("guest_string.zig");
+
 fn string(c: *Caller, offset: i32) ![]u8 {
-    const mem = c.bytes orelse return error.NoMemory;
-    const p: usize = @as(u32, @bitCast(offset));
-    if (p < 4 or p > mem.len or p % 2 != 0) return error.InvalidPointer;
-    const len = std.mem.readInt(u32, mem[p - 4 ..][0..4], .little);
-    if (len > mem.len - p or len % 2 != 0 or len > 8192) return error.InvalidString;
-    const str = try std.unicode.utf16LeToUtf8Alloc(a, @alignCast(std.mem.bytesAsSlice(u16, mem[p..][0..len])));
-    if (std.mem.indexOfScalar(u8, str, 0) != null) {
-        a.free(str);
-        return error.InvalidString;
-    }
-    return str;
+    return guest_string.owned(a, c.bytes, offset);
 }
 
 fn fail() void {
@@ -1153,19 +1143,22 @@ fn reload(_: *Caller) void {
 var mounted = false;
 fn setValue(c: *Caller, p: i32, v: i32) void {
     if (!mounted or accepting_frame) return;
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
     const id = mount.ui.doc.elementById(name);
     if (id == ui.dom.null_id) return;
-    const value = string(c, v) catch return fail();
-    defer a.free(value);
+    var input: guest_string.Temporary = .{};
+    defer input.deinit(a);
+    const value = input.decode(a, c.bytes, v) catch return fail();
     mount.ui.ix.setValue(id, value) catch fail();
 }
 
 fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
     if (!mounted or accepting_frame or dest < 0 or capacity < 0) return 0;
-    const name = string(c, p) catch return 0;
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return 0;
     const id = mount.ui.doc.elementById(name);
     if (id == ui.dom.null_id) return 0;
     const bytes = mount.ui.ix.value(id);
@@ -1178,18 +1171,21 @@ fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
 // Frame exports can change reactive values outside the GPU UI event loop.
 // The outermost unlock schedules a repaint when the document changed.
 fn text(c: *Caller, p: i32, v: i32) void {
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
-    const value = string(c, v) catch return fail();
-    defer a.free(value);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
+    var input: guest_string.Temporary = .{};
+    defer input.deinit(a);
+    const value = input.decode(a, c.bytes, v) catch return fail();
     ui.capi.lock();
     defer ui.capi.unlock();
     _ = rt.defineValue(scope, name, .{ .string = value }) catch return fail();
 }
 
 fn signal(c: *Caller, p: i32, v: f64) void {
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
     ui.capi.lock();
     defer ui.capi.unlock();
     _ = rt.defineValue(scope, name, .{ .number = v }) catch return fail();
