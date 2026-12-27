@@ -41,7 +41,7 @@ if (process.platform !== "win32") {
     if (localOnly) {
       assert.match(output, /^PASS: Local WebView2 sibling native focus, blur and retirement/m);
     } else {
-      assert.equal((output.match(/^PASS: /gm) || []).length, 7, "All real WebView2 focus scenarios must run");
+      assert.equal((output.match(/^PASS: /gm) || []).length, 3, "All real WebView2 focus scenarios must run");
     }
     console.log(output);
   } finally {

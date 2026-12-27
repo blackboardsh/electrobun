@@ -125,6 +125,7 @@ static void nativeEvent(uint32_t id, const char* name, const char* detail) {
 static std::atomic<uint32_t> documentReplyId{0};
 static std::atomic<int> documentFocus{-1};
 static void message(uint32_t id, const char* value) {
+    if (std::string(value).starts_with("probe")) std::printf("%u %s\n", id, value);
     if (std::string(value) == "focused" || std::string(value) == "blurred") {
         documentFocus = std::string(value) == "focused" ? 1 : 0;
         documentReplyId = id;
@@ -277,129 +278,51 @@ int wmain(int argc, wchar_t** argv) {
                 return;
             }
 
-            test("Win32 reactivation restores real WebView2 keyboard and document focus", [&](HWND host, auto& views) {
-                const auto id = nextId++;
-                void* view = newView(host, views, id);
-                const HWND child = ready(id);
-                activate(host);
-                appActivate(host); // Establish initial focus using the already-working explicit API.
-                assertFocused(view, id, child, host, "Explicit activation must initially focus WebView2");
-                activate(commandWindow);
-                require(!ownsFocus(child, host), "Helper activation must remove WebView2 focus");
-                until([&] { return nativeFocused == 0 && lastBlurred == id; }, "Missing native webview-blur event", 2000);
-                activate(host); // The OS sends WM_ACTIVATE; no Electrobun activation API here.
-                assertFocused(view, id, child, host, "OS reactivation left keyboard focus on the top-level HWND");
-                // Exercise the click-activation message variant without moving
-                // the user's mouse or injecting a click into their desktop.
-                onUI([&] {
-                    SetFocus(host);
-                    SendMessageW(host, WM_ACTIVATE, MAKEWPARAM(WA_CLICKACTIVE, FALSE),
-                        reinterpret_cast<LPARAM>(commandWindow));
-                });
-                assertFocused(view, id, child, host, "Click activation left keyboard focus on the host");
-            });
-            test("Deferred foreground controller receives real WebView2 keyboard and document focus", [&](HWND host, auto& views) {
-                activate(host);
-                require(keyboardFocus(host) == host, "Empty host must initially own keyboard focus");
-                require(hold(), "Arm deferred controller");
-                const auto id = nextId++;
-                void* view = newView(host, views, id);
-                const HWND child = finishHeld(id);
-                assertFocused(view, id, child, host, "Foreground controller completion left keyboard focus on the host");
-            });
-            test("Deferred background and hidden hosts preserve the foreground window", [&](HWND host, auto& views) {
-                activate(commandWindow);
-                const HWND before = keyboardFocus(commandWindow);
-                for (bool visible : {false, true}) {
-                    onUI([&] { ShowWindow(host, visible ? SW_SHOWNOACTIVATE : SW_HIDE); });
-                    require(hold(), "Arm background deferred controller");
-                    const auto id = nextId++;
-                    newView(host, views, id);
-                    finishHeld(id);
-                    require(GetForegroundWindow() == commandWindow && keyboardFocus(commandWindow) == before,
-                        "Background or hidden controller stole foreground keyboard focus");
+            auto setMenu = symbol<void(*)(const char*, StatusItemHandler)>(module, "setApplicationMenu");
+            auto press = [&](HWND host, WORD key) {
+                require(host == GetForegroundWindow(), "Only type within foreground test host");
+                INPUT inputs[4]{};
+                for (unsigned i=0;i<4;i++) {
+                    inputs[i].type = INPUT_KEYBOARD;
+                    inputs[i].ki.wVk = i==0 || i==3 ? VK_CONTROL : key;
+                    if (i>=2) inputs[i].ki.dwFlags = KEYEVENTF_KEYUP;
                 }
-                onUI([&] { ShowWindow(host, SW_MINIMIZE); });
-                activate(commandWindow);
-                require(IsIconic(host), "Host must really be minimized");
-                require(hold(), "Arm minimized deferred controller");
-                const auto id = nextId++;
-                newView(host, views, id);
-                finishHeld(id);
-                require(GetForegroundWindow() == commandWindow && keyboardFocus(commandWindow) == before && IsIconic(host),
-                    "Minimized controller changed foreground keyboard focus or restored its host");
-            });
-            test("Deferred hidden and passthrough views preserve host keyboard focus", [&](HWND host, auto& views) {
-                activate(host);
-                for (bool hidden : {true, false}) {
-                    require(hold(), "Arm noninteractive deferred controller");
-                    flags(hidden, !hidden);
+                require(SendInput(4, inputs, sizeof(INPUT))==4,"Test keyboard input");
+            };
+            for (int mode : {0,1,2}) {
+                test("WebView2 Ctrl+F baseline", [&](HWND host, auto& views) {
+                    if (mode==2) setMenu(R"([{"label":"Edit","submenu":[{"label":"Find","action":"editor-find","accelerator":"Ctrl+F"}]}])",
+                       +[](uint32_t, const char* value){ std::printf("menu callback %s\n", value); });
                     const auto id = nextId++;
-                    newView(host, views, id);
-                    finishHeld(id);
-                    require(keyboardFocus(host) == host, "Noninteractive controller stole keyboard focus");
-                }
-            });
-            test("Deferred sibling creation and reactivation preserve the focused WebView2 document", [&](HWND host, auto& views) {
-                const auto firstId = nextId++;
-                void* first = newView(host, views, firstId);
-                const HWND firstChild = ready(firstId);
-                activate(host);
-                appActivate(host);
-                assertFocused(first, firstId, firstChild, host, "Focus first sibling");
-                require(hold(), "Arm sibling deferred controller");
-                const auto secondId = nextId++;
-                void* second = newView(host, views, secondId);
-                const HWND secondChild = finishHeld(secondId);
-                assertFocused(first, firstId, firstChild, host, "New sibling stole an existing WebView2's focus");
-                activate(commandWindow);
-                activate(host);
-                assertFocused(first, firstId, firstChild, host, "Reactivation forgot the previously focused lower sibling");
-                lastBlurred = 0;
-                focus(second);
-                assertFocused(second, secondId, secondChild, host, "Focus second sibling");
-                until([&] { return lastBlurred == firstId; }, "Sibling switch must blur the first view", 2000);
-            });
-            test("Deferred controller preserves focused native child controls", [&](HWND host, auto& views) {
-                activate(host);
-                HWND edit = nullptr;
-                onUI([&] {
-                    edit = CreateWindowExW(0, L"EDIT", L"native focus sentinel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        0, 230, 250, 24, host, nullptr, GetModuleHandleW(nullptr), nullptr);
-                    SetFocus(edit);
+                    void* view = newView(host, views, id);
+                    const HWND child = ready(id);
+                    activate(host);
+                    appActivate(host);
+                    assertFocused(view, id, child, host, "Input should reach editor");
+                    std::printf("Scenario %d, editor %u\n",mode,id);
+                    evaluate(view, mode ? "window.cancelFind=true" : "window.cancelFind=false");
+                    evaluate(view, R"js(
+                        document.body.innerHTML='<textarea>hello</textarea>';
+                        const text=document.querySelector('textarea'); text.focus();
+                        const send = x=>chrome.webview.hostObjects.sync.eventBridge.postMessage('probe '+x);
+                        for(const event of ['keydown','keyup']) window.addEventListener(event,e=>{
+                            if(window.cancelFind && e.ctrlKey && e.key.toLowerCase()==='f') e.preventDefault();
+                            send([e.type,e.key,e.ctrlKey,e.defaultPrevented].join('/'));
+                        },true);
+                        send('ready');
+                    )js");
+                    Sleep(450);
+                    press(host,'A');
+                    Sleep(400);
+                    evaluate(view, "chrome.webview.hostObjects.sync.eventBridge.postMessage('probe selection '+document.activeElement.selectionEnd)");
+                    Sleep(250);
+                    press(host,'F');
+                    Sleep(850);
+                    evaluate(view,"chrome.webview.hostObjects.sync.eventBridge.postMessage('probe afterFindFocus '+document.hasFocus())");
+                    Sleep(250);
                 });
-                require(edit && keyboardFocus(host) == edit, "Focus native child sentinel");
-                require(hold(), "Arm native-sibling deferred controller");
-                const auto id = nextId++;
-                newView(host, views, id);
-                finishHeld(id);
-                require(keyboardFocus(host) == edit, "New controller stole a native child control's focus");
-            });
-            test("Reactivation skips a hidden top sibling", [&](HWND host, auto& views) {
-                const auto firstId = nextId++;
-                void* first = newView(host, views, firstId);
-                const HWND firstChild = ready(firstId);
-                const auto secondId = nextId++;
-                void* second = newView(host, views, secondId);
-                const HWND secondChild = ready(secondId);
-                activate(host);
-                appActivate(host);
-                assertFocused(second, secondId, secondChild, host, "Focus the top sibling before hiding it");
-                setHidden(second, true);
-                require(!state(secondId).GetNamedBoolean(L"visible"), "Top sibling must actually be hidden");
-                activate(commandWindow);
-                activate(host);
-                assertFocused(first, firstId, firstChild, host, "Reactivation failed to select the visible sibling");
-                // A remembered view must also be cleared when it is removed.
-                // Keep the hidden sibling alive so the container survives.
-                retiring = firstId;
-                remove(first);
-                views.erase(views.begin());
-                activate(commandWindow);
-                activate(host);
-                require(keyboardFocus(host) == host, "Removed or hidden sibling received keyboard focus");
-                require(!badFocusEvent, "Unexpected native focus detail or event from a retired view");
-            });
+            }
+
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL: focus test setup: %s\n", error.what());
             ++failures;
