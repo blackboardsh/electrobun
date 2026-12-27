@@ -1001,6 +1001,12 @@ SidecarWaitFn :: proc "c" (u64, u32, ^u32, ^u32) -> u32
 SetWindowContentLimitsFn :: proc "c" (u32, f64, f64, f64, f64) -> u32
 SetWindowResizableFn :: proc "c" (u32, bool) -> u32
 SetWindowParentFn :: proc "c" (u32, u32, bool) -> u32
+PowerEventHandler :: proc "c" (event: PowerEvent, available, flags, battery_percent: u32)
+GetPowerStateFn :: proc "c" (^u32, ^u32, ^u32) -> u32
+SetPowerEventHandlerFn :: proc "c" (PowerEventHandler) -> u32
+AcquireSleepInhibitorFn :: proc "c" (u32, cstring, ^u64) -> u32
+ReleaseSleepInhibitorFn :: proc "c" (u64) -> u32
+ReleaseAllSleepInhibitorsFn :: proc "c" () -> u32
 SystemAppearanceChangeHandler :: proc "c" (available, flags, accent_rgba: u32)
 GetSystemAppearanceFn :: proc "c" (^u32, ^u32, ^u32) -> u32
 SetSystemAppearanceChangeHandlerFn :: proc "c" (SystemAppearanceChangeHandler) -> u32
@@ -1111,6 +1117,11 @@ Symbols :: struct {
 	electrobunSetWindowContentLimits:        SetWindowContentLimitsFn,
 	electrobunSetWindowResizable:            SetWindowResizableFn,
 	electrobunSetWindowParent:               SetWindowParentFn,
+	electrobunGetPowerState:                GetPowerStateFn,
+	electrobunSetPowerEventHandler:          SetPowerEventHandlerFn,
+	electrobunAcquireSleepInhibitor:        AcquireSleepInhibitorFn,
+	electrobunReleaseSleepInhibitor:        ReleaseSleepInhibitorFn,
+	electrobunReleaseAllSleepInhibitors:    ReleaseAllSleepInhibitorsFn,
 	electrobunGetSystemAppearance:          GetSystemAppearanceFn,
 	electrobunSetSystemAppearanceChangeHandler: SetSystemAppearanceChangeHandlerFn,
 	electrobunSetDisplayChangeHandler:       SetDisplayChangeHandlerFn,
@@ -1275,6 +1286,8 @@ Core :: struct {
 	symbols:   Symbols,
 	display_registration: u64,
 	appearance_registration: u64,
+	power_registration: u64,
+	sleep_inhibitor_owner: bool,
 	launch_registration: u64,
 	webview_lifecycle_registration: u64,
 	instance_primary: bool,
@@ -1319,6 +1332,13 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 }
 
 coreClose :: proc(self: ^Core) {
+	if self.power_registration != 0 && self.power_registration == power_generation {
+		setPowerEventHandler(self, nil)
+	}
+	if self.sleep_inhibitor_owner {
+		self.symbols.electrobunReleaseAllSleepInhibitors()
+		self.sleep_inhibitor_owner = false
+	}
 	if self.appearance_registration != 0 && self.appearance_registration == appearance_generation {
 		setSystemAppearanceChangeHandler(self, nil)
 	}
@@ -2943,6 +2963,91 @@ setDockIconVisible :: proc(self: ^Core, visible: bool) -> Error {
 
 isDockIconVisible :: proc(self: ^Core) -> bool {
 	return self.symbols.isDockIconVisible()
+}
+
+PowerEvent :: enum u32 { StateChanged, WillSleep, DidWake }
+PowerState :: struct {
+	on_external_power: Maybe(bool),
+	battery_present: Maybe(bool),
+	charging: Maybe(bool),
+	battery_percent: Maybe(u32),
+	locked: Maybe(bool),
+	supports_sleep_events: bool,
+}
+
+// Decode the same fields from snapshots and native change notifications.
+// An unavailable preference stays nil even when its corresponding flag is clear.
+decodePowerState :: proc "contextless" (available, flags, percent: u32) -> (state: PowerState) {
+	if available & 1 != 0 { state.on_external_power = flags & 1 != 0 }
+	if available & 2 != 0 { state.battery_present = flags & 2 != 0 }
+	if available & 4 != 0 { state.charging = flags & 4 != 0 }
+	if available & 8 != 0 && percent <= 100 { state.battery_percent = percent }
+	if available & 16 != 0 { state.locked = flags & 16 != 0 }
+	state.supports_sleep_events = available & 32 != 0
+	return
+}
+
+getPowerState :: proc(self: ^Core) -> (state: PowerState, status: CoreStatus) {
+	get := self.symbols.electrobunGetPowerState
+	if get == nil { return {}, .Unavailable }
+	available, flags, percent: u32
+	status = core_status(get(&available, &flags, &percent))
+	if status != .Ok { return {}, status }
+	if available & 63 == 0 { return {}, .Unavailable }
+	if available & 8 != 0 && percent > 100 { return {}, .Failed }
+	return decodePowerState(available, flags, percent), .Ok
+}
+
+@(private = "file")
+power_generation: u64
+
+// Register from the owner thread, then getPowerState for the initial sample.
+// The permanent UI callback should enqueue its payload and return promptly.
+// Pass nil to detach. Never initiate blocking shutdown inside the callback.
+setPowerEventHandler :: proc(self: ^Core, handler: PowerEventHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetPowerEventHandler
+	if set == nil { return .Unavailable }
+	before := power_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == power_generation {
+		power_generation += 1
+		self.power_registration = handler != nil ? power_generation : 0
+	}
+	return status
+}
+
+SleepInhibitorKind :: enum u32 { IdleSystem = 1, IdleSystemAndDisplay = 2 }
+SleepInhibitor :: distinct u64
+
+@(private = "file")
+has_sleep_inhibitors :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunAcquireSleepInhibitor != nil && s.electrobunReleaseSleepInhibitor != nil &&
+	       s.electrobunReleaseAllSleepInhibitors != nil
+}
+
+// Serialize on one application owner. Prevent idle sleep only. Explicit user
+// sleep and lock remain available. Defer releaseSleepInhibitor on success.
+acquireSleepInhibitor :: proc(self: ^Core, kind: SleepInhibitorKind, reason: string) -> (token: SleepInhibitor, status: CoreStatus) {
+	if !has_sleep_inhibitors(self) { return 0, .Unavailable }
+	if (kind != .IdleSystem && kind != .IdleSystemAndDisplay) || reason == "" || !valid_launch_text(reason, 255) {
+		return 0, .InvalidArgument
+	}
+	text: [256]u8
+	copy(text[:], reason)
+	raw: u64
+	status = core_status(self.symbols.electrobunAcquireSleepInhibitor(u32(kind), cstring(&text[0]), &raw))
+	if status != .Ok { return 0, status }
+	if raw == 0 { return 0, .Failed }
+	self.sleep_inhibitor_owner = true
+	return SleepInhibitor(raw), .Ok
+}
+
+// Release consumes the token even when the platform reports an error.
+releaseSleepInhibitor :: proc(self: ^Core, token: SleepInhibitor) -> CoreStatus {
+	if !has_sleep_inhibitors(self) { return .Unavailable }
+	if token == 0 { return .InvalidHandle }
+	return core_status(self.symbols.electrobunReleaseSleepInhibitor(u64(token)))
 }
 
 SystemColorScheme :: enum { Light, Dark }
@@ -4920,6 +5025,9 @@ optional_core_symbol :: proc(name: string) -> bool {
 	     "electrobunSidecarRelease":
 		return true
 	case "electrobunWriteClipboard", "electrobunReadClipboard":
+		return true
+	case "electrobunGetPowerState", "electrobunSetPowerEventHandler", "electrobunAcquireSleepInhibitor",
+	     "electrobunReleaseSleepInhibitor", "electrobunReleaseAllSleepInhibitors":
 		return true
 	case "electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler":
 		return true
