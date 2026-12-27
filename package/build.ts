@@ -3,7 +3,7 @@
 import { $ } from "bun";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { platform, arch, tmpdir } from "os";
+import { availableParallelism, platform, arch, tmpdir } from "os";
 import { basename, join } from "path";
 import {
 	existsSync,
@@ -38,6 +38,7 @@ import { RUST_VERSION } from "./src/shared/rust-version";
 import { GO_VERSION } from "./src/shared/go-version";
 import { ODIN_VERSION } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
+import { compileLinuxWrapper, linuxWrapperObjects } from "./src/shared/linux-wrapper-build";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
@@ -110,19 +111,6 @@ const rustBinary = OS === "win" ? "rustc.exe" : "rustc";
 const cargoBinary = OS === "win" ? "cargo.exe" : "cargo";
 const goBinary = OS === "win" ? "go.exe" : "go";
 const odinBinary = OS === "win" ? "odin.exe" : "odin";
-// Both Linux libraries link these same objects. Keep compilation and CEF
-// version cleanup in sync when extracting another native implementation.
-const linuxWrapperUnits = [
-	"nativeWrapper",
-	"global_shortcuts",
-	"wayland_screen_capture",
-	"wayland_pipewire_capture",
-].map((name) => ({
-	source: `src/native/linux/${name}.cpp`,
-	object: `src/native/linux/build/${name}.o`,
-}));
-const linuxWrapperObjects = linuxWrapperUnits.map(({ object }) => object);
-
 const macosClangTargetFlags = [
 	"-arch",
 	macosNativeArchitecture(ARCH),
@@ -2524,9 +2512,9 @@ async function buildNative() {
 					: []),
 			];
 			writeNativeCompileFlags("linux", compileFlags);
-			for (const { source, object } of linuxWrapperUnits) {
+			await compileLinuxWrapper(availableParallelism(), async ({ source, object }) => {
 				await $`g++ -c ${compileFlags} -o ${object} ${source}`;
-			}
+			});
 
 			// Link with WebKitGTK, AppIndicator, and optionally CEF libraries using weak linking
 			await $`mkdir -p src/native/build`;
