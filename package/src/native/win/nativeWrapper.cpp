@@ -417,6 +417,7 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #include "include/cef_download_handler.h"
 #include "include/cef_task.h"
 #include "include/views/cef_display.h"
+#include "../shared/webview_resources_cef.h"
 #include "include/wrapper/cef_helpers.h"
 
 // Restore macro definitions
@@ -912,9 +913,22 @@ class ElectrobunCefClient;
 
 static lifecycle::CefNavigation* cefNavigation(ElectrobunCefClient* client, CefBrowser* browser);
 
+// Only the owning CEF browser can advance or revoke this one document.
+// Keep its routing state independent of the client reference cleared by UI
+// teardown: IO must still deny reserved routes after detach.
+struct CefResourceOwner {
+    CefWebviewResources routes;
+    int browserId = 0; // UI thread only
+    bool fresh = true;
+    void revoke(CefRefPtr<CefBrowser> browser) {
+        if (browser && browser->GetIdentifier() == browserId) routes.revoke();
+    }
+};
+
 // CEF Load Handler for debugging navigation
 class ElectrobunLoadHandler : public CefLoadHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
     uint32_t webview_id_ = 0;
     WebviewEventHandler webview_event_handler_ = nullptr;
     CefRefPtr<ElectrobunCefClient> client_ = nullptr;
@@ -929,6 +943,7 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) override;
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override {
         if (frame && frame->IsMain()) {
+            if (resources) resources->revoke(browser);
             if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
                 navigation->fail(webview_id_, failedUrl.ToString(), errorCode, errorCode == ERR_ABORTED);
             }
@@ -953,6 +968,7 @@ void SetWebViewOnWebView2View(HWND containerWindow, void* webview);
 // CEF Life Span Handler for async browser creation
 class ElectrobunLifeSpanHandler : public CefLifeSpanHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
     void MarkInitialBrowserCreationPending() {
         bool expected = false;
         if (initial_browser_creation_pending_.compare_exchange_strong(
@@ -1038,6 +1054,7 @@ public:
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
         std::cout << "[CEF] OnBeforeClose: Browser ID " << browser->GetIdentifier() << " closing" << std::endl;
 
+        if (resources) resources->revoke(browser);
         // Remove browser from global tracking
         untrackCEFBrowser(browser);
         {
@@ -1348,6 +1365,7 @@ public:
 // CEF Request Handler for views:// scheme support
 class ElectrobunRequestHandler : public CefRequestHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
     uint32_t webview_id_ = 0;
     WebviewEventHandler webview_event_handler_ = nullptr;
     AbstractView* abstract_view_ = nullptr;
@@ -1372,7 +1390,10 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
-
+        if (resources) {
+            if (auto handler = resources->routes.intercept(browser, frame, request, is_navigation,
+                    is_download, request_initiator, disable_default_handling)) return handler;
+        }
         if (client_) {
             return new ElectrobunResourceRequestHandler(client_);
         }
@@ -1381,6 +1402,7 @@ public:
 
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
                                    int errorCode, const CefString&) override {
+        if (resources) resources->revoke(browser);
         if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
             navigation->rendererGone(webview_id_, errorCode ? errorCode : static_cast<int32_t>(status),
                 status == TS_PROCESS_CRASHED ? "crashed" : "terminated");
@@ -1395,6 +1417,7 @@ public:
                        bool is_redirect) override {
         std::string url = request->GetURL().ToString();
 
+        if (resources && frame && frame->IsMain()) resources->routes.begin(browser, url);
         // Check if Ctrl key is held
         SHORT ctrlState = GetKeyState(VK_CONTROL);
         bool isCtrlHeld = (ctrlState & 0x8000) != 0;
@@ -2211,6 +2234,7 @@ private:
 // CEF Client class with load and life span handlers
 class ElectrobunCefClient : public CefClient, public CefDisplayHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
     WebviewEventHandler webview_event_handler_ = nullptr;
 
     ElectrobunCefClient(uint32_t webviewId,
@@ -2228,6 +2252,12 @@ public:
         m_loadHandler->SetClient(this); // Set client reference for load handler
         m_lifeSpanHandler = new ElectrobunLifeSpanHandler();
         m_requestHandler = new ElectrobunRequestHandler();
+        if (sandbox) {
+            resources = std::make_shared<CefResourceOwner>();
+            m_loadHandler->resources = resources;
+            m_lifeSpanHandler->resources = resources;
+            m_requestHandler->resources = resources;
+        }
         m_requestHandler->SetWebviewId(webviewId);
         m_requestHandler->SetClient(this); // Set client reference for response filter
         m_contextMenuHandler = new ElectrobunContextMenuHandler();
@@ -2284,10 +2314,12 @@ public:
     }
 
     void AddPreloadScript(const std::string& script) {
+        if (resources && !script.empty()) resources->routes.revoke();
         electrobun_script_ = script;
     }
 
     void UpdateCustomPreloadScript(const std::string& script) {
+        if (resources && !script.empty()) resources->routes.revoke();
         custom_script_ = script;
     }
     
@@ -2376,6 +2408,10 @@ public:
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
+        if (resources && browser) {
+            resources->browserId = browser->GetIdentifier();
+            resources->routes.attach(browser);
+        }
         // Don't execute scripts here - they should execute on each navigation
     }
 
@@ -2690,6 +2726,7 @@ public:
     }
 
     void PrepareForBrowserClose() {
+        if (resources) resources->routes.revoke();
         devtools_stopping_.store(true);
         if (m_lifeSpanHandler) {
             m_lifeSpanHandler->DetachOwnerCallback();
@@ -2887,10 +2924,12 @@ void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr
     // NOTE: OnLoadStart is now a fallback - primary injection happens via GetResourceResponseFilter
     // This ensures preload scripts are in the HTML before parsing, guaranteeing execution order
     if (frame->IsMain()) {
+        if (resources) resources->routes.commit(browser, frame);
         auto* navigation = cefNavigation(client_.get(), browser.get());
         if (navigation || webview_event_handler_) {
             std::string url = frame->GetURL().ToString();
-            if (navigation) navigation->commit(webview_id_, url);
+            if (navigation && (!resources || !resources->routes.ignoreBootstrap(url)))
+                navigation->commit(webview_id_, url);
             if (webview_event_handler_) {
                 webview_event_handler_(webview_id_, _strdup("did-commit-navigation"), _strdup(url.c_str()));
             }
@@ -3676,7 +3715,7 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     g_retainedAbstractViews[view->webviewId] = view;
 }
 
-static std::shared_ptr<AbstractView> downloadView(uint32_t id) {
+static std::shared_ptr<AbstractView> retainedWebviewById(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
     const auto it = g_retainedAbstractViews.find(id);
     return it == g_retainedAbstractViews.end() ? nullptr : it->second;
@@ -4565,6 +4604,7 @@ public:
     }
     
     void loadURL(const char* urlString) override {
+        if (client && client->resources) client->resources->fresh = false;
         const std::string url = urlString ? urlString : "";
         if (!browser) {
             pending_html.clear();
@@ -4577,6 +4617,7 @@ public:
     }
     
     void loadHTML(const char* htmlString) override {
+        if (client && client->resources) client->resources->fresh = false;
         if (!htmlString) return;
         if (!browser) {
             pending_url.clear();
@@ -4716,6 +4757,7 @@ public:
     
     void addPreloadScriptToWebView(const char* jsString) override {
         if (!jsString) return;
+        if (client && client->resources) client->resources->routes.revoke();
         
         // For CEF, preload scripts are typically handled via CefClient::OnContextCreated
         // For now, store the script to be injected when the context is created
@@ -13611,10 +13653,27 @@ ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool ena
     return false;
 }
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeInstallWebviewResources(
+    uint32_t id, const char* origin, EBResourceOpen open, EBResourceRead read, EBResourceClose close) {
+    if (!id || !origin || !open || !read || !close) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto owner = retainedWebviewById(id);
+        if (!owner || owner->hasCreationFailed()) return 6;
+        // WebView2 WebResourceRequested has no initiating frame identity.
+        auto cef = std::dynamic_pointer_cast<CEFView>(owner);
+        if (!cef) return 1;
+        auto client = cef->getClient();
+        if (!client) return 6;
+        auto state = client->resources;
+        if (!state || !state->fresh || !protocolAllowed(id, false)) return 2;
+        return state->routes.install(id, origin, open, read, close);
+    });
+}
+
 ELECTROBUN_EXPORT uint32_t installWebviewDownloads(uint32_t id, DownloadObserver observer) {
     if (!observer) return 5;
     return dispatchWindowOperation([=]() -> uint32_t {
-        auto owner = downloadView(id);
+        auto owner = retainedWebviewById(id);
         if (!owner) return 6;
         auto view = std::dynamic_pointer_cast<WebView2View>(owner);
         if (!view) return 1; // CEF does not use WebView2 deferrals.
@@ -13634,7 +13693,7 @@ ELECTROBUN_EXPORT uint32_t controlWebviewDownload(
     // Dispatch is synchronous. The session copies the destination before
     // approving the deferral and does not retain the caller's pointer.
     return dispatchWindowOperation([=]() -> uint32_t {
-        auto view = std::dynamic_pointer_cast<WebView2View>(downloadView(id));
+        auto view = std::dynamic_pointer_cast<WebView2View>(retainedWebviewById(id));
         if (!view || view->isRemoved() || !view->downloads) return 6;
         if (view->guarded()) return 2;
         return view->downloads->control(downloadId, action, destination);

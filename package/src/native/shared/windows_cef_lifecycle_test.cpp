@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include <winrt/Windows.Data.Json.h>
 #include <atomic>
+#include <cstring>
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
@@ -55,6 +56,48 @@ static void testOSRBitmapResize() {
 }
 
 #include "windows_navigation_test.h"
+
+namespace resourceTest {
+struct Headers {
+    uint64_t total, offset, length;
+    uint32_t status;
+    char mime[128];
+};
+static std::atomic<uint32_t> opened{0}, closed{0};
+static std::atomic<int> outcome{0}, lifecycle{0};
+static uint32_t open(uint32_t view, const char* origin, bool trusted, const char* url,
+                     const char* range, void (*ready)(uint64_t), uint64_t* id) {
+    if (++opened != 1 || lifecycle != 2 || !range || std::strcmp(range, "bytes=2-5") || view != 72 || !trusted || std::strcmp(origin, "views://resource") ||
+        std::strcmp(url, "views://resource/__electrobun_resource/sample")) return 2;
+    *id = 123;
+    ready(*id); // legal before open returns
+    return 0;
+}
+static uint32_t read(uint64_t id, Headers* headers, uint8_t* bytes, uint32_t capacity, uint32_t* length) {
+    if (id != 123) return 6;
+    *length = 0;
+    if (headers) *headers = {6, 2, 4, 206, "text/plain"};
+    else {
+        if (!bytes || capacity < 4) return 5;
+        memcpy(bytes, "ream", 4);
+        *length = 4;
+    }
+    return 0;
+}
+static void close(uint64_t id) { if (id == 123) ++closed; }
+static void navigation(uint32_t id, uint32_t phase, const char* url, int32_t, const char*) {
+    if (id != 72 || !url) return;
+    if (phase == 1 || phase == 2 || phase == 3) {
+        if (!std::strcmp(url, "views://resource/index.html") &&
+            ((phase == 1 && lifecycle == 0) || (phase == 3 && lifecycle == 1))) ++lifecycle;
+        else if (lifecycle == 1) outcome = -1;
+    }
+    if (phase != 1) return;
+    if (!std::strcmp(url, "views://resource/passed.html")) outcome = 1;
+    if (std::strstr(url, "views://resource/failed.html")) outcome = -1;
+}
+using Install = uint32_t(*)(uint32_t, const char*, decltype(&open), decltype(&read), decltype(&close));
+} // namespace resourceTest
 
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -254,6 +297,24 @@ int wmain(int argc, wchar_t** argv) {
                 "CEF must not advertise an unenforceable navigation guard");
             remove(empty);
             until(drained, "Policy test browser did not close");
+            auto installResources = symbol<resourceTest::Install>(module, "electrobunNativeInstallWebviewResources");
+            subscribe(resourceTest::navigation);
+            void* resource = init(72, parent, "cef", "", 0, 0, 100, 100, false,
+                "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(resource != nullptr, "Create sandbox for CEF resources");
+            auto install = [&] {
+                return installResources(72, "views://resource", resourceTest::open, resourceTest::read, resourceTest::close);
+            };
+            require(install() == 0, "Install CEF local stream");
+            auto navigate = symbol<void(*)(void*, const char*)>(module, "loadURLInWebView");
+            navigate(resource, "views://resource/index.html");
+            until([]{ return resourceTest::outcome != 0; }, "CEF resource navigation timed out");
+            require(resourceTest::outcome == 1 && resourceTest::opened == 1 && resourceTest::closed == 1,
+                "Expected one authenticated stream and no fallback after navigation");
+            require(install() == 2, "Reinstalled a retired stream");
+            remove(resource);
+            until(drained, "Resource test browser did not close");
+            std::puts("PASS: CEF local resource streams retire on same-origin navigation");
             subscribe(navigationTest::receive);
             void* lifecycleView = init(41, parent, "cef", navigationTest::target, 0, 0, 100, 100,
                 false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
