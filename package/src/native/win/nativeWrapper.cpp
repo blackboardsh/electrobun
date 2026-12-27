@@ -89,6 +89,7 @@
 #include "window_controls.h"
 #include "save_as.h"
 #include "clipboard.h"
+#include "native_image.h"
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
@@ -15627,6 +15628,40 @@ ELECTROBUN_EXPORT void setTrayTitle(NSStatusItem *statusItem, const char *title)
         
         // Update the tray icon
         Shell_NotifyIconW(NIM_MODIFY, &statusItem->nid);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageDecode(
+    const uint8_t* encoded, uint32_t length, uint32_t maxEdge, void* context, native_image::Emit emit) {
+    return native_image::decode(encoded, length, maxEdge, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageEncode(
+    const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t format, uint32_t quality,
+    void* context, native_image::Emit emit) {
+    return native_image::encode(rgba, width, height, format, quality, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetTrayImage(
+    void* tray, const uint8_t* rgba, uint32_t width, uint32_t height,
+    uint32_t scale, uint32_t isTemplate) {
+    if (!tray || !rgba || !native_image::validSize(width, height) ||
+        !scale || scale > 16000 || isTemplate > 1) return 5;
+    // The Windows shell uses physical icon dimensions and has no template
+    // flag. Preserve the tray's requested size and the original colors.
+    UINT cx = 0, cy = 0;
+    const auto status = dispatchTray(tray, [&](NSStatusItem& item) -> uint32_t {
+        cx = item.iconWidth ? item.iconWidth : GetSystemMetrics(SM_CXSMICON);
+        cy = item.iconHeight ? item.iconHeight : GetSystemMetrics(SM_CYSMICON);
+        return 0;
+    });
+    if (status) return status;
+    native_image::PendingIcon icon{native_image::trayIcon(rgba, width, height, cx, cy)};
+    if (!icon.handle) return 4;
+    return dispatchTray(tray, [&](NSStatusItem& item) -> uint32_t {
+        const auto result = icon.publish(item.nid);
+        if (!result) item.imagePath.clear();
+        return result;
     });
 }
 
