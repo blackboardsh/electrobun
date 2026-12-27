@@ -569,6 +569,45 @@ pub const TrayOptions = struct {
     handler: ?StatusItemHandler = null,
 };
 
+/// Unknown values stay null, including battery level on desktops.
+pub const PowerState = struct {
+    external_power: ?bool,
+    battery_present: ?bool,
+    charging: ?bool,
+    battery_percent: ?u8,
+    locked: ?bool,
+    sleep_notifications: bool,
+
+    fn decode(available: u32, flags: u32, percent: u32) !PowerState {
+        if (available & 8 != 0 and percent > 100) return error.ElectrobunCoreFailure;
+        return .{
+            .external_power = if (available & 1 != 0) flags & 1 != 0 else null,
+            .battery_present = if (available & 2 != 0) flags & 2 != 0 else null,
+            .charging = if (available & 4 != 0) flags & 4 != 0 else null,
+            .battery_percent = if (available & 8 != 0) @intCast(percent) else null,
+            .locked = if (available & 16 != 0) flags & 16 != 0 else null,
+            .sleep_notifications = available & 32 != 0,
+        };
+    }
+};
+
+pub const PowerEvent = enum(u32) { state_changed = 0, will_sleep = 1, did_wake = 2 };
+pub const PowerEventHandler = *const fn (PowerEvent, PowerState) void;
+pub const SleepInhibitorKind = enum(u32) {
+    system = 1,
+    /// Prevent both display and system idle sleep.
+    display = 2,
+};
+
+const PowerCallback = *const fn (u32, u32, u32, u32) callconv(.c) void;
+var power_handler: std.atomic.Value(?PowerEventHandler) = .init(null);
+
+fn powerChanged(event: u32, available: u32, flags: u32, percent: u32) callconv(.c) void {
+    const notify = power_handler.load(.acquire) orelse return;
+    const kind = std.enums.fromInt(PowerEvent, event) orelse return;
+    notify(kind, PowerState.decode(available, flags, percent) catch return);
+}
+
 /// System preferences independent of an app's theme override. A null field
 /// means the platform has no information about that individual preference.
 pub const SystemAppearance = struct {
@@ -1696,6 +1735,8 @@ pub const Core = struct {
     // not stop another one. Normal apps use one Core handle per process.
     updater_configured: bool = false,
     notification_handler_registered: bool = false,
+    power_registered: bool = false,
+    used_inhibitors: std.atomic.Value(bool) = .init(false),
     appearance_registered: bool = false,
     display_change_registered: bool = false,
     webview_lifecycle_registered: bool = false,
@@ -1799,7 +1840,11 @@ pub const Core = struct {
     const SetWindowContentLimitsFn = *const fn (u32, f64, f64, f64, f64) callconv(.c) u32;
     const SetWindowResizableFn = *const fn (u32, bool) callconv(.c) u32;
     const SetWindowParentFn = *const fn (u32, u32, bool) callconv(.c) u32;
-    const GetSystemAppearanceFn = *const fn (*u32, *u32, *u32) callconv(.c) u32;
+    const SetPowerEventHandlerFn = *const fn (?PowerCallback) callconv(.c) u32;
+    const AcquireSleepInhibitorFn = *const fn (u32, [*:0]const u8, *u64) callconv(.c) u32;
+    const ReleaseSleepInhibitorFn = *const fn (u64) callconv(.c) u32;
+    const ReleaseAllSleepInhibitorsFn = *const fn () callconv(.c) u32;
+    const GetSystemStateFn = *const fn (*u32, *u32, *u32) callconv(.c) u32;
     const SetSystemAppearanceChangeHandlerFn = *const fn (?AppearanceCallback) callconv(.c) u32;
     const SetDisplayChangeHandlerFn = *const fn (?DisplayChangeHandler) callconv(.c) u32;
     const CopyDisplayJsonFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
@@ -1979,7 +2024,12 @@ pub const Core = struct {
         set_window_content_limits: ?SetWindowContentLimitsFn,
         set_window_resizable: ?SetWindowResizableFn,
         set_window_parent: ?SetWindowParentFn,
-        get_system_appearance: ?GetSystemAppearanceFn,
+        get_power_state: ?GetSystemStateFn,
+        set_power_event_handler: ?SetPowerEventHandlerFn,
+        acquire_sleep_inhibitor: ?AcquireSleepInhibitorFn,
+        release_sleep_inhibitor: ?ReleaseSleepInhibitorFn,
+        release_all_sleep_inhibitors: ?ReleaseAllSleepInhibitorsFn,
+        get_system_appearance: ?GetSystemStateFn,
         set_system_appearance_change_handler: ?SetSystemAppearanceChangeHandlerFn,
         set_display_change_handler: ?SetDisplayChangeHandlerFn,
         copy_display_json: ?CopyDisplayJsonFn,
@@ -2186,7 +2236,12 @@ pub const Core = struct {
                 .set_window_content_limits = lib.lookup(SetWindowContentLimitsFn, "electrobunSetWindowContentLimits"),
                 .set_window_resizable = lib.lookup(SetWindowResizableFn, "electrobunSetWindowResizable"),
                 .set_window_parent = lib.lookup(SetWindowParentFn, "electrobunSetWindowParent"),
-                .get_system_appearance = lib.lookup(GetSystemAppearanceFn, "electrobunGetSystemAppearance"),
+                .get_power_state = lib.lookup(GetSystemStateFn, "electrobunGetPowerState"),
+                .set_power_event_handler = lib.lookup(SetPowerEventHandlerFn, "electrobunSetPowerEventHandler"),
+                .acquire_sleep_inhibitor = lib.lookup(AcquireSleepInhibitorFn, "electrobunAcquireSleepInhibitor"),
+                .release_sleep_inhibitor = lib.lookup(ReleaseSleepInhibitorFn, "electrobunReleaseSleepInhibitor"),
+                .release_all_sleep_inhibitors = lib.lookup(ReleaseAllSleepInhibitorsFn, "electrobunReleaseAllSleepInhibitors"),
+                .get_system_appearance = lib.lookup(GetSystemStateFn, "electrobunGetSystemAppearance"),
                 .set_system_appearance_change_handler = lib.lookup(SetSystemAppearanceChangeHandlerFn, "electrobunSetSystemAppearanceChangeHandler"),
                 .set_display_change_handler = lib.lookup(SetDisplayChangeHandlerFn, "electrobunSetDisplayChangeHandler"),
                 .copy_display_json = lib.lookup(CopyDisplayJsonFn, "electrobunCopyDisplayJSON"),
@@ -2329,6 +2384,7 @@ pub const Core = struct {
     }
 
     pub fn close(self: *Core) void {
+        self.closePower();
         if (self.instance_primary) self.releaseInstance() catch {};
         if (self.appearance_registered) self.setSystemAppearanceChangeHandler(null) catch {};
         if (self.display_change_registered) self.setDisplayChangeHandler(null) catch {};
@@ -3621,6 +3677,67 @@ pub const Core = struct {
 
     pub fn physicalToLogical(self: *Core, display: Display, pixels: Rect) !Rect {
         return convertDisplay(self.symbols.physical_to_logical, display, pixels);
+    }
+
+    /// Snapshot without an observer. Unknown fields are null.
+    pub fn getPowerState(self: *Core) !PowerState {
+        const get = self.symbols.get_power_state orelse return error.Unavailable;
+        var available: u32 = 0;
+        var flags: u32 = 0;
+        var percent: u32 = 0;
+        try checkCoreStatus(get(&available, &flags, &percent));
+        if (available == 0) return error.Unavailable;
+        return PowerState.decode(available, flags, percent);
+    }
+
+    /// Serialize registration on the owning Core. Register before reading the
+    /// initial snapshot. Enqueue events only on the UI thread. Null detaches.
+    pub fn setPowerEventHandler(self: *Core, handler: ?PowerEventHandler) !void {
+        const set = self.symbols.set_power_event_handler orelse return error.Unavailable;
+        if (handler != null and self.symbols.get_power_state == null) return error.Unavailable;
+        if (self.power_registered and handler != null) {
+            power_handler.store(handler, .release);
+            return;
+        }
+        if (handler == null) {
+            try checkCoreStatus(set(null));
+            power_handler.store(null, .release);
+            self.power_registered = false;
+            return;
+        }
+        const previous = power_handler.swap(handler, .acq_rel);
+        errdefer power_handler.store(previous, .release);
+        try checkCoreStatus(set(powerChanged));
+        self.power_registered = true;
+    }
+
+    /// Inhibit idle sleep only. Release each token at scope exit. This never
+    /// overrides explicit sleep or lock requests from the user.
+    pub fn acquireSleepInhibitor(self: *Core, kind: SleepInhibitorKind, reason: []const u8) !u64 {
+        const acquire = self.symbols.acquire_sleep_inhibitor orelse return error.Unavailable;
+        if (self.symbols.release_sleep_inhibitor == null or self.symbols.release_all_sleep_inhibitors == null) return error.Unavailable;
+        if (reason.len == 0 or reason.len > 255 or !validText(reason)) return error.InvalidArgument;
+        var buffer: [256]u8 = undefined;
+        @memcpy(buffer[0..reason.len], reason);
+        buffer[reason.len] = 0;
+        var token: u64 = 0;
+        try checkCoreStatus(acquire(@backingInt(kind), buffer[0..reason.len :0].ptr, &token));
+        if (token == 0) return error.ElectrobunCoreFailure;
+        self.used_inhibitors.store(true, .release);
+        return token;
+    }
+
+    /// Release once. Core consumes the token even on a native release error.
+    pub fn releaseSleepInhibitor(self: *Core, token: u64) !void {
+        const release = self.symbols.release_sleep_inhibitor orelse return error.Unavailable;
+        try checkCoreStatus(release(token));
+    }
+
+    fn closePower(self: *Core) void {
+        if (self.power_registered) self.setPowerEventHandler(null) catch {};
+        if (self.used_inhibitors.swap(false, .acq_rel)) {
+            if (self.symbols.release_all_sleep_inhibitors) |release_all| _ = release_all();
+        }
     }
 
     /// Read once without installing an observer.
@@ -6881,4 +6998,106 @@ test "webview download events own large payloads and validate view and destinati
     defer completed.deinit();
     try t.expectEqualStrings(Stub.path, completed.value.destinationPath);
     try t.expectEqualStrings("../unsafe", request.value.filename);
+}
+
+test "power snapshots preserve unknown fields and owned observers detach on teardown" {
+    const Stub = struct {
+        var callback: ?PowerCallback = null;
+        var status: u32 = 0;
+        var event: ?PowerEvent = null;
+        var snapshot: PowerState = undefined;
+        var percent: u32 = 0;
+        fn get(available: *u32, flags: *u32, level: *u32) callconv(.c) u32 {
+            available.* = 1 | 8 | 16 | 32;
+            flags.* = 16;
+            level.* = percent;
+            return 0;
+        }
+        fn install(handler: ?PowerCallback) callconv(.c) u32 {
+            if (status == 0) callback = handler;
+            return status;
+        }
+        fn receive(kind: PowerEvent, state: PowerState) void {
+            event = kind;
+            snapshot = state;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.power_registered = false;
+    core.used_inhibitors = .init(false);
+    core.symbols.get_power_state = null;
+    core.symbols.set_power_event_handler = Stub.install;
+    defer power_handler.store(null, .release);
+    try t.expectError(error.Unavailable, core.setPowerEventHandler(Stub.receive));
+    core.symbols.get_power_state = Stub.get;
+    Stub.status = 9;
+    try t.expectError(error.Closed, core.setPowerEventHandler(Stub.receive));
+    try t.expect(!core.power_registered and power_handler.load(.acquire) == null);
+    Stub.status = 0;
+    try core.setPowerEventHandler(Stub.receive);
+    try t.expect(Stub.event == null);
+    const state = try core.getPowerState();
+    try t.expect(state.external_power == false and state.battery_percent == 0 and state.locked == true);
+    try t.expect(state.battery_present == null and state.charging == null and state.sleep_notifications);
+    Stub.percent = 101;
+    try t.expectError(error.ElectrobunCoreFailure, core.getPowerState());
+    Stub.callback.?(1, 0, 0, 0);
+    try t.expect(Stub.event == .will_sleep and Stub.snapshot.battery_percent == null);
+    Stub.status = 4;
+    try t.expectError(error.ElectrobunCoreFailure, core.setPowerEventHandler(null));
+    Stub.callback.?(2, 2 | 4 | 8, 2, 90);
+    try t.expect(Stub.event == .did_wake and Stub.snapshot.battery_present == true and Stub.snapshot.charging == false);
+    try t.expect(Stub.snapshot.battery_percent == 90 and Stub.snapshot.locked == null);
+    Stub.status = 0;
+    core.closePower();
+    try t.expect(!core.power_registered and Stub.callback == null and power_handler.load(.acquire) == null);
+}
+
+test "idle sleep tokens require cleanup support and preserve 64 bits" {
+    const Stub = struct {
+        const handle = 0xfedcba9876543210;
+        var acquired = false;
+        var cleanups: usize = 0;
+        fn acquire(kind: u32, reason: [*:0]const u8, token: *u64) callconv(.c) u32 {
+            if (kind == 1) return 2;
+            std.debug.assert(kind == 2 and std.mem.eql(u8, std.mem.span(reason), "Présentation"));
+            token.* = handle;
+            acquired = true;
+            return 0;
+        }
+        fn release(token: u64) callconv(.c) u32 {
+            if (!acquired or token != handle) return 6;
+            acquired = false;
+            return 0;
+        }
+        fn releaseAll() callconv(.c) u32 {
+            acquired = false;
+            cleanups += 1;
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.power_registered = false;
+    core.used_inhibitors = .init(false);
+    core.symbols.acquire_sleep_inhibitor = Stub.acquire;
+    core.symbols.release_sleep_inhibitor = Stub.release;
+    core.symbols.release_all_sleep_inhibitors = null;
+    try t.expectError(error.Unavailable, core.acquireSleepInhibitor(.display, "Présentation"));
+    core.symbols.release_all_sleep_inhibitors = Stub.releaseAll;
+    for ([_][]const u8{ "", "a\x00b", "\xff", &@as([256]u8, @splat('a')) }) |invalid|
+        try t.expectError(error.InvalidArgument, core.acquireSleepInhibitor(.display, invalid));
+    try t.expectError(error.Denied, core.acquireSleepInhibitor(.system, "work"));
+    core.closePower();
+    try t.expectEqual(0, Stub.cleanups);
+    const token = try core.acquireSleepInhibitor(.display, "Présentation");
+    try t.expectEqual(Stub.handle, token);
+    try core.releaseSleepInhibitor(token);
+    try t.expectError(error.InvalidHandle, core.releaseSleepInhibitor(token));
+    _ = try core.acquireSleepInhibitor(.display, "Présentation");
+    core.closePower();
+    core.closePower();
+    try t.expect(!Stub.acquired);
+    try t.expectEqual(1, Stub.cleanups);
 }
