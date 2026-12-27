@@ -180,6 +180,7 @@ const View = struct {
     start: f64 = 0,
     force: bool = true,
     in_frame: bool = false,
+    zero_sized: bool = false,
     /// Set only while this Dawn attachment owns the caret deadline.
     previous_caret: ?bool = null,
     /// an assistive technology has queried the view
@@ -562,7 +563,9 @@ extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) c_in
 
 fn requestFrameFromCapi(ctx: ?*anyopaque) void {
     const hv = liveView(ctx) orelse return;
-    if (hv.in_frame) return;
+    // A zero-size frame cannot consume dirty flags or advance animations.
+    // Native resize events and explicit requests can still wake the view.
+    if (hv.in_frame or hv.zero_sized) return;
     if (native) |n| hv.request(n);
 }
 
@@ -885,7 +888,11 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     var h: f64 = 0;
     var scale: f64 = 2;
     n.getMetrics(hv.view, &w, &h, &scale);
-    if (w < 1 or h < 1) return;
+    hv.zero_sized = w < 1 or h < 1;
+    if (hv.zero_sized) {
+        hv.force = true;
+        return;
+    }
     const pw: u32 = @intFromFloat(@round(w * scale));
     const ph: u32 = @intFromFloat(@round(h * scale));
     if (pw != hv.px_w or ph != hv.px_h or @as(f32, @floatCast(scale)) != hv.scale) {
@@ -1134,6 +1141,7 @@ const TestCaretHost = struct {
     immediate: usize = 0,
     delay: ?u32 = null,
     reject: bool = false,
+    extent: f64 = 0,
 
     fn request(ptr: ?*anyopaque) callconv(.c) void {
         const host: *@This() = @ptrCast(@alignCast(ptr.?));
@@ -1145,9 +1153,10 @@ const TestCaretHost = struct {
         host.delay = delay;
         return !host.reject;
     }
-    fn hidden(_: ?*anyopaque, w: *f64, h: *f64, scale: *f64) callconv(.c) void {
-        w.* = 0;
-        h.* = 0;
+    fn metrics(ptr: ?*anyopaque, w: *f64, h: *f64, scale: *f64) callconv(.c) void {
+        const host: *@This() = @ptrCast(@alignCast(ptr.?));
+        w.* = host.extent;
+        h.* = host.extent;
         scale.* = 1;
     }
     fn cursor(_: [*:0]const u8) callconv(.c) void {}
@@ -1158,7 +1167,7 @@ const TestCaretHost = struct {
         n.requestFrameAfter = after;
         n.runOnMainThread = null;
         n.textDrag = null;
-        n.getMetrics = hidden;
+        n.getMetrics = metrics;
         n.setCursor = cursor;
         n.setImeRect = ignoreIme;
         return n;
@@ -1241,6 +1250,56 @@ test "Dawn attachments release their own resources on failure, retry and detach"
     try t.expectEqual(0, probe.live);
 }
 
+test "zero-sized UI views retain dirty input without requeuing at every unlock" {
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<input id='field'>");
+    try ui.addCss("@keyframes pulse { from { opacity: 0 } to { opacity: 1 } } #field { animation: pulse 2s linear infinite }");
+    const field = ui.doc.elementById("field");
+    ui.ix.focus(field, true);
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 320 };
+    var hv = h.view(id);
+    hv.start = now();
+    hv.presenter = .{ .draw = struct {
+        fn draw(_: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {}
+    }.draw, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    onFrame(ctx, 0);
+    try t.expect(ui.animator.active() and hv.frames == 1 and h.immediate > 0);
+
+    h.extent = 0;
+    h.immediate = 0;
+    ui.doc.needs_paint = true;
+    onFrame(ctx, 0);
+    try t.expect(h.immediate == 0 and ui.doc.needs_paint);
+    onText(ctx, 0, "x", 1);
+    try t.expect(h.immediate > 0);
+    h.immediate = 0;
+    onFrame(ctx, 0);
+    capi.lock();
+    capi.unlock();
+    try t.expect(h.immediate == 0 and h.delay == null and hv.frames == 1);
+    try t.expect(ui.doc.needs_paint and ui.animator.active());
+
+    // Native resize wakes the view even when it returns to its old size.
+    h.extent = 320;
+    onFrame(ctx, 0);
+    try t.expect(hv.frames == 2 and h.immediate > 0);
+    try t.expectEqualStrings("x", ui.ix.value(field));
+    h.immediate = 0;
+    capi.lock();
+    capi.unlock();
+    try t.expect(h.immediate > 0);
+}
+
 test "Dawn caret uses deadlines, yields to input and animation, and survives a rejected timer" {
     const t = std.testing;
     const id = capi.ebui_create();
@@ -1273,9 +1332,6 @@ test "Dawn caret uses deadlines, yields to input and animation, and survives a r
     h.reject = false;
     try h.step(&hv, ui, 1.5);
     try t.expect(!ui.paint_hooks.caret_visible and h.delay == 500 and h.immediate == 0);
-    h.delay = null;
-    onFrame(ctx, 0); // zero-size view
-    try t.expect(h.delay == null and h.immediate == 0);
     onText(ctx, 1, "x", 1);
     try t.expect(h.immediate > 0);
     h.immediate = 0;
@@ -1290,6 +1346,9 @@ test "Dawn caret uses deadlines, yields to input and animation, and survives a r
     try ui.addCss("@keyframes pulse { from { opacity: 0 } to { opacity: 1 } } #field { animation: pulse 2s linear infinite }");
     try h.step(&hv, ui, 22);
     try t.expect(ui.animator.active() and h.delay == null and h.immediate > 0);
+    h.immediate = 0;
+    onFrame(ctx, 0); // zero-size view
+    try t.expect(h.delay == null and h.immediate == 0);
 }
 
 test "Dawn caret ownership ends on detach and excludes presenters and old wrappers" {
