@@ -615,7 +615,14 @@ export default {
 
 ## Chromium Flags
 
-`chromiumFlags` is used only by CEF. Keys omit the `--` prefix. A `true` value
+On Windows, WebView2 also reads three switches from `build.win.chromiumFlags`:
+`disable-background-timer-throttling`, `disable-renderer-backgrounding`, and
+`disable-backgrounding-occluded-windows`. Set them to `true` to keep hidden
+windows active. WebView2 also appends comma-separated `disable-features`
+names such as `CalculateNativeWinOcclusion` to its defaults. Other switches
+remain CEF-only.
+
+For CEF, keys omit the `--` prefix. A `true` value
 adds a switch, a string adds a switch with a value, and `false` suppresses an
 Electrobun default with the same name.
 
