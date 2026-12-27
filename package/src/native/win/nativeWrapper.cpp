@@ -526,10 +526,6 @@ static std::mutex webviewHTMLMutex;
 // Forward declaration for AbstractView
 class AbstractView;
 
-// Browser views and WGPU views use independent ID allocators. This registry is
-// browser-only so an equal WGPU ID cannot replace navigation state.
-static std::map<uint32_t, AbstractView*> g_abstractViews;
-static std::mutex g_abstractViewsMutex;
 struct AllowedProtocols { bool views = true; bool appData = false; };
 static std::map<uint32_t, AllowedProtocols> g_allowedProtocols;
 static std::mutex g_allowedProtocolsMutex;
@@ -3654,23 +3650,6 @@ static std::mutex g_retainedAbstractViewsMutex;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_retainedWGPUViews;
 static std::mutex g_retainedWGPUViewsMutex;
 
-static void trackAbstractView(AbstractView* view) {
-    if (!view) return;
-
-    std::lock_guard<std::mutex> lock(g_abstractViewsMutex);
-    g_abstractViews[view->webviewId] = view;
-}
-
-static void untrackAbstractView(AbstractView* view) {
-    if (!view) return;
-
-    std::lock_guard<std::mutex> lock(g_abstractViewsMutex);
-    auto it = g_abstractViews.find(view->webviewId);
-    if (it != g_abstractViews.end() && it->second == view) {
-        g_abstractViews.erase(it);
-    }
-}
-
 static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
@@ -3811,8 +3790,37 @@ private:
     electrobun::WebView2Clip clip;
     double pageZoomFactor = 1.0;
     bool removed = false;
+    bool canInstallGuard = true;
+    DecideNavigationCallback guard = nullptr;
 
 public:
+    uint32_t installGuard(const char* rules, DecideNavigationCallback callback) {
+        if (removed || creationFailed) return 6;
+        if (!isSandboxed || guard || !canInstallGuard || !pendingUrl.empty() || !pendingHtml.empty()) return 2;
+        setNavigationRulesFromJSON(rules);
+        guard = callback;
+        return 0;
+    }
+
+    bool guarded() const { return guard != nullptr; }
+
+    bool allowNavigation(const std::string& url) {
+        canInstallGuard = false;
+        return (!guard || (!url.empty() && guard(webviewId, url.c_str()) != 0)) &&
+            shouldAllowNavigationToURL(url);
+    }
+
+    bool guardHooksReady(bool success) {
+        if (success) return true;
+        canInstallGuard = false;
+        if (!guard) return true;
+        // Configuration can precede asynchronous controller creation. Never
+        // replay a pending URL when a required handler couldn't be attached.
+        setCreationFailed(true);
+        remove();
+        return false;
+    }
+
     std::shared_ptr<WebView2Navigation> navigation;
     std::string partitionIdentifier;
     std::string pendingUrl;
@@ -3983,6 +3991,7 @@ public:
     
     void loadURL(const char* urlString) override {
         if (!urlString) return;
+        canInstallGuard = false;
         std::string urlStr(urlString);
 
         // Navigate must happen on the UI thread — WebView2 APIs are single-threaded
@@ -4005,6 +4014,7 @@ public:
     
     void loadHTML(const char* htmlString) override {
         if (!htmlString) return;
+        canInstallGuard = false;
         std::string htmlCopy(htmlString);
         // Dispatch to main thread to avoid race with async WebView2 creation callback.
         // Both this and the creation callback run on the main thread, so they can't interleave.
@@ -4389,7 +4399,6 @@ public:
                 break;
             }
         }
-        untrackAbstractView(this);
 
         if (osr_window) {
             delete osr_window;
@@ -5636,7 +5645,6 @@ public:
             if (dynamic_cast<WGPUView*>(view.get())) {
                 releaseRetainedWGPUView(view.get());
             } else {
-                untrackAbstractView(view.get());
                 releaseRetainedAbstractView(view.get());
             }
             if (g_eventLoopStopping.load()) {
@@ -7992,6 +8000,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             WebviewEventHandler capturedHandler = view->webviewEventHandler;
                             view->navigation = std::make_shared<WebView2Navigation>(capturedWebviewId);
                             std::weak_ptr<WebView2Navigation> navigation = view->navigation;
+                            std::weak_ptr<WebView2View> owner = view;
 
                             // Add views:// scheme support - TEST ADDITION
                             webview->AddWebResourceRequestedFilter(L"views://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -8000,7 +8009,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Set up WebResourceRequested event handler for views:// scheme
                             webview->add_WebResourceRequested(
                                 Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-                                    [env, capturedWebviewId, capturedHandler](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                                    [env, capturedWebviewId, capturedHandler, owner](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                                         // ::log("[WebView2] WebResourceRequested event triggered");
                                         ComPtr<ICoreWebView2WebResourceRequest> request;
                                         args->get_Request(&request);
@@ -8071,6 +8080,9 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                 }
 
                                                 std::wstring headers = L"Content-Type: " + wMimeType + L"\r\nAccess-Control-Allow-Origin: *";
+                                                if (auto active = owner.lock(); active && active->guarded()) {
+                                                    headers += L"\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()";
+                                                }
 
                                                 ComPtr<ICoreWebView2WebResourceResponse> response;
                                                 env->CreateWebResourceResponse(
@@ -8116,11 +8128,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Only a real browser popup request may open another view.
                             // A host navigation can occur while Ctrl is still held and
                             // must never be mistaken for the original link click.
-                            webview->add_NewWindowRequested(
+                            const HRESULT popupHook = webview->add_NewWindowRequested(
                                 Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-                                    [capturedWebviewId, capturedHandler](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
-                                        args->put_Handled(TRUE);
-                                        if (!capturedHandler) return S_OK;
+                                    [capturedWebviewId, capturedHandler, owner](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                                        const HRESULT handled = args->put_Handled(TRUE);
+                                        auto active = owner.lock();
+                                        if (!active || active->isRemoved() || active->guarded() || !capturedHandler) return handled;
                                         LPWSTR uri = nullptr;
                                         if (FAILED(args->get_Uri(&uri))) return S_OK;
                                         BOOL userInitiated = FALSE;
@@ -8139,12 +8152,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }).Get(), nullptr);
 
                             // Ordinary navigation only applies navigation policy.
-                            webview->add_NavigationStarting(
+                            const HRESULT navigationHook = webview->add_NavigationStarting(
                                 Callback<ICoreWebView2NavigationStartingEventHandler>(
-                                    [capturedWebviewId, capturedHandler, navigation](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                                    [capturedWebviewId, capturedHandler, navigation, owner](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                                         printf("[WebView2] NavigationStarting fired for webview %u\n", capturedWebviewId);
                                         auto current = navigation.lock();
-                                        if (!current) return S_OK;
+                                        auto active = owner.lock();
+                                        if (!current || !active || active->isRemoved()) return args->put_Cancel(TRUE);
                                         // Read the target URL for navigation rules
                                         wchar_t* uriWStr = nullptr;
                                         args->get_Uri(&uriWStr);
@@ -8156,16 +8170,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             CoTaskMemFree(uriWStr);
                                         }
 
-                                        // Check navigation rules synchronously from native-stored rules
-                                        bool shouldAllow = true;
-                                        {
-                                            std::lock_guard<std::mutex> lock(g_abstractViewsMutex);
-                                            auto it = g_abstractViews.find(capturedWebviewId);
-                                            if (it != g_abstractViews.end() && it->second != nullptr) {
-                                                shouldAllow = it->second->shouldAllowNavigationToURL(uri);
-                                            }
-                                        }
-
+                                        // NavigationStarting covers redirects too. The guard
+                                        // cannot be replaced by updating ordinary URL rules.
+                                        const bool shouldAllow = active->allowNavigation(uri);
+                                        if (!shouldAllow) args->put_Cancel(TRUE);
                                         current->begin(args, uri, shouldAllow);
 
                                         // Fire will-navigate event with allowed status
@@ -8182,11 +8190,6 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             std::string eventData = "{\"url\":\"" + escapedUrl + "\",\"allowed\":" +
                                                                    (shouldAllow ? "true" : "false") + "}";
                                             capturedHandler(capturedWebviewId, _strdup("will-navigate"), _strdup(eventData.c_str()));
-                                        }
-
-                                        // Cancel navigation if not allowed
-                                        if (!shouldAllow) {
-                                            args->put_Cancel(TRUE);
                                         }
 
                                         return S_OK;
@@ -8288,12 +8291,30 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 // fires) would replace handlers and reset pendingRequests, breaking
                                 // any in-flight internal bridge requests.
 
-                                // Add permission request handler
-                                webview->add_PermissionRequested(
+                            }
+
+                            // A guarded view can have no preload. Intercept requests
+                            // before the legacy cache, configured grants or UI. Saved
+                            // profile grants can bypass this event entirely, so this
+                            // is not a replacement for a fresh profile or V2 policy.
+                            const HRESULT permissionHook = webview->add_PermissionRequested(
                                     Callback<ICoreWebView2PermissionRequestedEventHandler>(
-                                        [](ICoreWebView2* sender, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                                        [owner, legacy = !combinedScript.empty()](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                                            auto active = owner.lock();
                                             COREWEBVIEW2_PERMISSION_KIND kind;
-                                            args->get_PermissionKind(&kind);
+                                            if (!active || active->isRemoved() || FAILED(args->get_PermissionKind(&kind))) {
+                                                return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                                            }
+                                            if (active->guarded() && (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA ||
+                                                kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE ||
+                                                kind == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION)) {
+                                                ComPtr<ICoreWebView2PermissionRequestedEventArgs3> extended;
+                                                if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&extended)))) {
+                                                    extended->put_SavesInProfile(FALSE);
+                                                }
+                                                return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                                            }
+                                            if (!legacy) return S_OK;
                                             
                                             wchar_t* uriWStr = nullptr;
                                             args->get_Uri(&uriWStr);
@@ -8401,6 +8422,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         }).Get(),
                                     nullptr);
                                 
+                            if (!view->guardHooksReady(SUCCEEDED(popupHook) && SUCCEEDED(navigationHook) &&
+                                    SUCCEEDED(permissionHook))) return E_FAIL;
+
+                            if (!combinedScript.empty()) {
                                 // Add file dialog handler only if custom behavior is needed;
                                 // WebView2 handles standard <input type="file"> dialogs automatically.
 
@@ -8512,9 +8537,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     printf("WebView2: Warning - Could not get ICoreWebView2_4 interface for download handling\n");
                                 }
 
-                            } else {
                             }
-                            
+
                             // Navigate to URL or load pending HTML
                             if (!view->pendingHtml.empty()) {
                                 std::wstring html;
@@ -8552,9 +8576,6 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 // The host can remove the view from its focus callback.
                                 if (!isCurrentWebView2Container(view.get(), container)) return S_OK;
                             }
-
-                            // Register in global AbstractView map for navigation rules
-                            trackAbstractView(view.get());
 
                             // Store WebView2View in global map for JavaScript execution
                             HWND containerHwnd = container->GetHwnd();
@@ -9005,7 +9026,6 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
         view->visualBounds = initialBounds;
         container->AddAbstractView(view);
 
-        trackAbstractView(view.get());
         g_cefClients[mapKey] = client;
         g_cefViews[mapKey] = view.get();
 
@@ -13362,7 +13382,6 @@ ELECTROBUN_EXPORT void webviewRemove(AbstractView *abstractView) {
         }
         // Retire before calling COM/CEF: close can pump messages reentrantly.
         // The dispatch callback retains ownership through the entire removal.
-        untrackAbstractView(abstractView);
         releaseRetainedAbstractView(abstractView);
         abstractView->remove();
     });
@@ -13495,6 +13514,16 @@ ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool ena
     (void)enabled;
     // This option intentionally targets macOS WKWebView, not WebView2 or CEF.
     return false;
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
+    AbstractView* view, const char* rules, DecideNavigationCallback guard) {
+    if (!view) return 6;
+    if (!guard) return 5;
+    return dispatchWebviewOperation(view, [rules, guard](AbstractView* live) -> uint32_t {
+        auto* native = dynamic_cast<WebView2View*>(live);
+        return native ? native->installGuard(rules, guard) : 1;
+    }, []() -> uint32_t { return 6; });
 }
 
 ELECTROBUN_EXPORT void setWebviewNavigationRules(AbstractView *abstractView, const char *rulesJson) {

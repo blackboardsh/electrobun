@@ -66,7 +66,7 @@ describe("Windows WebView2 asynchronous initialization source contracts", () => 
 		precedes(reconcile, "view->applyVisualMask();", "view->setPassthrough(view->pendingStartPassthrough);");
 		precedes(reconcile, "view->setPassthrough(view->pendingStartPassthrough);", "ctrl->put_IsVisible(view->pendingStartTransparent ? FALSE : TRUE);");
 		precedes(reconcile, "ctrl->put_IsVisible(view->pendingStartTransparent ? FALSE : TRUE);", "view->setCreationComplete(true);");
-		precedes(reconcile, "view->setCreationComplete(true);", "trackAbstractView(view.get());");
+		precedes(reconcile, "view->setCreationComplete(true);", "g_webview2Views[containerHwnd] = view.get();");
 		expect(controllerCompletion).not.toContain("pendingStartTransparent = false");
 		expect(controllerCompletion).not.toContain("pendingStartPassthrough = false");
 	});
