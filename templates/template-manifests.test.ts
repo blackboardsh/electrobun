@@ -132,7 +132,11 @@ describe("Electrobun template package boundaries", () => {
 		"spark-svelte", "spark-tailwind-vanilla", "spark-vanilla-vite", "spark-vue",
 	]);
 	const hopNames = templateNames.filter(name => !name.startsWith("spark-") && name !== "rust-bvh")
-		.map(name => "spark-" + name).concat("spark-bvh", "spark-clouds", "spark-ui-kitchen-sink").sort();
+		.map(name => "spark-" + name).concat(
+			"spark-bvh", "spark-clouds", "spark-ui-kitchen-sink",
+			"spark-drift-belt", "spark-rally-club", "spark-prism-break",
+			"spark-moonfall", "spark-cursor-bunny", "spark-light-garden",
+		).sort();
 	const packageFree = new Set([
 		...expectedPackageFreeTemplates,
 		...hopNames.filter(name => !hopWithPackages.has(name)),
