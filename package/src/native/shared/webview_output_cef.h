@@ -1,0 +1,229 @@
+#pragma once
+
+#include "cef_viewport_png.h"
+#include "webview_output.h"
+#include "include/cef_browser.h"
+#include "include/cef_task.h"
+#include <atomic>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+
+namespace electrobun {
+
+// Trusted host only. One fixed compositor operation, no JavaScript, file
+// names, DevTools window or remote debugging listener. No observer exists
+// until a capture is requested. CEF methods run on its browser UI thread.
+class CefWebviewOutput {
+    struct Job {
+        const uint64_t token;
+        const EBWebviewOutputDone done;
+        const int browser, message;
+        const std::string frame;
+        CefRefPtr<CefRegistration> registration;
+        std::unique_ptr<uint8_t[]> reply;
+        size_t size = 0;
+        Job(uint64_t t, EBWebviewOutputDone cb, int id, int msg, const std::string& f)
+            : token(t), done(cb), browser(id), message(msg), frame(f) {}
+    };
+
+    // Cancellation, timeout, teardown and worker completion compete for
+    // exactly one callback. Never call Core or CEF under the registry lock.
+    inline static std::mutex mutex_;
+    inline static std::map<uint64_t, std::shared_ptr<Job>> active_;
+    static std::shared_ptr<Job> take(uint64_t token, const Job* expected = nullptr) {
+        if (!token) return {};
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = active_.find(token);
+        if (it == active_.end() || (expected && it->second.get() != expected)) return {};
+        auto job = std::move(it->second);
+        active_.erase(it);
+        return job;
+    }
+    static void finish(const Job& job, uint32_t status, uint32_t size = 0) {
+        if (take(job.token, &job))
+            job.done(job.token, status, size ? job.reply.get() : nullptr, size);
+    }
+
+    // Only the active registry owns pending jobs. Retiring a view drops even
+    // a large queued response immediately, without waiting for the worker.
+    class Decode final : public CefTask {
+        std::weak_ptr<Job> job_;
+    public:
+        explicit Decode(const std::shared_ptr<Job>& job) : job_(job) {}
+        void Execute() override {
+            if (auto job = job_.lock()) {
+                const uint32_t size = cef_png::decode(job->reply.get(), job->size);
+                finish(*job, size ? 0 : 4, size);
+            }
+        }
+        IMPLEMENT_REFCOUNTING(Decode);
+    };
+    class Deadline final : public CefTask {
+        std::weak_ptr<Job> job_;
+    public:
+        explicit Deadline(const std::shared_ptr<Job>& job) : job_(job) {}
+        void Execute() override {
+            if (auto job = job_.lock()) finish(*job, 4);
+        }
+        IMPLEMENT_REFCOUNTING(Deadline);
+    };
+
+    static bool stable(CefRefPtr<CefBrowser> browser, const std::string& frame) {
+        if (!browser || !browser->IsValid() || browser->IsLoading() ||
+            !browser->HasDocument() || frame.empty()) return false;
+        auto main = browser->GetMainFrame();
+        return main && main->IsValid() && main->IsMain() && main->GetIdentifier() == frame;
+    }
+
+    class Observer final : public CefDevToolsMessageObserver {
+        std::weak_ptr<Job> job_;
+    public:
+        explicit Observer(const std::shared_ptr<Job>& job) : job_(job) {}
+        void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
+            auto job = job_.lock();
+            if (job && !job->reply && browser && browser->GetIdentifier() == job->browser)
+                finish(*job, 3);
+        }
+        void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message, bool success,
+                                    const void* result, size_t length) override {
+            auto job = job_.lock();
+            if (!job || job->reply || !browser || browser->GetIdentifier() != job->browser ||
+                job->message != message) return;
+            if (!stable(browser, job->frame)) return finish(*job, 3);
+            if (!success || !result || !length || length > cef_png::maxReply) return finish(*job, 4);
+            job->reply.reset(new (std::nothrow) uint8_t[length]);
+            if (!job->reply) return finish(*job, 4);
+            // The result is borrowed only during this callback. A navigation
+            // still cancels the active job while this buffer is decoding.
+            std::memcpy(job->reply.get(), result, length);
+            job->size = length;
+            CefRefPtr<Observer> keepAlive(this);
+            job->registration = nullptr;
+            CefRefPtr<Decode> task = new (std::nothrow) Decode(job);
+            if (!task || !CefPostTask(TID_FILE_USER_VISIBLE, task)) finish(*job, 4);
+        }
+        IMPLEMENT_REFCOUNTING(Observer);
+    };
+
+    int browser_ = 0, message_ = 0;
+    std::string frame_;
+    uint64_t ticket_ = 0;
+    bool loaded_ = false;
+    std::atomic<bool> retired_{false};
+    std::atomic<uint64_t> token_{0};
+
+    bool owns(CefRefPtr<CefBrowser> browser) const {
+        return browser_ && browser && browser->GetIdentifier() == browser_;
+    }
+
+public:
+    static constexpr uint32_t capabilities = 4;
+    ~CefWebviewOutput() { retire(); }
+
+    void attach(CefRefPtr<CefBrowser> browser) {
+        if (browser_ || !browser || browser->IsPopup() || !browser->IsValid()) return;
+        auto host = browser->GetHost();
+        if (host && !host->IsWindowRenderingDisabled()) browser_ = browser->GetIdentifier();
+    }
+    uint32_t available(CefRefPtr<CefBrowser> browser) const {
+        if (retired_) return 6;
+        if (!owns(browser) || !browser->IsValid() || !CefCurrentlyOn(TID_UI)) return 1;
+        return 0;
+    }
+    void invalidate(CefRefPtr<CefBrowser> browser) {
+        if (!owns(browser)) return;
+        ticket_ = 0;
+        loaded_ = false;
+        frame_.clear();
+        cancel(token_);
+    }
+    void commit(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
+        if (!owns(browser) || !frame || !frame->IsMain()) return;
+        invalidate(browser);
+        if (retired_ || !frame->IsValid()) return;
+        frame_ = frame->GetIdentifier().ToString();
+        if (!frame_.empty()) ticket_ = nextOutputDocument();
+    }
+    void loaded(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
+        if (owns(browser) && frame && frame->IsMain() && frame->IsValid() && ticket_)
+            loaded_ = frame->GetIdentifier() == frame_;
+    }
+    void close(CefRefPtr<CefBrowser> browser) {
+        if (owns(browser)) retire();
+    }
+    uint32_t document(CefRefPtr<CefBrowser> browser, uint64_t* out) const {
+        if (!out) return 5;
+        *out = 0;
+        if (auto status = available(browser)) return status;
+        if (!ticket_ || !loaded_ || !stable(browser, frame_)) return 8;
+        *out = ticket_;
+        return 0;
+    }
+
+    uint32_t start(CefRefPtr<CefBrowser> browser, uint32_t kind, const EBPageSettings* settings,
+                   uint64_t token, EBWebviewOutputDone done, uint64_t expected,
+                   uint32_t width, uint32_t height) {
+        if (!token || !done) return 5;
+        if (kind != capabilities || settings) return 1;
+        uint64_t ticket = 0;
+        if (auto status = document(browser, &ticket)) return status == 8 && expected ? 3 : status;
+        if (expected && ticket != expected) return 3;
+        if (!cef_png::bounded(width, height)) return 4;
+        if (message_ == (std::numeric_limits<int>::max)()) return 4;
+        auto host = browser->GetHost();
+        auto params = CefDictionaryValue::Create();
+        if (!host || !params || !params->SetString("format", "png") ||
+            !params->SetBool("fromSurface", true) ||
+            !params->SetBool("captureBeyondViewport", false)) return 4;
+        std::shared_ptr<Job> job;
+        try {
+            // Assign this browser's increasing method id before submission,
+            // including for errors that can complete synchronously.
+            job = std::make_shared<Job>(token, done, browser_, ++message_, frame_);
+            CefRefPtr<Observer> observer = new (std::nothrow) Observer(job);
+            if (!observer) return 4;
+            job->registration = host->AddDevToolsMessageObserver(observer);
+            if (!job->registration) return 1;
+            CefRefPtr<Deadline> timeout = new (std::nothrow) Deadline(job);
+            if (!timeout || !CefPostDelayedTask(TID_UI, timeout, 15000)) return 4;
+            // Preparing a host or observer can reenter the UI loop. A
+            // replacement document never inherits a pending request.
+            uint64_t current = 0;
+            if (document(browser, &current) || current != ticket) return 3;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (retired_) return 6;
+            if (active_.count(token_) || !active_.emplace(token, job).second) return 8;
+            token_ = token;
+        } catch (const std::bad_alloc&) {
+            return 4;
+        }
+        if (host->ExecuteDevToolsMethod(job->message, "Page.captureScreenshot", params) != job->message &&
+            take(token, job.get())) return 4;
+        return 0;
+    }
+
+    // These two entry points may also run on the calling SDK thread.
+    static void cancel(uint64_t token) {
+        if (auto job = take(token)) job->done(token, 3, nullptr, 0);
+    }
+    void retire() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            retired_ = true;
+        }
+        cancel(token_);
+    }
+    static void stop() {
+        decltype(active_) jobs;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs.swap(active_);
+        }
+        for (auto& [token, job] : jobs) job->done(token, 3, nullptr, 0);
+    }
+};
+} // namespace electrobun
