@@ -106,13 +106,17 @@ test("portable SDK shaders match all three source generators, the UI and the arc
 
 // ZWASM_SRC points to the unmodified pinned dependency. Keep this check
 // offline and isolate the package as well as its generated ARM64 source.
-test("the projected Spark VM builds for Windows ARM64 without changing zwasm", {
+test("the projected Spark VM runs native guests and builds for Windows ARM64 without changing zwasm", {
 	skip: !process.env.ZIG || !process.env.ZWASM_SRC,
 }, (t) => {
-	const { root } = project(t);
+	const { root, native } = project(t);
 	const host = fileURLToPath(new URL("../src/hop/native", import.meta.url));
 	cpSync(join(host, "build.zig.zon"), join(root, "build.zig.zon"));
-	cpSync(join(host, "fixture/component-vm/fixture.wasm"), join(root, "fixture.wasm"));
+	// The scratch copy gets the test root and its embedded guest. Neither
+	// belongs in the published SDK. Both targets use the same pinned source.
+	for (const file of ["component_vm_test.zig", "fixture/component-vm/fixture.wasm"]) {
+		cpSync(join(host, file), join(native, file));
+	}
 	for (const file of ["build.zig", "build.zig.zon", "include", "src"]) {
 		cpSync(join(process.env.ZWASM_SRC, file), join(root, "zwasm", file), { recursive: true });
 	}
@@ -133,13 +137,26 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "component_vm", .module = vm }},
     });
     b.default_step.dependOn(&b.addTest(.{ .root_module = app }).step);
+
+    const runtime = b.dependency("zwasm", .{
+        .target = b.graph.host, .optimize = std.lang.Optimize.small,
+        .wasi = @as(enum { none }, .none), .engine = @as(enum { both }, .both),
+    });
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path(".hutch/devkit/zig-sdk/spark-native/component_vm_test.zig"),
+        .target = b.graph.host, .optimize = .small, .link_libc = true,
+        .imports = &.{.{ .name = "zwasm", .module = runtime.module("zwasm") }},
+    }) });
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    b.default_step.dependOn(&run.step);
 }
 `);
 	writeFileSync(join(root, "guest.zig"), `
 const std = @import("std");
 const Vm = @import("component_vm").Vm;
 test "native component" {
-    var vm = try Vm.init(std.testing.allocator, @embedFile("fixture.wasm"));
+    var vm = try Vm.init(std.testing.allocator, @embedFile(".hutch/devkit/zig-sdk/spark-native/fixture/component-vm/fixture.wasm"));
     defer vm.deinit();
     try std.testing.expect(!Vm.canTryJit());
     _ = try vm.call("__collect", &.{});
