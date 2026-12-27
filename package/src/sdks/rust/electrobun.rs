@@ -2569,6 +2569,26 @@ pub struct WebviewOutputRequest<'core> {
     read: FileRequestActionFn,
 }
 
+struct WebviewOutputLifecycle {
+    read: FileRequestActionFn,
+    cancel: FileRequestActionFn,
+    release: FileRequestActionFn,
+}
+
+struct GuardedWebviewOutput {
+    lifecycle: WebviewOutputLifecycle,
+    capture: unsafe extern "C" fn(u32, *mut u64) -> u32,
+    start: unsafe extern "C" fn(
+        u32,
+        u64,
+        u32,
+        *const c_char,
+        *const c_char,
+        Option<WebviewOutputWakeHandler>,
+        *mut u64,
+    ) -> u32,
+}
+
 fn output_destination(path: &str, extension: &str) -> Result<CString, DesktopError> {
     if !path
         .get(path.len().saturating_sub(extension.len())..)
@@ -2606,11 +2626,71 @@ impl Core {
         })
     }
 
+    fn webview_output_lifecycle(&self) -> Result<WebviewOutputLifecycle, DesktopError> {
+        Ok(WebviewOutputLifecycle {
+            read: self.desktop_symbol("electrobunReadWebviewOutput")?,
+            cancel: self.desktop_symbol("electrobunCancelWebviewOutput")?,
+            release: self.desktop_symbol("electrobunReleaseWebviewOutput")?,
+        })
+    }
+
+    fn guarded_webview_output(&self) -> Result<GuardedWebviewOutput, DesktopError> {
+        Ok(GuardedWebviewOutput {
+            lifecycle: self.webview_output_lifecycle()?,
+            capture: self.desktop_symbol("electrobunGetWebviewOutputDocument")?,
+            start: self.desktop_symbol("electrobunStartWebviewOutputForDocument")?,
+        })
+    }
+
+    /// Capture the committed document before prompting for a destination.
+    /// Keep this opaque value in the trusted host. It needs no release.
+    /// Returns [DesktopError::WouldBlock] while the document is unstable.
+    pub fn webview_output_document(&self, view_id: u32) -> Result<u64, DesktopError> {
+        if view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let guarded = self.guarded_webview_output()?;
+        let mut document = 0;
+        desktop_status(unsafe { (guarded.capture)(view_id, &mut document) }, 0)?;
+        if document == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(document)
+    }
+
+    /// Start trusted host output after a prompt using [Self::webview_output_document].
+    /// Navigation, including a same-URL reload, invalidates the document and
+    /// returns [DesktopError::Cancelled]. Never retry with unguarded output.
+    pub fn start_webview_output_for_document(
+        &self,
+        view_id: u32,
+        document: u64,
+        output: WebviewOutput<'_>,
+        wake: Option<WebviewOutputWakeHandler>,
+    ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
+        if document == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.begin_webview_output(view_id, Some(document), output, wake)
+    }
+
     /// Trusted host only. Never accept paths or print commands directly from
     /// a guest. One request owns the view's output slot until released.
+    /// This targets the current document. For asynchronous decisions, call
+    /// [Self::webview_output_document] before prompting the user.
     pub fn start_webview_output(
         &self,
         view_id: u32,
+        output: WebviewOutput<'_>,
+        wake: Option<WebviewOutputWakeHandler>,
+    ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
+        self.begin_webview_output(view_id, None, output, wake)
+    }
+
+    fn begin_webview_output(
+        &self,
+        view_id: u32,
+        document: Option<u64>,
         output: WebviewOutput<'_>,
         wake: Option<WebviewOutputWakeHandler>,
     ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
@@ -2627,34 +2707,40 @@ impl Core {
             }
         };
         let settings = settings.map(PageSettings::encode).transpose()?;
-        let start: unsafe extern "C" fn(
-            u32,
-            u32,
-            *const c_char,
-            *const c_char,
-            Option<WebviewOutputWakeHandler>,
-            *mut u64,
-        ) -> u32 = self.desktop_symbol("electrobunStartWebviewOutput")?;
-        let read = self.desktop_symbol("electrobunReadWebviewOutput")?;
-        let cancel = self.desktop_symbol("electrobunCancelWebviewOutput")?;
-        let release = self.desktop_symbol("electrobunReleaseWebviewOutput")?;
+        let path_ptr = path.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let settings_ptr = settings.as_ref().map_or(ptr::null(), |s| s.as_ptr());
         let mut token = 0;
-        desktop_status(
-            unsafe {
-                start(
+        let (status, lifecycle) = if let Some(document) = document {
+            let guarded = self.guarded_webview_output()?;
+            let status = unsafe {
+                (guarded.start)(
                     view_id,
+                    document,
                     kind,
-                    path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-                    settings.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    path_ptr,
+                    settings_ptr,
                     wake,
                     &mut token,
                 )
-            },
-            0,
-        )?;
+            };
+            (status, guarded.lifecycle)
+        } else {
+            let lifecycle = self.webview_output_lifecycle()?;
+            let start: unsafe extern "C" fn(
+                u32,
+                u32,
+                *const c_char,
+                *const c_char,
+                Option<WebviewOutputWakeHandler>,
+                *mut u64,
+            ) -> u32 = self.desktop_symbol("electrobunStartWebviewOutput")?;
+            let status = unsafe { start(view_id, kind, path_ptr, settings_ptr, wake, &mut token) };
+            (status, lifecycle)
+        };
+        desktop_status(status, 0)?;
         Ok(WebviewOutputRequest {
-            request: FileRequest::new(self, view_id, token, cancel, release)?,
-            read,
+            request: FileRequest::new(self, view_id, token, lifecycle.cancel, lifecycle.release)?,
+            read: lifecycle.read,
         })
     }
 }
@@ -11514,6 +11600,126 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
         margin_left: 36.,
     };
 
+    const GUARDED_OUTPUT: &str = r#"
+    static uint64_t document=UINT64_C(9007199254740993);
+    EB_EXPORT void reloadSameURL(void) { ++document; }
+    EB_EXPORT uint32_t electrobunGetWebviewOutputDocument(uint32_t id,uint64_t *out) {
+        if(id==1) return 8;
+        if(id==2) return 0;
+        if(id!=4) return 6;
+        *out=document;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunStartWebviewOutputForDocument(uint32_t id,uint64_t expected,
+            uint32_t kind,const char *path,const char *settings,void (*wake)(uint64_t),uint64_t *token) {
+        if(id!=4) return 6;
+        if(expected!=document) return 3;
+        if(!path || !wake) return 5;
+        if(kind==2 && strstr(path,"doc.pdf") && settings) record("pdf\n");
+        else if(kind==4 && strstr(path,"doc.png") && !settings) record("png\n");
+        else return 5;
+        *token=document+kind;
+        wake(*token);
+        return 0;
+    }
+    "#;
+
+    #[test]
+    fn webview_output_keeps_document_identity_across_a_prompt() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            &[
+                GUARDED_OUTPUT,
+                r#"
+    EB_EXPORT uint32_t electrobunReadWebviewOutput(uint32_t id,uint64_t t) {
+        return id==4 && (t==document+2 || t==document+4) ? 0 : 6;
+    }
+    EB_EXPORT uint32_t electrobunCancelWebviewOutput(uint32_t id,uint64_t t) {
+        record("cancel\n"); return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseWebviewOutput(uint32_t id,uint64_t t) {
+        record("release\n"); return electrobunReadWebviewOutput(id,t);
+    }
+    "#,
+            ]
+            .concat(),
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let pdf = format!("{root}doc.pdf");
+        let png = format!("{root}doc.png");
+        use WebviewOutput::*;
+        assert_eq!(
+            core.webview_output_document(1),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(
+            core.webview_output_document(2),
+            Err(DesktopError::InvalidResponse)
+        );
+        assert_eq!(
+            core.webview_output_document(3),
+            Err(DesktopError::InvalidHandle)
+        );
+        let original = core.webview_output_document(4).unwrap();
+        assert_eq!(original, (1 << 53) + 1);
+        let reload: unsafe extern "C" fn() = core.desktop_symbol("reloadSameURL").unwrap();
+        unsafe { reload() };
+        for (document, error) in [
+            (0, DesktopError::InvalidArgument),
+            (original, DesktopError::Cancelled),
+        ] {
+            assert!(matches!(
+                core.start_webview_output_for_document(4, document, PngSnapshot { path: &png }, Some(wake)),
+                Err(e) if e == error
+            ));
+        }
+        assert_eq!(WAKE.load(Ordering::Acquire), 0);
+        let current = core.webview_output_document(4).unwrap();
+        assert_eq!(current, original + 1);
+        for output in [
+            Pdf {
+                path: &pdf,
+                settings: Some(LETTER),
+            },
+            PngSnapshot { path: &png },
+        ] {
+            let mut request = core
+                .start_webview_output_for_document(4, current, output, Some(wake))
+                .unwrap();
+            assert_eq!(request.token(), WAKE.swap(0, Ordering::AcqRel));
+            request.read().unwrap();
+            request.release().unwrap();
+        }
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "pdf\nrelease\npng\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_output_document_requires_complete_lifecycle() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(GUARDED_OUTPUT);
+        assert_eq!(
+            core.webview_output_document(4),
+            Err(DesktopError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_webview_output_for_document(
+                4,
+                1,
+                WebviewOutput::PrintDialog { settings: None },
+                None
+            ),
+            Err(DesktopError::Unavailable)
+        ));
+    }
+
     #[test]
     fn webview_output_mock_checks_capabilities_settings_inline_wake_and_release() {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -11585,6 +11791,22 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
         extern "C" fn wake(token: u64) {
             WAKE.store(token, Ordering::Release);
         }
+        // Older Core supports immediate output. A guarded request must fail closed.
+        assert_eq!(
+            core.webview_output_document(4),
+            Err(DesktopError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_webview_output_for_document(
+                4,
+                1,
+                PngSnapshot {
+                    path: &format!("{root}doc.png")
+                },
+                None,
+            ),
+            Err(DesktopError::Unavailable)
+        ));
         let mut pdf = core
             .start_webview_output(
                 4,
