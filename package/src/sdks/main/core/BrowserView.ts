@@ -1,3 +1,5 @@
+import { prepareWebviewPolicy, type WebviewPolicy } from "../proc/webviewPolicy";
+import { DesktopError } from "../proc/windowDisplay";
 import { ffi, onWebviewLifecycle } from "../proc/native";
 import type { WebviewLifecycleHandler } from "../proc/webviewLifecycle";
 import electrobunEventEmitter from "../events/eventEmitter";
@@ -43,6 +45,8 @@ function isRpcResponsePacket(message: unknown): boolean {
 }
 
 export type BrowserViewOptions<T = undefined> = {
+	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
+	policy?: WebviewPolicy;
 	url: string | null;
 	html: string | null;
 	preload: string | null;
@@ -128,6 +132,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	hostMessageSendQueue: QueuedWebviewMessage[] = [];
 	hostResponseSendQueue: QueuedWebviewMessage[] = [];
 	flushingHostMessageSendQueue: boolean = false;
+	private policyEnabled = false;
 	private hostMessageQueuedBytes = 0;
 	private hostMessageEnqueued = 0;
 	private hostMessageDrained = 0;
@@ -149,7 +154,12 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	constructor(options: Partial<BrowserViewOptions<T>> = defaultOptions) {
-		// const rpc = options.rpc;
+		const { policy } = options;
+		const prepared = policy === undefined ? undefined : prepareWebviewPolicy(policy, options);
+		if (prepared) {
+			ffi.webviewPolicy.assertAvailable();
+			this.policyEnabled = true;
+		}
 
 		this.url = options.url || defaultOptions.url || null;
 		this.html = options.html || defaultOptions.html || null;
@@ -178,8 +188,24 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		this.startPassthrough = options.startPassthrough ?? false;
 		this.spellCheck = options.spellCheck ?? false;
 
+		if (prepared) {
+			this.url = this.html = this.preload = null;
+			this.sandbox = true;
+			this.rpc = undefined;
+			this.hostWebviewId = undefined;
+			this.allowedProtocols = { views: prepared.origin.startsWith("views://"), appData: false };
+		}
 		this.id = this.init() as number;
 		BrowserViewMap[this.id] = this;
+		if (prepared) {
+			try {
+				ffi.webviewPolicy.configure(this.id, prepared);
+				this.loadURL(prepared.url);
+			} catch (error) {
+				this.remove();
+				throw error;
+			}
+		}
 
 		// If HTML content was provided, load it after webview creation.
 		if (this.html) {
@@ -190,7 +216,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	init() {
-		this.initializeRpcTransport();
+		if (!this.policyEnabled) this.initializeRpcTransport();
 
 		return ffi.request.createWebview({
 			windowId: this.windowId,
@@ -221,6 +247,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	initializeRpcTransport() {
+		if (this.policyEnabled) throw new DesktopError("denied");
 		if (!this.rpc) {
 			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			this.rpc = BrowserView.defineRPC({
@@ -232,6 +259,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	sendHostMessageToWebviewViaExecute(jsonMessage: unknown) {
+		if (this.policyEnabled) throw new DesktopError("denied");
 		const stringifiedMessage =
 			typeof jsonMessage === "string"
 				? jsonMessage
@@ -280,6 +308,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	loadHTML(html: string) {
+		if (this.policyEnabled) throw new DesktopError("denied");
 		this.html = html;
 
 		if (this.renderer === "cef") {
@@ -399,6 +428,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	createTransport = () => {
+		if (this.policyEnabled) throw new DesktopError("denied");
 		const that = this;
 
 		return {
@@ -415,6 +445,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	};
 
 	queueHostMessageToWebview(message: unknown): Promise<void> {
+		if (this.policyEnabled) return Promise.reject(new DesktopError("denied"));
 		return new Promise((markSent) => {
 			if (!this.ptr || this.isRemoved) {
 				markSent();
@@ -577,7 +608,8 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		this.resolveQueuedHostMessages();
 		// Drop JS-side references first so late callbacks cannot target a stale view.
 		delete BrowserViewMap[this.id];
-		removeSocketForWebview(this.id);
+		if (this.policyEnabled) ffi.webviewPolicy.remove(this.id);
+		else removeSocketForWebview(this.id);
 		this.rpc?.setTransport({
 			send() {},
 			registerHandler() {},
@@ -612,6 +644,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		id: number,
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
+		if (options.policy !== undefined) throw new DesktopError("denied");
 		return (
 			(BrowserViewMap[id] as BrowserView<T> | undefined) ??
 			BrowserView.adoptExisting(id, options)
@@ -622,6 +655,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		id: number,
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
+		if (options.policy !== undefined) throw new DesktopError("denied");
 		const existing = BrowserViewMap[id] as BrowserView<T> | undefined;
 		if (existing) {
 			return existing;

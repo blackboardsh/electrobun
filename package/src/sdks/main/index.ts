@@ -59,6 +59,7 @@ import { Insights, type InsightsConfig, type InsightsProperties } from "./core/I
 import { Installation } from "./core/Installation";
 import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
+export type { WebviewPolicy, WebviewGrant, WebviewRequestContext, WebviewMethod } from "./proc/webviewPolicy";
 export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
 export type { SystemAppearanceSnapshot } from "./proc/systemAppearance";
 export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";

@@ -1,3 +1,4 @@
+import { createWebviewPolicies } from "./webviewPolicy";
 import { createFileDrag } from "./fileDrag";
 import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
 import { createSaveDialogs } from "./saveAs";
@@ -2612,7 +2613,24 @@ const saveDialogs = createSaveDialogs(
 	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
 );
 
+const policySymbols = optionalSymbols(coreFileName, {
+	electrobunConfigureWebviewPolicy: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewRequest: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunReplyWebviewRequest: {
+		args: [FFIType.u32, FFIType.u64, FFIType.bool, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+// Policy configuration and replies are never forwarded over the host proxy.
+const webviewPolicy = createWebviewPolicies(
+	() => trusted && supportsLifecycleWake(process.versions) ? policySymbols() : undefined,
+	onWebviewLifecycle,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+);
+
 export const ffi = {
+	webviewPolicy,
 	fileDrag,
 	saveAs: saveDialogs.saveAs,
 	// Never route login settings or restart arguments over the worker bridge.
@@ -3165,6 +3183,7 @@ let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
 let lifecycleStopped = false;
 
 function stopViewLifecycle() {
+	webviewPolicy.stop();
 	lifecycleStopped = true;
 	viewLifecycle?.stop();
 }

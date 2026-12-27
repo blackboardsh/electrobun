@@ -1,3 +1,4 @@
+import type { WebviewPolicy } from "../proc/webviewPolicy";
 import { ffi } from "../proc/native";
 import type { WindowContentLimits } from "../proc/windowDisplay";
 import electrobunEventEmitter from "../events/eventEmitter";
@@ -13,6 +14,8 @@ ffi.request.setExitOnLastWindowClosed({
 });
 
 export type WindowOptionsType<T = undefined> = {
+	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
+	policy?: WebviewPolicy;
 	trafficLightOffset?: {
 		x: number;
 		y: number;
@@ -181,6 +184,8 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 	init(
 		{
 			rpc,
+			policy,
+			sandbox,
 			styleMask,
 			titleBarStyle,
 			transparent,
@@ -189,9 +194,13 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		}: Partial<WindowOptionsType<T>>,
 		centered: boolean,
 	) {
+		if (policy !== undefined) {
+			ffi.webviewPolicy.assertAvailable();
+			this.sandbox = true;
+		}
 		const windowId = ffi.request.createWindow({
 			title: this.title,
-			url: this.url || "",
+			url: policy === undefined ? this.url || "" : "",
 			frame: {
 				width: this.frame.width,
 				height: this.frame.height,
@@ -248,7 +257,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 
 		// todo (yoav): user should be able to override this and pass in their
 		// own webview instance, or instances for attaching to the window.
-		const webview = new BrowserView({
+		const viewOptions = {
 			// TODO: decide whether we want to keep sending url/html
 			// here, if we're manually calling loadURL/loadHTML below
 			// then we can remove it from the api here
@@ -272,12 +281,21 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			// does this mean browserView needs to track the windowId or handle it ephemerally?
 			windowId: this.id,
 			navigationRules: this.navigationRules,
-			sandbox: this.sandbox,
+			sandbox: policy === undefined ? this.sandbox : sandbox ?? true,
+			...(policy === undefined ? {} : { policy }),
 			startPassthrough: this.passthrough,
 			spellCheck: this.spellCheck,
-		});
+		};
 
-		this.webviewId = webview.id;
+		try {
+			this.webviewId = new BrowserView(viewOptions).id;
+		} catch (error) {
+			if (policy !== undefined) {
+				delete BrowserWindowMap[this.id];
+				ffi.request.closeWindow({ winId: this.id });
+			}
+			throw error;
+		}
 	}
 
 	get webview() {
