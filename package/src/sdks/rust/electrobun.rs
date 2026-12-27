@@ -1820,6 +1820,39 @@ pub enum ImageFormat {
 const IMAGE_ENCODED_LIMIT: usize = 32 << 20;
 type ReleaseImageFn = unsafe extern "C" fn(u32) -> u32;
 
+type ImageBytesSink = unsafe extern "C" fn(*mut c_void, *const u8, u32) -> u32;
+type ImageCopyToFn = unsafe extern "C" fn(u32, u32, u32, *mut c_void, ImageBytesSink) -> u32;
+
+enum EncodedImageSink {
+    Empty,
+    Complete(Vec<u8>),
+    Failed,
+}
+
+unsafe extern "C" fn collect_encoded_image(context: *mut c_void, data: *const u8, len: u32) -> u32 {
+    // SAFETY: Core invokes the sink synchronously on this thread, borrowing
+    // the stack context and the immutable byte slice only for this call.
+    let Some(sink) = (unsafe { context.cast::<EncodedImageSink>().as_mut() }) else {
+        return 4;
+    };
+    let len = len as usize;
+    if !matches!(sink, EncodedImageSink::Empty)
+        || data.is_null()
+        || !(1..=IMAGE_ENCODED_LIMIT).contains(&len)
+    {
+        *sink = EncodedImageSink::Failed;
+        return 4;
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len).is_err() {
+        *sink = EncodedImageSink::Failed;
+        return 4;
+    }
+    bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    *sink = EncodedImageSink::Complete(bytes);
+    0
+}
+
 /// Immutable host-owned pixels. Serialize calls and run expensive operations
 /// on a worker. Handles stay private and cannot outlive their originating Core.
 #[must_use = "dropping the image releases its handle"]
@@ -1953,8 +1986,8 @@ impl<'core> NativeImage<'core> {
         self.transform(3, 0, 0, scale, 0)
     }
 
-    /// Copy into a caller-owned buffer. Encoded sizes can change between
-    /// calls, so growth retries are bounded independently of the codec.
+    /// Copy into a caller-owned buffer. PNG and JPEG use a single encode
+    /// when supported. Older cores retain bounded probe-and-copy retries.
     pub fn copy(&self, format: ImageFormat) -> Result<Vec<u8>, DesktopError> {
         use DesktopError::*;
         let (kind, quality, limit) = match format {
@@ -1965,11 +1998,33 @@ impl<'core> NativeImage<'core> {
             } => (3, quality as u32, IMAGE_ENCODED_LIMIT),
             _ => return Err(InvalidArgument),
         };
-        let copy: unsafe extern "C" fn(u32, u32, u32, *mut u8, u32, *mut u32) -> u32 =
-            self.core.desktop_symbol("electrobunImageCopy")?;
-        let bytes = read_bounded_bytes(0, limit, |dst, cap, used| unsafe {
-            copy(self.id, kind, quality, dst, cap, used)
-        })?;
+        let copy_to = if format == ImageFormat::Rgba {
+            None
+        } else {
+            self.core
+                .desktop_symbol::<ImageCopyToFn>("electrobunImageCopyTo")
+                .ok()
+        };
+        let bytes = if let Some(copy_to) = copy_to {
+            let mut sink = EncodedImageSink::Empty;
+            let context = ptr::addr_of_mut!(sink).cast::<c_void>();
+            // A codec may fail after emission. Never return tentative bytes
+            // or start a second encode when the one-pass call reports an error.
+            desktop_status(
+                unsafe { copy_to(self.id, kind, quality, context, collect_encoded_image) },
+                0,
+            )?;
+            let EncodedImageSink::Complete(bytes) = sink else {
+                return Err(InvalidResponse);
+            };
+            bytes
+        } else {
+            let copy: unsafe extern "C" fn(u32, u32, u32, *mut u8, u32, *mut u32) -> u32 =
+                self.core.desktop_symbol("electrobunImageCopy")?;
+            read_bounded_bytes(0, limit, |dst, cap, used| unsafe {
+                copy(self.id, kind, quality, dst, cap, used)
+            })?
+        };
         let valid = match format {
             ImageFormat::Rgba => bytes.len() == limit,
             ImageFormat::Png => bytes.starts_with(PNG_SIGNATURE),
@@ -10217,6 +10272,110 @@ EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
         assert_eq!(core.get_secret("a").err(), Some(Unavailable));
         assert_eq!(core.set_secret("a", &[0]), Err(Unavailable));
         assert_eq!(core.delete_secret("a"), Err(Unavailable));
+    }
+
+    #[test]
+    fn encoded_images_use_one_call_and_discard_tentative_output_on_failure() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    typedef uint32_t (*ImageSink)(void *, const uint8_t *, uint32_t);
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *b,uint32_t n,uint32_t w,uint32_t h,uint32_t s,uint32_t *id) {
+        *id=17;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageCopyTo(uint32_t id,uint32_t format,uint32_t quality,void *ctx,ImageSink sink){
+        if(id!=17||!ctx||!sink)return 5;
+        if(format==2 && quality==0){
+            uint8_t data[]={137,80,78,71,13,10,26,10,13};
+            record("png\n");
+            uint32_t status=sink(ctx,data,sizeof(data));
+            memset(data,0,sizeof(data));
+            return status;
+        }
+        if(format!=3)return 5;
+        uint8_t data[]={255,216,255,217};
+        switch(quality){
+            case 80: record("jpeg\n");return sink(ctx,data,sizeof(data));
+            case 81: if(sink(ctx,data,sizeof(data)))return 5;return 4;
+            case 82: return sink(ctx,data,33554433);
+            case 83: return 1;
+            case 84: return 0;
+            case 85: sink(ctx,data,sizeof(data));sink(ctx,data,sizeof(data));return 0;
+            case 86: return sink(ctx,NULL,sizeof(data));
+            case 87: return sink(ctx,data,0);
+            case 88: return sink(ctx,data+1,3);
+            default: return 5;
+        }
+    }
+    EB_EXPORT uint32_t electrobunImageCopy(uint32_t id,uint32_t format,uint32_t quality,uint8_t *dst,uint32_t cap,uint32_t *used){
+        record("unexpected legacy copy\n");return 4;
+    }
+    EB_EXPORT uint32_t electrobunImageRelease(uint32_t id){record("release\n");return 0;}
+    "#,
+        );
+        use DesktopError::*;
+        let image = core
+            .create_image_rgba(
+                &[0; 4],
+                ImageInfo {
+                    width: 1,
+                    height: 1,
+                    scale: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            image.copy(ImageFormat::Png).unwrap(),
+            [137, 80, 78, 71, 13, 10, 26, 10, 13]
+        );
+        let jpeg = |quality| image.copy(ImageFormat::Jpeg { quality });
+        assert_eq!(jpeg(80).unwrap(), [255, 216, 255, 217]);
+        assert_eq!(jpeg(81), Err(Failed));
+        assert_eq!(jpeg(82), Err(Failed));
+        assert_eq!(jpeg(83), Err(Unavailable));
+        assert_eq!(jpeg(84), Err(InvalidResponse));
+        assert_eq!(jpeg(85), Err(InvalidResponse));
+        assert_eq!(jpeg(86), Err(Failed));
+        assert_eq!(jpeg(87), Err(Failed));
+        assert_eq!(jpeg(88), Err(InvalidResponse));
+        drop(image);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "png\njpeg\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn image_copy_to_is_optional_independently_of_legacy_copy() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *b,uint32_t n,uint32_t w,uint32_t h,uint32_t s,uint32_t *id) {
+        *id=1;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageCopyTo(uint32_t id,uint32_t format,uint32_t quality,void *ctx,
+            uint32_t (*sink)(void *, const uint8_t *, uint32_t)){
+        const uint8_t data[]={255,216,255,217};
+        return sink(ctx,data,sizeof(data));
+    }
+    EB_EXPORT uint32_t electrobunImageRelease(uint32_t id){return 0;}
+    "#,
+        );
+        let image = core
+            .create_image_rgba(
+                &[0; 4],
+                ImageInfo {
+                    width: 1,
+                    height: 1,
+                    scale: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            image.copy(ImageFormat::Jpeg { quality: 75 }).unwrap(),
+            [255, 216, 255, 217]
+        );
     }
 
     #[test]
