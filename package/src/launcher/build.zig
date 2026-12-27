@@ -75,16 +75,6 @@ pub fn build(b: *std.Build) void {
     const run_automation_tests = b.addRunArtifact(automation_tests);
     run_automation_tests.has_side_effects = true;
 
-    const cottontail_environment_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("cottontail_environment.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-        }),
-    });
-    const run_cottontail_environment_tests = b.addRunArtifact(cottontail_environment_tests);
-    run_cottontail_environment_tests.has_side_effects = true;
-
     const arguments_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("arguments.zig"),
@@ -127,23 +117,22 @@ pub fn build(b: *std.Build) void {
     const identity_test_step = b.step("test:process-identity", "Test real launcher child identity and exit reporting");
     identity_test_step.dependOn(&run_process_identity_tests.step);
 
-    const uninstall_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("uninstall.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-        }),
-    });
-    const run_uninstall_tests = b.addRunArtifact(uninstall_tests);
-    run_uninstall_tests.has_side_effects = true;
-
     const runtime_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("main_process.zig"),
+            // main.zig imports main_process, uninstall and Cottontail
+            // tests together with the launcher's version-file integration.
+            .root_source_file = b.path("main.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            .link_libc = true,
         }),
     });
+    runtime_tests.root_module.addImport("relaunch", b.createModule(.{
+        .root_source_file = b.path("../core/relaunch.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    }));
     const run_runtime_tests = b.addRunArtifact(runtime_tests);
     run_runtime_tests.has_side_effects = true;
     const test_step = b.step("test", "Run launcher tests");
@@ -176,10 +165,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_automation_tests.step);
-    test_step.dependOn(&run_cottontail_environment_tests.step);
     test_step.dependOn(&run_arguments_tests.step);
     test_step.dependOn(&run_windows_spawn_tests.step);
     test_step.dependOn(&run_windows_stdio_tests.step);
     test_step.dependOn(&run_process_identity_tests.step);
-    test_step.dependOn(&run_uninstall_tests.step);
 }
