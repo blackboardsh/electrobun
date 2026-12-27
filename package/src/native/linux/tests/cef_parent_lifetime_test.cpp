@@ -7,7 +7,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include "../cef_deferred_close.h"
-#include "../x11_osr_input.h"
+#include "../x11_parent_connection.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -157,6 +157,39 @@ void checkDeferredBrowserClose() {
     }
 }
 
+void checkPendingNativeChild(Display* chromium) {
+    // A CEF client retains only the parent's Display. Chromium creates
+    // its child over a separate connection after the parent is closed.
+    auto owner = std::make_unique<X11ParentConnection<int>>(XOpenDisplay(nullptr));
+    auto pending = owner->display;
+    assert(pending);
+    const Window root = DefaultRootWindow(pending.get());
+    const Window parent = XCreateSimpleWindow(pending.get(), root, 0, 0, 80, 64, 0, 0, 0);
+    XMapWindow(pending.get(), parent);
+    XWindowAttributes attrs{};
+    assert(XGetWindowAttributes(pending.get(), parent, &attrs) && attrs.map_state == IsViewable);
+    owner->retireParent(parent);
+    owner.reset();
+    assert(XGetWindowAttributes(pending.get(), parent, &attrs) && attrs.map_state == IsUnmapped);
+
+    const Window child = XCreateSimpleWindow(chromium, parent, 0, 0, 16, 16, 0, 0, 0);
+    XMapWindow(chromium, child);
+    assert(XGetWindowAttributes(chromium, child, &attrs) && attrs.map_state == IsUnviewable);
+    XDestroyWindow(chromium, child);
+    XSync(chromium, False);
+    pending.reset();
+    // Query the root, avoiding a BadWindow request against a retired XID.
+    until([&] {
+        Window treeRoot, treeParent, *children = nullptr;
+        unsigned count;
+        assert(XQueryTree(chromium, root, &treeRoot, &treeParent, &children, &count));
+        bool found = false;
+        for (unsigned i = 0; i < count; ++i) found |= children[i] == parent;
+        if (children) XFree(children);
+        return !found;
+    });
+}
+
 void saveIcon(const char* path, guint32 rgba) {
     auto* icon = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 1, 1);
     assert(icon);
@@ -284,6 +317,7 @@ int main() {
     saveIcon("Resources/appIcon.png", 0x123456ff);
     saveIcon("second.png", 0xabcdefff);
     Parent sibling(1, false);
+    checkPendingNativeChild(sibling.display);
     checkRetiredHandle();
     sibling.checkWindow();
     sibling.ping();
