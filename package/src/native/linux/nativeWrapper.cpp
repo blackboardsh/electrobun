@@ -94,6 +94,7 @@
 #include "window_resize_handles.h"
 #include "window_management.h"
 #include "display_observer.h"
+#include "system_appearance.h"
 
 using namespace electrobun;
 
@@ -132,6 +133,7 @@ static std::atomic<bool> g_shutdownComplete{false};
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::shortcuts::Controller shortcutController;
 static screens::Observer displayObserver;
+static appearance::Observer appearanceObserver;
 static screens::Observer::Wake displayWake = nullptr;
 static void deliverDisplayChange() {
     if (!g_eventLoopStopping.load() && displayWake) displayWake();
@@ -11853,6 +11855,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     runOnMainThreadAsyncVoid([]() {
         displayWake = nullptr;
         displayObserver.stop();
+        appearanceObserver.stop();
         saveAsDialogs.stop();
         notificationController.stop();
         wayland_screen_capture::shutdown();
@@ -13130,6 +13133,25 @@ ELECTROBUN_EXPORT const char* getPrimaryDisplay() {
 
 ELECTROBUN_EXPORT void freeDisplayJSON(const char* json) {
     free(const_cast<char*>(json));
+}
+
+ELECTROBUN_EXPORT uint32_t getSystemAppearance(uint32_t* available, uint32_t* flags, uint32_t* accentRGBA) {
+    if (!available || !flags || !accentRGBA) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        return appearanceObserver.get(available, flags, accentRGBA);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t setSystemAppearanceChangeHandler(appearance::Handler handler) {
+    if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return handler ? 1 : 0;
+    return dispatch_sync_main([handler]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+        return appearanceObserver.set(handler);
+    });
 }
 
 ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(screens::Observer::Wake wake) {
