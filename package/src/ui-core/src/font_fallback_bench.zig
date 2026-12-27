@@ -6,7 +6,9 @@
 //! workload starts from a fresh backend. Repeated text layout resolves and
 //! shapes on that same backend, excluding rasterization and GPU work.
 //! Durations are totals over iterations. Only the final run's glyphs are
-//! hashed. Mapping sizes are virtual spans, not resident memory. Process
+//! hashed. Mapping counts and virtual spans count unique live mappings.
+//! reused_faces and reused_bytes count additional sibling references and
+//! their spans, including heap-backed copies. RSS is separate. Process
 //! counters are snapshots outside the timed regions, or -1 if unavailable.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -76,12 +78,27 @@ const Process = struct {
     };
 };
 
+const Storage = struct {
+    mappings: usize = 0,
+    bytes: u64 = 0,
+    fallback_bytes: u64 = 0,
+    reused_faces: usize = 0,
+    reused_bytes: u64 = 0,
+
+    fn record(s: *Storage, mm: std.Io.File.MemoryMap, refs: usize) void {
+        if (mm.section != null) {
+            s.mappings += 1;
+            s.bytes += mm.memory.len;
+        } else s.fallback_bytes += mm.memory.len;
+        s.reused_faces += refs - 1;
+        s.reused_bytes += @as(u64, mm.memory.len) * (refs - 1);
+    }
+};
+
 fn report(io: std.Io, workload: []const u8, phase: []const u8, iterations: usize, elapsed: i128, loader: ?*portable.PortableBackend, glyphs: []const font.Glyph) void {
     const proc = Process.snapshot(io);
     var files: usize = 0;
-    var mappings: usize = 0;
-    var bytes: u64 = 0;
-    var fallback_bytes: u64 = 0;
+    var storage: Storage = .{};
     var failed: usize = 0;
     var missing: usize = 0;
     var hash = std.hash.Wyhash.init(0);
@@ -94,13 +111,13 @@ fn report(io: std.Io, workload: []const u8, phase: []const u8, iterations: usize
                 if (face.file != null) files += 1;
             }
             switch (face.backing) {
-                .mapped => |mm| if (mm.section != null) {
-                    mappings += 1;
-                    bytes += mm.memory.len;
-                } else {
-                    fallback_bytes += mm.memory.len;
-                },
+                .mapped => |mm| storage.record(mm, 1),
                 else => {},
+            }
+        }
+        if (comptime @hasField(@TypeOf(s.*), "collections")) {
+            for (s.collections.items) |entry| {
+                if (entry) |c| storage.record(c.mapping, c.refs);
             }
         }
         for (glyphs) |g| {
@@ -110,11 +127,12 @@ fn report(io: std.Io, workload: []const u8, phase: []const u8, iterations: usize
                 hash.update(std.mem.asBytes(&@field(g, field)));
         }
     }
-    std.debug.print("{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{x}\n", .{
-        workload,                               phase,                                    iterations,     elapsed,
-        if (loader) |s| s.sys.items.len else 0, if (loader) |s| s.faces.items.len else 0, failed,         files,
-        mappings,                               bytes,                                    fallback_bytes, proc.handles,
-        proc.rss,                               glyphs.len,                               missing,        hash.final(),
+    std.debug.print("{s},{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{x},{d},{d}\n", .{
+        workload,                               phase,                                    iterations,             elapsed,
+        if (loader) |s| s.sys.items.len else 0, if (loader) |s| s.faces.items.len else 0, failed,                 files,
+        storage.mappings,                       storage.bytes,                            storage.fallback_bytes, proc.handles,
+        proc.rss,                               glyphs.len,                               missing,                hash.final(),
+        storage.reused_faces,                   storage.reused_bytes,
     });
 }
 
@@ -154,7 +172,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .system_fonts = false, .extra_dirs = &.{args[2]} }
     else
         .{};
-    std.debug.print("workload,phase,iterations,elapsed_ns,indexed,faces,failed,files,mappings,mapped_bytes,heap_fallback_bytes,handles,rss_bytes,glyphs,missing,fingerprint\n", .{});
+    std.debug.print("workload,phase,iterations,elapsed_ns,indexed,faces,failed,files,mappings,mapped_bytes,heap_fallback_bytes,handles,rss_bytes,glyphs,missing,fingerprint,reused_faces,reused_bytes\n", .{});
     try workloadProbe(init.io, opts, repeats, "mixed", "Font Ω Ж العربية हिन्दी 日本語 漢字 한국어 😀");
     try workloadProbe(init.io, opts, repeats, "missing", "\u{10ffff}");
 }
