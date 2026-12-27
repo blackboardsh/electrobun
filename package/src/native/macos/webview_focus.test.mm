@@ -1,6 +1,7 @@
 // Link against the built libNativeWrapper.dylib. Use AppKit's real responder
 // transfers, but never show the test window, activate the app or post input.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <WebKit/WebKit.h>
 #include "../shared/callbacks.h"
 #include <cstdio>
@@ -20,6 +21,8 @@
 - (void)addAbstractView:(AbstractView *)view;
 @end
 @interface WGPUInputView : NSView
+@property(nonatomic, readonly) CADisplayLink *uiDisplayLink;
+- (void)uiOnDisplayLink:(id)link;
 @property(nonatomic, readonly) NSTimer *uiFrameTimer;
 @property(nonatomic, readonly) BOOL uiFrameRequested;
 @property(nonatomic, readonly) BOOL uiFrameDeferred;
@@ -51,8 +54,8 @@ extern "C" void wgpuViewSetUIHandlers(
 extern "C" bool wgpuViewRequestFrameAfter(AbstractView *, uint32_t);
 extern "C" void wgpuViewRequestFrame(AbstractView *);
 
-// The only synthetic signal here is key-window activation. AppKit would
-// otherwise require bringing a real window in front of the user's work.
+// Simulate key-window activation without bringing a real window in front
+// of the user's work.
 @interface FocusTestWindow : ElectrobunWindow
 @property(nonatomic) BOOL keyForTest;
 @end
@@ -288,8 +291,26 @@ int main() {
     expect({1, -1});
     focus(a.nsView);
     expect({1});
-    int frames = 0;
+    // Drive refresh callbacks explicitly while the window is offscreen.
+    // A late refresh from an invalidated link must leave its successor armed.
+    int retired = 0, frames = 0;
+    wgpuViewSetUIHandlers(surface, &retired, nullptr, nullptr, nullptr, onFrame);
+    wgpuViewRequestFrame(surface);
+    CADisplayLink *stale = gpu.uiDisplayLink;
     wgpuViewSetUIHandlers(surface, &frames, nullptr, nullptr, nullptr, onFrame);
+    require(!gpu.uiDisplayLink && !gpu.uiFrameRequested, "old pacer retired");
+    if (stale) {
+      wgpuViewRequestFrame(surface);
+      CADisplayLink *current = gpu.uiDisplayLink;
+      require(current && current != stale, "fresh display link");
+      [gpu uiOnDisplayLink:stale];
+      require(gpu.uiFrameRequested && !frames && !retired, "stale refresh ignored");
+      [gpu uiOnDisplayLink:current];
+      [gpu uiOnDisplayLink:current];
+      require(!gpu.uiFrameRequested && frames == 1 && current.paused,
+              "single display refresh followed by pause");
+      frames = 0;
+    }
     require(wgpuViewRequestFrameAfter(surface, 500), "deadline before window close");
     NSTimer *closing = gpu.uiFrameTimer;
     require(closing.valid, "pending timer at close");
