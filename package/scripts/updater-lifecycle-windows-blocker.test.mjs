@@ -3,7 +3,27 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
+import { markWindowsRecoveryRequests, startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
+
+test("recovery uses the server's handoff boundary across clock skew and repeated metadata URLs", () => {
+  const pathname = "/stable-win-x64-update.json";
+  const requests = [{ time: 1003, pathname, status: 200 }];
+  const start = markWindowsRecoveryRequests(requests, pathname);
+  assert.throws(start, /real release host/);
+  requests.push({ time: 1000, pathname, status: 200 },
+    { time: 1007, pathname: "/stable-win-x64-checksum.json", status: 404 });
+  assert.equal(start(), 1);
+  assert.deepEqual(requests.slice(start()).map(r => r.status), [200, 404]);
+});
+
+test("missing or unsuccessful recovery metadata cannot be masked by another request", () => {
+  for (const first of [{ pathname: "/checksum.json", status: 200 }, { pathname: "/update.json", status: 404 }]) {
+    const requests = [];
+    const start = markWindowsRecoveryRequests(requests, "/update.json");
+    requests.push(first, { pathname: "/update.json", status: 200 });
+    assert.throws(start, /recovery/);
+  }
+});
 
 for (const kind of ["directory", "file"]) {
   test(`a real Windows ${kind} handle blocks the enclosing app rename until release`, {

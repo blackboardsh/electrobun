@@ -9,6 +9,20 @@ import { fileURLToPath } from "node:url";
 const script = fileURLToPath(new URL("./updater-lifecycle-windows-blocker.ps1", import.meta.url));
 const outputLimit = 64 * 1024;
 const stopGraceMs = 5_000;
+
+// Called when the source app publishes its apply plan. Its downloads have
+// finished and the helper has yet to relaunch it. Keep the server's order
+// even if the app and server sample slightly different wall clocks.
+export function markWindowsRecoveryRequests(requests, metadataPath) {
+  const start = requests.length;
+  return () => {
+    const first = requests[start];
+    assert.ok(first, "recovery must use the real release host");
+    assert.equal(first.pathname, metadataPath, "recovery must start with fresh update metadata");
+    assert.equal(first.status, 200, "recovery metadata must have been served successfully");
+    return start;
+  };
+}
 const sleep = milliseconds => new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds));
 
 /** Resolve only after a separate process holds a real Windows sharing handle. */
