@@ -831,6 +831,9 @@ jobs:
         env:
           ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: ${{ matrix.platform == 'win32' && '900000' || '300000' }}
           ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}
+          # Only read-only signature queries opt in. Provisioning and cleanup
+          # retain the Windows PowerShell certificate provider.
+          ELECTROBUN_WINDOWS_SIGNING_PWSH: ${{ matrix.platform == 'win32' && matrix.arch == 'arm64' && '1' || '0' }}
         run: hutch scripts/test-vm.ts --architecture-only --reuse-devkit
 
       - name: Upload secondary architecture diagnostics

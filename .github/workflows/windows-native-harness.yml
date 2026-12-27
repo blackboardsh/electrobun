@@ -54,6 +54,8 @@ jobs:
         run: node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs
       - name: Test Windows signing certificate lifecycle
         if: inputs.signing && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        env:
+          ELECTROBUN_WINDOWS_SIGNING_PWSH: ${{ matrix.arch == 'arm64' && '1' || '0' }}
         run: node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs
       - name: Compile and run native C++ harnesses
         working-directory: package
