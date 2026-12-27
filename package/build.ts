@@ -42,6 +42,7 @@ import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
+import { restoreWrapper, stageWrapper } from "./scripts/cef-wrapper-cache.mjs";
 import { systemTarBinary } from "./scripts/windows-tar.mjs";
 import { stageZigSdk } from "./scripts/stage-zig-sdk.mjs";
 import { missingBsdiffPackageFiles, stageBsdiffPackage } from "./scripts/bsdiff-package.mjs";
@@ -76,6 +77,7 @@ const { values: args } = parseArgs({
 		"core-only": {
 			type: "boolean",
 		},
+		"vendor-cef-only": { type: "boolean" },
 		"vendor-rust-only": {
 			type: "boolean",
 		},
@@ -225,7 +227,13 @@ function outputMissingOrOlder(outputPath: string, inputPaths: string[]): boolean
 
 // TODO: setup file watchers
 try {
-	if (args["vendor-rust-only"] || args["vendor-go-only"]) {
+	if (args["vendor-cef-only"]) {
+		// Compile and link process_helper with the same recipe as the release
+		// before exporting a library to the default-branch cache.
+		if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");
+		await checkDependencies();
+		await vendorCEF();
+	} else if (args["vendor-rust-only"] || args["vendor-go-only"]) {
 		// Core release archives deliberately omit SDK compilers. Allow native
 		// regression gates to provision this exact toolchain without building
 		// Electrobun again or downloading the other SDK toolchains.
@@ -1754,6 +1762,14 @@ async function vendorCEF() {
 	// CEF_VERSION, CHROMIUM_VERSION, and DEFAULT_CEF_VERSION_STRING are imported from src/shared/cef-version.ts
 	const expectedVersionString = `${DEFAULT_CEF_VERSION_STRING}-${OS}-${ARCH}`;
 
+	// Stage outside vendors/cef. Version checks and release cleanup both remove
+	// that tree. The library becomes visible only after fresh CEF extraction.
+	const archiveDir = join(process.cwd(), "..", ".ci-cef-wrapper");
+	const generator = OS === "win" ? getWindowsCmakeGenerator() : "make";
+	const identity = (key: string) => [key, expectedVersionString, generator].join("/");
+	const restoreKey = process.env.ELECTROBUN_CEF_WRAPPER_KEY;
+	const seedKey = args["vendor-cef-only"] && process.env.ELECTROBUN_CEF_WRAPPER_SEED;
+
 	// Keep per-platform aliases for backward compatibility in URL construction below.
 	const CEF_VERSION_MAC = CEF_VERSION;
 	const CHROMIUM_VERSION_MAC = CHROMIUM_VERSION;
@@ -1888,6 +1904,9 @@ async function vendorCEF() {
 			"macos",
 			"cef_process_helper_mac.cc",
 		);
+		if (restoreKey && restoreWrapper(archiveDir, identity(restoreKey), wrapperPath)) {
+			writeFileSync(macCefBuildStamp(), `${ARCH}-${MACOS_DEPLOYMENT_TARGET}\n`);
+		}
 		const wrapperNeedsBuild = !macCefBuildIsCurrent(wrapperPath);
 		const helperNeedsBuild = outputMissingOrOlder(processHelperPath, [
 			helperSourcePath,
@@ -1908,6 +1927,7 @@ async function vendorCEF() {
 			// Note: Can use `otool -L src/native/build/process_helper` to check the value
 			await $`install_name_tool -change "@executable_path/../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" "@executable_path/../../../../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" src/native/build/process_helper`;
 		}
+		if (seedKey) stageWrapper(archiveDir, identity(seedKey), wrapperPath);
 	} else if (OS === "win") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
 			// Download Windows CEF binaries (minimal distribution)
@@ -1957,17 +1977,15 @@ async function vendorCEF() {
 		}
 
 		// Build CEF wrapper library for Windows
-		if (
-			!existsSync(getWindowsCefWrapperLibPath())
-		) {
+		if (restoreKey) restoreWrapper(archiveDir, identity(restoreKey), getWindowsCefWrapperLibPath());
+		if (!existsSync(getWindowsCefWrapperLibPath())) {
 			// Clean and create build directory
 			await $`cd vendors/cef && powershell -command "if (Test-Path build) { Remove-Item -Recurse -Force build }"`;
 			await $`cd vendors/cef && mkdir build`;
-			const cmakeGenerator = getWindowsCmakeGenerator();
 			const generatorArgs =
-				cmakeGenerator === "Visual Studio 17 2022"
-					? `-G "${cmakeGenerator}" -A ${WINDOWS_TARGET.cmake}`
-					: `-G "${cmakeGenerator}"`;
+				generator === "Visual Studio 17 2022"
+					? `-G "${generator}" -A ${WINDOWS_TARGET.cmake}`
+					: `-G "${generator}"`;
 
 			// Generate the CEF wrapper project with sandbox disabled.
 			// When vcvarsall is available, prefer an MSVC toolchain generator that
@@ -2013,6 +2031,7 @@ async function vendorCEF() {
 				`link /OUT:src/native/build/process_helper.exe user32.lib ole32.lib shell32.lib "${cefLib}" "${cefWrapperLib}" /SUBSYSTEM:WINDOWS src/native/build/process_helper_win.obj`,
 			);
 		}
+		if (seedKey) stageWrapper(archiveDir, identity(seedKey), getWindowsCefWrapperLibPath());
 	} else if (OS === "linux") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
 			const cefArch = ARCH === "arm64" ? "linuxarm64" : "linux64";

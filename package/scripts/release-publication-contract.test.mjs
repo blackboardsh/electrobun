@@ -1520,7 +1520,7 @@ test("Namespace cache provenance records only successful workloads and retains f
 
 test("Namespace volumes avoid duplicate archive caching and survive release cleanup", () => {
 	const build = job(workflow, "build");
-	for (const name of ["Cache CEF vendor directory", "Cache core build dependencies", "Cache process_helper binary"]) {
+	for (const name of ["Restore static CEF wrapper", "Cache core build dependencies", "Cache process_helper binary"]) {
 		const condition = namedStep(build, name).match(/^        if: (.+)$/m)[1];
 		for (const row of releaseBuildTargets) {
 			const enabled = ["macos-26", "windows-2022"].includes(row.os) ? "1" : "";
@@ -1538,20 +1538,24 @@ test("Namespace volumes avoid duplicate archive caching and survive release clea
 test("Intel image changes invalidate only its compiled CEF and process helper caches", () => {
 	const build = job(workflow, "build");
 	const format = (template, value) => template.replace("{0}", value);
-	for (const name of ["Cache CEF vendor directory", "Cache process_helper binary"]) {
-		const key = namedStep(build, name).match(/^          key: (.+)$/m)?.[1];
-		assert.ok(key);
-		const suffix = key.match(/(\$\{\{ matrix\.platform == 'darwin'[^\n]+\}\})$/)?.[1];
-		assert.ok(suffix, `${name} must distinguish the Intel image`);
-		for (const matrix of releaseBuildTargets) {
-			assert.equal(evaluateWorkflowExpression(suffix, { matrix, format }),
-				matrix.platform === "darwin" && matrix.arch === "x64" ? `-${matrix.os}` : "",
-				`${name}: unrelated targets must keep their existing cache identity`);
-		}
-		const intel = releaseBuildTargets.find(matrix => matrix.platform === "darwin" && matrix.arch === "x64");
-		assert.notEqual(evaluateWorkflowExpression(suffix, { matrix: intel, format }),
-			evaluateWorkflowExpression(suffix, { matrix: { ...intel, os: "macos-26-intel" }, format }));
+	const wrapper = namedStep(build, "Restore static CEF wrapper");
+	assert.match(wrapper, /uses: \.\/\.github\/actions\/cef-wrapper/);
+	assert.match(wrapper, /image: \$\{\{ matrix\.os \}\}/);
+	assert.match(namedStep(build, "Build for ${{ matrix.platform_name }}-${{ matrix.arch }}"),
+		/ELECTROBUN_CEF_WRAPPER_KEY: .*outputs.hit == 'true' && steps.cef-wrapper.outputs.key/);
+	const name = "Cache process_helper binary";
+	const key = namedStep(build, name).match(/^          key: (.+)$/m)?.[1];
+	assert.ok(key);
+	const suffix = key.match(/(\$\{\{ matrix\.platform == 'darwin'[^\n]+\}\})$/)?.[1];
+	assert.ok(suffix, `${name} must distinguish the Intel image`);
+	for (const matrix of releaseBuildTargets) {
+		assert.equal(evaluateWorkflowExpression(suffix, { matrix, format }),
+			matrix.platform === "darwin" && matrix.arch === "x64" ? `-${matrix.os}` : "",
+			`${name}: unrelated targets must keep their existing cache identity`);
 	}
+	const intel = releaseBuildTargets.find(matrix => matrix.platform === "darwin" && matrix.arch === "x64");
+	assert.notEqual(evaluateWorkflowExpression(suffix, { matrix: intel, format }),
+		evaluateWorkflowExpression(suffix, { matrix: { ...intel, os: "macos-26-intel" }, format }));
 	assert.doesNotMatch(namedStep(build, "Cache core build dependencies"), /matrix\.os/,
 		"pinned downloaded dependencies do not need image invalidation");
 });
