@@ -57,6 +57,7 @@ import { Installation } from "./core/Installation";
 import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
+export type { LifecycleStatus, LoginItemResult, LoginItemState } from "./proc/lifecycle";
 export { InstanceError, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 
 // Carrot boot state — populated from __bunnyCarrotBootstrap injected by Bunny Ears
@@ -168,6 +169,9 @@ export const app = {
 	/** True for the primary, false after forwarding. Never exits automatically. */
 	claimInstance(options: InstanceOptions): boolean { return launchAPI.claim(options); },
 	releaseInstance(): void { launchAPI.release(); },
+	getLoginItem: Utils.getLoginItem,
+	setLoginItem: Utils.setLoginItem,
+	relaunch: Utils.relaunch,
 	quit() {
 		Utils.quit();
 	},

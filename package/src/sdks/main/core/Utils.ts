@@ -1,3 +1,6 @@
+import { loginItem, relaunchArguments, type LifecycleStatus, type LoginItemResult } from "../proc/lifecycle";
+import { statuses } from "../proc/coreStatus";
+export type { LifecycleStatus, LoginItemResult, LoginItemState } from "../proc/lifecycle";
 import { ffi, native, hasNotificationCallbacks } from "../proc/native";
 import { electrobunEventEmitter } from "../events/eventEmitter";
 import { homedir, tmpdir } from "node:os";
@@ -193,6 +196,34 @@ export const quitAfterApproval = (
 	} catch (error) {
 		isQuitting = false;
 		throw error;
+	}
+};
+
+/** Inspect this installed app's per-user login registration. */
+export const getLoginItem = (): LoginItemResult => loginItem(ffi.lifecycle.getLoginItem);
+
+/** A denied request may require approval in the operating system's settings. */
+export const setLoginItem = (enabled: boolean): LoginItemResult => {
+	if (typeof enabled !== "boolean") return { status: "invalid_argument", state: null };
+	return loginItem(state => ffi.lifecycle.setLoginItem(enabled, state));
+};
+
+/**
+ * Restart with explicit arguments. On success Core starts the replacement
+ * and quits internally. A veto or failure leaves the current process running.
+ */
+export const relaunch = (args: readonly string[] = []): LifecycleStatus => {
+	const bytes = relaunchArguments(args);
+	if (!bytes) return "invalid_argument";
+	const approval = requestQuitApproval();
+	if (!approval) return "cancelled";
+	try {
+		const status = ffi.lifecycle.relaunchApproved(bytes);
+		return status === undefined ? "unavailable" : statuses[status] ?? "failed";
+	} finally {
+		// Core only returns on failure. Leave observers and updater intact
+		// until it has committed the restart, and allow another quit attempt.
+		cancelQuitApproval(approval);
 	}
 };
 
