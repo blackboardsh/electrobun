@@ -23,30 +23,14 @@ const Destination = struct {
     // object. Decline rather than truncate or replace a substituted file.
     fn open(path: []const u8) !Destination {
         const io = eb.defaultIo();
-        if (!std.fs.path.isAbsolute(path)) return error.Denied;
-        var parts = std.fs.path.componentIterator(path);
-        const root = parts.root() orelse return error.Denied;
-        if (@import("builtin").os.tag == .windows and (root.len != 3 or root[1] != ':')) return error.Unavailable;
-        var dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
+        const parent = try @import("picker_path.zig").openParent(path);
+        const dir = parent.dir;
         errdefer dir.close(io);
-        var part = parts.next() orelse return error.Denied;
-        while (true) {
-            const name = part.name;
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
-                std.mem.indexOfScalar(u8, name, 0) != null) return error.Denied;
-            if (@import("builtin").os.tag == .windows and
-                (std.mem.indexOfScalar(u8, name, ':') != null or
-                    name[name.len - 1] == ' ' or name[name.len - 1] == '.')) return error.Denied;
-            const next = parts.next() orelse break;
-            const child = try dir.openDir(io, name, .{ .follow_symlinks = false });
-            dir.close(io);
-            dir = child;
-            part = next;
-        }
-        if (dir.statFile(io, part.name, .{ .follow_symlinks = false })) |_| return error.Unavailable else |err| {
+        const name = parent.name;
+        if (dir.statFile(io, name, .{ .follow_symlinks = false })) |_| return error.Unavailable else |err| {
             if (err != error.FileNotFound) return err;
         }
-        return .{ .dir = dir, .staged = try dir.createFileAtomic(io, part.name, .{
+        return .{ .dir = dir, .staged = try dir.createFileAtomic(io, name, .{
             .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
         }) };
     }

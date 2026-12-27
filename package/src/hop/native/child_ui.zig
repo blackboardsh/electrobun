@@ -41,6 +41,11 @@ fn lookup(handle: i32) ?*Document {
     return null;
 }
 
+pub fn mountedView(handle: i32, native: u32) ?u32 {
+    const doc = lookup(handle) orelse return null;
+    return if (doc.attached and doc.native == native and doc.view != 0) doc.view else null;
+}
+
 pub fn removeForWindow(native: u32) void {
     if (native == 0) return;
     for (&documents) |*doc| if (doc.native == native) doc.dispose();

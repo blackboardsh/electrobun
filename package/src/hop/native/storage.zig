@@ -216,7 +216,8 @@ pub fn access(op: i32, path: []const u8, bytes: []u8) !i32 {
     return @intCast(try f.readPositionalAll(io, bytes, 0));
 }
 
-fn resetTestGrants() void {
+pub fn resetTestGrants() void {
+    if (!@import("builtin").is_test) @compileError("test only");
     discardListing();
     var iter = grants.keyIterator();
     while (iter.next()) |key| a.free(key.*);
