@@ -122,6 +122,7 @@ export function createDevTestCommands({
 				"scripts/hutch-launcher.test.mjs",
 				"scripts/test-run-diagnostics.test.mjs",
 				"scripts/core-architecture-coverage.test.mjs",
+				"scripts/windows-core-fixtures.test.mjs",
 				"scripts/native-sdk-architecture-policy.test.mjs",
 				"scripts/test-native-sdk-architecture.test.mjs",
 				"scripts/verify-architecture-devkit.test.mjs",

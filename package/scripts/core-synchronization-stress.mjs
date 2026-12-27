@@ -8,6 +8,7 @@ import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 import { zigCompilerHostArchitecture } from "./zig-compiler-host.mjs";
 import { assertCoreArchitectureResults, coreArchitectureFilterArgs, CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
+import { fixtureOrigin, stageWindowsFixtures, synchronizationFixtures, windowsTargets } from "./windows-core-fixtures.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const success = "PASS: contention=8000000 broadcast=4 idle-queue=1000";
@@ -29,9 +30,7 @@ export function synchronizationTargets({ platform = process.platform, processArc
     return [{ target: "native", arch: processArch }];
   }
   const host = zigCompilerHostArchitecture({ platform, processArch, machine: hostMachine, env, queryWindowsArchitecture });
-  const targets = host === "arm64"
-    ? [{ target: "aarch64-windows-gnu", arch: "arm64" }, { target: "x86_64-windows-gnu", arch: "x64" }]
-    : [{ target: "x86_64-windows-gnu", arch: "x64" }];
+  const targets = host === "arm64" ? windowsTargets : windowsTargets.slice(1);
   if (!target) return targets;
   if (target === "native") return targets.slice(0, 1);
   const selected = targets.filter(candidate => candidate.target === target);
@@ -93,6 +92,18 @@ export function parseSynchronizationOptions(args, platform = process.platform) {
   return options;
 }
 
+export function synchronizationBuildArgs({ target, optimize, fixture }, directory, executable, coreFilters,
+  implementation = join(packageRoot, "src", "core", "synchronization.zig")) {
+  const moduleOptions = [`-O${optimize}`, ...(target === "native" ? [] : ["-target", target])];
+  return fixture === "adapter"
+    ? ["build-exe", `-femit-bin=${executable}`, "--cache-dir", join(directory, "cache"), ...moduleOptions,
+      "--dep", "core_synchronization", `-Mroot=${join(packageRoot, "scripts", "core-synchronization-stress.zig")}`,
+      ...moduleOptions, `-Mcore_synchronization=${implementation}`]
+    : ["test", join(packageRoot, "src", "core", "main.zig"), "-cflags", "-std=c11", "--",
+      join(packageRoot, "src", "core", "updater_spawn.c"), "-lc", "--test-no-exec", `-femit-bin=${executable}`,
+      "--cache-dir", join(directory, "cache"), ...moduleOptions, ...coreFilters];
+}
+
 async function main() {
   const options = parseSynchronizationOptions(process.argv.slice(2));
   const coreFilters = options.architecture
@@ -122,50 +133,48 @@ async function main() {
     report.zigVersion = version.stdout.trim();
     if (process.platform === "win32") assertWindowsBinaryArchitecture(zig, zigCompilerHostArchitecture());
 
-    targetsLoop: for (const { target, arch } of targets) {
-      for (const optimize of ["ReleaseFast", "ReleaseSmall"]) {
-        // Compile and run both the adapter stress and the real Core queue /
-        // callback tests. The negative control changes only the stress import.
-        const fixtures = options.negativeControl ? ["adapter"] : ["adapter", "core"];
-        for (const fixture of fixtures) {
-          const label = `${target} ${optimize} ${fixture}`;
-          const executable = join(directory, `core-sync-${target}-${optimize}-${fixture}${process.platform === "win32" ? ".exe" : ""}`);
-          const moduleOptions = [`-O${optimize}`, ...(target === "native" ? [] : ["-target", target])];
-          const args = fixture === "adapter"
-            ? ["build-exe", `-femit-bin=${executable}`, "--cache-dir", join(directory, "cache"), ...moduleOptions,
-              "--dep", "core_synchronization", `-Mroot=${join(packageRoot, "scripts", "core-synchronization-stress.zig")}`,
-              ...moduleOptions, `-Mcore_synchronization=${implementation}`]
-            : ["test", join(packageRoot, "src", "core", "main.zig"), "-cflags", "-std=c11", "--",
-              join(packageRoot, "src", "core", "updater_spawn.c"), "-lc", "--test-no-exec", `-femit-bin=${executable}`,
-              "--cache-dir", join(directory, "cache"), ...moduleOptions, ...coreFilters];
-          console.log(`Building Core synchronization: ${label}`);
-          const build = await runSynchronizationProcess(zig, args, directory, options.compileTimeoutMs);
-          report.builds.push({ target, optimize, fixture, ...build });
-          assert.ok(!build.timedOut && build.code === 0, `Compile ${label} failed: ${build.stderr || JSON.stringify(build)}`);
-          if (process.platform === "win32") assertWindowsBinaryArchitecture(executable, arch);
-          const repetitions = fixture === "adapter" ? options.repetitions : options.coreRepetitions;
-          const timeoutMs = fixture === "adapter" ? options.timeoutMs : options.coreTimeoutMs;
-          console.log(`Running Core synchronization: ${label}, ${repetitions} fresh processes, ${timeoutMs}ms whole-process deadline`);
-          for (let iteration = 1; iteration <= repetitions; iteration++) {
-            const result = await runSynchronizationProcess(executable, [], directory, timeoutMs);
-            report.runs.push({ target, optimize, fixture, iteration, ...result });
-            await save();
-            if (result.timedOut && options.negativeControl) {
-              assert.ok(result.stderr.includes("BEGIN contention") && !result.stderr.includes(success),
-                `Inconclusive negative-control timeout outside synchronization phases: ${result.stderr}`);
-              report.status = "negative-control-reproduced";
-              console.log(`Original synchronization hung: ${label}, iteration ${iteration}\n${result.stderr}`);
-              break targetsLoop;
-            }
-            assert.ok(!result.timedOut, `${label} iteration ${iteration} exceeded its ${timeoutMs}ms whole-process deadline (possible synchronization deadlock): ${result.stderr}`);
-            assert.equal(result.code, 0, `${label} iteration ${iteration}: ${result.stderr}`);
-            if (fixture === "adapter") assert.ok(result.stderr.includes(success), `${label} did not complete all stress phases: ${result.stderr}`);
-            else if (options.architecture) assertCoreArchitectureResults(result.stderr, target);
-            else assert.ok(coreTestsCompleted(result.stderr), `${label} did not finish the Core tests: ${result.stderr}`);
-          }
-          console.log(`Passed ${repetitions} Core synchronization runs: ${label}`);
-        }
+    const prepared = options.architecture && process.platform === "win32"
+      ? process.env.ELECTROBUN_WINDOWS_CORE_FIXTURES : undefined;
+    if (prepared !== undefined) {
+      assert.ok(prepared.length > 0 && targets.length === windowsTargets.length,
+        "Staged architecture coverage requires native ARM64 Windows and x64 emulation");
+      report.fixtureDigest = process.env.ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256;
+      await stageWindowsFixtures(prepared, fixtureOrigin(packageRoot), report.fixtureDigest, directory);
+    }
+
+    targetsLoop: for (const item of synchronizationFixtures(targets, options.negativeControl)) {
+      const { target, arch, optimize, fixture, name } = item;
+      const label = `${target} ${optimize} ${fixture}`;
+      const executable = join(directory, name);
+      if (!prepared) {
+        const args = synchronizationBuildArgs(item, directory, executable, coreFilters, implementation);
+        console.log(`Building Core synchronization: ${label}`);
+        const build = await runSynchronizationProcess(zig, args, directory, options.compileTimeoutMs);
+        report.builds.push({ target, optimize, fixture, ...build });
+        assert.ok(!build.timedOut && build.code === 0, `Compile ${label} failed: ${build.stderr || JSON.stringify(build)}`);
       }
+      if (process.platform === "win32") assertWindowsBinaryArchitecture(executable, arch);
+      const repetitions = fixture === "adapter" ? options.repetitions : options.coreRepetitions;
+      const timeoutMs = fixture === "adapter" ? options.timeoutMs : options.coreTimeoutMs;
+      console.log(`Running Core synchronization: ${label}, ${repetitions} fresh processes, ${timeoutMs}ms whole-process deadline`);
+      for (let iteration = 1; iteration <= repetitions; iteration++) {
+        const result = await runSynchronizationProcess(executable, [], directory, timeoutMs);
+        report.runs.push({ target, optimize, fixture, iteration, ...result });
+        await save();
+        if (result.timedOut && options.negativeControl) {
+          assert.ok(result.stderr.includes("BEGIN contention") && !result.stderr.includes(success),
+            `Inconclusive negative-control timeout outside synchronization phases: ${result.stderr}`);
+          report.status = "negative-control-reproduced";
+          console.log(`Original synchronization hung: ${label}, iteration ${iteration}\n${result.stderr}`);
+          break targetsLoop;
+        }
+        assert.ok(!result.timedOut, `${label} iteration ${iteration} exceeded its ${timeoutMs}ms whole-process deadline (possible synchronization deadlock): ${result.stderr}`);
+        assert.equal(result.code, 0, `${label} iteration ${iteration}: ${result.stderr}`);
+        if (fixture === "adapter") assert.ok(result.stderr.includes(success), `${label} did not complete all stress phases: ${result.stderr}`);
+        else if (options.architecture) assertCoreArchitectureResults(result.stderr, target);
+        else assert.ok(coreTestsCompleted(result.stderr), `${label} did not finish the Core tests: ${result.stderr}`);
+      }
+      console.log(`Passed ${repetitions} Core synchronization runs: ${label}`);
     }
     if (options.negativeControl) assert.equal(report.status, "negative-control-reproduced", "Original synchronization did not reproduce the hang on this host");
     else report.status = "passed";
