@@ -17,6 +17,7 @@
 @property(nonatomic, copy) BOOL (^navigationGuard)(NSString *url);
 - (BOOL)guardAllowsAction:(WKNavigationAction *)action;
 - (BOOL)isLiveLifecycleSource;
+- (BOOL)allowGuardedHostURL:(NSString *)url;
 - (void)blockedNavigation:(WKNavigationAction *)action;
 @end
 
@@ -40,11 +41,23 @@
   return _navigationGuard(action.request.URL.absoluteString);
 }
 
+- (void)blockedURL:(NSString *)url {
+  if (_rendererGone || !self.isLiveLifecycleSource) return;
+  electrobun::lifecycle::emit(_webviewId, electrobun::lifecycle::blocked,
+                              url.UTF8String, 0, "policy");
+}
+
+- (BOOL)allowGuardedHostURL:(NSString *)url {
+  // Denied host loads never reach decidePolicyForNavigationAction.
+  if (!_navigationGuard || _rendererGone || !self.isLiveLifecycleSource) return NO;
+  if (_navigationGuard(url)) return YES;
+  [self blockedURL:url];
+  return NO;
+}
+
 - (void)blockedNavigation:(WKNavigationAction *)action {
   // Missing targets open a different window, not a navigation of this view.
-  if (!action.targetFrame.isMainFrame || _rendererGone || !self.isLiveLifecycleSource) return;
-  electrobun::lifecycle::emit(_webviewId, electrobun::lifecycle::blocked,
-      action.request.URL.absoluteString.UTF8String, 0, "policy");
+  if (action.targetFrame.isMainFrame) [self blockedURL:action.request.URL.absoluteString];
 }
 
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)navigation {

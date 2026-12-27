@@ -231,6 +231,17 @@ int main()
         lifecycle::setHandler(receive);
         probe.webviewId = 31;
         view.navigationDelegate = probe;
+        probe.navigationGuard = ^BOOL(NSString *url) {
+            return [url isEqual:@"views://dashui/index.html"];
+        };
+        CHECK(![probe allowGuardedHostURL:probe.childURL], "reject the first denied host load before WebKit");
+        CHECK(phases({lifecycle::blocked}) && events.back().reason == "policy" &&
+              events.back().code == 0 && events.back().url == probe.childURL.UTF8String,
+              "exactly one blocked event identifies the denied host URL");
+        CHECK([probe allowGuardedHostURL:@"views://dashui/index.html"] && events.size() == 1,
+              "allowed host loads leave lifecycle delivery to WebKit");
+        probe.navigationGuard = nil;
+        events.clear();
         WKNavigation *initial = [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"views://dashui/index.html"]]];
         CHECK(waitUntil([&] { return probe.childReady && probe.rejectedChildMessages == 1; }), "sandboxed iframe module must render while its direct native bridge call is rejected");
         CHECK(probe.allowedChildren >= 1, "the real iframe navigation must bypass main-document rules");
@@ -301,6 +312,9 @@ int main()
         [probe webViewWebContentProcessDidTerminate:view];
         CHECK(phases({lifecycle::started, lifecycle::started, lifecycle::cancelled, lifecycle::rendererGone}),
               "ignore stale callbacks and duplicate process termination");
+        probe.navigationGuard = ^BOOL(NSString *) { return NO; };
+        CHECK(![probe allowGuardedHostURL:probe.childURL] && events.size() == 4,
+              "queued host loads cannot emit events after renderer termination");
         lifecycle::setHandler(nullptr);
         view.navigationDelegate = nil;
         [view stopLoading];

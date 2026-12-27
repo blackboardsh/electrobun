@@ -3130,7 +3130,10 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
 - (void)loadURLOnMainThread:(NSString *)urlString {
   self.policyEligible = NO;
-  if (self.navigationGuard && !self.navigationGuard(urlString)) return;
+  if (self.navigationGuard) {
+    MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+    if (![navigation allowGuardedHostURL:urlString]) return;
+  }
   if (!self.webView) {
     NSLog(@"ERROR: WKWebView loadURL called but webview is nil for webview "
           @"ID: %u",
