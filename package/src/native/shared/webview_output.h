@@ -12,12 +12,16 @@ typedef void (*EBWebviewOutputDone)(uint64_t token, uint32_t status,
                                     const uint8_t *data, uint32_t length);
 
 #ifdef __cplusplus
+#include <atomic>
+
 namespace electrobun {
-// UI thread only. A replacement view can reuse an SDK id with a different
-// renderer. The two renderers must never issue the same document ticket.
+// A replacement view may use a different renderer on a different UI thread.
+// Only ticket uniqueness crosses threads. Zero stays reserved, even at wrap.
 inline uint64_t nextOutputDocument() {
-    static uint64_t next = 1;
-    return next ? next++ : 0;
+    static std::atomic<uint64_t> next{1};
+    uint64_t ticket = next.load(std::memory_order_relaxed);
+    while (ticket && !next.compare_exchange_weak(ticket, ticket + 1, std::memory_order_relaxed)) {}
+    return ticket;
 }
 }
 #endif

@@ -1,12 +1,15 @@
 #include "webview_html.h"
 #include "asset_read.h"
 #include "cef_asset_access.h"
-#include <sstream>
 #include "webview_init.h"
+#include "webview_output.h"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <thread>
 
 using electrobun::WebviewHTML;
@@ -327,7 +330,24 @@ static void isolatedWebviewInit() {
     assert(defaults.views && !defaults.appData && !defaults.startTransparent);
 }
 
+static void independentRendererTickets() {
+    constexpr size_t perThread = 2048;
+    std::array<std::thread, 4> creators;
+    std::array<uint64_t, 4 * perThread> tickets;
+    for (size_t i = 0; i < creators.size(); ++i) {
+        creators[i] = std::thread([&, i] {
+            for (size_t j = 0; j < perThread; ++j)
+                tickets[i * perThread + j] = electrobun::nextOutputDocument();
+        });
+    }
+    for (auto& creator : creators) creator.join();
+    std::sort(tickets.begin(), tickets.end());
+    assert(tickets.front() != 0);
+    assert(std::adjacent_find(tickets.begin(), tickets.end()) == tickets.end());
+}
+
 int main() {
+    independentRendererTickets();
     isolatedWebviewInit();
     assetAccess();
     assetReads();
