@@ -9,6 +9,48 @@
 static const int samples = 20;
 static int completed, attempts;
 
+#ifndef EDITOR_CARET
+// Same wrapper entry point used by the native Spark mask hit-test probe.
+// A resize can park the native input view offscreen while its layer stays
+// visible. Synthetic clicks have no preceding physical pointer movement.
+@interface NSView (StudioPointerRouting)
+- (void)updateActiveWebviewForMousePosition:(NSPoint)point;
+@end
+
+static NSView *targetAt(NSView *view, NSPoint local) {
+    return [view hitTest:[view convertPoint:local toView:view.superview]];
+}
+
+static const char *classNameOf(id object) {
+    return object ? NSStringFromClass([object class]).UTF8String : "nil";
+}
+
+static BOOL routeClick(NSView *view, NSPoint center) {
+    Class input = NSClassFromString(@"WGPUInputView");
+    BOOL routes = [view respondsToSelector:@selector(updateActiveWebviewForMousePosition:)];
+#ifdef STUDIO_TEST_PARK
+    if (completed == 17) {
+        if (routes) [view updateActiveWebviewForMousePosition:NSMakePoint(-1, -1)];
+        if (!routes || [targetAt(view, center) isKindOfClass:input]) {
+            fprintf(stderr, "Studio input failed to park the native input view\n");
+            return NO;
+        }
+    }
+#endif
+    NSView *before = targetAt(view, center);
+    if ([before isKindOfClass:input]) return YES;
+    if (routes) [view updateActiveWebviewForMousePosition:center];
+    NSView *after = targetAt(view, center);
+    BOOL ready = [after isKindOfClass:input];
+    if (completed || ready) {
+        fprintf(stderr, "Studio %s click %d hit %s -> %s, responder %s\n",
+                ready ? "routed" : "input failed", completed + 1,
+                classNameOf(before), classNameOf(after), classNameOf(view.window.firstResponder));
+    }
+    return ready;
+}
+#endif
+
 static void press(void);
 
 static void again(unsigned delayMs) {
@@ -44,6 +86,12 @@ static void observeReply(NSWindow *window, NSString *expected, NSString *reply,
             observeReply(window, expected, reply, start, dispatched);
         });
     } else {
+#ifndef EDITOR_CARET
+        NSView *view = window.contentView;
+        NSPoint center = NSMakePoint(NSMidX(view.bounds), NSMidY(view.bounds));
+        fprintf(stderr, "Studio click %d event %d final hit %s, responder %s\n",
+                completed + 1, attempts, classNameOf(targetAt(view, center)), classNameOf(window.firstResponder));
+#endif
         fprintf(stderr, "Studio input failed expected '%s', observed '%s' in window %ld, visible %d, key %d\n",
                 reply.UTF8String, window.title.UTF8String, (long)window.windowNumber, window.isVisible, window.isKeyWindow);
     }
@@ -79,12 +127,17 @@ static void press(void) {
 #else
     NSView *view = window.contentView;
     NSPoint center = NSMakePoint(NSMidX(view.bounds), NSMidY(view.bounds));
+    if (!routeClick(view, center)) {
+        if (completed == 0) again(10);
+        return; // A missed steady-state target already failed the launch.
+    }
     NSPoint hit = [view convertPoint:center toView:nil];
+    // One event number identifies the down/up pair of a single click.
     NSEvent *pair[2];
     for (int i = 0; i < 2; ++i) {
         pair[i] = [NSEvent mouseEventWithType:i ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown
                     location:hit modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
-                    windowNumber:window.windowNumber context:nil eventNumber:2*attempts+i
+                    windowNumber:window.windowNumber context:nil eventNumber:attempts
                     clickCount:1 pressure:i ? 0 : 1];
     }
 #endif

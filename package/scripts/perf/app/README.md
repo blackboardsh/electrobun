@@ -145,7 +145,12 @@ bundle that re-exports its own copy of the stock wrapper, with a distinct
 install name and ad hoc signature. It makes no changes to the devkit, posts
 no system-wide input and requires no accessibility privileges.
 
-The driver dispatches AppKit mouse events directly to the fixture NSWindow.
+Before dispatch, the driver checks that the button center hits the native
+GPU UI input view. A resize can leave that view offscreen while the layer
+is visible. In that case the driver runs the wrapper's pointer routing at
+the simulated point, then checks the target again. This preparation precedes
+the dispatch timer. The driver sends one matching mouse-down and mouse-up
+pair directly to the fixture NSWindow without moving the system pointer.
 The real GPU UI listener runs the guest's press handler, changes its reactive
 label and sets the window title to a new sequence number. The driver checks
 that title on the next main queue turn. If the previous title remains during
@@ -163,6 +168,12 @@ replies fail.
 - These metrics exclude physical input and screen presentation latency.
   `--cpu` also requires the initial bitmap submission marker. No idle
   or bundle size measurements are made in this instrumented fixture.
+
+For a macOS regression check, run
+`STUDIO_MAC_ROUTING_KIT=/absolute/path/to/devkit python3 -B scripts/perf/app/test_mac_input.py`.
+It opens one temporary releaseSmall software fixture and deliberately parks
+the input view before click 18. It requires the parked state and all 21
+acknowledgements. This check produces no benchmark report.
 
 ### Bundle size attribution
 
