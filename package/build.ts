@@ -263,9 +263,25 @@ try {
 		console.log("Building for npm (JS/TS files only)...");
 		await buildForNpm();
 	} else {
-		await setup();
-		await build();
-		await copyToDist();
+		await checkDependencies();
+		await Promise.all([vendorAsar(), vendorWGPU()]);
+		await vendorCEF();
+		await vendorWebview2();
+		await vendorLinuxDeps();
+		await createDistFolder();
+		const source=OS==="win"?"src/native/win/build":"src/native/build";
+		const outputs=OS==="win"?["libNativeWrapper.dll"]:["libNativeWrapper.so","libNativeWrapper_cef.so"];
+		for (const opt of ["default","size","speed"]) {
+			process.env.EB_TRIAL=opt;
+			const start=performance.now();
+			await buildNative();
+			const elapsed=performance.now()-start;
+			const dest=join(process.cwd(),"..","art",opt);
+			mkdirSync(dest,{recursive:true});
+			writeFileSync(join(dest,"elapsed.json"), JSON.stringify({opt,elapsed}));
+			console.log("ELAPSED",opt,elapsed);
+			for (const file of outputs) cpSync(join(source,file),join(dest,file));
+		}
 	}
 } catch (err) {
 	console.error(err);
@@ -2328,6 +2344,7 @@ async function buildNative() {
 		// Compile the main wrapper with both WebView2 and CEF support (runtime detection)
 		// Use /MT to statically link the C runtime (matches libcpmt.lib that CEF uses)
 		const compileFlags = [
+			...(process.env.EB_TRIAL === "size" ? ["/O1"] : process.env.EB_TRIAL === "speed" ? ["/O2"] : []),
 			"/EHsc",
 			"/std:c++20",
 			"/DNOMINMAX",
@@ -2475,6 +2492,7 @@ async function buildNative() {
 
 			// Build the complete g++ command as an array to avoid shell interpolation issues
 			const compileFlags = [
+				...(process.env.EB_TRIAL === "size" ? ["-Os"] : process.env.EB_TRIAL === "speed" ? ["-O2"] : []),
 				"-std=c++20",
 				"-fPIC",
 				...pkgConfigCflags.split(/\s+/).filter((f) => f),
