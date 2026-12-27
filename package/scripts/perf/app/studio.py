@@ -205,6 +205,29 @@ def summarize(rows, backend):
     return metrics
 
 
+def paired_deltas(candidate, baseline, backend):
+    """Compare adjacent launches, keeping the guest modes separate."""
+    if len(candidate) != len(baseline):
+        raise ValueError("Different launch counts")
+    differences = {}
+    for after, before in zip(candidate, baseline):
+        if (after["mode"] != before["mode"] or abs(after["launchIndex"] - before["launchIndex"]) != 1
+                or after["values"].keys() != before["values"].keys()):
+            raise ValueError("Mismatched launch pair")
+        for name, value in after["values"].items():
+            key = f'{after["mode"]}.{backend}.{name}'
+            differences.setdefault(key, []).append(value - before["values"][name])
+    result = {}
+    for name, values in differences.items():
+        center = statistics.median(values)
+        result[name] = {
+            "pairs": len(values), "median": center,
+            "mad": statistics.median(abs(x - center) for x in values),
+            "lower": sum(x < 0 for x in values), "higher": sum(x > 0 for x in values),
+        }
+    return result
+
+
 def schedule(modes, roles, rounds, order, seed):
     """Keep a mode's two kits adjacent. Reverse every second round for balance."""
     rng = random.Random(seed) if order == "shuffle" else None
@@ -307,6 +330,7 @@ def main():
     }
     if "baseline" in results:
         report["baseline"] = results["baseline"]
+        report["pairedDeltas"] = paired_deltas(report["samples"], results["baseline"]["samples"], backend)
     print(json.dumps(report, allow_nan=False))
 
 

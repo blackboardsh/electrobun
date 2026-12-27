@@ -95,3 +95,10 @@ that title on the next main queue turn. Missing or reordered replies fail.
 - These metrics exclude physical input and screen presentation latency.
   `--cpu` also requires the initial bitmap submission marker. No idle
   or bundle size measurements are made in this instrumented fixture.
+
+When the machine load changes during a comparison, inspect `pairedDeltas`
+alongside each build's overall medians. Each difference uses candidate minus
+baseline for adjacent launches of the same guest mode, in the original metric
+units. The report includes the median difference, median absolute deviation
+and counts above or below zero. A difference between overall medians can have
+the opposite sign. Repeat noisy comparisons before interpreting them.

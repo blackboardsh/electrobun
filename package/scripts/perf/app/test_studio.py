@@ -176,6 +176,17 @@ class TestStudio(unittest.TestCase):
         studio.stop_group(process)
         self.assertIsNotNone(process.poll())
 
+    def test_adjacent_differences_preserve_order_across_changing_load(self):
+        def launch(index, value):
+            return {"launchIndex": index, "mode": "releaseFast", "values": {"mount_ms": value}}
+
+        before = [launch(0, 10), launch(3, 90), launch(4, 110)]
+        after = [launch(1, 8), launch(2, 1000), launch(5, 100)]
+        self.assertEqual(studio.paired_deltas(after, before, "auto")["releaseFast.auto.mount_ms"],
+                         {"pairs": 3, "median": -2, "mad": 8, "lower": 2, "higher": 1})
+        with self.assertRaises(ValueError):
+            studio.paired_deltas(after[::-1], before, "auto")
+
     def test_metrics_are_independent(self):
         rows = [{"mode": mode, "values": {"mount_ms": value}} for mode, value in
                 [("releaseSmall", 4), ("releaseFast", 12), ("releaseSmall", 10), ("releaseSmall", 100)]]
