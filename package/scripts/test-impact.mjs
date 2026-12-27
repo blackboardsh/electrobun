@@ -24,28 +24,68 @@ const desktopRelaunch = "package/scripts/desktop-relaunch.test.mjs";
 const sparkRelaunch = src + "hop/native/test-relaunch.mjs";
 // The SDKs load optional Core exports by name. Record feature consumers
 // explicitly so a shared ABI change also reaches tests outside Zig.
-const desktopBridge = /^package\/src\/native\/\w+\/(?:(?:native_)?file_drag|webview_lifecycle|webkit_lifecycle|webview2_navigation|save_as|login_item)\./;
-const dragHarness = src + "native/linux/tests/run_native_file_drag.sh";
-const desktopFeatures = [
-	["webview_lifecycle", ["sdks/main/proc/webviewLifecycle.ts", "hop/native/view_lifecycle.zig",
-		"sdks/go/webview_lifecycle.go", "sdks/odin/webview_lifecycle_test.odin",
-		"browser/hop/test-view-lifecycle.mjs", "shared/webview-lifecycle-native.test.ts"]],
-	["file_drag", ["sdks/main/proc/fileDrag.ts", "hop/native/file_drag.zig",
-		"sdks/go/file_drag.go", "sdks/odin/drag_files_test.odin", "sdks/hop/file-drag.ts"]],
-];
+const desktopHeaders = new Set([
+	"file_drag", "native_file_drag", "webview_lifecycle", "webkit_lifecycle", "webview2_navigation",
+	"save_as", "login_item", "webview_policy", "webview_creation", "webkit_navigation_guard", "cef_capture_consent",
+	"clipboard", "clipboard_formats", "secret", "secret_service", "windows_secret", "system_appearance",
+	"appearance_observer", "webkit_session_network", "webview2_session_network", "power", "tray", "tray_menu", "native_image", "image_codec", "tray_image",
+]);
+function desktopBridge(file) {
+	if (!file.startsWith(native)) return false;
+	const name = path.basename(file).split(".")[0];
+	return desktopHeaders.has(name) || /^(?:webview2?|webkit|cef|session)_(?:downloads?|output|resources|network)(?:_|$)/.test(name);
+}
+const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
+const macRunner = "package/scripts/test-macos-native.mjs";
+const winRunner = "package/scripts/test-windows-native-harness.mjs";
+const sparkRunner = src + "browser/hop/test-bindings.mjs";
+// Core stem, trusted JS binding, optional Go/Odin naming exceptions and
+// Spark host/guest pair. Missing Spark entries keep host-only APIs private.
+const desktopFeatures = {
+	webview_lifecycle: { js: "webviewLifecycle", spark: ["view_lifecycle", "view-lifecycle"] },
+	file_drag: { js: "fileDrag", odin: "drag_files" },
+	webview_policy: { js: "webviewPolicy" },
+	webview_downloads: { js: "webviewDownloads", odin: "webview_download" },
+	webview_output: { js: "webviewOutput", spark: ["view_output", "view-output"] },
+	webview_resources: { js: "webviewResources" },
+	session_network: { js: "sessionNetwork" },
+	system_appearance: { js: "systemAppearance", spark: ["appearance", "appearance"] },
+	clipboard: { js: "clipboard", spark: ["clipboard", "clipboard"] },
+	secrets: { js: "secrets", go: "secret", odin: "secret" },
+	power: { js: "power", spark: ["power", "power"] },
+	tray: { js: "trayControls", spark: ["trays", "tray-control"] },
+	native_image: { js: "NativeImage", odin: "image", spark: ["images", "images"] },
+};
+const coreFeatures = new Set([src + "core/system_observer.zig"]);
+const bindings = new Set([src + "sdks/main/proc/systemObserver.ts"]);
+const featureEdges = [];
+for (const [name, { js, go = name, odin = name, spark }] of Object.entries(desktopFeatures)) {
+	const core = src + "core/" + name + ".zig";
+	const proc = src + "sdks/main/" + (js === "NativeImage" ? "core/" : "proc/") + js + ".ts";
+	const goModule = src + "sdks/go/" + go + ".go";
+	for (const consumer of [proc, goModule, src + "sdks/odin/" + odin + "_test.odin",
+		src + "sdks/zig/electrobun.zig", src + "sdks/rust/electrobun.rs", src + "sdks/odin/electrobun.odin"]) {
+		featureEdges.push([core, consumer]);
+	}
+	featureEdges.push([goModule, src + "sdks/go/" + go + "_test.go"]);
+	coreFeatures.add(core);
+	bindings.add(proc);
+	if (!spark) continue;
+	const host = src + "hop/native/" + spark[0] + ".zig";
+	const probe = src + "browser/hop/test-" + spark[1] + ".mjs";
+	bindings.add(host);
+	featureEdges.push([core, host], [host, probe], [src + "sdks/hop/index.ts", probe], [host, src + "hop/native/test-linux.sh"]);
+}
 const externalEdges = [
-	...desktopFeatures.flatMap(([feature, consumers]) =>
-		[...consumers, "sdks/zig/electrobun.zig", "sdks/rust/electrobun.rs", "sdks/odin/electrobun.odin"].map(name =>
-			[src + "core/" + feature + ".zig", src + name])),
-	...desktopFeatures.map(([name]) =>
-		[src + "sdks/go/" + name + ".go", src + "sdks/go/" + name + "_test.go"]),
+	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
+	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
+	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
+	[src + "core/file_drag.zig", src + "hop/native/file_drag.zig"],
 	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-bindings.mjs"],
 	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-surface.mjs"],
-	[src + "sdks/hop/index.ts", src + "browser/hop/test-view-lifecycle.mjs"],
-	[src + "hop/native/view_lifecycle.zig", src + "browser/hop/test-view-lifecycle.mjs"],
 	[src + "hop/native/file_drag.zig", src + "browser/hop/test-bindings.mjs"],
 	[src + "hop/native/file_drag.zig", src + "hop/native/test-linux.sh"],
-	[src + "native/linux/tests/native_file_drag_test.cpp", dragHarness],
+	[src + "native/linux/tests/native_file_drag_test.cpp", src + "native/linux/tests/run_native_file_drag.sh"],
 	...["launcher/main.zig", "core/main.zig"].flatMap(name =>
 		[[src + name, desktopRelaunch], [src + name, sparkRelaunch]]),
 	["package/scripts/fixtures/desktop-relaunch.zig", desktopRelaunch],
@@ -151,6 +191,8 @@ function reverseGraph(files) {
 		consumers.get(input).add(output);
 	}
 	for (const [input, output] of externalEdges) edge(input, output);
+	// A new host or fixture must not be attributed to a revision before it existed.
+	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
 	// Some tests read source or compile a fixture via paths assembled from fragments.
 	// Use all matching filenames as an overestimate and report these tests as evidence.
 	const byName = new Map();
@@ -166,6 +208,12 @@ function reverseGraph(files) {
 		}
 		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
 			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) local(relative);
+		}
+		if (linuxHarness.test(file) || /^package\/scripts\/test-macos-.*\.sh$/.test(file)) {
+			for (const [name] of body.matchAll(/[\w.-]+\.(?:cpp|mm)\b/g)) {
+				const target = linuxHarness.test(file) ? path.join(path.dirname(file), name) : native + "macos/" + name;
+				if (files.has(target)) edge(target, file);
+			}
 		}
 		if (file.endsWith(".zig")) {
 			for (const [, dep] of body.matchAll(/@(?:import|embedFile)\s*\(\s*"([^"]+)"/g)) {
@@ -186,7 +234,7 @@ function reverseGraph(files) {
 			// The Spark relaunch probe reads fixture/relaunch/main.ts. Matching
 			// every main.ts in the tree would attribute unrelated apps to Kitchen.
 			if (fixture.test(file) && file !== sparkRelaunch) {
-				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl)\b/g)) {
+				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl|sh)\b/g)) {
 					for (const input of byName.get(name) ?? []) edge(input, file);
 				}
 			}
@@ -220,12 +268,14 @@ export function analyze(base, head, changed) {
 			if (!tree.files.has(input)) continue;
 			const paths = new Map([[input, [input]]]);
 			let classified = false;
+			let fixtureMatch = false;
 			for (const [file, chain] of paths) {
-				function suggest(suite, targets = platforms) {
+				function suggest(suite, targets = platforms, fixtureOnly = false) {
 					// Primary and secondary jobs are distinct in release.yml. Keep
 					// every architecture and the existing ordered Kitchen categories.
-					if (suite === "test:vm") suggest("architecture-checks", targets);
-					classified = true;
+					if (suite === "test:vm") suggest("architecture-checks", targets, fixtureOnly);
+					if (fixtureOnly) fixtureMatch = true;
+					else classified = true;
 					for (const platform of targets) {
 						const key = platform + "/" + suite;
 						const previous = suites.get(key);
@@ -237,11 +287,22 @@ export function analyze(base, head, changed) {
 				for (const suite of taskConsumers.get(file) ?? []) {
 					suggest(suite, suite === "test:warren:browser" ? ["linux"] : platforms);
 				}
-				if (file === dragHarness || file === src + "hop/native/test-linux.sh") {
-					suggest("spark-host", ["linux"]);
+				// A fixture command is useful evidence but cannot classify an otherwise
+				// unknown production change on its own. Keep full policy fallback.
+				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (file.startsWith(src + "shared/") && file.endsWith(".test.ts")) probe("test:unit");
+				if (file === "package/scripts/test-windows-browser-behavior.mjs") probe("test:windows-browser-behavior", ["win"]);
+				if (file === "package/scripts/test-windows-cef-lifecycle.mjs") probe("test:windows-cef-lifecycle", ["win"]);
+				if (file === "package/scripts/test-macos-webview-resources.sh") probe("macos-cef-resources", ["macos"]);
+				if (file === macRunner) probe("test:macos-native", ["macos"]);
+				if (file === winRunner || file === "package/scripts/test-windows-native-harness.test.mjs") probe("windows-native-harness", ["win"]);
+				if (file === "scripts/test-spark-webview2.mjs") probe("spark-host", ["win"]);
+				if (linuxHarness.test(file) || file === "package/scripts/test-webkit-lifecycle.mjs" ||
+					file === src + "hop/native/test-linux.sh") {
+					probe("spark-host", ["linux"]);
 				}
-				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === src + "browser/hop/test-bindings.mjs" ||
-					file === src + "browser/hop/test-surface.mjs") suggest("spark-bindings", ["linux"]);
+				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner ||
+					file === src + "browser/hop/test-surface.mjs") probe("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", ["macos"]);
 				if (file === deltaTest) suggest("headless-installer");
 				if (file === src + "launcher/relaunch_fixture.zig" || file === src + "launcher/main.zig") suggest("launcher-relaunch");
@@ -252,11 +313,19 @@ export function analyze(base, head, changed) {
 					suggest("core-sidecars");
 					suggest("sdk-architecture");
 				}
-				if (fixture.test(file)) {
+				if (fixture.test(file) || linuxHarness.test(file)) {
 					if (tree.files.has(file)) tests.add(file);
 					// A source-read test can run on another OS without requiring
 					// that OS's entire VM. Never treat it as a production import.
-					if (file !== input && /\.[mc]?[jt]sx?$/.test(file)) continue;
+					if (file !== input && /\.[mc]?[jt]sx?$/.test(file)) {
+						// Follow explicit aggregate test commands, never production code.
+						for (const next of graph.get(file) ?? []) {
+							if ((next === winRunner || next === sparkRunner || next === macRunner) && !paths.has(next)) {
+								paths.set(next, [...chain, next]);
+							}
+						}
+						continue;
+					}
 				}
 				const relative = file.startsWith(src) ? file.slice(src.length) : "";
 				const unit = file.startsWith(native) && nativeRoot.exec(file.slice(native.length));
@@ -276,13 +345,16 @@ export function analyze(base, head, changed) {
 					suggest("test:vm");
 					suggest("desktop-smoke");
 				}
-				if (/^(?:sdks\/(?:main\/(?:proc|core)|hop)|hop\/native)\/(?:lifecycle|save[-_]?as|webviewLifecycle|view_lifecycle|file[-_]?drag)\./i.test(relative)) {
+				if (bindings.has(file) || /^(?:sdks\/(?:main\/(?:proc|core)|hop)|hop\/native)\/(?:lifecycle|save[-_]?as|webviewLifecycle|view_lifecycle|file[-_]?drag)\./i.test(relative)) {
 					suggest("sdk-architecture");
 					suggest("spark-kitchen");
 					suggest("test:native-symbol-contract");
 				}
-				if (desktopBridge.test(file)) suggest("sdk-architecture");
-				if (file === input && abi.test(relative)) fallback.add("Public ABI input: " + file);
+				if (desktopBridge(file) || coreFeatures.has(file)) {
+					suggest("sdk-architecture");
+					suggest("test:updater-unit");
+				}
+				if (file === input && (abi.test(relative) || coreFeatures.has(file))) fallback.add("Public ABI input: " + file);
 				if (relative.startsWith("core/")) {
 					for (const suite of ["test:vm", "test:managed-services", "test:core-synchronization",
 						"test:native-symbol-contract", "spark-kitchen", "desktop-smoke"]) suggest(suite);
@@ -317,11 +389,11 @@ export function analyze(base, head, changed) {
 					if (!paths.has(next)) paths.set(next, [...chain, next]);
 				}
 			}
-			if (!classified) fallback.add("No mapped suite: " + input);
+			if (!classified) fallback.add((fixtureMatch ? "Fixture-only coverage: " : "No mapped suite: ") + input);
 		}
 	}
 	for (const file of changed) {
-		if (dataFixtures.has(file) || desktopBridge.test(file) || file === dragHarness ||
+		if (dataFixtures.has(file) || desktopBridge(file) || linuxHarness.test(file) ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||
 			(!base.files.has(file) && !head.files.has(file)) ||

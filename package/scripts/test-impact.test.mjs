@@ -336,3 +336,104 @@ test("desktop relaunch uses the shipped Core and launcher while Kitchen runs the
 	assert.ok(!unrelated.testFiles.includes(spark));
 	assert.ok(unrelated.fallback.length);
 });
+
+test("desktop Core modules reach their named JS, Go and Odin consumers across optional exports", () => {
+	for (const [name, js, go = name, odin = name] of [
+		["webview_policy", "webviewPolicy"], ["webview_downloads", "webviewDownloads", undefined, "webview_download"],
+		["webview_output", "webviewOutput"], ["webview_resources", "webviewResources"],
+		["session_network", "sessionNetwork"], ["system_appearance", "systemAppearance"],
+		["power", "power"], ["clipboard", "clipboard"], ["secrets", "secrets", "secret", "secret"],
+		["tray", "trayControls"], ["native_image", "NativeImage", undefined, "image"],
+	]) {
+		const core = "core/" + name + ".zig";
+		const module = "sdks/main/" + (js === "NativeImage" ? "core/" : "proc/") + js;
+		const tests = [module + ".test.ts", "sdks/go/" + go + "_test.go", "sdks/odin/" + odin + "_test.odin"];
+		const files = sources(module + ".ts", "sdks/go/" + go + ".go", ...tests);
+		if (name === "native_image") Object.assign(files, sources("sdks/main/__tests__/nativeImage.fixture.ts"));
+		// Resource streams can be introduced after the standalone SDK bindings.
+		const r = check(core, { ...files, [core]: "" });
+		assert.ok(r.fallback.length, core);
+		for (const file of tests) assert.ok(r.testFiles.includes(src + file), file);
+		for (const suite of ["sdk-architecture", "test:updater-unit", "test:unit", "test:native-symbol-contract"]) {
+			assert.deepEqual(targets(r, suite), ["linux", "macos", "win"], name);
+		}
+	}
+});
+
+test("the shared system observer reaches both power and appearance probes through real Spark commands", () => {
+	const observer = "core/system_observer.zig";
+	const files = sources(observer, "core/system_appearance.zig", "core/power.zig", "hop/native/appearance.zig",
+		"hop/native/power.zig", "hop/native/test-linux.sh", "browser/hop/test-bindings.mjs",
+		"browser/hop/test-appearance.mjs", "browser/hop/test-power.mjs");
+	const r = check(observer, files);
+	for (const file of ["test-appearance.mjs", "test-power.mjs", "test-bindings.mjs"]) {
+		assert.ok(r.testFiles.includes(src + "browser/hop/" + file));
+	}
+	assert.deepEqual(targets(r, "spark-host"), ["linux"]);
+	assert.deepEqual(targets(r, "spark-bindings"), ["linux"]);
+	assert.ok(r.fallback.length);
+});
+
+test("an optional Spark image probe is only attributed to the revision containing the host", () => {
+	const image = src + "core/native_image.zig";
+	const probe = src + "browser/hop/test-images.mjs";
+	const base = { revision: "old", files: new Map([[image, ""]]) };
+	const head = { revision: "new", files: new Map([...base.files, [src + "hop/native/images.zig", ""],
+		[probe, ""], [src + "browser/hop/test-bindings.mjs", "await import('./test-images.mjs')"]]) };
+	assert.deepEqual(targets(analyze(base, base, [image]), "spark-bindings"), []);
+	const r = analyze(base, head, [image]);
+	assert.ok(r.testFiles.includes(probe));
+	assert.equal(r.recommendations.find(s => s.suite === "spark-bindings").revision, "new");
+});
+
+test("native harnesses follow actual shell, compiler and nested test invocations", () => {
+	for (const [header, fixture, runner, suite, platform, nested] of [
+		["linux/tray_image.h", "linux/tests/image_codec_test.cpp", src + "native/linux/tests/run_image_codec.sh",
+			"spark-host", "linux"],
+		["macos/native_image.h", "macos/native_image.test.mm", "package/scripts/test-macos-native.mjs",
+			"test:macos-native", "macos", "package/scripts/test-macos-native-image.sh"],
+		["win/native_image.h", "win/native_image_test.cpp", "scripts/test-spark-webview2.mjs", "spark-host", "win"],
+		["win/power.h", "win/power_test.cpp", "package/scripts/test-windows-native-harness.mjs",
+			"windows-native-harness", "win", src + "shared/windows-power.test.ts"],
+	]) {
+		const files = [src + "native/" + header, src + "native/" + fixture, runner, nested].filter(Boolean);
+		const tree = { revision: "host", files: new Map(files.map(file =>
+			[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
+		const r = analyze(tree, tree, [files[0]]);
+		assert.ok(r.fallback.length, header);
+		assert.deepEqual(targets(r, suite), [platform], header);
+		assert.ok(r.testFiles.includes(runner), runner);
+		assert.equal(r.requiredCoverage, "full");
+	}
+});
+
+test("pending session, output and resource headers retain fallback and platform ownership", () => {
+	for (const header of ["webkit_session_network.h", "webkit_output.h", "webview_resources_cef.h"]) {
+		const file = "native/linux/" + header;
+		const r = check(file, { [file]: "", "native/linux/nativeWrapper.cpp": '#include "' + header + '"' });
+		assert.ok(r.fallback.length, header);
+		assert.deepEqual(targets(r, "test:vm"), ["linux"]);
+		assert.deepEqual(targets(r, "sdk-architecture"), ["linux", "macos", "win"]);
+	}
+});
+
+test("Windows navigation fixtures and standalone CEF resource probes remain scoped and advisory", () => {
+	const native = src + "native/";
+	const nav = native + "shared/windows_navigation_test.h";
+	const tree = { revision: "host", files: new Map([nav, native + "shared/windows_cef_lifecycle_test.cpp",
+		native + "shared/windows_browser_behavior_test.cpp", "package/scripts/test-windows-cef-lifecycle.mjs",
+		"package/scripts/test-windows-browser-behavior.mjs"].map(file =>
+			[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
+	const r = analyze(tree, tree, [nav]);
+	assert.deepEqual(targets(r, "test:windows-cef-lifecycle"), ["win"]);
+	assert.deepEqual(targets(r, "test:windows-browser-behavior"), ["win"]);
+	assert.ok(r.fallback.length);
+	const header = native + "shared/webview_resources_cef.h";
+	tree.files.set(header, "");
+	tree.files.set(native + "macos/webview_resources_cef.test.mm", '#include "../shared/webview_resources_cef.h"');
+	tree.files.set("package/scripts/test-macos-webview-resources.sh", 'clang++ "$P/webview_resources_cef.test.mm"');
+	const cef = analyze(tree, tree, [header]);
+	assert.deepEqual(targets(cef, "macos-cef-resources"), ["macos"]);
+	assert.deepEqual(targets(cef, "test:macos-native"), []);
+	assert.ok(cef.fallback.length);
+});
