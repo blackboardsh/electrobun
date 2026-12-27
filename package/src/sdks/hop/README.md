@@ -9,8 +9,8 @@ No scene names are registered in the host.
 ## Thumper
 
 Import `electrobun/thumper` to build a scene in AssemblyScript. The starter
-uses `Renderer` for solid triangles. Use `ThunderRenderer` for retained meshes,
-textures, instancing, transparency and lighting. Both render the scene into
+uses `ThunderRenderer` to light the beveled cube and draw the same meshes
+across frames. Use `Renderer` for simple solid triangles. Both render the scene into
 the app's GPU view. See [the Thumper guide](THUMPER.md) for an interactive
 torus knot, camera controls, picking, keyframes and GLB loading.
 

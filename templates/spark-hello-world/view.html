@@ -1,7 +1,9 @@
 <main class:dark={dark}>
   <div class="intro">
     <button onclick={bump}>Sparks: {count}</button>
+    <button class="reset" onclick={reset}>Reset</button>
     <h1>Hello, world!</h1>
+    <button class="theme" onclick={toggleDark}>{theme}</button>
   </div>
   <div class="panes">
     <div class="stage">
