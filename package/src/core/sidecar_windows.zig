@@ -92,7 +92,15 @@ pub fn spawn(a: std.mem.Allocator, argv: []const String, env: *const std.process
         .create_unicode_environment = true,
         .create_suspended = true, // The supervisor resumes only after job assignment.
         .create_no_window = true,
-    }, block.slice.ptr, dir, &startup.startup, &info).toBool()) return error.ProcessCreationFailed;
+    }, block.slice.ptr, dir, &startup.startup, &info).toBool()) {
+        // Preserve the launch failures that the sidecar ABI distinguishes.
+        return switch (win.GetLastError()) {
+            .FILE_NOT_FOUND, .PATH_NOT_FOUND, .DIRECTORY => error.FileNotFound,
+            .ACCESS_DENIED => error.AccessDenied,
+            .INVALID_NAME => error.InvalidName,
+            else => error.ProcessCreationFailed,
+        };
+    }
     return .{
         .id = info.hProcess,
         .request_resource_usage_statistics = false,
@@ -137,4 +145,18 @@ test "unrelated inheritable pipe reaches EOF while the suspended child is alive"
     // A leaked writer would make PeekNamedPipe succeed even with no data.
     try std.testing.expect(!PeekNamedPipe(unrelated[0], null, 0, null, null, null).toBool());
     try std.testing.expectEqual(win.Win32Error.BROKEN_PIPE, win.GetLastError());
+}
+
+test "unavailable executable retains its ABI error" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const missing = try std.fs.path.join(a, &.{ cwd, "absent.exe" });
+    const env = std.process.Environ.Map.init(a);
+    try std.testing.expectError(error.FileNotFound, spawn(a, &.{missing}, &env, cwd));
 }
