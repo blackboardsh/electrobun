@@ -150,3 +150,22 @@ Replaying the same data after adding these edges covered all 11 mapped
 failures. Both operational failures stayed unmapped and all 12 runs still
 required fallback. This is an in-sample correction. Validate against new
 runs before drawing conclusions about prediction accuracy.
+
+### Combined API validation on December 27, 2026
+
+The [initial API matrix](https://github.com/blackboardsh/electrobun/actions/runs/52077780848)
+passed all six targets. In the [combined matrix](https://github.com/blackboardsh/electrobun/actions/runs/52089278181/job/161063966483),
+the ARM64 Mac job reported two failures in the native test group. File drops
+and the private clipboard both exercise malformed file URLs. Reproduce the
+group comparison for this job from the repository root.
+
+```sh
+echo '{"head":"7ae1afdbb7771805c486bf6a177b16d725ce060f","failures":["macos/test:macos-native"]}' > observed.json
+node package/scripts/test-impact.mjs d6c9f644 7ae1afdb observed.json
+```
+
+The planner recommended that group and both fixture scripts. The 456-file
+change triggered full fallback. To check the narrower dependency independently,
+the planner suite now changes only the shared file URL header in its graph
+and requires both fixture chains. This comparison covers one observed group
+and cannot justify omitting other suites.

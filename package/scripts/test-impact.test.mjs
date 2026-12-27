@@ -437,3 +437,20 @@ test("Windows navigation fixtures and standalone CEF resource probes remain scop
 	assert.deepEqual(targets(cef, "test:macos-native"), []);
 	assert.ok(cef.fallback.length);
 });
+
+test("a shared macOS file URL change reaches both private pasteboard and file drop regressions", () => {
+	const mac = src + "native/macos/";
+	const scripts = "package/scripts/";
+	const header = mac + "local_file_url.h";
+	const fixtures = ["clipboard.test.mm", "text_drag.test.mm"].map(name => mac + name);
+	const commands = ["test-macos-clipboard.sh", "test-macos-text-drag.sh"].map(name => scripts + name);
+	const files = [header, ...fixtures, ...commands, scripts + "test-macos-native.mjs",
+		...["file_drag.h", "text_drag.h", "clipboard.h", "nativeWrapper.mm"].map(name => mac + name)];
+	const tree = { revision: "current", files: new Map(files.map(file =>
+		[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
+	const report = analyze(tree, tree, [header]);
+	assert.deepEqual(targets(report, "test:macos-native"), ["macos"]);
+	for (const input of [...fixtures, ...commands]) assert.ok(report.testFiles.includes(input), input);
+	assert.deepEqual(targets(report, "test:vm"), ["macos"]);
+	assert.equal(report.requiredCoverage, "full");
+});
