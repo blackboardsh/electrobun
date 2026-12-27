@@ -25,4 +25,13 @@ if ((failed)); then
     -ex 'thread apply all bt 12' --args ./bun ../Resources/main.js > "$out/gdb.log" 2>&1 || true
   grep -A25 'received signal' "$out/gdb.log" || tail -50 "$out/gdb.log"
 fi
+((failed==0)) || exit 1
+python3 - "$out" <<'ENDPY'
+import pathlib,re,sys,collections
+for log in sorted(pathlib.Path(sys.argv[1]).glob('normal*.log')):
+    text=log.read_text(errors="replace")
+    creates,closes=[collections.Counter(re.findall(r'view=(\d+) event=browser-'+x,text)) for x in ('created','close')]
+    print(log.name,'opened',sum(creates.values()),'closed',sum(closes.values()),'attribute errors',text.count('XGetWindowAttributes failed'))
+    assert 'after-osr-parent-close' in text and creates and creates==closes, (creates-closes,closes-creates)
+ENDPY
 exit "$failed"
