@@ -67,12 +67,13 @@ static void pumpPosted() {
 int main() {
     mainThread = GetCurrentThreadId();
     assert(schedule(0, (void *)1, record));
-    assert(!window && !calls);
+    assert(!window && !calls && !canPostFromWorker());
     worker(rejectWorkerTimers); // No HWND yet, only the owner may use timers.
     pumpTimer();
     assert(window && calls == 1);
     for (uintptr_t i = 2; i <= 33; ++i) assert(schedule(0, (void *)i, record));
     assert(!schedule(0, (void *)999, record));
+    assert(canPostFromWorker()); // Temporary saturation.
     for (uintptr_t i = 2; i <= 34; ++i) {
         assert(calls == i - 1);
         pumpPosted();
@@ -95,4 +96,15 @@ int main() {
         DispatchMessageW(&msg);
     }
     assert(state == State::idle && !count);
+
+    // Force the registration failure path by retaining the existing class.
+    // The fallback accepts owner timers but can never post worker completions.
+    assert(DestroyWindow(window));
+    window = nullptr;
+    initialize();
+    assert(!canPostFromWorker());
+    worker(rejectWorkerTimers);
+    assert(schedule(0, (void *)37, record));
+    pumpTimer();
+    assert(calls == 37 && !canPostFromWorker());
 }
