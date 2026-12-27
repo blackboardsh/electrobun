@@ -55,6 +55,10 @@ pub fn build(b: *std.Build) void {
     });
     unit_tests.root_module.addCSourceFile(.{ .file = b.path("updater_spawn.c"), .flags = &.{"-std=c11"} });
 
+    if (target.result.os.tag == .windows) {
+        lib.root_module.linkSystemLibrary("advapi32", .{});
+        unit_tests.root_module.linkSystemLibrary("advapi32", .{});
+    }
     const run_unit_tests = b.addRunArtifact(unit_tests);
     // Persist compiler outputs without reusing a previous test execution.
     run_unit_tests.has_side_effects = true;

@@ -4916,6 +4916,8 @@ fn uninstallLinux(
         );
     }
 
+    const app_dir = try std.fs.path.join(arena.allocator(), &.{ base_dir, "app" });
+    if (builtin.os.tag == .linux) removeLoginItem(app_dir);
     _ = try application_entry.remove();
     _ = try desktop_entry.remove();
     if (try package.remove()) linux_associations.refresh(g_io, mime.mime_dir);
@@ -5559,6 +5561,7 @@ fn uninstallWindows(
         std.debug.print("Warning: Could not stop running app processes: {}\n", .{err});
     };
 
+    if (builtin.os.tag == .windows) removeLoginItem(paths.app_dir);
     retryDeleteTreeInDir(channel_dir, "app") catch |err| if (cleanup_error == null) {
         cleanup_error = err;
     };
@@ -11577,4 +11580,12 @@ test "successful apply-update result uses the complete phase" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value.success);
     try std.testing.expectEqualStrings("complete", parsed.value.phase);
+}
+
+fn removeLoginItem(app_dir: []const u8) void {
+    // An entry changed by a user or another program no longer belongs to us.
+    switch (@import("login_item").uninstall(g_io, app_dir)) {
+        .ok, .unavailable, .denied => {},
+        else => |status| std.debug.print("Warning: could not clean up login item ({s})\n", .{@tagName(status)}),
+    }
 }
