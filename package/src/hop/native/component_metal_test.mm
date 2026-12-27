@@ -26,6 +26,15 @@ static unsigned uiFrames;
 }
 @end
 
+// The queue and drawable are valid, but texture creation through the layer's
+// nil device returns nil. Exercise failure without exhausting system memory.
+@interface MissingUploadLayer : CAMetalLayer
+@property(nonatomic,strong) id<CAMetalDrawable> drawable;
+@end
+@implementation MissingUploadLayer
+-(id<CAMetalDrawable>)nextDrawable { return self.drawable; }
+@end
+
 // Read the drawable, not the backing texture. This also checks that the
 // retained pixels were copied onto each fresh drawable.
 static NSData *readback(MetalUI &m, TestLayer *layer) {
@@ -38,6 +47,28 @@ static NSData *readback(MetalUI &m, TestLayer *layer) {
     [blit endEncoding];
     [cmd commit]; [cmd waitUntilCompleted];
     return cmd.error ? nil : [NSData dataWithBytes:frame.contents length:w*h*4];
+}
+
+static int checkBitmapFailure(MetalUI &m, TestLayer *layer) {
+    uint8_t pixels[64*64*4] = {};
+    for (size_t i=0; i<sizeof(pixels); i+=4) pixels[i]=pixels[i+3]=255;
+    const auto before=m.frames;
+    @autoreleasepool {
+        auto missing=[MissingUploadLayer layer];
+        missing.device=nil;
+        missing.drawable=[layer nextDrawable];
+        if (!missing.drawable || missing.device) return 26;
+        m.uiLayer=missing;
+        bool ok=m.thunderUIRender(64,64,1,pixels,sizeof(pixels),true);
+        m.uiLayer=layer;
+        if (ok || m.frames!=before || m.uiBitmap) return 27;
+    }
+    // A failed bitmap upload must not poison later submissions.
+    if (!m.thunderUIRender(64,64,1,pixels,sizeof(pixels),true) || m.frames!=before+1) return 28;
+    auto actual=readback(m,layer);
+    const uint8_t red[]={0,0,255,255};
+    if (!actual || memcmp(actual.bytes,red,sizeof red)!=0) return 29;
+    return 0;
 }
 
 static int compareRetained(id<MTLDevice> device) {
@@ -199,6 +230,7 @@ int main() {
         if (!m.layers[0] || m.layers[1]) return 8;
         // The retained texture must be released after dismissing the scrim.
         if (!m.thunderUIRender(64,64,1,scene,sizeof(scene),false) || m.layers[0]) return 9;
+        if (int code=checkBitmapFailure(m,layer)) return code;
         m.thunderUIRelease();
         return compareRetained(layer.device);
     }
