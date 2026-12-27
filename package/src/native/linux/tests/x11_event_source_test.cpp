@@ -1,6 +1,7 @@
 #include "../x11_event_source.h"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include <thread>
 
 using namespace electrobun;

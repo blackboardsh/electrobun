@@ -6,6 +6,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include "../x11_osr_input.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +50,48 @@ void wgpuViewRemove(AbstractView*);
 namespace {
 constexpr unsigned rounds = 32;
 unsigned closed[rounds + 2]{};
+
+void checkOSRInput() {
+    X11OSRInput<int> input;
+    assert(!input.current());
+    XButtonEvent press{};
+    press.window = 42;
+    press.button = Button1;
+    press.time = 100;
+    auto first = input.attach(1);
+    assert(input.current()->clickCount(press, true) == 1);
+    press.time += 100;
+    assert(input.current()->clickCount(press, true) == 2);
+    assert(input.current()->clickCount(press, false) == 2);
+
+    // Chromium can finish shutting down the first child after another
+    // child of the same transparent parent has begun receiving input.
+    auto next = input.attach(2);
+    first.reset();
+    assert(input.current() == next && next->client == 2);
+    press.time += 20;
+    assert(input.current()->clickCount(press, true) == 1);
+    press.time += 500;
+    press.x += 4;
+    assert(input.current()->clickCount(press, true) == 2);
+    assert(input.current()->clickCount(press, true) == 3);
+    assert(input.current()->clickCount(press, true) == 3);
+    press.y += 5;
+    assert(input.current()->clickCount(press, true) == 1);
+    press.time += 501;
+    assert(input.current()->clickCount(press, true) == 1);
+    press.button = Button3;
+    assert(input.current()->clickCount(press, true) == 1);
+
+    // An unrelated X11 connection can receive exactly the same XID.
+    X11OSRInput<int> replacement;
+    auto last = replacement.attach(3);
+    assert(last->clickCount(press, true) == 1);
+    next.reset();
+    assert(!input.current() && replacement.current() == last);
+    last.reset();
+    assert(!replacement.current());
+}
 
 template<class Predicate>
 void until(Predicate done) {
@@ -177,6 +220,7 @@ struct Parent {
 }
 
 int main() {
+    checkOSRInput();
     initializeGTK();
     auto* context = g_main_context_default();
     assert(g_main_context_acquire(context));

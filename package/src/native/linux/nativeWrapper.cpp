@@ -44,6 +44,7 @@
 #include "ui_focus.h"
 #include "ui_frame.h"
 #include "x11_event_source.h"
+#include "x11_osr_input.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_session_network.h"
@@ -354,6 +355,9 @@ struct UIXim {
     XIMStyle style;
 };
 
+class ElectrobunClient;
+using OSRInput = X11OSRInput<CefRefPtr<ElectrobunClient>>;
+
 // Each CEF parent opens a private connection. GPU children share its input
 // method until the last XIC has been destroyed. A CEF client can outlive
 // both during asynchronous browser creation or teardown. Keep only the
@@ -361,6 +365,7 @@ struct UIXim {
 struct X11Connection {
     std::shared_ptr<Display> display;
     UIXim xim{};
+    OSRInput osr;
 
     explicit X11Connection(Display* d) : display(d, XCloseDisplay) {}
     X11Connection(const X11Connection&) = delete;
@@ -2508,25 +2513,6 @@ private:
 // Initialize static debounce timestamp for ctrl+click handling
 double ElectrobunClient::lastCtrlClickTime = 0;
 
-static std::mutex g_osrClientsMutex;
-static std::map<uint32_t, CefRefPtr<ElectrobunClient>> g_osrClientsByWindowId;
-
-static void registerOSRClientForWindow(uint32_t windowId, CefRefPtr<ElectrobunClient> client) {
-    if (!windowId) return;
-    std::lock_guard<std::mutex> lock(g_osrClientsMutex);
-    if (client) {
-        g_osrClientsByWindowId[windowId] = client;
-    } else {
-        g_osrClientsByWindowId.erase(windowId);
-    }
-}
-
-static CefRefPtr<ElectrobunClient> getOSRClientForWindow(uint32_t windowId) {
-    std::lock_guard<std::mutex> lock(g_osrClientsMutex);
-    auto it = g_osrClientsByWindowId.find(windowId);
-    return it != g_osrClientsByWindowId.end() ? it->second : nullptr;
-}
-
 static int cefEventModifiersFromXState(unsigned int state) {
     int modifiers = EVENTFLAG_NONE;
     if (state & ShiftMask) modifiers |= EVENTFLAG_SHIFT_DOWN;
@@ -2545,45 +2531,14 @@ static int cefButtonModifier(unsigned int button) {
     return EVENTFLAG_NONE;
 }
 
-struct OSRClickState {
-    Window window = 0;
-    unsigned int button = 0;
-    Time time = 0;
-    int x = 0;
-    int y = 0;
-    int clickCount = 0;
-};
-
-static std::map<Window, OSRClickState> g_osrClickStates;
-
-static int osrClickCountForEvent(Window window, const XButtonEvent& buttonEvent, bool pressed) {
-    auto& state = g_osrClickStates[window];
-    if (!pressed) {
-        return std::max(1, state.clickCount);
-    }
-
-    const Time doubleClickMs = 500;
-    bool sameButton = state.window == window && state.button == buttonEvent.button;
-    bool closeInTime = state.time != 0 && buttonEvent.time >= state.time && (buttonEvent.time - state.time) <= doubleClickMs;
-    bool closeInSpace = std::abs(buttonEvent.x - state.x) <= 4 && std::abs(buttonEvent.y - state.y) <= 4;
-
-    int clickCount = (sameButton && closeInTime && closeInSpace) ? std::min(state.clickCount + 1, 3) : 1;
-    state.window = window;
-    state.button = buttonEvent.button;
-    state.time = buttonEvent.time;
-    state.x = buttonEvent.x;
-    state.y = buttonEvent.y;
-    state.clickCount = clickCount;
-    return clickCount;
-}
-
-static void forwardX11EventToOSRClient(const XEvent& event, Display* display, Window window, CefRefPtr<ElectrobunClient> client) {
-    if (!client) return;
+static void forwardX11EventToOSRClient(const XEvent& event, X11Window& parent) {
+    auto target = parent.connection->osr.current();
+    if (!target) return;
 
     CefRefPtr<CefBrowser> browser;
     {
         std::lock_guard<std::mutex> lock(g_cefBrowserMutex);
-        browser = client->GetBrowser();
+        browser = target->client->GetBrowser();
     }
     if (!browser) return;
 
@@ -2613,7 +2568,7 @@ static void forwardX11EventToOSRClient(const XEvent& event, Display* display, Wi
             if (!mouseUp) {
                 mouse_event.modifiers |= cefButtonModifier(event.xbutton.button);
             }
-            int clickCount = osrClickCountForEvent(window, event.xbutton, !mouseUp);
+            int clickCount = target->clickCount(event.xbutton, !mouseUp);
             host->SendMouseClickEvent(mouse_event, button_type, mouseUp, clickCount);
             break;
         }
@@ -2631,8 +2586,8 @@ static void forwardX11EventToOSRClient(const XEvent& event, Display* display, Wi
             break;
         case EnterNotify:
             host->SetFocus(true);
-            if (display && window) {
-                XSetInputFocus(display, window, RevertToParent, CurrentTime);
+            if (parent.events.current()) {
+                XSetInputFocus(parent.display, parent.window, RevertToParent, CurrentTime);
             }
             break;
         case Expose:
@@ -4661,7 +4616,7 @@ public:
     bool parentTransparent = false;
     
     // Transparent OSR input is forwarded by the shared X11 event source.
-    uint32_t osr_window_id_ = 0;
+    std::shared_ptr<OSRInput::Target> osr_input_;
     
     CEFWebViewImpl(uint32_t webviewId,
                    GtkWidget* window,
@@ -4710,17 +4665,13 @@ public:
         // Native window teardown can release the last shared_ptr without going
         // through remove(). Detach every callback that captures this before the
         // owner storage becomes invalid.
+        osr_input_.reset();
         if (client) {
             client->DetachOwnerCallbacks();
         }
         if (!isRemoved && browser) {
             browser->GetHost()->CloseBrowser(false);
             browser = nullptr;
-        }
-
-        if (osr_window_id_) {
-            registerOSRClientForWindow(osr_window_id_, nullptr);
-            osr_window_id_ = 0;
         }
     }
 
@@ -4902,7 +4853,7 @@ public:
         }
         
         // Set up browser creation callback to notify CEFWebViewImpl when browser is ready
-        client->SetBrowserCreatedCallback([this, windowId = x11win->windowId](CefRefPtr<CefBrowser> browser) {
+        client->SetBrowserCreatedCallback([this, connection = std::weak_ptr<X11Connection>(x11win->connection)](CefRefPtr<CefBrowser> browser) {
             this->findSession.reset();
             this->browser = browser;
             
@@ -4938,9 +4889,9 @@ public:
             
             // For transparent OSR windows, setup event handling
             if (this->parentTransparent) {
-                this->osr_window_id_ = windowId;
-                registerOSRClientForWindow(windowId, this->client);
-                printf("CEF: Transparent window input handling enabled for window %u\n", windowId);
+                if (auto parent = connection.lock()) {
+                    osr_input_ = parent->osr.attach(client);
+                }
             }
 
             // Creation is asynchronous: loadURL/loadHTML may have replaced the
@@ -4953,6 +4904,7 @@ public:
         // Set up browser close callback to clear browser reference
         client->SetBrowserCloseCallback([this]() {
             // Don't acquire the mutex here - OnBeforeClose already has it
+            this->osr_input_.reset();
             this->findSession.reset();
             this->browser = nullptr;
             printf("CEF: Browser reference cleared in CEFWebViewImpl\n");
@@ -5201,6 +5153,7 @@ public:
         // OperationGuard intentionally rejects new work in that state, but a
         // parent XID may not be destroyed until paint/input callbacks detach.
         isRemoved = true;
+        osr_input_.reset();
 
         // Remove from global webview map first
         {
@@ -7252,10 +7205,8 @@ gboolean process_x11_events(gpointer data) {
             }
 
             if (x11win->transparent) {
-                CefRefPtr<ElectrobunClient> osrClient = getOSRClientForWindow(windowId);
-                if (osrClient) {
-                    forwardX11EventToOSRClient(event, x11win->display, x11win->window, osrClient);
-                }
+                forwardX11EventToOSRClient(event, *x11win);
+                if (!x11win->events.current()) return G_SOURCE_REMOVE;
             }
             
             switch (event.type) {
