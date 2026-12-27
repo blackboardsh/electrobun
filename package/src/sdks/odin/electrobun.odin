@@ -1012,6 +1012,10 @@ SetNotificationHandlerFn :: proc "c" (NotificationHandler) -> bool
 ShowNotificationFn :: proc "c" (cstring, cstring, cstring, bool)
 VoidFn :: proc "c" ()
 SetMenuFn :: proc "c" (cstring, StatusItemHandler)
+SaveAsWakeHandler :: proc "c" (token: u64)
+SaveAsFn :: proc "c" (u32, cstring, cstring, cstring, SaveAsWakeHandler, ^u64) -> u32
+ReadSaveAsFn :: proc "c" (u32, u64, [^]u8, u32, ^u32) -> u32
+SaveAsCommandFn :: proc "c" (u32, u64) -> u32
 OpenFileDialogFn :: proc "c" (cstring, cstring, c.int, c.int, c.int) -> cstring
 ShowMessageBoxFn :: proc "c" (cstring, cstring, cstring, cstring, cstring, c.int, c.int) -> c.int
 SetGlobalShortcutCallbackFn :: proc "c" (GlobalShortcutHandler)
@@ -1176,6 +1180,10 @@ Symbols :: struct {
 	clipboardAvailableFormats:              GetCstringFn,
 	setApplicationMenu:                     SetMenuFn,
 	showContextMenu:                        SetMenuFn,
+	electrobunSaveAs:                       SaveAsFn,
+	electrobunReadSaveAs:                   ReadSaveAsFn,
+	electrobunCancelSaveAs:                 SaveAsCommandFn,
+	electrobunReleaseSaveAs:                SaveAsCommandFn,
 	openFileDialog:                         OpenFileDialogFn,
 	showMessageBox:                         ShowMessageBoxFn,
 	setGlobalShortcutCallback:              SetGlobalShortcutCallbackFn,
@@ -3192,6 +3200,113 @@ openPath :: proc(self: ^Core, path: string) -> bool {
 	return self.symbols.openPath(path_z)
 }
 
+SaveAsOptions :: struct {
+	folder: string, // Absolute starting folder or empty for the platform default.
+	filename: string,
+	extensions: []string, // Hints such as {"txt", "tar.gz"}, without leading dots.
+}
+
+SaveAsHandle :: struct {
+	window_id: u32,
+	token: u64,
+}
+
+SAVE_AS_PATH_LIMIT :: 131072
+
+hasSaveAsBindings :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunSaveAs != nil && s.electrobunReadSaveAs != nil &&
+	       s.electrobunCancelSaveAs != nil && s.electrobunReleaseSaveAs != nil
+}
+
+// Start a window-owned native panel without waiting for user input. Only one
+// panel per window, including unread results. An optional permanent C wake
+// callback may run on any thread, even before saveAs returns. Only enqueue
+// the token there, then read on the app thread. Without a callback, check
+// readiness from existing events. A destroyed window may never signal.
+saveAs :: proc(self: ^Core, window_id: u32, options: SaveAsOptions = {}, wake: SaveAsWakeHandler = nil) -> (handle: SaveAsHandle, status: CoreStatus) {
+	if !hasSaveAsBindings(self) { return {}, .Unavailable }
+	if window_id == 0 { return {}, .InvalidHandle }
+	if !valid_launch_text(options.folder, SAVE_AS_PATH_LIMIT) ||
+	   (len(options.folder) != 0 && !filepath.is_abs(options.folder)) ||
+	   !valid_launch_text(options.filename, 255) || options.filename == "." || options.filename == ".." ||
+	   len(options.extensions) > 32 {
+		return {}, .InvalidArgument
+	}
+	for c in options.filename {
+		if c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' { return {}, .InvalidArgument }
+	}
+
+	// At most 32 x (63 bytes plus separator), including the final NUL.
+	hints: [2048]u8
+	used := 0
+	for ext, i in options.extensions {
+		if len(ext) == 0 || len(ext) > 63 { return {}, .InvalidArgument }
+		if i != 0 { hints[used] = ','; used += 1 }
+		dot := true
+		for c in ext {
+			switch c {
+			case 'a'..='z', 'A'..='Z', '0'..='9', '+', '-', '_': dot = false
+			case '.':
+				if dot { return {}, .InvalidArgument }
+				dot = true
+			case: return {}, .InvalidArgument
+			}
+		}
+		if dot { return {}, .InvalidArgument }
+		used += copy(hints[used:], ext)
+	}
+
+	folder, alloc_err := strings.clone_to_cstring(options.folder, self.allocator)
+	if alloc_err != nil { return {}, .Failed }
+	defer delete(folder, self.allocator)
+	name: [256]u8
+	copy(name[:], options.filename)
+	token: u64
+	status = core_status(self.symbols.electrobunSaveAs(window_id, folder, cstring(&name[0]), cstring(&hints[0]), wake, &token))
+	if status != .Ok { return {}, status }
+	if token == 0 { return {}, .Failed }
+	return {window_id, token}, .Ok
+}
+
+// Nonblocking and repeatable. Pass nil to query length. BufferTooSmall
+// returns the required capacity. Only Ok grants a UTF-8 path in dst[:n]
+// without a terminator. WouldBlock means pending. Cancelled is terminal.
+readSaveAs :: proc(self: ^Core, handle: SaveAsHandle, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadSaveAs
+	if read == nil { return 0, .Unavailable }
+	if handle.window_id == 0 || handle.token == 0 { return 0, .InvalidHandle }
+	size: u32
+	capacity := min(len(dst), SAVE_AS_PATH_LIMIT)
+	status = core_status(read(handle.window_id, handle.token, raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > SAVE_AS_PATH_LIMIT || (status == .Ok) != (int(size) <= capacity) {
+		return 0, .Failed
+	}
+	if status == .Ok {
+		path := string(dst[:size])
+		if !valid_launch_text(path, SAVE_AS_PATH_LIMIT) || !filepath.is_abs(path) { return 0, .Failed }
+	}
+	return int(size), status
+}
+
+// Cancellation is idempotent. A previously selected result wins the race.
+cancelSaveAs :: proc(self: ^Core, handle: SaveAsHandle) -> CoreStatus {
+	cancel := self.symbols.electrobunCancelSaveAs
+	if cancel == nil { return .Unavailable }
+	if handle.window_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(cancel(handle.window_id, handle.token))
+}
+
+// Release terminal results before coreClose. To abandon, cancel then release.
+// Pending requests return WouldBlock. Window destruction invalidates handles.
+releaseSaveAs :: proc(self: ^Core, handle: SaveAsHandle) -> CoreStatus {
+	release := self.symbols.electrobunReleaseSaveAs
+	if release == nil { return .Unavailable }
+	if handle.window_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(release(handle.window_id, handle.token))
+}
+
 // Returns the raw JSON array payload used by the native C ABI.
 // The returned string is allocated with core.allocator; free with delete().
 openFileDialog :: proc(self: ^Core, options: OpenFileDialogOptions) -> string {
@@ -3845,6 +3960,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
 		return true
 	case "updaterConfigure", "updaterRequest", "updaterGetState", "updaterGetEvents", "updaterShutdown":
+		return true
+	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
 		return true
 	case "electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved":
 		return true
