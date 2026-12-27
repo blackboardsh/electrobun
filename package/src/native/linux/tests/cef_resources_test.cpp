@@ -166,7 +166,11 @@ int main(int argc, char** argv) {
     CefMainArgs args(argc, argv);
     CefRefPtr<App> app = new App;
     const auto result = CefExecuteProcess(args, app, nullptr);
-    if (result >= 0) return result;
+    if (result >= 0) {
+        // Mirror the shipped helper's exit path for forked CEF children.
+        app = nullptr;
+        std::exit(result);
+    }
     CefSettings settings;
     settings.no_sandbox = true;
     CefString(&settings.root_cache_path) = std::string(getenv("HOME")) + "/profile";

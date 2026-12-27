@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,6 +38,8 @@ export function lifecycleEnvironment(parent) {
 // commits. Require that navigation and the server-backed Kitchen assertion.
 // Only the launcher can prove that all browsers closed after the test returned.
 export function verifyLifecycle(output) {
+  // A zygote child can abort even when both the launcher and Kitchen succeed.
+  assert.doesNotMatch(output, /stack smashing detected/, "CEF helper aborted during shutdown");
   const live = new Set();
   const created = new Set();
   let sibling, resumed, liveOSR, pendingOSR;
@@ -69,7 +73,21 @@ export function verifyLifecycle(output) {
 // The launcher starts Bun and CEF helpers. Bound the entire process group,
 // including descendants that might keep stdout open after their parent exits.
 export async function runLifecycle(launcher, timeoutMs = 120_000) {
-  const child = spawn(launcher, [], { cwd: dirname(launcher), env: lifecycleEnvironment(process.env),
+  // The wrapper uses HOME/.cache. A warm profile can skip the child processes
+  // that exercise the zygote exit path. Leave the caller's profile untouched.
+  const home = await mkdtemp(join(tmpdir(), "electrobun-cold-cef-"));
+  try {
+    const env = lifecycleEnvironment(process.env);
+    if (env.HOME && env.DISPLAY) env.XAUTHORITY ??= join(env.HOME, ".Xauthority");
+    Object.assign(env, { HOME: home, XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config") });
+    return await launchKitchen(launcher, timeoutMs, env);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 4 });
+  }
+}
+
+async function launchKitchen(launcher, timeoutMs, env) {
+  const child = spawn(launcher, [], { cwd: dirname(launcher), env,
     detached: true, stdio: ["ignore", "pipe", "pipe"] });
   const output = { stdout: "", stderr: "" };
   let closed = false;

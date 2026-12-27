@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -73,8 +73,14 @@ test("rejects stale Kitchen variants and wrong-architecture artifacts", t => {
 test("a success marker cannot hide a failed or hung launcher", { skip: process.platform === "win32" }, async t => {
   const launcher = join(scratch(t), "launcher");
   const install = tail => writeFileSync(launcher, `#!/bin/sh\ncat <<'EOF'\n${success}\nEOF\n${tail}\n`, { mode: 0o755 });
-  install("exit 0");
+  install('printf "%s" "$HOME" > profile-used; exit 0');
   assert.equal(await runLifecycle(launcher, 5000), 3);
+  const profile = readFileSync(join(launcher, "..", "profile-used"), "utf8");
+  assert.notEqual(profile, process.env.HOME);
+  assert.match(profile, /electrobun-cold-cef-/);
+  assert.ok(!existsSync(profile));
+  install('echo "*** stack smashing detected ***: terminated" >&2; exit 0');
+  await assert.rejects(runLifecycle(launcher, 5000), /CEF helper aborted/);
   install("exit 11");
   await assert.rejects(runLifecycle(launcher, 5000), /launcher failed \(11\)/);
   install("exec sleep 30");
