@@ -9,6 +9,10 @@ on:
         required: true
         default: auto
         type: string
+      native_rpc:
+        description: Also run paired Spark RPC measurements on macOS against an explicit baseline SHA
+        type: boolean
+        default: false
   schedule:
     - cron: '35 8 * * 2,5'
 env:
@@ -18,6 +22,35 @@ permissions:
   contents: read
   actions: read
 jobs:
+  native-rpc:
+    if: github.event_name == 'workflow_dispatch' && inputs.native_rpc
+    runs-on: namespace-profile-macos-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Compare two revisions with the same native timer harness
+        working-directory: package
+        env:
+          BASE: ${{ inputs.baseline }}
+        run: |
+          [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || { echo 'Supply a full baseline commit SHA for native_rpc'; exit 1; }
+          git merge-base --is-ancestor "$BASE" HEAD
+          node --test scripts/perf/rpc/*.test.mjs
+          node scripts/perf/rpc/bench.mjs --baseline "$BASE" --samples 5 --zig "$(command -v zig)" > rpc.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: spark-rpc-macos-${{ github.run_attempt }}
+          path: package/rpc.json
+          if-no-files-found: error
   report:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
