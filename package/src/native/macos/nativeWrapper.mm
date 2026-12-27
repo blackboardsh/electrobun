@@ -46,6 +46,7 @@ static bool wgpuDebugEnabled() {
 #include "system_appearance.h"
 #include "power.h"
 #include "clipboard.h"
+#include "native_image.h"
 #include "menu_builder.h"
 #include "tray.h"
 #include "dock.h"
@@ -10872,6 +10873,22 @@ extern "C" bool isDockIconVisible() {
   return isVisible;
 }
 
+extern "C" uint32_t electrobunNativeImageDecode(const uint8_t *encoded, uint32_t length,
+    uint32_t maxEdge, void *context, electrobun::macImage::Emit emit) {
+  return electrobun::macImage::decode(encoded, length, maxEdge, context, emit);
+}
+
+extern "C" uint32_t electrobunNativeImageEncode(const uint8_t *rgba, uint32_t width,
+    uint32_t height, uint32_t format, uint32_t quality, void *context, electrobun::macImage::Emit emit) {
+  return electrobun::macImage::encode(rgba, width, height, format, quality, context, emit);
+}
+
+extern "C" uint32_t electrobunNativeSetTrayImage(void *tray, const uint8_t *rgba, uint32_t width,
+    uint32_t height, uint32_t scale, uint32_t isTemplate) {
+  if (g_eventLoopStopping.load()) return 6;
+  return electrobun::macImage::setTray(tray, rgba, width, height, scale, isTemplate);
+}
+
 extern "C" NSStatusItem *createTray(uint32_t trayId, const char *title,
                                     const char *pathToImage, bool isTemplate,
                                     uint32_t width, uint32_t height,
@@ -10906,6 +10923,7 @@ extern "C" NSStatusItem *createTray(uint32_t trayId, const char *title,
     objc_setAssociatedObject(statusItem, &trayTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [target configure];
 
+    electrobun::macImage::traySizes()[(__bridge void *)statusItem] = NSMakeSize(width, height);
     retainObjCObject(statusItem);
 
     trayPtr = statusItem;
@@ -10960,6 +10978,7 @@ extern "C" void removeTray(NSStatusItem *statusItem) {
       target.item = nil;
       if (target.tracking) [target.menu cancelTracking];
       objc_setAssociatedObject(statusItem, &trayTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      electrobun::macImage::traySizes().erase((__bridge void *)statusItem);
       [[NSStatusBar systemStatusBar] removeStatusItem:statusItem];
       releaseObjCObject(statusItem);
     });

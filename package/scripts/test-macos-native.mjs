@@ -31,6 +31,7 @@ const fixtures = [
   "test-macos-clipboard.sh",
   "test-macos-secret.sh",
   "test-macos-webview-output.sh",
+  "test-macos-native-image.sh",
   "test-macos-save-as.sh",
   "test-macos-overlay-clipping.mjs",
 ];
