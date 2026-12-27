@@ -11,6 +11,10 @@ positioned web content. In the native SDKs there is no view class:
 `createWebview` returns a `u32` id and every operation is a `Core` call keyed
 by that id.
 
+To expose selected methods to a verified main document, see
+[Restrict WebView requests](/electrobun/apis/desktop/#restrict-webview-requests)
+for renderer support and setup before the first navigation.
+
 <Tabs syncKey="runtime">
 <TabItem label="Cottontail">
 

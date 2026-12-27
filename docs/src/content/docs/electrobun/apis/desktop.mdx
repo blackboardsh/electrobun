@@ -1,0 +1,237 @@
+---
+title: "Desktop capabilities"
+description: "Handle optional desktop features across SDK and Core versions. Use WebView policies, system preferences, rich clipboard data and OS secret storage."
+---
+
+These examples run in the trusted Bun or Cottontail main process. For
+native hosts, see the [SDK names](#native-sdk-names) below. Spark has its
+own [desktop API](/electrobun/guides/spark-desktop/).
+
+## Handle mixed versions
+
+Build against an SDK that exports the APIs you use. An older SDK may
+lack the export or ignore an unfamiliar option. In particular, **pin a
+policy-aware SDK before loading content that depends on a policy**.
+
+A current SDK resolves optional Core functions separately. An app can
+load against an older compatible Core even when a new operation is
+unavailable. Check the actual result on each call. The OS, renderer,
+permissions and current session can also affect support.
+
+| Result | What to do |
+| --- | --- |
+| `ok` | Use the returned value, including an empty string or `false`. |
+| `unavailable` | Disable the feature or choose an explicit, safe alternative. |
+| `denied`, `cancelled` | Respect the decision. Wait for another user action. |
+| `invalid_argument` | Correct the input before retrying. |
+| `invalid_handle`, `closed` | Stop using the expired object. |
+| `would_block`, `buffer_too_small` | Move work off the UI thread or retry with bounded capacity as appropriate. |
+| `failed` or an unknown status | Treat the operation as unsuccessful. |
+
+Some calls return a status directly, others return a result object, throw
+`DesktopError` with a `status`, or return `null`. Existing APIs keep their
+original return types and behavior. Adding the SDK does not opt existing
+views into a new policy.
+
+## Restrict WebView requests
+
+**Currently supported for named methods on macOS native WebKit only.**
+The TypeScript bridge requires Cottontail or Bun 1.4.4 or later. Windows,
+Linux and CEF return `unavailable`. Policies requesting `camera`,
+`microphone` or `geolocation` grants are also unavailable on current
+desktop backends. Declaring a grant never substitutes for OS consent.
+
+Give a new `BrowserWindow` or `BrowserView` an exact origin and a small
+set of methods. This example exposes one preference to a bundled page.
+
+```ts
+import { BrowserWindow, DesktopError, SystemAppearance } from "electrobun/main";
+
+function openPreview() {
+  try {
+    return new BrowserWindow({
+      title: "Preview",
+      url: "views://preview/index.html",
+      renderer: "native",
+      sandbox: true,
+      policy: {
+        origin: "views://preview",
+        methods: {
+          theme(params) {
+            if (params !== null) throw new Error("Unexpected input");
+            return SystemAppearance.get()?.colorScheme ?? "light";
+          },
+        },
+      },
+    });
+  } catch (error) {
+    if (error instanceof DesktopError && error.status === "unavailable") {
+      return null; // Keep the privileged preview closed.
+    }
+    throw error;
+  }
+}
+```
+
+In the page's main frame, request the preference after the document loads.
+
+```ts
+type PreviewWindow = Window & {
+  electrobunPolicy?: { request(method: "theme"): Promise<unknown> };
+};
+
+const bridge = (window as PreviewWindow).electrobunPolicy;
+const theme = await bridge?.request("theme").catch(() => null);
+document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+```
+
+- Use a canonical lowercase `https://` or `views://` origin without a
+  path, wildcard, trailing slash or default port. The initial URL must
+  match. Every script in that document can call the exposed methods.
+- The host installs the policy before navigation. Use a fresh sandboxed
+  view without inline HTML, a custom preload, legacy RPC or app-data
+  access. Create a new view to change policy. Never retry a failed
+  creation by dropping the policy.
+- WebKit and Core check the main document, origin and document lifetime.
+  Navigation rules separately control where a view can go. They do not
+  grant method access. For async handlers, use the second argument's
+  `signal` to cancel work when the document is replaced or the view closes.
+- Validate input and return JSON or a promise of JSON. Keep each request
+  value and reply within 32 KiB of UTF-8 JSON. A view can expose up to
+  64 methods and have up to 32 outstanding Core requests.
+
+## Follow system appearance
+
+Subscribe before reading the initial preferences. Changes can coalesce,
+and subscribing does not deliver an initial event. A snapshot reflects
+system preferences independently of an app theme override.
+
+```ts
+import { SystemAppearance, type SystemAppearanceSnapshot } from "electrobun/main";
+
+function followMotion(setAnimations: (enabled: boolean) => void) {
+  const apply = (prefs: SystemAppearanceSnapshot | null) => {
+    setAnimations(prefs?.reducedMotion === false);
+  };
+  const unsubscribe = SystemAppearance.onChange(apply);
+  apply(SystemAppearance.get());
+  return () => unsubscribe?.();
+}
+```
+
+Call the returned cleanup function when the UI closes. Observation needs
+Cottontail or Bun 1.4.4 or later. If `onChange` returns `null`, a one-time
+`get()` may still work. Choose a fallback for a `null` snapshot.
+
+Any field can be `null` when unknown. `colorScheme` is `"light"` or
+`"dark"`, `highContrast` and `reducedMotion` are booleans, and
+`accentRGBA` is an unsigned sRGB `0xRRGGBBAA` value with straight alpha.
+[Native Spark uses an exported callback.](/electrobun/guides/spark-desktop/#read-system-appearance)
+
+## Copy and paste multiple formats
+
+Publish all representations together in response to a copy action.
+Separate writes may replace the preceding content. Read only the
+representation the user wants to paste.
+
+```ts
+import { Utils } from "electrobun/main";
+
+function copyReportTitle() {
+  return Utils.clipboardWrite({
+    text: "Quarterly report",
+    html: "<strong>Quarterly report</strong>",
+  });
+}
+
+function pasteTitle() {
+  const result = Utils.clipboardRead("text");
+  return result.status === "ok" ? result.value : null;
+}
+```
+
+Check the write status before reporting success. An unavailable read may
+mean the current clipboard lacks that format. Another app can replace
+the clipboard between reads.
+
+| Format | Host value and limits |
+| --- | --- |
+| `text` | String, up to 4 MiB UTF-8. |
+| `html` | String, up to 4 MiB UTF-8. Include a `text` alternative, which may be empty. |
+| `png` | Encoded PNG in a `Uint8Array`, up to 32 MiB, 16,384 pixels per side and 67,108,864 pixels total. |
+| `files` | 1–64 absolute paths, up to 128 KiB UTF-8 each and 1 MiB total. Host only. |
+
+Treat clipboard contents as untrusted. Sanitize markup before rendering
+and validate paths before opening files. Existing [single-format
+helpers](/electrobun/apis/utils/#clipboard) remain available. Native Spark
+has [smaller limits for rich copy](/electrobun/guides/spark-desktop/#copy-and-paste-html).
+
+## Store a credential
+
+`Secrets` uses the OS credential store from the **trusted desktop worker**
+of a verified, installed app. Calls are synchronous. Dev runs, loose
+bundles and installations without matching registration can return
+`unavailable`. The native UI thread returns `would_block`. This API is
+absent from browser and Spark guest bindings.
+
+Use a nonempty UTF-8 key of at most 256 bytes without NULs and a binary
+value of 1–2,048 bytes. The example takes ownership of its input bytes.
+
+```ts
+import { Secrets } from "electrobun/main";
+
+function rememberToken(token: Uint8Array) {
+  try {
+    return Secrets.set("session-token", token);
+  } finally {
+    token.fill(0);
+  }
+}
+
+async function resumeSession(authenticate: (token: Uint8Array) => Promise<void>) {
+  const result = Secrets.get("session-token");
+  if (result.status !== "ok") return result.status;
+  try {
+    await authenticate(result.value);
+    return "ok";
+  } finally {
+    result.value.fill(0);
+  }
+}
+
+function forgetToken() {
+  const status = Secrets.delete("session-token");
+  return status === "ok" || status === "not_found";
+}
+```
+
+Check `rememberToken` for `"ok"` before promising persistent sign-in.
+`not_found` means there is no saved value. For `locked`, let the user
+unlock their store before retrying. If storage is unavailable, offer a
+session-only sign-in. Avoid logging tokens or writing plaintext fallbacks.
+Wiping a buffer cannot erase copies made elsewhere.
+
+The namespace uses the installed app identifier and release channel.
+It separates channels but does not protect against all code running as
+the same OS user.
+
+- **macOS** uses Data Protection Keychain without authentication prompts.
+  The signed host needs a usable `com.apple.application-identifier` entitlement.
+- **Windows** uses a local generic credential in Credential Manager.
+- **Linux** needs libsecret and a Secret Service session with a supported
+  encrypted transport and an accessible default collection.
+
+## Native SDK names
+
+These are entry points for the same operations. Follow each SDK's error
+and allocation conventions.
+
+| Host | Create a policy view | Read appearance | Write clipboard | Read secret |
+| --- | --- | --- | --- | --- |
+| Zig | `createPolicyWebview` | `getSystemAppearance` | `writeClipboard` | `getSecret` |
+| Odin | `createPolicyWebview` | `getSystemAppearance` | `writeClipboard` | `getSecret` |
+| Go | `CreatePolicyWebview` | `GetSystemAppearance` | `WriteClipboard` | `GetSecret` |
+| Rust | `create_policy_webview` | `get_system_appearance` | `write_clipboard` | `get_secret` |
+
+Release returned secret bytes with `freeSecret` in Zig and Odin. In Go,
+`clear` the returned slice. Rust's `SecretBytes` wipes its storage on drop.

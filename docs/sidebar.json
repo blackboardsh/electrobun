@@ -214,6 +214,10 @@
             "link": "/electrobun/apis/main/"
           },
           {
+            "label": "Desktop capabilities",
+            "link": "/electrobun/apis/desktop/"
+          },
+          {
             "label": "BrowserWindow",
             "link": "/electrobun/apis/browser-window/"
           },
