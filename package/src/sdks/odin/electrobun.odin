@@ -1027,6 +1027,9 @@ ReadFileDropFn :: proc "c" (u32, [^]u8, u32, ^u32, ^f64, ^f64, ^u32) -> u32
 DragFilesFn :: proc "c" (u32, [^]cstring, u32, u32, DragFilesWakeHandler, ^u64) -> u32
 ReadDragFilesFn :: proc "c" (u32, u64, ^u32) -> u32
 ReleaseDragFilesFn :: proc "c" (u32, u64) -> u32
+WebviewDownloadWakeHandler :: proc "c" (webview_id: u32)
+ConfigureWebviewDownloadsFn :: proc "c" (u32, WebviewDownloadWakeHandler) -> u32
+ControlWebviewDownloadFn :: proc "c" (u32, u32, u32, cstring) -> u32
 WebviewOutputWakeHandler :: proc "c" (token: u64)
 WebviewOutputCapabilitiesFn :: proc "c" (u32, ^u32) -> u32
 StartWebviewOutputFn :: proc "c" (u32, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
@@ -1212,6 +1215,9 @@ Symbols :: struct {
 	electrobunDragFiles:                    DragFilesFn,
 	electrobunReadDragFiles:                ReadDragFilesFn,
 	electrobunReleaseDragFiles:             ReleaseDragFilesFn,
+	electrobunConfigureWebviewDownloads:    ConfigureWebviewDownloadsFn,
+	electrobunReadWebviewDownload:          ReadWebviewLifecycleEventFn,
+	electrobunControlWebviewDownload:       ControlWebviewDownloadFn,
 	electrobunWebviewOutputCapabilities:    WebviewOutputCapabilitiesFn,
 	electrobunStartWebviewOutput:           StartWebviewOutputFn,
 	electrobunReadWebviewOutput:            WebviewOutputCommandFn,
@@ -3458,6 +3464,106 @@ releaseDragFiles :: proc(self: ^Core, handle: DragFilesHandle) -> CoreStatus {
 	return core_status(release(handle.view_id, handle.token))
 }
 
+WEBVIEW_DOWNLOAD_LIMIT :: 256 * 1024
+WebviewDownloadPhase :: enum u32 {
+	Requested, Started, Progress, Completed, Cancelled, Failed, Paused,
+}
+WebviewDownloadAction :: enum u32 { Accept = 1, Cancel = 2, Pause = 3, Resume = 4 }
+WebviewDownload :: struct {
+	webview_id, download_id: u32,
+	phase: WebviewDownloadPhase,
+	can_pause, can_resume: bool,
+	received_bytes: i64,
+	total_bytes: i64, // -1 means unknown.
+	url, filename, destination_path, error_message: string,
+}
+
+// Trusted host only. Install once before navigating. Keep the callback alive
+// until the view is removed. A synchronous wake only schedules a drain.
+// Do not use legacy downloads as a fallback for a guarded view.
+configureWebviewDownloads :: proc(self: ^Core, webview_id: u32, wake: WebviewDownloadWakeHandler) -> CoreStatus {
+	s := &self.symbols
+	if s.electrobunConfigureWebviewDownloads == nil || s.electrobunReadWebviewDownload == nil ||
+	   s.electrobunControlWebviewDownload == nil { return .Unavailable }
+	if webview_id == 0 { return .InvalidHandle }
+	if wake == nil { return .InvalidArgument }
+	return core_status(s.electrobunConfigureWebviewDownloads(webview_id, wake))
+}
+
+// Drain one view until WouldBlock. Progress may coalesce. On BufferTooSmall
+// n is the required capacity. On Ok strings borrow dst until its next use.
+// Treat filename and URL as untrusted hints. Choose the destination in the
+// host, then accept or cancel promptly. Pending requests expire after 30s.
+readWebviewDownload :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: WebviewDownload, n: int, status: CoreStatus) {
+	n, status = read_webview_record(self.symbols.electrobunReadWebviewDownload, webview_id, dst, WEBVIEW_DOWNLOAD_LIMIT)
+	if status != .Ok { return {}, n, status }
+	Field :: enum {
+		webviewId, downloadId, phase, canPause, canResume, receivedBytes,
+		totalBytes, url, filename, destinationPath, errorMessage,
+	}
+	fields: [Field]json.Token
+	if !webview_record_fields(dst[:n], &fields) { return {}, 0, .Failed }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .downloadId:
+			id, valid := webview_integer(token)
+			if !valid || id < 1 || id > i128(max(u32)) { return {}, 0, .Failed }
+			if field == .webviewId { event.webview_id = u32(id) } else { event.download_id = u32(id) }
+		case .receivedBytes, .totalBytes:
+			size, valid := webview_integer(token)
+			if !valid || size < -1 || size > i128(max(i64)) { return {}, 0, .Failed }
+			if field == .receivedBytes { event.received_bytes = i64(size) } else { event.total_bytes = i64(size) }
+		case .canPause, .canResume:
+			if token.kind != .True && token.kind != .False { return {}, 0, .Failed }
+			if field == .canPause { event.can_pause = token.kind == .True } else { event.can_resume = token.kind == .True }
+		case .phase:
+			switch token.text {
+			case `"requested"`: event.phase = .Requested
+			case `"started"`: event.phase = .Started
+			case `"progress"`: event.phase = .Progress
+			case `"completed"`: event.phase = .Completed
+			case `"cancelled"`: event.phase = .Cancelled
+			case `"failed"`: event.phase = .Failed
+			case `"paused"`: event.phase = .Paused
+			case: return {}, 0, .Failed
+			}
+		case .url, .filename, .destinationPath, .errorMessage:
+			value, valid := webview_string(dst[:n], token, self.allocator)
+			if !valid { return {}, 0, .Failed }
+			#partial switch field {
+			case .url: event.url = value
+			case .filename: event.filename = value
+			case .destinationPath: event.destination_path = value
+			case .errorMessage: event.error_message = value
+			}
+		}
+	}
+	if event.webview_id != webview_id || event.received_bytes < 0 { return {}, 0, .Failed }
+	if (event.phase == .Started || event.phase == .Completed) && !valid_file_path(event.destination_path) {
+		return {}, 0, .Failed
+	}
+	return
+}
+
+// Accept requires an absolute host path. All other actions omit it. Only
+// request pause/resume when supported by the most recent event.
+controlWebviewDownload :: proc(
+	self: ^Core, webview_id, download_id: u32, action: WebviewDownloadAction, destination := "",
+) -> CoreStatus {
+	control := self.symbols.electrobunControlWebviewDownload
+	if control == nil { return .Unavailable }
+	if webview_id == 0 || download_id == 0 { return .InvalidHandle }
+	if action == .Accept {
+		if len(destination) > 16 * 1024 || !valid_file_path(destination) { return .InvalidArgument }
+		path, err := strings.clone_to_cstring(destination, self.allocator)
+		if err != nil { return .Failed }
+		defer delete(path, self.allocator)
+		return core_status(control(webview_id, download_id, u32(action), path))
+	}
+	if action < .Cancel || action > .Resume || destination != "" { return .InvalidArgument }
+	return core_status(control(webview_id, download_id, u32(action), nil))
+}
+
 WebviewOutputKind :: enum u32 { PrintDialog = 1, PDF = 2, PNG = 4 }
 WebviewOutputCapabilities :: struct {
 	print_dialog, pdf, png: bool,
@@ -4527,7 +4633,8 @@ webview_integer :: proc(token: json.Token) -> (i128, bool) {
 // be passed to a typed decoder without reserializing numbers or strings.
 @(private = "file")
 webview_record_fields :: proc(data: []u8, fields: ^[$Field]json.Token) -> bool {
-	if !valid_launch_text(string(data), WEBVIEW_REQUEST_LIMIT) { return false }
+	// The reader already enforced the per-record size limit.
+	if !valid_launch_text(string(data), max(int)) { return false }
 	p := json.make_parser(data, .JSON, true, mem.nil_allocator())
 	if json.expect_token(&p, .Open_Brace) != .None { return false }
 	for i in 0..<len(fields^) {
@@ -4828,6 +4935,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 		return true
 	case "electrobunSetFileDrop", "electrobunReadFileDrop", "electrobunDragFiles",
 	     "electrobunReadDragFiles", "electrobunReleaseDragFiles":
+		return true
+	case "electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload":
 		return true
 	case "electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
 	     "electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput":
