@@ -318,14 +318,14 @@ fn delegateUninstall(
     }
 }
 
-fn detectMainProcess(allocator: std.mem.Allocator, exe_dir: []const u8) MainProcess {
-    const build_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "build.json" }) catch return .bun;
+fn detectMainProcess(allocator: std.mem.Allocator, exe_dir: []const u8) main_process_config.Metadata {
+    const build_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "build.json" }) catch return .{};
     defer allocator.free(build_path);
 
-    const content = std.Io.Dir.cwd().readFileAlloc(g_io, build_path, allocator, .limited(1024 * 10)) catch return .bun;
+    const content = std.Io.Dir.cwd().readFileAlloc(g_io, build_path, allocator, .limited(1024 * 10)) catch return .{};
     defer allocator.free(content);
 
-    return main_process_config.fromMetadata(allocator, content);
+    return main_process_config.metadata(allocator, content);
 }
 
 fn configureCottontailEnv(allocator: std.mem.Allocator, exe_dir: []const u8, env_map: *std.process.Environ.Map) !void {
@@ -424,7 +424,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const main_process = detectMainProcess(arena_alloc, exe_dir);
+    const metadata = detectMainProcess(arena_alloc, exe_dir);
+    const main_process = metadata.process;
 
     // Platform-specific command prefix. Application arguments follow the native
     // binary or the runtime's script, without reinterpreting their contents.
@@ -615,7 +616,7 @@ pub fn main(init: std.process.Init) !void {
         _ = env_map.swapRemove(relaunch.key);
         const ticket = relaunch.Ticket.issue(cycle.allocator(), io, env_map, launcherProcessId(), units) catch null;
         defer if (ticket) |channel| channel.close();
-        const child = try spawnAndWait(init, cycle.allocator(), exe_dir, env_map, argv, is_dev_build);
+        const child = try spawnAndWait(init, cycle.allocator(), exe_dir, env_map, argv, is_dev_build, metadata.paired);
         if (child.code == 0) return;
         if (child.code == relaunch.exit_code and !should_exit and sigint_count == 0) {
             if (ticket) |channel| {
@@ -639,6 +640,7 @@ fn spawnAndWait(
     env_map: *std.process.Environ.Map,
     argv: []const []const u8,
     is_dev_build: bool,
+    paired: bool,
 ) !ChildExit {
     const io = init.io;
     const alloc = init.gpa;
@@ -710,6 +712,15 @@ fn spawnAndWait(
         std.debug.print("Child process exited with code: {d}\n", .{exit_code});
         return .{ .pid = pi.dwProcessId, .code = exit_code };
     } else {
+        const owner = @import("sidecar_owner.zig");
+        if (paired) _ = env_map.swapRemove(owner.key);
+        defer if (paired) {
+            _ = env_map.swapRemove(owner.key);
+        };
+        // Keep the app usable if the optional companion is missing. Marked
+        // runtimes reject helper starts without a verified inherited ticket.
+        var session: ?owner.Session = if (paired) owner.Session.open(arena_alloc, io, exe_dir, env_map) catch null else null;
+        errdefer if (session) |*s| s.deinit();
         // POSIX child processes inherit their caller's streams directly.
         var child_process = try std.process.spawn(io, .{
             .argv = argv,
@@ -718,15 +729,20 @@ fn spawnAndWait(
             .stdin = .inherit,
             .stdout = .inherit,
             .stderr = .inherit,
+            .inherit_files = if (session) |*s| &s.inherited else &.{},
         });
         child_pid = child_process.id.?;
         const pid: u32 = @intCast(child_pid);
-        defer child_pid = 0;
+        if (session) |*s| s.afterSpawn(child_pid);
 
         std.debug.print("Child process spawned with PID {d}\n", .{child_pid});
 
         // Wait for the subprocess to complete
-        const result = child_process.wait(io) catch |err| {
+        const waited = child_process.wait(io);
+        child_pid = 0;
+        if (session) |*s| s.deinit();
+        session = null;
+        const result = waited catch |err| {
             std.debug.print("Failed to wait for child process: {}\n", .{err});
             return error.ChildWaitFailed;
         };

@@ -1023,6 +1023,7 @@ async function copyToDist() {
 	const nativeDevkitManifest = createNativeDevkitManifest({
 		productVersion: ELECTROBUN_VERSION,
 		target: nativeDevkitTarget(OS, ARCH),
+		...(OS !== "win" && { sidecarOwnerVersion: 1 as const }),
 	});
 	writeFileSync(
 		join("dist", NATIVE_DEVKIT_MANIFEST_FILENAME),

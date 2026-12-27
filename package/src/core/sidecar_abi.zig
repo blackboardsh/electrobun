@@ -1,6 +1,9 @@
 //! Optional trusted-main-process bridge. Only the packaged executable's
 //! sibling Resources directory can supply launch policy and executables.
 const std = @import("std");
+const builtin = @import("builtin");
+const Owner = @import("sidecar_owner.zig");
+const manifest = @import("sidecar_manifest.zig");
 const sidecar = @import("sidecar.zig");
 const sync = @import("synchronization.zig");
 const Status = @import("api.zig").Status;
@@ -22,12 +25,18 @@ fn initialize() !void {
     threaded = .init(allocator, .{});
     errdefer threaded.deinit();
     const io = threaded.io();
+    const root = try resourcesPath(io);
+    defer allocator.free(root);
+    const enabled = builtin.os.tag != .windows and try Owner.enabled(allocator, io, root);
+    supervisor = try .init(allocator, io, root, 1);
+    if (builtin.os.tag != .windows) supervisor.paired = Owner.Client.fromTicket(enabled);
+}
+
+fn resourcesPath(io: Io) !String {
     const exe_dir = try std.process.executableDirPathAlloc(io, allocator);
     defer allocator.free(exe_dir);
     const parent = std.fs.path.dirname(exe_dir) orelse return error.InvalidPath;
-    const root = try std.fs.path.join(allocator, &.{ parent, "Resources" });
-    defer allocator.free(root);
-    supervisor = try .init(allocator, io, root, 1);
+    return try std.fs.path.join(allocator, &.{ parent, "Resources" });
 }
 
 fn acquire(starting: bool) Status {
@@ -94,6 +103,88 @@ fn launchError(err: anyerror) Status {
     };
 }
 
+const Parsed = struct { name: String, args: []const String, env: []const sidecar.Environment };
+
+fn parseRequest(a: std.mem.Allocator, bytes: String) !Parsed {
+    const request = try std.json.parseFromSliceLeaky(Request, a, bytes, .{});
+    if (request.args.len > 1024 or request.env.map.count() > 256) return error.LaunchTooLarge;
+    const args = try a.alloc(String, request.args.len);
+    for (args, request.args) |*dst, arg| dst.* = arg.value;
+    const env = try a.alloc(sidecar.Environment, request.env.map.count());
+    for (env, request.env.map.keys(), request.env.map.values()) |*dst, key, value| {
+        dst.* = .{ .name = key, .value = value.value };
+    }
+    return .{ .name = request.name.value, .args = args, .env = env };
+}
+
+// The launcher pins its adjacent library and the release generation before
+// starting the app. Reject a delayed launch from a replaced installation.
+comptime {
+    if (builtin.os.tag != .windows) {
+        @export(&ownerPrepare, .{ .name = "electrobunSidecarOwnerPrepareV1" });
+        @export(&ownerRun, .{ .name = "electrobunSidecarOwnerRunV1" });
+        @export(&ownerStop, .{ .name = "electrobunSidecarOwnerStopV1" });
+    }
+}
+
+const Identity = struct {
+    inode: Io.File.INode,
+    modified: i128,
+    changed: i128,
+
+    fn file(io: Io, dir: String, name: String) !Identity {
+        const path = try std.fs.path.join(allocator, &.{ dir, name });
+        defer allocator.free(path);
+        const st = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (st.kind != .file) return error.InvalidPath;
+        return .{ .inode = st.inode, .modified = st.mtime.nanoseconds, .changed = st.ctime.nanoseconds };
+    }
+
+    fn generation(io: Io, root: String) ![3]Identity {
+        const bin = try std.process.executableDirPathAlloc(io, allocator);
+        defer allocator.free(bin);
+        const lib = if (builtin.os.tag == .macos) "libElectrobunSidecars.dylib" else "libElectrobunSidecars.so";
+        return .{ try file(io, bin, lib), try file(io, root, "build.json"), try file(io, root, "sidecars/sidecars.json") };
+    }
+};
+
+// One synchronous launch generation at a time, joined before relaunch.
+var owner_identity: [3]Identity = undefined;
+
+fn ownerPrepare(sockets: *[2]c_int, cookie: *const [16]u8) callconv(.c) c_int {
+    const io = Io.Threaded.global_single_threaded.io();
+    const root = resourcesPath(io) catch return 1;
+    defer allocator.free(root);
+    if (!(Owner.enabled(allocator, io, root) catch false)) return 1;
+    owner_identity = Identity.generation(io, root) catch return 1;
+    return Owner.eb_owner_pair(sockets, cookie);
+}
+
+fn ownerRun(fd: c_int, host: std.posix.pid_t) callconv(.c) void {
+    Owner.eb_owner_loop(fd, host, ownerLaunch);
+    Owner.eb_owner_interrupt(fd);
+}
+
+fn ownerStop(fd: c_int) callconv(.c) void {
+    Owner.eb_owner_interrupt(fd);
+}
+
+fn ownerLaunch(json: [*]const u8, len: u32, pid: *std.posix.pid_t, pipes: *[3]c_int) callconv(.c) u8 {
+    if (len == 0 or len > max_request) return @backingInt(Status.invalid_argument);
+    const io = Io.Threaded.global_single_threaded.io();
+    const root = resourcesPath(io) catch return @backingInt(Status.failed);
+    defer allocator.free(root);
+    const current = Identity.generation(io, root) catch return @backingInt(Status.unavailable);
+    if (!std.meta.eql(owner_identity, current)) return @backingInt(Status.unavailable);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = parseRequest(arena.allocator(), json[0..len]) catch return @backingInt(Status.invalid_argument);
+    const child = manifest.spawn(allocator, io, root, parsed.name, parsed.args, parsed.env) catch |err| return @intCast(@backingInt(launchError(err)));
+    pid.* = child.id.?;
+    pipes.* = .{ child.stdin.?.handle, child.stdout.?.handle, child.stderr.?.handle };
+    return 0;
+}
+
 export fn electrobunSidecarStart(json: ?[*]const u8, len: u32, out_id: ?*u64) Status {
     const id = out_id orelse return .invalid_argument;
     id.* = 0;
@@ -101,20 +192,12 @@ export fn electrobunSidecarStart(json: ?[*]const u8, len: u32, out_id: ?*u64) St
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const request = std.json.parseFromSliceLeaky(Request, a, json.?[0..len], .{}) catch |err|
-        return if (err == error.OutOfMemory) .failed else .invalid_argument;
-    if (request.args.len > 1024 or request.env.map.count() > 256) return .invalid_argument;
-    const args = a.alloc(String, request.args.len) catch return .failed;
-    for (args, request.args) |*dst, arg| dst.* = arg.value;
-    const env = a.alloc(sidecar.Environment, request.env.map.count()) catch return .failed;
-    for (env, request.env.map.keys(), request.env.map.values()) |*dst, key, value| {
-        dst.* = .{ .name = key, .value = value.value };
-    }
-
+    const bytes = json.?[0..len];
+    const parsed = parseRequest(a, bytes) catch |err| return if (err == error.OutOfMemory) .failed else .invalid_argument;
     const status = acquire(true);
     if (status != .ok) return status;
     defer drop();
-    id.* = supervisor.start(request.name.value, args, env) catch |err| return launchError(err);
+    id.* = supervisor.startJson(parsed.name, parsed.args, parsed.env, bytes) catch |err| return launchError(err);
     return .ok;
 }
 

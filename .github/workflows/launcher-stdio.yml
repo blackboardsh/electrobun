@@ -11,6 +11,11 @@ on:
         description: Exercise Windows update recovery with rebuilt Core and extractors over the verified source-version devkit
         type: boolean
         default: false
+      targets:
+        description: Choose Windows launcher checks, POSIX supervisor lifetime checks, or both
+        type: choice
+        options: [windows, posix, all]
+        default: windows
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -25,7 +30,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  posix:
+    if: inputs.targets == 'posix' || inputs.targets == 'all'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: namespace-profile-linux-x64, suffix: so }
+          - { runner: namespace-profile-macos-arm, suffix: dylib }
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build the launcher and matching sidecar supervisor
+        run: |
+          (cd package/src/launcher && zig build -Doptimize=ReleaseSafe --summary all)
+          (cd package/src/core && zig build -Doptimize=ReleaseSafe --summary all)
+      - name: Exercise abrupt exit, replacement, low-descriptor and legacy paths
+        run: |
+          python3 -u package/src/core/test-sidecar-owner.py \
+            package/src/launcher/zig-out/bin/launcher \
+            package/src/core/zig-out/lib/libElectrobunSidecars.${{ matrix.suffix }}
+      - name: Run launcher and sidecar tests
+        run: |
+          (cd package/src/launcher && zig build test -Doptimize=ReleaseSafe --summary all)
+          (cd package/src/core && zig build test-sidecars -Doptimize=ReleaseSafe --summary all)
+
   windows:
+    if: inputs.targets != 'posix' || inputs.windows_updater_lifecycle
     name: Windows installer and launcher (${{ matrix.arch }})
     strategy:
       fail-fast: false

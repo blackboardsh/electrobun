@@ -71,7 +71,7 @@ fn checkEnvironment(entry: Entry, env: []const Environment) !void {
 }
 
 /// All parsing and launch buffers live for one spawn call only.
-pub fn spawn(allocator: std.mem.Allocator, io: Io, resources: String, name: String, args: []const String, env: []const Environment) !std.process.Child {
+pub fn resolve(comptime check_only: bool, allocator: std.mem.Allocator, io: Io, resources: String, name: String, args: []const String, env: []const Environment) !(if (check_only) void else std.process.Child) {
     try checkName(name);
     if (!std.fs.path.isAbsolute(resources)) return error.InvalidPath;
     if (args.len > 1024 or env.len > 256) return error.LaunchTooLarge;
@@ -109,11 +109,16 @@ pub fn spawn(allocator: std.mem.Allocator, io: Io, resources: String, name: Stri
         if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
         argv[i] = arg;
     }
+    if (check_only) return;
     var map = std.process.Environ.Map.init(a);
     for (env) |pair| try map.put(pair.name, pair.value);
     const cwd = try std.fs.path.join(a, &.{ root, name });
     if (builtin.os.tag == .windows) return @import("sidecar_windows.zig").spawn(a, argv, &map, cwd);
     return @import("sidecar_posix.zig").spawn(a, argv, &map, cwd);
+}
+
+pub fn spawn(allocator: std.mem.Allocator, io: Io, resources: String, name: String, args: []const String, env: []const Environment) !std.process.Child {
+    return resolve(false, allocator, io, resources, name, args, env);
 }
 
 test "manifest confines native binaries and guest entrypoints to a declared helper" {

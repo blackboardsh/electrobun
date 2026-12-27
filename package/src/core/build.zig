@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     if (target.result.os.tag != .windows) helpers.root_module.addCSourceFile(.{ .file = b.path("sidecar_spawn.c"), .flags = &.{"-std=c11"} });
+    if (target.result.os.tag != .windows) helpers.root_module.addCSourceFile(.{ .file = b.path("sidecar_owner.c"), .flags = &.{"-std=c11"} });
     b.installArtifact(helpers);
 
     const unit_tests = b.addTest(.{
@@ -85,6 +86,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     if (target.result.os.tag != .windows) sidecar_tests.root_module.addCSourceFile(.{ .file = b.path("sidecar_spawn.c"), .flags = &.{"-std=c11"} });
+    if (target.result.os.tag != .windows) sidecar_tests.root_module.addCSourceFile(.{ .file = b.path("sidecar_owner.c"), .flags = &.{"-std=c11"} });
     const run_sidecars = b.addRunArtifact(sidecar_tests);
     run_sidecars.setCwd(sidecar_fixture.getEmittedBin().dirname());
     run_sidecars.setEnvironmentVariable("ELECTROBUN_SIDECAR_FIXTURE", b.fmt("sidecar-fixture{s}", .{target.result.exeFileExt()}));
