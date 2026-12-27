@@ -39,10 +39,13 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--stage-devkit", type=Path,
                         help="Stage Spark compilers and target runners without creating a fixture")
+    parser.add_argument("--metal-shader", type=Path, help="Use the release packager's verified SDK ui.inc")
     parser.add_argument("--hop-jit", action="store_true", help="Experimental Apple silicon JIT runner")
     args = parser.parse_args()
     if args.stage_devkit and (args.smoke or args.devkit):
         parser.error("--stage-devkit cannot be combined with a fixture devkit or smoke test")
+    if args.metal_shader and (args.os != "macos" or not args.stage_devkit):
+        parser.error("--metal-shader requires --stage-devkit and a macOS target")
     if args.smoke and (not args.devkit or (args.os, args.arch) != (SYSTEM, ARCH)):
         parser.error("--smoke requires a native target and --devkit")
     if args.os == "macos" and SYSTEM != "macos":
@@ -72,7 +75,10 @@ def main():
     shutil.copyfile(SRC / "sdks/zig/thunder.zig", dest / "thunder.zig")
 
     if args.os == "macos":
-        run(sys.executable, "shader.py", dest)
+        if args.metal_shader:
+            shutil.copyfile(args.metal_shader, dest / "ui.inc")
+        else:
+            run(sys.executable, "shader.py", dest)
         run("xcrun", "clang++", "-arch", "arm64" if args.arch == "aarch64" else "x86_64",
             "-mmacosx-version-min=14", "-std=c++20", "-fobjc-arc", "-fno-cxx-exceptions", "-O2", "-I", dest,
             "-c", "thunder.mm", "-o", dest / "thunder.o")

@@ -83,6 +83,8 @@ jobs:
 
       # The three presenters embed portable MSL, GLSL and HLSL source. Build
       # the whole set once and distribute it to all six native devkits.
+      # Also translate the Kitchen ray fixture here. Each Mac still builds
+      # its own runners and tests the shaders against its local Metal device.
       - name: Generate GPU UI SDK shaders
         if: matrix.platform == 'linux-x64'
         run: |
@@ -428,19 +430,23 @@ jobs:
       - name: Install the Spark compiler dependencies
         run: npm ci --prefix package/src/browser/hop
 
-      - name: Install the Thunder shader translator
-        if: runner.os != 'Windows'
-        run: cargo install naga-cli --version 30.0.2 --locked
-
       - name: Fetch GPU UI SDK shaders
         uses: actions/download-artifact@v7
         with:
           name: spark-sdk-shaders
           path: ${{ runner.temp }}/spark-sdk-shaders
 
-      - name: Verify Spark bitmap and Metal presenter pixels
-        if: runner.os == 'macOS'
-        run: sh package/src/hop/native/test-macos-presenters.sh "$RUNNER_TEMP/spark-sdk-shaders"
+      # Linux builds SPIR-V locally. Manual releases can also target older
+      # tags whose Macs still translate the UI and ray fixture themselves.
+      - name: Install the Thunder shader translator
+        if: runner.os != 'Windows'
+        run: |
+          fixture="$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts"
+          if [[ "$RUNNER_OS" == macOS && -s "$fixture" ]]; then
+            echo "ELECTROBUN_SPARK_RAY_FIXTURE=$fixture" >> "$GITHUB_ENV"
+          else
+            cargo install naga-cli --version 30.0.2 --locked
+          fi
 
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
@@ -449,6 +455,12 @@ jobs:
           ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
+
+      - name: Verify Spark bitmap and Metal presenter pixels
+        if: runner.os == 'macOS'
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          sh package/src/hop/native/test-macos-presenters.sh "$PWD/package/dist/$sdk/spark-native/shaders"
 
       # Keep the matching original Mach-O files for atos and crash reports.
       # Separate from the electrobun-* release publication pattern.
