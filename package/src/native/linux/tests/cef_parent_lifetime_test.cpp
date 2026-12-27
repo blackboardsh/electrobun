@@ -57,6 +57,12 @@ void wgpuViewSetUIDestroyHandler(AbstractView*, void*, void (*)(void*));
 void wgpuViewRequestFrame(AbstractView*);
 void wgpuViewSetFrame(AbstractView*, double, double, double, double);
 void wgpuViewRemove(AbstractView*);
+void wgpuRunGPUTest(void*);
+void wgpuToggleGPUTestShader(void*);
+// Probes in this test's private Dawn library.
+void checkCubeReplacement(AbstractView*, AbstractView*);
+void startParentCube(AbstractView*, Display*);
+void checkCubeStopped();
 }
 
 namespace {
@@ -75,6 +81,8 @@ void checkRetiredHandle() {
     webviewRemove(handle);
     resizeWebview(handle, 0, 0, 10, 10, "[]");
     wgpuViewSetFrame(handle, 0, 0, 10, 10);
+    wgpuRunGPUTest(handle);
+    wgpuToggleGPUTestShader(handle);
     assert(munmap(inaccessible, size) == 0);
 }
 
@@ -338,17 +346,23 @@ int main(int argc, char** argv) {
         assert(parent.display != sibling.display);
         auto* child = parent.addView(parent.id * 2 + 1);
         assert(wgpuViewGetNativeDisplay(child) == parent.display);
+        if (i == 0) checkCubeReplacement(child, sibling.view);
         wgpuViewSetFrame(child, 1, 2, 64, 32);
         wgpuViewRemove(child);
+        if (i == 0) checkCubeStopped();
         assert(parent.destroyed == 1);
         parent.destroyed = 0;
         parent.ping();
         wgpuViewSetFrame(parent.view, 2, 1, 64, 32);
+        // Exercise both close routes on transparent and opaque parents.
+        if (i < 4) startParentCube(parent.view, sibling.display);
         if (!parent.close(i & 1)) ++leaked;
+        if (i < 4) checkCubeStopped();
         sibling.ping();
     }
     std::fprintf(stderr, "Linux CEF parent sockets retained after %u closes: %u\n", rounds, leaked);
     assert(!leaked && sibling.close(true));
     g_main_context_release(context);
     std::puts("PASS Linux CEF parent and GPU child lifetimes");
+    std::puts("PASS Linux cube GLib timer, reentrant replacement and surface retirement");
 }
