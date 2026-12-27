@@ -281,6 +281,69 @@ Native Spark supports `outputCapabilities()`, `print`, `savePDF` and
 in the host. A zero return accepts the request. Read the completion
 status in the named handler.
 
+### Save the document the user selected
+
+With the native SDKs, capture a document ticket **before** opening a
+picker or waiting for confirmation. Keep this opaque 64-bit value in
+the trusted host. Pass it back with the same view ID when starting the
+export. The ticket needs no release. JavaScript handles these steps
+automatically when you pass `saveAs`.
+
+| SDK | Capture before prompting | Start after confirmation | PDF / PNG |
+| --- | --- | --- | --- |
+| Zig | `getWebviewOutputDocument` | `startWebviewOutputForDocument` | `.pdf` / `.snapshot` |
+| Odin | `getWebviewOutputDocument` | `startWebviewOutputForDocument` | `.PDF` / `.PNG` |
+| Go | `GetWebviewOutputDocument` | `StartWebviewOutputForDocument` | `WebviewPDF` / `WebviewSnapshotPNG` |
+| Rust | `webview_output_document` | `start_webview_output_for_document` | `WebviewOutput::Pdf` / `WebviewOutput::PngSnapshot` |
+
+If capture would block, wait for a committed document before prompting.
+Navigation, including a **reload at the same URL**, invalidates the
+ticket. A stale ticket on a live view returns cancellation without
+starting output. A removed view can return an invalid handle. If the
+runtime lacks either guarded method, report that export is unavailable.
+Never retry with an unguarded start or silently capture a new ticket
+for the old selection.
+
+For example, call this Go function from a worker goroutine while the
+UI loop runs. Check PDF support on the live view first.
+
+```go
+func saveReport(core *electrobun.Core, windowID, viewID uint32) error {
+    doc, err := core.GetWebviewOutputDocument(viewID)
+    if err != nil { return err }
+
+    picker, err := core.SaveAs(windowID, electrobun.SaveAsOptions{
+        Filename: "report.pdf", Extensions: []string{"pdf"},
+    })
+    if err != nil { return err }
+    <-picker.Done()
+    path, err := picker.Read()
+    closeErr := picker.Close()
+    if err != nil { return err }
+    if closeErr != nil { return closeErr }
+
+    job, err := core.StartWebviewOutputForDocument(
+        viewID, doc, electrobun.WebviewPDF, path, nil,
+    )
+    if err != nil { return err }
+    <-job.Done()
+    result := job.Read()
+    releaseErr := job.Release()
+    if result != nil { return result }
+    return releaseErr
+}
+```
+
+Keep a started request until it finishes. In Zig and Odin, call
+`readWebviewOutput` after starting and on each wake. Rust uses
+`request.read()`. A wake can arrive before start returns. While the
+result would block, keep the request and callback alive. Release every
+terminal result, including errors and cancellation, with
+`releaseWebviewOutput` in Zig and Odin, `Release()` in Go or
+`release()` in Rust. Dropping a pending Rust request attempts to
+cancel and release it. View removal can discard the job without a wake,
+so stop tracking it on teardown.
+
 ### Screen sharing
 
 `capturePNG` saves the visible WebView content. Electrobun has no portable
@@ -370,6 +433,12 @@ Choose `"display"` when the display should also stay awake. Idle requests
 depend on OS support and do not prevent explicit sleep or locking.
 Release each hold once, including on cancellation. Native Spark uses
 `PowerState.get()`, `PowerState.onChange` and `SleepInhibitor.acquire`.
+
+In Rust, retain the guard returned by `core.acquire_sleep_inhibitor`
+for the duration of the task. Call `guard.release()` to check the
+result, or let it drop for best-effort cleanup. Dropping a `Core`
+client releases its own outstanding inhibitors only. Other clients
+in the same process keep their holds.
 
 ## Update a live tray
 
