@@ -4603,7 +4603,10 @@ export fn setTrayTitle(tray_id: u32, title: [*:0]const u8) void {
     clearLastError();
 
     const SetNativeTrayTitleFn = *const fn (TrayPtr, [*:0]const u8) callconv(.c) void;
-    const state = tray_registry.getPtr(tray_id) orelse return;
+    const state = tray_registry.getPtr(tray_id) orelse {
+        setLastError("Tray {d} not found", .{tray_id});
+        return;
+    };
     if (!replaceOwnedZ(&state.title, title)) {
         return;
     }
@@ -4618,7 +4621,10 @@ export fn setTrayImage(tray_id: u32, image: [*:0]const u8) void {
     clearLastError();
 
     const SetNativeTrayImageFn = *const fn (TrayPtr, [*:0]const u8) callconv(.c) void;
-    const state = tray_registry.getPtr(tray_id) orelse return;
+    const state = tray_registry.getPtr(tray_id) orelse {
+        setLastError("Tray {d} not found", .{tray_id});
+        return;
+    };
     if (!replaceOwnedZ(&state.image, image)) {
         return;
     }
@@ -4629,11 +4635,42 @@ export fn setTrayImage(tray_id: u32, image: [*:0]const u8) void {
     }
 }
 
+// Native menu builders interpret these fields as typed values, including
+// in submenus. Validate before replacing the live menu or its cached JSON.
+fn validTrayItems(value: std.json.Value, depth: u8) bool {
+    if (depth > 32 or value != .array) return false;
+    for (value.array.items) |item| {
+        if (item != .object) return false;
+        const fields = item.object;
+        if (fields.get("submenu")) |sub| if (!validTrayItems(sub, depth + 1)) return false;
+        for ([_][]const u8{ "type", "label", "action", "accelerator", "role", "tooltip" }) |key| {
+            if (fields.get(key)) |v| if (v != .string) return false;
+        }
+        for ([_][]const u8{ "enabled", "checked", "hidden" }) |key| {
+            if (fields.get(key)) |v| if (v != .bool) return false;
+        }
+        if (fields.get("modifierMask")) |v| if (v != .integer or v.integer < 0) return false;
+    }
+    return true;
+}
+
 export fn setTrayMenu(tray_id: u32, menu_config: [*:0]const u8) void {
     clearLastError();
 
     const SetNativeTrayMenuFn = *const fn (TrayPtr, [*:0]const u8) callconv(.c) void;
-    const state = tray_registry.getPtr(tray_id) orelse return;
+    const state = tray_registry.getPtr(tray_id) orelse {
+        setLastError("Tray {d} not found", .{tray_id});
+        return;
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, std.mem.span(menu_config), .{}) catch {
+        setLastError("Invalid tray menu JSON", .{});
+        return;
+    };
+    defer parsed.deinit();
+    if (!validTrayItems(parsed.value, 0)) {
+        setLastError("Invalid tray menu items", .{});
+        return;
+    }
     if (!replaceOptionalOwnedZ(&state.menu_config, menu_config)) {
         return;
     }
@@ -4715,6 +4752,7 @@ export fn showNotification(
     subtitle: [*:0]const u8,
     silent: bool,
 ) void {
+    clearLastError();
     const ShowNotificationFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, bool) callconv(.c) void;
     const show_notification = lookupNativeSymbol(ShowNotificationFn, "showNotification") orelse return;
     show_notification(title, body, subtitle, silent);
@@ -4856,12 +4894,14 @@ export fn showMessageBox(
 }
 
 export fn clipboardReadText() ?[*:0]const u8 {
+    clearLastError();
     const ClipboardReadTextFn = *const fn () callconv(.c) ?[*:0]const u8;
     const clipboard_read_text = lookupNativeSymbol(ClipboardReadTextFn, "clipboardReadText") orelse return null;
     return clipboard_read_text();
 }
 
 export fn clipboardWriteText(text: [*:0]const u8) void {
+    clearLastError();
     const ClipboardWriteTextFn = *const fn ([*:0]const u8) callconv(.c) void;
     const clipboard_write_text = lookupNativeSymbol(ClipboardWriteTextFn, "clipboardWriteText") orelse return;
     clipboard_write_text(text);
@@ -4907,12 +4947,14 @@ export fn clipboardWriteImage(data: ?*const anyopaque, size: u64) void {
 }
 
 export fn clipboardClear() void {
+    clearLastError();
     const ClipboardClearFn = *const fn () callconv(.c) void;
     const clipboard_clear = lookupNativeSymbol(ClipboardClearFn, "clipboardClear") orelse return;
     clipboard_clear();
 }
 
 export fn clipboardAvailableFormats() ?[*:0]const u8 {
+    clearLastError();
     const ClipboardAvailableFormatsFn = *const fn () callconv(.c) ?[*:0]const u8;
     const clipboard_available_formats = lookupNativeSymbol(
         ClipboardAvailableFormatsFn,
@@ -4922,18 +4964,21 @@ export fn clipboardAvailableFormats() ?[*:0]const u8 {
 }
 
 export fn getPrimaryDisplay() ?[*:0]const u8 {
+    clearLastError();
     const GetPrimaryDisplayFn = *const fn () callconv(.c) ?[*:0]const u8;
     const get_primary_display = lookupNativeSymbol(GetPrimaryDisplayFn, "getPrimaryDisplay") orelse return null;
     return get_primary_display();
 }
 
 export fn getAllDisplays() ?[*:0]const u8 {
+    clearLastError();
     const GetAllDisplaysFn = *const fn () callconv(.c) ?[*:0]const u8;
     const get_all_displays = lookupNativeSymbol(GetAllDisplaysFn, "getAllDisplays") orelse return null;
     return get_all_displays();
 }
 
 export fn getCursorScreenPoint() ?[*:0]const u8 {
+    clearLastError();
     const GetCursorScreenPointFn = *const fn () callconv(.c) ?[*:0]const u8;
     const get_cursor_screen_point = lookupNativeSymbol(
         GetCursorScreenPointFn,
@@ -5620,4 +5665,38 @@ test "FFI errors are borrowed on the calling thread only" {
     try std.testing.expectEqualStrings("Electrobun Core error (message too long)", std.mem.span(electrobun_core_last_error()));
     clearLastError();
     try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+}
+
+test "tray replacement rejects stale IDs and preserves a valid menu after bad input" {
+    defer clearLastError();
+    const previous = tray_registry;
+    tray_registry = .init(std.testing.allocator);
+    defer {
+        tray_registry.deinit();
+        tray_registry = previous;
+    }
+    setTrayImage(1, "missing.png");
+    try std.testing.expectEqualStrings("Tray 1 not found", std.mem.span(electrobun_core_last_error()));
+    setTrayMenu(1, "[]");
+    try std.testing.expectEqualStrings("Tray 1 not found", std.mem.span(electrobun_core_last_error()));
+    try tray_registry.put(1, .{
+        .title = try dupeZ("Test"),
+        .image = try dupeZ(""),
+        .menu_config = null,
+        .visible = false,
+        .ptr = null,
+        .handler = null,
+        .is_template = false,
+        .width = 0,
+        .height = 0,
+    });
+    defer removeTray(1);
+    const good = "[{\"label\":\"Open\",\"submenu\":[]}]";
+    setTrayMenu(1, good);
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+    for ([_][*:0]const u8{ "{", "{}", "[1]", "[{\"submenu\":[1]}]", "[{\"tooltip\":1}]", "[{\"modifierMask\":false}]" }) |bad| {
+        setTrayMenu(1, bad);
+        try std.testing.expect(electrobun_core_last_error()[0] != 0);
+        try std.testing.expectEqualStrings(good, tray_registry.get(1).?.menu_config.?);
+    }
 }

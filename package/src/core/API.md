@@ -72,3 +72,15 @@ rules when adding an asynchronous API.
 - Release once after terminal delivery. On owner teardown invalidate its
   handles, cancel pending work, reclaim outstanding payloads and suppress
   callbacks into the destroyed owner. A vetoed quit keeps the owner alive.
+
+## Legacy error text and clipboard ownership
+
+Read and copy `electrobun_core_last_error()` on the OS thread that made the
+operation, before another Core call on that thread. Hosts with migrating tasks
+must pin the operation and error retrieval together. The borrowed text is
+thread-local, with an explicit fallback message for errors over 2,047 bytes.
+Do not free it. New status-returning operations report their outcome directly.
+
+Release each non-null `clipboardReadImage` result exactly once with
+`clipboardFreeImage` from the same Core instance. Do not use the host allocator.
+For bounded caller-owned reads, use `clipboardCopyPNG` instead.
