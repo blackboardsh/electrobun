@@ -339,7 +339,7 @@ pub export fn ebui_attach_wgpu_view(ui_id: u32, view: ?*anyopaque, dawn_path: ?[
 fn attachOnMain(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native) bool {
     const handles = SurfaceHandles.resolve(n, v) orelse return false;
     capi.lock();
-    const hv = attachLocked(ui_id, v, dawn_path, n, handles);
+    const hv = attachLocked(ui_id, v, dawn_path, n, handles) catch null;
     capi.unlock();
     return publish(n, hv);
 }
@@ -351,15 +351,23 @@ pub fn attachPresenter(ui_id: u32, v: *anyopaque, presenter: Presenter) bool {
         capi.unlock();
         return false;
     };
-    const hv = attachPresenterLocked(ui_id, v, n, presenter);
+    const hv = attachPresenterLocked(ui_id, v, n, presenter) catch null;
     capi.unlock();
     return publish(n, hv);
 }
 
-fn attachPresenterLocked(ui_id: u32, v: *anyopaque, n: Native, presenter: Presenter) ?*View {
-    const ui = capi.engine(ui_id) orelse return null;
-    if (viewFor(ui_id) != null or next_callback_id == std.math.maxInt(usize)) return null;
-    const hv = gpa.create(View) catch return null;
+fn attachableUi(ui_id: u32) !*ui_mod.Ui {
+    const ui = capi.engine(ui_id) orelse return error.MissingUi;
+    if (viewFor(ui_id) != null) return error.AlreadyAttached;
+    if (next_callback_id == std.math.maxInt(usize)) return error.CallbackIdsExhausted;
+    return ui;
+}
+
+fn attachPresenterLocked(ui_id: u32, v: *anyopaque, n: Native, presenter: Presenter) !*View {
+    const ui = try attachableUi(ui_id);
+    const hv = try gpa.create(View);
+    // The caller still owns the presenter if registration fails.
+    errdefer gpa.destroy(hv);
     hv.* = .{ .callback_id = next_callback_id, .ui_id = ui_id, .view = v, .surface = undefined, .renderer = undefined, .presenter = presenter, .start = now() };
     return register(hv, ui, n);
 }
@@ -377,42 +385,47 @@ fn publish(n: Native, hv: ?*View) bool {
     return true;
 }
 
-fn attachLocked(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native, handles: SurfaceHandles) ?*View {
-    const ui = capi.engine(ui_id) orelse return null;
-    if (viewFor(ui_id) != null) return null;
-    if (next_callback_id == std.math.maxInt(usize)) return null;
+fn attachLocked(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native, handles: SurfaceHandles) !*View {
+    const ui = try attachableUi(ui_id);
     if (dawn_api == null) {
-        const api = gpa.create(wgpu.Api) catch return null;
+        const api = try gpa.create(wgpu.Api);
+        errdefer gpa.destroy(api);
         const path = if (dawn_path) |p| std.mem.span(p) else wgpu.defaultLibraryPath();
         api.* = wgpu.Api.load(path) catch |e| {
             std.log.err("ebui: cannot load Dawn from {s}: {}", .{ path, e });
-            gpa.destroy(api);
-            return null;
+            return e;
         };
+        errdefer api.lib.close();
+        // Cache only a usable pair. A failed first attach can be retried.
+        dawn_instance = api.createInstance(null) orelse return error.NoInstance;
         dawn_api = api;
-        dawn_instance = api.createInstance(null);
     }
     const api = dawn_api.?;
-    const instance = dawn_instance orelse return null;
-    const surface = createSurface(api, instance, handles) orelse return null;
+    const instance = dawn_instance.?;
+    // The instance and device are shared. Only the surface, renderer and
+    // view transfer to releaseView when registration succeeds.
+    const surface = createSurface(api, instance, handles) orelse return error.NoSurface;
+    errdefer api.surfaceRelease(surface);
     if (dawn_ctx == null) {
         dawn_ctx = wgpu.Context.createWithInstance(api, instance, surface) catch |e| {
             std.log.err("ebui: no WebGPU device: {}", .{e});
-            return null;
+            return e;
         };
         dawn_ctx.?.logAdapter();
     }
-    const r = gpu.Renderer.init(gpa, api, dawn_ctx.?, ui.fonts, wgpu.TextureFormat.bgra8_unorm) catch return null;
+    const r = try gpu.Renderer.init(gpa, api, dawn_ctx.?, ui.fonts, wgpu.TextureFormat.bgra8_unorm);
+    errdefer r.deinit();
     r.store = &ui.images;
-    const hv = gpa.create(View) catch return null;
+    const hv = try gpa.create(View);
+    errdefer gpa.destroy(hv);
     hv.* = .{ .callback_id = next_callback_id, .ui_id = ui_id, .view = v, .surface = surface, .renderer = r, .start = now(), .alpha_mode = pickAlphaMode(api, surface, dawn_ctx.?.adapter) };
     return register(hv, ui, n);
 }
 
-fn register(hv: *View, ui: *ui_mod.Ui, n: Native) ?*View {
+fn register(hv: *View, ui: *ui_mod.Ui, n: Native) !*View {
     const ui_id = hv.ui_id;
+    try views.append(gpa, hv);
     next_callback_id += 1;
-    views.append(gpa, hv) catch return null;
     // capi.unlock also checks wantsFrames(). Suppress continuous refreshes
     // only for a successfully registered Dawn view with a timer-capable host.
     // Spark and the native component presenter manage their own deadlines.
@@ -1168,6 +1181,66 @@ const TestCaretHost = struct {
     }
 };
 
+test "Dawn attachments release their own resources on failure, retry and detach" {
+    const Probe = @import("../render/gpu_test_device.zig");
+    const t = std.testing;
+    const first = capi.ebui_create();
+    defer capi.ebui_destroy(first);
+    const second = capi.ebui_create();
+    defer capi.ebui_destroy(second);
+    try t.expect(first != 0 and second != 0);
+
+    const old_api = dawn_api;
+    const old_instance = dawn_instance;
+    const old_ctx = dawn_ctx;
+    defer {
+        dawn_ctx = old_ctx;
+        dawn_instance = old_instance;
+        dawn_api = old_api;
+    }
+    var probe = Probe{};
+    var api = Probe.api();
+    dawn_api = &api;
+    dawn_ctx = probe.context(&api);
+    dawn_instance = dawn_ctx.?.instance;
+    const n = TestCaretHost.callbacks();
+    var a = TestCaretHost{};
+    var b = TestCaretHost{};
+    const handles = SurfaceHandles{ .handle = &probe, .display = &probe };
+    defer if (retireView(first)) |hv| releaseView(hv);
+    defer if (retireView(second)) |hv| releaseView(hv);
+
+    const live = try attachLocked(first, &a, null, n, handles);
+    const count = probe.live;
+    try t.expect(count > 1);
+    try t.expectError(error.AlreadyAttached, attachLocked(first, &a, null, n, handles));
+    const ui = capi.engine(second).?;
+    const token = next_callback_id;
+    probe.fail_at = probe.attempts;
+    try t.expectError(error.NoSurface, attachLocked(second, &b, null, n, handles));
+    // A surface was acquired but renderer creation failed.
+    probe.fail_at = probe.attempts + 1;
+    try t.expectError(error.Shader, attachLocked(second, &b, null, n, handles));
+    try t.expect(!ui.host_ticks_caret and viewFor(second) == null);
+    try t.expect(viewFor(first) == live and capi.engine(first).?.host_ticks_caret);
+    try t.expectEqual(token, next_callback_id);
+    try t.expectEqual(count, probe.live);
+
+    probe.fail_at = null;
+    const attached = try attachLocked(second, &b, null, n, handles);
+    try t.expectEqual(count * 2, probe.live);
+    const stale = callbackContext(attached);
+    releaseView(retireView(second).?);
+    try t.expect(!ui.host_ticks_caret and retireView(second) == null);
+    try t.expectEqual(count, probe.live);
+    _ = try attachLocked(second, &b, null, n, handles);
+    try t.expect(liveView(stale) == null and ui.host_ticks_caret);
+    releaseView(retireView(first).?);
+    try t.expectEqual(count, probe.live);
+    releaseView(retireView(second).?);
+    try t.expectEqual(0, probe.live);
+}
+
 test "Dawn caret uses deadlines, yields to input and animation, and survives a rejected timer" {
     const t = std.testing;
     const id = capi.ebui_create();
@@ -1183,7 +1256,7 @@ test "Dawn caret uses deadlines, yields to input and animation, and survives a r
     native = TestCaretHost.callbacks();
     var h: TestCaretHost = .{};
     var hv = h.view(id);
-    try t.expect(register(&hv, ui, native.?) != null);
+    _ = try register(&hv, ui, native.?);
     defer _ = retireView(id);
     const ctx = callbackContext(&hv);
     try h.step(&hv, ui, 0);
@@ -1238,7 +1311,7 @@ test "Dawn caret ownership ends on detach and excludes presenters and old wrappe
     for ([_]bool{ false, true }) |previous| {
         ui.host_ticks_caret = previous;
         hv = h.view(id);
-        try t.expect(register(&hv, ui, native.?) != null);
+        _ = try register(&hv, ui, native.?);
         try t.expect(ui.host_ticks_caret);
         const stale = callbackContext(&hv);
         try t.expect(retireView(id) == &hv);
@@ -1249,12 +1322,12 @@ test "Dawn caret ownership ends on detach and excludes presenters and old wrappe
     ui.host_ticks_caret = false;
     hv = h.view(id);
     hv.presenter = .{ .draw = undefined, .release = undefined };
-    try t.expect(register(&hv, ui, native.?) != null);
+    _ = try register(&hv, ui, native.?);
     try t.expect(!ui.host_ticks_caret);
     try t.expect(retireView(id) == &hv);
     native.?.requestFrameAfter = null;
     hv = h.view(id);
-    try t.expect(register(&hv, ui, native.?) != null);
+    _ = try register(&hv, ui, native.?);
     try h.step(&hv, ui, 0);
     try t.expect(!ui.host_ticks_caret and h.delay == null and h.immediate > 0);
 }

@@ -8,7 +8,7 @@ const Handle = struct {
     live: bool = true,
 };
 
-handles: [64]Handle = undefined,
+handles: [96]Handle = undefined,
 fail_at: ?usize = null,
 attempts: usize = 0,
 live: usize = 0,
@@ -48,10 +48,22 @@ fn createView(tex: wgpu.Texture, _: ?*const anyopaque) callconv(.c) ?wgpu.Textur
     return handle.probe.acquire(wgpu.TextureView);
 }
 
+fn createSurface(instance: wgpu.Instance, _: *const wgpu.SurfaceDescriptor) callconv(.c) ?wgpu.Surface {
+    const probe: *Probe = @ptrCast(@alignCast(instance));
+    return probe.acquire(wgpu.Surface);
+}
+
+fn noCapabilities(_: wgpu.Surface, _: wgpu.Adapter, _: *wgpu.SurfaceCapabilities) callconv(.c) u32 {
+    return 0;
+}
+
 fn writeTexture(_: wgpu.Queue, _: *const wgpu.TexelCopyTextureInfo, _: *const anyopaque, _: usize, _: *const wgpu.TexelCopyBufferLayout, _: *const wgpu.Extent3D) callconv(.c) void {}
 
 pub fn api() wgpu.Api {
     var a: wgpu.Api = undefined;
+    a.instanceCreateSurface = createSurface;
+    a.surfaceRelease = release(wgpu.Surface);
+    a.surfaceGetCapabilities = noCapabilities;
     a.deviceCreateShaderModule = create(wgpu.ShaderModule, *const wgpu.ShaderModuleDescriptor);
     a.shaderModuleRelease = release(wgpu.ShaderModule);
     a.deviceCreateBindGroupLayout = create(wgpu.BindGroupLayout, *const wgpu.BindGroupLayoutDescriptor);
