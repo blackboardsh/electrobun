@@ -2,6 +2,7 @@
 
 #import <WebKit/WebKit.h>
 #include "../shared/webview_lifecycle.h"
+#include "webview_policy.h"
 
 // WebKit delivers these callbacks for the main document. Keep the navigation
 // object, not just the URL: a reload can supersede a request to the same URL.
@@ -12,6 +13,7 @@
   int32_t _responseStatus;
 }
 @property(nonatomic) uint32_t webviewId;
+@property(nonatomic, strong) EBWebviewPolicy *policy;
 - (BOOL)isLiveLifecycleSource;
 - (void)blockedNavigation:(WKNavigationAction *)action;
 @end
@@ -24,7 +26,7 @@
 - (BOOL)respondsToSelector:(SEL)selector {
   if (selector == @selector(webViewWebContentProcessDidTerminate:) ||
       selector == @selector(webView:didStartProvisionalNavigation:))
-    return electrobun::lifecycle::hasHandler();
+    return _policy || electrobun::lifecycle::hasHandler();
   return [super respondsToSelector:selector];
 }
 
@@ -37,6 +39,7 @@
 
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)navigation {
   if (_rendererGone || !self.isLiveLifecycleSource) return;
+  [_policy revoke];
   _currentNavigation = navigation;
   _loading = YES;
   _responseStatus = 0;
@@ -64,6 +67,7 @@
     decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
   if (response.isForMainFrame && _loading && self.isLiveLifecycleSource) {
     if (!response.canShowMIMEType) {
+      [_policy revoke];
       _loading = NO;
       _currentNavigation = nil;
       electrobun::lifecycle::emit(_webviewId, electrobun::lifecycle::cancelled,
@@ -76,9 +80,10 @@
 }
 
 - (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)navigation {
-  if ([self acceptNavigation:navigation terminal:NO])
-    electrobun::lifecycle::emit(_webviewId, electrobun::lifecycle::committed,
-                                view.URL.absoluteString.UTF8String);
+  if (![self acceptNavigation:navigation terminal:NO]) return;
+  electrobun::lifecycle::emit(_webviewId, electrobun::lifecycle::committed,
+                              view.URL.absoluteString.UTF8String);
+  if (_policy && [self acceptNavigation:navigation terminal:NO]) [_policy commit];
 }
 
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation {
@@ -90,6 +95,7 @@
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)navigation
     withError:(NSError *)error {
   if (![self acceptNavigation:navigation terminal:YES]) return;
+  [_policy revoke];
   BOOL cancelled = [error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
   NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
   if (![url isKindOfClass:NSURL.class]) url = view.URL;
@@ -105,6 +111,7 @@
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
   if (_rendererGone || !self.isLiveLifecycleSource) return;
+  [_policy revoke];
   _rendererGone = YES;
   _loading = NO;
   _currentNavigation = nil;

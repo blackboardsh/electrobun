@@ -1059,6 +1059,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @end
 
 @interface MyWebViewUIDelegate : NSObject <WKUIDelegate>
+@property(nonatomic) BOOL restricted;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
 @property(nonatomic, assign) uint32_t webviewId;
 @end
@@ -1080,6 +1081,9 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
+@property(nonatomic) BOOL policyEligible;
+@property(nonatomic, strong) EBWebviewPolicy *strictPolicy;
+- (void)attachPolicy;
 @property(nonatomic, strong) WKWebView *webView;
 
 - (void)loadURLOnMainThread:(NSString *)urlString;
@@ -2204,6 +2208,7 @@ static void schedulePendingResizeDrain() {
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:
                         (void (^)(WKNavigationActionPolicy))decisionHandler {
+  self.focusOwner.policyEligible = NO;
   NSURL *newURL = navigationAction.request.URL;
 
   // Check if cmd key is held - if so, fire event and block navigation
@@ -2533,6 +2538,10 @@ static void schedulePendingResizeDrain() {
                                (void (^)(WKPermissionDecision decision))
                                    decisionHandler {
 
+  if (self.restricted) {
+    decisionHandler(WKPermissionDecisionDeny);
+    return;
+  }
   NSString *originString =
       [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host];
   std::string originStd = [originString UTF8String];
@@ -2628,6 +2637,10 @@ static void schedulePendingResizeDrain() {
                               (void (^)(WKPermissionDecision decision))
                                   decisionHandler {
 
+  if (self.restricted) {
+    decisionHandler(WKPermissionDecisionDeny);
+    return;
+  }
   NSString *originString =
       [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host];
   std::string originStd = [originString UTF8String];
@@ -2742,6 +2755,18 @@ static void schedulePendingResizeDrain() {
 // ----------------------- WKWebViewImpl -----------------------
 
 @implementation WKWebViewImpl
+
+- (void)attachPolicy {
+  if (!self.webView || !self.strictPolicy) return;
+  MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+  navigation.policy = self.strictPolicy;
+  ((MyWebViewUIDelegate *)self.webView.UIDelegate).restricted = YES;
+  [self.strictPolicy attach:self.webView];
+  // WebKit caches optional callbacks at delegate assignment. The lifecycle
+  // observer may be installed after an empty sandbox view was created.
+  self.webView.navigationDelegate = nil;
+  self.webView.navigationDelegate = navigation;
+}
 - (void)setHidden:(BOOL)hidden {
   [super setHidden:hidden];
   syncWKWebFocus(self.webView.window);
@@ -2773,6 +2798,7 @@ static void schedulePendingResizeDrain() {
   if (self) {
     self.webviewId = webviewId;
     self.isSandboxed = sandbox;
+    self.policyEligible = sandbox && (!url || !*url);
     NSString *viewsRootString = (viewsRoot && strlen(viewsRoot) > 0)
                                     ? [NSString stringWithUTF8String:viewsRoot]
                                     : nil;
@@ -3003,6 +3029,7 @@ static void schedulePendingResizeDrain() {
         [self updateCustomPreloadScript:customPreloadScript];
       }
 
+      [self attachPolicy];
       // Only load URL if it's provided and no HTML content exists
       if (url && strlen(url) > 0) {
         // Initialization already owns the main queue. Start this navigation
@@ -3061,6 +3088,7 @@ static void schedulePendingResizeDrain() {
 }
 
 - (void)loadURLOnMainThread:(NSString *)urlString {
+  self.policyEligible = NO;
   if (!self.webView) {
     NSLog(@"ERROR: WKWebView loadURL called but webview is nil for webview "
           @"ID: %u",
@@ -3102,6 +3130,7 @@ static void schedulePendingResizeDrain() {
 
     NSLog(@"DEBUG WKWebView: Loading HTML content for webview %u: %.50s...",
           self.webviewId, htmlNSString.UTF8String);
+    self.policyEligible = NO;
     [self.webView loadHTMLString:htmlNSString baseURL:nil];
     NSLog(@"DEBUG WKWebView: loadHTMLString completed for webview ID: %u",
           self.webviewId);
@@ -3121,6 +3150,7 @@ static void schedulePendingResizeDrain() {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  [self.strictPolicy detach];
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
   if (!self.webView) {
@@ -9367,6 +9397,58 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
   return runOnMainThreadSyncBool(^bool {
     return [abstractView setSpellCheck:enabled ? YES : NO] == YES;
   });
+}
+
+// Only WKWebView exposes document-scoped replies here. Permission delegates
+// lack a durable document identity, so refuse installs requesting any grants
+// and deny all device permissions on RPC-only views before legacy cache lookup.
+extern "C" uint32_t installWebviewPolicy(uint32_t id, const char *origin, uint32_t flags,
+    EBCurrentDocument current, EBGrant grant, EBRequest request) {
+  if (flags != 1) return 1;
+  if (!id || !origin || !*origin || !current || !request) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(id)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+    WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+    if (!owner.isSandboxed || !owner.policyEligible || owner.strictPolicy ||
+        owner.webView.URL || owner.webView.loading) { status = 2; return; }
+    EBWebviewPolicy *policy = [EBWebviewPolicy new];
+    policy.origin = [NSString stringWithUTF8String:origin];
+    if (!policy.origin) { status = 5; return; }
+    policy.viewId = id;
+    policy.current = current;
+    policy.request = request;
+    __weak WKWebViewImpl *weakOwner = owner;
+    policy.live = ^BOOL{
+      WKWebViewImpl *live = weakOwner;
+      return live && !live.isRemoved && globalAbstractViews[@(id)] == live &&
+             !g_eventLoopStopping.load();
+    };
+    owner.strictPolicy = policy;
+    owner.policyEligible = NO;
+    [owner attachPolicy];
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t replyWebviewRequest(uint32_t id, uint64_t epoch,
+    uint64_t nativeRequestId, bool success, const char *resultJSON) {
+  if (!resultJSON || strnlen(resultJSON, 32769) > 32768) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(id)];
+    if (![tracked isKindOfClass:WKWebViewImpl.class] || tracked.isRemoved) return;
+    EBWebviewPolicy *policy = ((WKWebViewImpl *)tracked).strictPolicy;
+    if (!policy) return;
+    NSString *result = [NSString stringWithUTF8String:resultJSON];
+    status = result ? [policy reply:nativeRequestId epoch:epoch success:success result:result] : 5;
+  });
+  return status;
 }
 
 extern "C" void setWebviewNavigationRules(AbstractView *abstractView,
