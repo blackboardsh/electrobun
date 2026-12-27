@@ -1063,6 +1063,8 @@ WebviewResourceWakeHandler :: WebviewRequestWakeHandler
 BeginWebviewResourceResponseFn :: proc "c" (u32, u64, u32, cstring, u64, ^u64, ^u64) -> u32
 WriteWebviewResourceFn :: proc "c" (u32, u64, [^]u8, u32) -> u32
 CancelWebviewResourceFn :: proc "c" (u32, u64) -> u32
+ConfigureSessionNetworkFn :: proc "c" (cstring, cstring) -> u32
+ReadSessionNetworkFn :: proc "c" (cstring, [^]u8, u32, ^u32) -> u32
 ConfigureWebviewPolicyFn :: proc "c" (u32, cstring, WebviewRequestWakeHandler) -> u32
 ReplyWebviewRequestFn :: proc "c" (u32, u64, bool, cstring) -> u32
 ReadWebviewLifecycleEventFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
@@ -1266,6 +1268,8 @@ Symbols :: struct {
 	sessionSetCookie:                       SessionSetCookieFn,
 	sessionRemoveCookie:                    SessionRemoveCookieFn,
 	sessionClearCookies:                    CstringVoidFn,
+	electrobunConfigureSessionNetwork:      ConfigureSessionNetworkFn,
+	electrobunReadSessionNetwork:           ReadSessionNetworkFn,
 	sessionClearStorageData:                proc "c" (cstring, cstring),
 	electrobunSetLaunchWakeHandler:         SetLaunchWakeHandlerFn,
 	electrobunSetWebviewLifecycleWakeHandler: SetWebviewLifecycleWakeHandlerFn,
@@ -4489,6 +4493,90 @@ sessionClearCookies :: proc(self: ^Core, partition: string) -> Error {
 	return ensure_last_call_succeeded(self)
 }
 
+SessionNetworkAction :: enum { observe, block, setHeader }
+SessionNetworkRule :: struct {
+	origin: string, // Exact canonical HTTP(S) origin.
+	method: string `json:"method,omitempty"`, // Optional uppercase HTTP method.
+	action: SessionNetworkAction,
+	name: string `json:"name,omitempty"`,
+	value: string `json:"value,omitempty"`,
+}
+SessionNetworkConfig :: struct {
+	proxy: string `json:"proxy,omitempty"`, // http://host:port without credentials.
+	rules: []SessionNetworkRule `json:"rules,omitempty"`,
+}
+SessionNetworkSnapshot :: struct {
+	count: int,
+	// First count entries in rule order. nil is unavailable, distinct from zero.
+	matches: [64]Maybe(u64),
+}
+
+// Configure once before any session or view use. Supply a dedicated native
+// partition such as persist:editor. Rules are ordered, first match wins.
+// Core validates partition, proxy, exact origins and methods. Never retry
+// with unfiltered networking when the requested combination is unsupported.
+configureSessionNetwork :: proc(self: ^Core, partition: string, config: SessionNetworkConfig) -> CoreStatus {
+	configure := self.symbols.electrobunConfigureSessionNetwork
+	if configure == nil { return .Unavailable }
+	if partition == "" || !valid_launch_text(partition, 56) || !valid_launch_text(config.proxy, 280) ||
+	   len(config.rules) > 64 || (config.proxy == "" && len(config.rules) == 0) { return .InvalidArgument }
+	for rule in config.rules {
+		if rule.origin == "" || !valid_launch_text(rule.origin, 280) || !valid_launch_text(rule.method, 7) {
+			return .InvalidArgument
+		}
+		if rule.action == .setHeader {
+			if !strings.has_prefix(rule.origin, "https://") ||
+			   (rule.name != "X-Electrobun-Client" && rule.name != "X-Electrobun-Channel") ||
+			   rule.value == "" || !valid_launch_text(rule.value, 64) { return .InvalidArgument }
+		} else if rule.action > .setHeader || rule.name != "" || rule.value != "" {
+			return .InvalidArgument
+		}
+	}
+	name: [57]u8
+	copy(name[:], partition)
+	data, err := json.marshal(config, {spec=.JSON, use_enum_names=true}, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > 32768 { return .InvalidArgument }
+	wire, alloc_err := strings.clone_to_cstring(string(data), self.allocator)
+	if alloc_err != nil { return .Failed }
+	defer delete(wire, self.allocator)
+	return core_status(configure(cstring(&name[0]), wire))
+}
+
+// One bounded snapshot of cumulative counters. No URLs, request payloads,
+// cookies or raw headers are exposed.
+readSessionNetwork :: proc(self: ^Core, partition: string) -> (snapshot: SessionNetworkSnapshot, status: CoreStatus) {
+	read := self.symbols.electrobunReadSessionNetwork
+	if read == nil { return {}, .Unavailable }
+	if partition == "" || !valid_launch_text(partition, 56) { return {}, .InvalidArgument }
+	name: [57]u8
+	copy(name[:], partition)
+	data: [2048]u8
+	size: u32
+	status = core_status(read(cstring(&name[0]), raw_data(data[:]), len(data), &size))
+	if status != .Ok { return {}, status }
+	if size == 0 || size > len(data) || !valid_launch_text(string(data[:size]), len(data)) { return {}, .Failed }
+	p := json.make_parser(data[:size], .JSON, true, mem.nil_allocator())
+	if json.expect_token(&p, .Open_Brace) != .None || p.curr_token.text != `"matches"` ||
+	   json.expect_token(&p, .String) != .None || json.expect_token(&p, .Colon) != .None ||
+	   json.expect_token(&p, .Open_Bracket) != .None { return {}, .Failed }
+	for p.curr_token.kind != .Close_Bracket {
+		if snapshot.count >= len(snapshot.matches) { return {}, .Failed }
+		if snapshot.count != 0 && json.expect_token(&p, .Comma) != .None { return {}, .Failed }
+		if p.curr_token.kind != .Null {
+			value, valid := host_record_integer(p.curr_token)
+			if !valid || value < 0 || value > (1 << 53) - 1 { return {}, .Failed }
+			snapshot.matches[snapshot.count] = u64(value)
+		}
+		snapshot.count += 1
+		json.advance_token(&p)
+	}
+	if json.expect_token(&p, .Close_Bracket) != .None || json.expect_token(&p, .Close_Brace) != .None ||
+	   p.curr_token.kind != .EOF { return {}, .Failed }
+	return
+}
+
 sessionClearStorageData :: proc(self: ^Core, partition: string, storage_types_json: string) -> Error {
 	partition_z := dupe_cstring(self, partition)
 	defer delete(partition_z, self.allocator)
@@ -5274,6 +5362,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
 		return true
 	case "electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved":
+		return true
+	case "electrobunConfigureSessionNetwork", "electrobunReadSessionNetwork":
 		return true
 	case "electrobunInstallWebviewResources", "electrobunReadWebviewResourceEvent",
 	     "electrobunBeginWebviewResourceResponse", "electrobunWriteWebviewResource", "electrobunCancelWebviewResource":
