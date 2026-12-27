@@ -1,4 +1,5 @@
 #include "wgpu_readback.h"
+#include "wgpu_cleanup.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -22,17 +23,17 @@ ReadbackApi ReadbackApi::resolve(WGPUProc (*lookup)(const char*)) {
 }
 
 namespace {
-enum Status : int32_t { Pending, Success, MapFailed, NoRange, Invalid };
+enum Status : int32_t { Pending, Success, MapFailed, NoRange, Invalid, ReadyToCopy, Copying };
 
-// The caller and the callback each release one reference. Only the
-// destination copy holds the mutex. Free can race a driver call (including a
-// reentrant callback) without waiting for the driver to make progress.
+// The caller and callback each release one reference. The callback may run
+// inside another WebGPU entry point. It must never call back into the driver.
 struct Job {
+    DeferredCleanup cleanup;
     ReadbackApi api;
     WGPUBuffer buffer;
     size_t offset;
     size_t size;
-    const bool copyOnCompletion;
+    const bool legacy;
     std::mutex copyMutex;
     void* dst;
     std::atomic<unsigned> owners{2};
@@ -40,17 +41,24 @@ struct Job {
     std::atomic<bool> ownsMap{false};
 
     Job(const ReadbackApi& api, WGPUBuffer buffer, size_t offset, size_t size, void* dst)
-        : api(api), buffer(buffer), offset(offset), size(size), copyOnCompletion(dst != nullptr), dst(dst) {
+        : api(api), buffer(buffer), offset(offset), size(size), legacy(dst != nullptr), dst(dst) {
         api.retain(buffer);
     }
 
-    void leave() {
-        if (owners.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-        // Discarding a deferred job or timing out a synchronous map can leave
-        // the callback as the only owner of a successful mapping.
+    void dispose() {
         if (ownsMap.load(std::memory_order_relaxed)) api.unmap(buffer);
         api.release(buffer);
         delete this;
+    }
+
+    void leave(bool inCallback = false) {
+        if (owners.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        if (inCallback) {
+            // Only a cancellation or timeout race needs another stack.
+            deferCleanup(cleanup, [](void* p) { static_cast<Job*>(p)->dispose(); }, this);
+        } else {
+            dispose();
+        }
     }
 
     const void* mappedRange() const {
@@ -71,7 +79,7 @@ struct Job {
         return out;
     }
 
-    Status copyAsync() {
+    Status copyLegacy() {
         {
             std::lock_guard lock(copyMutex);
             if (!dst) return MapFailed;
@@ -84,19 +92,34 @@ struct Job {
         return Success;
     }
 
+    // Preserve legacy delivery. Finish an inline map after submission
+    // returns, or finish a delayed map at the first status check or free.
+    // The caller cannot observe success before the destination and unmap.
+    int32_t poll() {
+        int32_t value = status.load(std::memory_order_acquire);
+        if (value == ReadyToCopy) {
+            // An in-progress getter may outlive a cancellation. Keep the
+            // job alive, but never hold the destination lock across Dawn.
+            owners.fetch_add(1, std::memory_order_relaxed);
+            if (status.compare_exchange_strong(value, Copying, std::memory_order_acq_rel)) {
+                ownsMap.store(false, std::memory_order_relaxed);
+                value = copyLegacy();
+                api.unmap(buffer);
+                status.store(value, std::memory_order_release);
+            }
+            leave();
+        }
+        return value == Copying ? Pending : value;
+    }
+
     void complete(WGPUMapAsyncStatus result) {
         Status finalStatus = MapFailed;
         if (result == WGPUMapAsyncStatus_Success) {
-            if (copyOnCompletion) {
-                finalStatus = copyAsync();
-                api.unmap(buffer);
-            } else {
-                ownsMap.store(true, std::memory_order_relaxed);
-                finalStatus = Success;
-            }
+            ownsMap.store(true, std::memory_order_relaxed);
+            finalStatus = legacy ? ReadyToCopy : Success;
         }
         status.store(finalStatus, std::memory_order_release);
-        leave();
+        leave(true);
     }
 
     WGPUFuture submit() {
@@ -148,7 +171,10 @@ uint8_t* read(const ReadbackApi& api, void* instance, void* buffer, uint64_t off
 void* beginReadback(const ReadbackApi& api, void* buffer, uint64_t offset, uint64_t size, void* dst) {
     if (!dst) return nullptr;
     Job* job = create(api, buffer, offset, size, dst);
-    if (job) job->submit();
+    if (job) {
+        job->submit();
+        job->poll();
+    }
     return job;
 }
 
@@ -160,7 +186,7 @@ void* beginReadbackCopy(const ReadbackApi& api, void* buffer, uint64_t offset, u
 
 int32_t copyReadback(void* context, void* dst, uint64_t capacity) {
     auto* job = static_cast<Job*>(context);
-    if (!job || job->copyOnCompletion || !dst || capacity < job->size) return Invalid;
+    if (!job || job->legacy || !dst || capacity < job->size) return Invalid;
     const auto status = job->status.load(std::memory_order_acquire);
     if (status == Pending || status == MapFailed) return status;
     if (!job->ownsMap.exchange(false, std::memory_order_relaxed)) return Invalid;
@@ -170,13 +196,13 @@ int32_t copyReadback(void* context, void* dst, uint64_t capacity) {
 }
 
 int32_t readbackStatus(void* job) {
-    return job ? static_cast<Job*>(job)->status.load(std::memory_order_acquire) : MapFailed;
+    return job ? static_cast<Job*>(job)->poll() : MapFailed;
 }
 
 void freeReadback(void* context) {
     auto* job = static_cast<Job*>(context);
     if (!job) return;
-    if (job->copyOnCompletion && job->status.load(std::memory_order_acquire) == Pending) {
+    if (job->legacy && job->poll() == Pending) {
         std::lock_guard lock(job->copyMutex);
         job->dst = nullptr;
     }

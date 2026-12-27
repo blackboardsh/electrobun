@@ -24,6 +24,8 @@ struct ReadbackApi {
 
 // The caller owns one job and may free a pending job. Do not poll or copy
 // concurrently with free. For beginReadback, keep dst valid until free returns.
+// Read only after polling returns 1. A ready legacy copy finishes at submit
+// return, status poll or free, outside the driver's spontaneous callback.
 void* beginReadback(const ReadbackApi&, void* buffer, uint64_t offset, uint64_t size, void* dst);
 int32_t readbackStatus(void* job); // 0 pending, 1 ready/copied, 2 map failed, 3 no range
 void freeReadback(void* job);

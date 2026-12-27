@@ -3,6 +3,7 @@
 #undef NDEBUG
 #endif
 #include "wgpu_readback.h"
+#include "wgpu_cleanup.h"
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -23,6 +24,23 @@ constexpr std::array<uint8_t, 8> bytes{17, 0, 13, 255, 41, 93, 21, 6};
 constexpr uint64_t timeoutNS = 12345678901ull;
 constexpr uint64_t futureID = 0x100000002ull;
 using Destination = std::array<uint8_t, bytes.size() + 2>;
+
+// Dawn may deliver an unrelated callback from the middle of a driver call.
+// A separate cleanup thread may make progress, but the delivering stack must
+// never reenter Dawn, and one buffer must not see overlapping driver calls.
+thread_local bool inCallback = false;
+thread_local bool inDriver = false;
+struct DriverCall {
+    std::atomic<bool>& active;
+    explicit DriverCall(std::atomic<bool>& active) : active(active) {
+        assert(!inCallback && !inDriver && !active.exchange(true));
+        inDriver = true;
+    }
+    ~DriverCall() {
+        inDriver = false;
+        active.store(false);
+    }
+};
 
 // Deterministic rendezvous with a driver call. A timeout here means deadlock.
 struct Pause {
@@ -50,11 +68,13 @@ struct Buffer {
     WGPUWaitStatus waitResult = WGPUWaitStatus_Success;
     bool inlineCompletion = false, completeInWait = true, reportCompletion = true;
     bool constRange = true, mutableRange = true;
+    Buffer* nested = nullptr;
     Pause* inGetter = nullptr;
     Pause* inUnmap = nullptr;
     std::atomic<unsigned> retained{0}, released{0}, unmapped{0};
     unsigned reads = 0, fallbacks = 0, waits = 0;
     std::atomic<bool> delivered{false};
+    std::atomic<bool> active{false};
     std::array<uint8_t, bytes.size()> mapped = bytes;
     Destination destination{};
 
@@ -63,14 +83,17 @@ struct Buffer {
         return !destination.front() && !destination.back() && !std::memcmp(dst(), bytes.data(), bytes.size());
     }
     void balanced() {
-        assert(info.callback && delivered && retained == 1 && released == 1);
+        assert(waitForCleanup());
+        assert(!active && info.callback && delivered && retained == 1 && released == 1);
         assert(unmapped == unsigned(result == WGPUMapAsyncStatus_Success));
         if (!unmapped) assert(reads == 0 && fallbacks == 0);
     }
     void complete() {
-        assert(info.callback && !delivered && retained == 1 && !released);
+        assert(!inCallback && info.callback && !delivered && retained == 1 && !released);
         delivered = true;
+        inCallback = true;
         info.callback(result, {}, info.userdata1, info.userdata2);
+        inCallback = false;
     }
     static Buffer& live(WGPUBuffer handle) {
         auto& b = *reinterpret_cast<Buffer*>(handle);
@@ -79,26 +102,31 @@ struct Buffer {
     }
     static void retain(WGPUBuffer handle) {
         auto& b = *reinterpret_cast<Buffer*>(handle);
+        DriverCall call(b.active);
         assert(!b.retained && !b.info.callback);
         ++b.retained;
     }
     static void release(WGPUBuffer handle) {
         auto& b = live(handle);
+        DriverCall call(b.active);
         assert(b.delivered && b.unmapped == unsigned(b.result == WGPUMapAsyncStatus_Success));
         ++b.released;
     }
     static WGPUFuture map(WGPUBuffer handle, WGPUMapMode mode, size_t start, size_t count,
                           WGPUBufferMapCallbackInfo info) {
         auto& b = live(handle);
+        DriverCall call(b.active);
         assert(mode == WGPUMapMode_Read && start == offset && count == bytes.size());
         assert(!b.info.callback && info.callback && info.mode == WGPUCallbackMode_AllowSpontaneous);
         b.info = info;
+        if (b.nested) b.nested->complete();
         if (b.inlineCompletion) b.complete();
         return WGPUFuture{futureID};
     }
     static WGPUWaitStatus wait(WGPUInstance instance, size_t count, WGPUFutureWaitInfo* futures,
                                uint64_t timeout) {
         auto& b = reinterpret_cast<Instance*>(instance)->owner;
+        DriverCall call(b.active);
         assert(instance == b.instance);
         assert(!b.waits && !b.inlineCompletion && timeout == timeoutNS);
         assert(count == 1 && futures && futures->future.id == futureID && !futures->completed);
@@ -109,6 +137,7 @@ struct Buffer {
     }
     static void* range(WGPUBuffer handle, size_t start, size_t count, bool readOnly) {
         auto& b = live(handle);
+        DriverCall call(b.active);
         assert(b.delivered && b.result == WGPUMapAsyncStatus_Success && !b.unmapped);
         assert(start == offset && count == bytes.size());
         if (b.inGetter) b.inGetter->stop();
@@ -123,6 +152,7 @@ struct Buffer {
     }
     static void unmap(WGPUBuffer handle) {
         auto& b = live(handle);
+        DriverCall call(b.active);
         assert(b.delivered && b.result == WGPUMapAsyncStatus_Success && !b.unmapped);
         if (b.inUnmap) b.inUnmap->stop();
         b.mapped.fill(0xee); // invalid immediately after unmap
@@ -214,8 +244,9 @@ void completed() {
         b.mutableRange = fallback;
         void* job = b.begin();
         b.complete();
-        assert(b.reads == 1 && b.fallbacks == 1 && b.unmapped == 1);
+        assert(!b.reads && !b.fallbacks && !b.unmapped);
         assert(readbackStatus(job) == (fallback ? 1 : 3));
+        assert(b.reads == 1 && b.fallbacks == 1 && b.unmapped == 1);
         assert(fallback ? b.copied() : b.destination == Destination{});
         freeReadback(job);
         b.balanced();
@@ -232,16 +263,41 @@ void completed() {
     }
 }
 
+void nestedCompletion() {
+    for (bool cancelled : {false, true}) {
+        Buffer earlier;
+        void* job = earlier.begin();
+        if (cancelled) freeReadback(job);
+        Buffer current;
+        current.nested = &earlier;
+        current.inlineCompletion = true;
+        void* other = current.begin();
+        assert(earlier.delivered && current.copied() && current.unmapped == 1);
+        freeReadback(other);
+        current.balanced();
+        if (cancelled) {
+            assert(earlier.destination == Destination{} && !earlier.reads);
+        } else {
+            // A legacy caller can free a completed job without polling.
+            assert(earlier.destination == Destination{} && !earlier.unmapped);
+            freeReadback(job);
+            assert(earlier.copied());
+        }
+        earlier.balanced();
+    }
+}
+
 void unmapBeforePublication() {
     Buffer b;
     Pause pause;
     b.inUnmap = &pause;
     void* job = b.begin();
-    std::thread callback([&] { b.complete(); });
+    b.complete();
+    std::thread reader([&] { assert(readbackStatus(job) == 1); });
     pause.wait();
     assert(readbackStatus(job) == 0);
     pause.resume.set_value();
-    callback.join();
+    reader.join();
     assert(readbackStatus(job) == 1 && b.copied() && !b.released);
     freeReadback(job);
     b.balanced();
@@ -266,16 +322,17 @@ void freeDuringDriverCall() {
     Pause pause;
     b.inGetter = &pause;
     void* job = b.begin();
-    std::thread callback([&] { b.complete(); });
+    b.complete();
+    std::thread reader([&] { assert(readbackStatus(job) == 2); });
     pause.wait();
     // Free must detach the destination without waiting for the driver to
-    // return. It must not unmap or drop the callback's buffer reference.
+    // return. It must not unmap or drop the reader's buffer reference.
     freeReadback(job);
     assert(!b.released && !b.unmapped);
     b.destination.fill(0x71);
     const auto reused = b.destination;
     pause.resume.set_value();
-    callback.join();
+    reader.join();
     assert(b.destination == reused);
     b.balanced();
 }
@@ -428,6 +485,7 @@ void abandonedWait() {
 int main() {
     invalid();
     completed();
+    nestedCompletion();
     unmapBeforePublication();
     freeBeforeCompletion();
     freeDuringDriverCall();
