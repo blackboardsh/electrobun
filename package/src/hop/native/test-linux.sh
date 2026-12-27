@@ -9,9 +9,11 @@ node test-sockets.mjs
 sh test-applications.sh
 (
   work=$(mktemp -d)
-  trap 'rm -f "$work/indexed"; rmdir "$work"' EXIT
+  trap 'rm -f "$work/indexed" "$work/software"; rmdir "$work"' EXIT
   "${CXX:-c++}" -std=c++17 indexed_test.cpp -o "$work/indexed"
   "$work/indexed"
+  "${CXX:-c++}" -std=c++17 software_test.cpp -o "$work/software"
+  "$work/software"
 )
 "$ZIG" test guest_string.zig
 "$ZIG" test -lc --dep electrobun_ui -Mroot=component_device_test.zig -Melectrobun_ui=../../ui-core/src/root.zig

@@ -54,6 +54,7 @@ jobs:
           dbus-run-session -- xvfb-run -a node package/scripts/test-linux-webkit-partitions.mjs
           dbus-run-session -- node package/scripts/test-webkit-lifecycle.mjs
           dbus-run-session -- bash package/src/native/linux/tests/run_webkit_output.sh
+          dbus-run-session -- bash package/src/native/linux/tests/run_webkit_focus.sh
           dbus-run-session -- bash package/src/native/linux/tests/run_native_file_drag.sh
           bash package/src/native/linux/tests/run_system_appearance.sh
           bash package/src/native/linux/tests/run_power.sh

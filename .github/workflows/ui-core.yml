@@ -110,7 +110,10 @@ jobs:
           export ELECTROBUN_TEST_PLAYWRIGHT="$deps/node_modules/playwright"
           export SPARK_ESBUILD="$deps/node_modules/esbuild"
           node --test --test-concurrency=2 ../browser/gpu-ui/components/*.test.mjs
-          (cd ../browser/hop && node test-accessibility.mjs)
+          cd ../browser/hop
+          node test-accessibility-stream.mjs
+          node test-accessibility.mjs
+          node test-window.mjs
 
       - name: Build release library
         run: node ../../../.github/actions/namespace-ui-cache/cache.mjs run library
