@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { matchesGlob } from "node:path/posix";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
@@ -695,6 +696,31 @@ test("release tests have one automatic entry point and local updater checks reta
 	assert.match(updater, /node --test [^&]*scripts\/updater-lifecycle-host\.test\.mjs/);
 });
 
+test("both mobile probes follow the browser kit and keep platform smoke scripts separate", () => {
+	for (const platform of ["android", "ios"]) {
+		const filename = `.github/workflows/mobile-${platform}-probe.yml`;
+		const workflow = readFileSync(new URL("../../" + filename, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+		const paths = workflow.match(/^on:\n  push:\n    branches: \[prototype\/mobile-combined\]\n    paths:\n((?:      .+\n)+)/m);
+		assert.ok(paths, `${platform} probe must stay on the mobile branch`);
+		const patterns = [...paths[1].matchAll(/^      - '([^']+)'$/gm)].map(match => match[1]);
+		const triggers = file => patterns.some(pattern => matchesGlob(file, pattern));
+		for (const file of [
+			filename, "package/src/mobile/stage.mjs", "package/src/mobile/native/mobile.h",
+			"package/src/ui-core/src/render/ui.wgsl", "package/src/ui-core/src/browser.zig",
+			"package/src/ui-core/build-browser.sh", "package/src/ui-core/testdata/fonts/Roboto-Subset.ttf",
+			"package/src/browser/hop/compiler.js", "package/src/browser/hop/package-lock.json",
+			"package/src/browser/gpu-ui/surface.js", "package/src/sdks/hop/index.ts",
+			"package/scripts/stage-spark-sdk.mjs", "package/package.json", "templates/hop-catalog.mjs",
+			"templates/spark-bunny/view.html", "templates/spark-mobile-notes/icon.png",
+			"templates/mobile-zig/electrobun.config.ts", "templates/mobile-rust/electrobun.config.ts",
+		]) assert.ok(triggers(file), `${platform} probe misses ${file}`);
+		assert.equal(triggers("package/src/mobile/android/smoke.sh"), platform === "android");
+		assert.equal(triggers("package/src/mobile/ios/smoke.mjs"), platform === "ios");
+		assert.ok(!triggers("package/src/native/win/nativeWrapper.cpp"));
+		assert.ok(!triggers("templates/spark-bunny/README.md"));
+	}
+});
+
 test("the reusable Warren gate runs DOM and browser regressions on the requested release ref", () => {
 	const warren = readFileSync(new URL("../../.github/workflows/warren.yml", import.meta.url), "utf8");
 	assert.match(warren, /workflow_call:\n    inputs:\n      ref:/);
@@ -941,6 +967,26 @@ test("release keeps six artifact builds and six published desktop acceptance tar
 	const targets = evaluateWorkflowExpression(smokeMatrix, { inputs: {} });
 	assert.deepEqual(Array.from(targets, ({ platform }) => platform).sort(),
 		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
+});
+
+test("only paired release VMs delegate callback fixtures to all six mandatory release builds", () => {
+	assert.match(job(workflow, "test-vm"), /^      callback_tests_in_build: true$/m);
+	assert.match(windowDiagnosticWorkflow,
+		/callback_tests_in_build:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	const selection = job(windowDiagnosticWorkflow, "test").match(/^      ELECTROBUN_CALLBACK_TESTS_IN_BUILD: (.+)$/m)?.[1];
+	assert.ok(selection);
+	for (const inputs of [{}, { release_validation: true }, { callback_tests_in_build: true }]) {
+		assert.equal(evaluateWorkflowExpression(selection, { inputs }), "0");
+	}
+	assert.equal(evaluateWorkflowExpression(selection, {
+		inputs: { release_validation: true, callback_tests_in_build: true },
+	}), "1");
+	const build = job(workflow, "build");
+	for (const name of ["Rust", "Go", "Zig"]) {
+		const step = namedStep(build, `Test ${name} Kitchen callback isolation`);
+		assert.match(step, /^        working-directory: kitchen$/m);
+		assert.equal(step.match(/^        run: (.+)$/m)?.[1], `node scripts/test-${name.toLowerCase()}-webview-observations.mjs`);
+	}
 });
 
 test("release runs three primary VM suites while standalone full matrices remain available", () => {

@@ -1,5 +1,25 @@
 export type NativeCompilePlatform = "macos" | "linux" | "win";
 
+export function macosWrapperCompileFlags(options: {
+	channel: "debug" | "release";
+	targetFlags: readonly string[];
+	cefInclude: string;
+	wgpuInclude: string | undefined;
+	sdkPath: string;
+}): string[] {
+	return [
+		...options.targetFlags,
+		...(options.channel === "release" ? ["-Os"] : []),
+		"-fobjc-arc",
+		"-fno-objc-msgsend-selector-stubs",
+		`-I${options.cefInclude}`,
+		...(options.wgpuInclude ? [`-I${options.wgpuInclude}`] : []),
+		"-std=c++20",
+		"-isysroot",
+		options.sdkPath,
+	];
+}
+
 function validateFlag(flag: string): void {
 	if (!flag) {
 		throw new Error("Native compile flags must not contain empty arguments");

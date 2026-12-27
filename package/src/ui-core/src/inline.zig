@@ -433,6 +433,7 @@ pub const Input = struct {
 };
 
 pub const Builder = struct {
+    editor_shapes: ?*layout.EditorShapes = null,
     L: *layout.Layout,
     gpa: Allocator,
     arena: Allocator,
@@ -667,7 +668,10 @@ pub const Builder = struct {
         const spec = layout.fontSpec(st);
         const fid = b.L.fonts.resolve(spec);
         var glyphs: std.ArrayList(font.Glyph) = .empty;
-        try b.L.shapeCached(fid, text, &glyphs, b.arena);
+        if (b.editor_shapes) |cache|
+            try cache.shape(b.L, fid, text, &glyphs, b.arena)
+        else
+            try b.L.shapeCached(fid, text, &glyphs, b.arena);
         const m = b.L.fonts.metrics(fid);
         var asc = m.ascent;
         var desc = m.descent;

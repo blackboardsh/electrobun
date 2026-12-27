@@ -1,0 +1,67 @@
+name: Spark performance and test impact
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Last full green commit SHA for comparable coverage
+        required: true
+        type: string
+  schedule:
+    - cron: '35 8 * * 2,5'
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Test app measurements and Metal timing parser
+        run: python3 -B -m unittest discover -s package/scripts/perf/app
+      - name: Test report tools
+        run: node --test package/scripts/test-impact*.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
+      - name: Report only, always preserve full coverage
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ inputs.baseline }}
+        run: |
+          [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
+          node package/scripts/test-impact.mjs "$BASE" HEAD > impact.json
+      - name: Restore advisory benchmark history
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/perf.jsonl
+          key: ui-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ui-history-v1-
+      - name: Headless GPU UI workloads
+        env:
+          ZIG_BINARY: zig
+        run: |
+          node package/scripts/perf/run.mjs --suite ui --history "$RUNNER_TEMP/perf.jsonl" --runner ubuntu-24.04 > ui.json
+          node -e 'const {comparison:c}=require("./ui.json"); console.log("Matched prior runs", c.priorRuns); console.table(c.alerts)' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save advisory benchmark history
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/perf.jsonl
+          key: ui-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: performance-and-impact
+          path: |
+            impact.json
+            ui.json
+          if-no-files-found: error

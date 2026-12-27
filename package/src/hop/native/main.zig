@@ -342,9 +342,15 @@ fn openExternal(c: *Caller, p: i32) void {
 }
 
 fn storageAccess(c: *Caller, op: i32, p: i32, ptr: i32, len: i32) i32 {
-    const path = string(c, p) catch return -1;
+    const path = string(c, p) catch {
+        storage.discardListing();
+        return -1;
+    };
     defer a.free(path);
-    const bytes = destination(c, ptr, len) orelse return -1;
+    const bytes = destination(c, ptr, len) orelse {
+        storage.discardListing();
+        return -1;
+    };
     return storage.access(op, path, bytes) catch -1;
 }
 
@@ -636,17 +642,21 @@ fn httpRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
 }
 
 const sockets = @import("sockets.zig");
-var polling_sockets = false;
+var socket_wake = sockets.Wake{};
+var socket_stopped = std.atomic.Value(bool).init(false);
+var socket_retry = std.atomic.Value(bool).init(false);
+var checking_socket_posts = false;
+const windows_host = @import("builtin").os.tag == .windows;
 
 fn socketConnect(c: *Caller, p: i32, action: i32) i32 {
     const url = string(c, p) catch return 0;
     defer a.free(url);
     const name = string(c, action) catch return 0;
     defer a.free(name);
-    const id = sockets.connect(eb.defaultIo(), url, name);
-    if (id != 0 and !polling_sockets) {
-        polling_sockets = true;
-        loop.post(10, null, pollSockets);
+    const id = sockets.connectNotifying(eb.defaultIo(), url, name, notifySockets);
+    if (windows_host and id != 0 and !checking_socket_posts) {
+        checking_socket_posts = true;
+        loop.post(1000, null, retrySocketPosts);
     }
     return id;
 }
@@ -670,11 +680,33 @@ fn socketRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
     return @intCast(data.len);
 }
 
+fn notifySockets() void {
+    if (socket_wake.signal()) scheduleSockets();
+}
+
+fn scheduleSockets() void {
+    if (socket_stopped.load(.acquire)) return;
+    if (windows_host) {
+        // A worker must never install a Win32 timer on its own thread.
+        if (!loop.tryPost(0, null, pollSockets)) socket_retry.store(true, .release);
+    } else loop.post(0, null, pollSockets);
+}
+
+fn retrySocketPosts(_: ?*anyopaque) callconv(.c) void {
+    if (socket_stopped.load(.acquire)) return;
+    if (socket_retry.swap(false, .acq_rel)) pollSockets(null);
+    if (sockets.hasConnections() or socket_wake.begin() != 0) {
+        loop.post(1000, null, retrySocketPosts);
+    } else checking_socket_posts = false;
+}
+
 fn pollSockets(_: ?*anyopaque) callconv(.c) void {
+    if (socket_stopped.load(.acquire)) return;
+    const pending = socket_wake.begin();
     ui.capi.lock();
-    defer ui.capi.unlock();
-    polling_sockets = sockets.pump(socketEvent);
-    if (polling_sockets) loop.post(10, null, pollSockets);
+    _ = sockets.pump(socketEvent);
+    ui.capi.unlock();
+    if (socket_wake.finish(pending)) scheduleSockets();
 }
 
 fn socketEvent(action: []const u8, id: i32, event: i32) void {
@@ -993,7 +1025,9 @@ fn resource(name: []const u8) ![:0]u8 {
 }
 
 fn read(name: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), try resource(name), a, .limited(16 << 20));
+    const path = try resource(name);
+    defer a.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), path, a, .limited(16 << 20));
 }
 
 fn installTray() !void {
@@ -1293,15 +1327,25 @@ pub fn main(init: std.process.Init) !void {
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
     loop.post(0, null, begin);
+    // Keep decoded identity and version from one bounded read alive through
+    // the event loop. In particular, escaped strings belong to the parser.
+    var metadata = std.heap.ArenaAllocator.init(a);
+    defer metadata.deinit();
     if (launched) {
-        const info = try eb.resolveAppInfoFromBundle(a, &paths);
-        app_info = info.borrowed();
-        const metadata = try read("version.json");
-        defer a.free(metadata);
-        const parsed = try std.json.parseFromSlice(struct { version: []const u8 = "" }, a, metadata, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        app_version = try a.dupe(u8, parsed.value.version);
+        const path = try resource("version.json");
+        defer a.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), path, a, .limited(1 << 20));
+        defer a.free(bytes);
+        const info = try std.json.parseFromSliceLeaky(struct {
+            identifier: []const u8,
+            name: []const u8,
+            channel: []const u8,
+            version: []const u8 = "",
+        }, metadata.allocator(), bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        app_info = .{ .identifier = info.identifier, .name = info.name, .channel = info.channel };
+        app_version = info.version;
     }
     storage.configure(app_info);
+    defer socket_stopped.store(true, .release);
     try core.runMainThread(app_info);
 }

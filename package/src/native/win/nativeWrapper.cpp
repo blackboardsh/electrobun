@@ -80,6 +80,8 @@
 #include "../shared/windows_profile_paths.h"
 #include "../shared/windows_resource_paths.h"
 #include "../shared/windows_dpi.h"
+#include "../shared/windows_hotkeys.h"
+#include "../shared/windows_osr_bitmap.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
@@ -739,6 +741,7 @@ static bool shouldAutoGrantWebView2Permission(
 // Quit/shutdown coordination
 static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
+static electrobun::WindowsHotkeys g_hotkeys;
 static std::atomic<bool> g_eventLoopStopping{false};
 static std::atomic<bool> g_cefShutdownTimedOut{false};
 static std::atomic<int> g_pendingCefBrowserCreations{0};
@@ -1141,7 +1144,6 @@ static void EnsureDevToolsWindowClassRegistered() {
 
 // Forward declarations for functions defined later in the file
 std::string loadViewsFile(const std::string& path);
-std::string getMimeTypeForFile(const std::string& path);
 
 static std::string loadAppDataFile(const std::string& url) {
     const std::string relative = normalizeViewsRelativePath(url);
@@ -1200,7 +1202,7 @@ public:
         } else {
             content = loadViewsFile(path);
         }
-        mimeType_ = getMimeTypeForFile(path);
+        mimeType_ = electrobun::mimeTypeForPath(path);
 
         if (!content.empty()) {
             responseData_.assign(content.begin(), content.end());
@@ -1854,102 +1856,49 @@ private:
 class OSRWindow {
 public:
     OSRWindow(HWND parent, int x, int y, int width, int height)
-        : parent_(parent), pixel_buffer_(nullptr),
-          buffer_width_(0), buffer_height_(0), buffer_size_(0),
-          browser_(nullptr) {
-    }
-
-    ~OSRWindow() {
-        if (pixel_buffer_) {
-            free(pixel_buffer_);
-            pixel_buffer_ = nullptr;
-        }
-    }
+        : parent_(parent), browser_(nullptr) {}
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
     }
 
     void UpdateBuffer(const void* buffer, int width, int height) {
-        if (!buffer || width <= 0 || height <= 0 || !parent_) {
-            return;
-        }
+        if (!parent_ || !buffer || width <= 0 || height <= 0) return;
 
-        size_t required_size = (size_t)width * (size_t)height * 4; // BGRA
-
-        // Reallocate buffer if needed
-        if (buffer_size_ < required_size) {
-            if (pixel_buffer_) {
-                free(pixel_buffer_);
+        HDC hdc = GetDC(nullptr);
+        if (!hdc) return;
+        HDC memDC = CreateCompatibleDC(hdc);
+        if (memDC) {
+            HBITMAP bitmap = electrobun::createOSRBitmap(memDC, buffer, width, height);
+            if (bitmap) {
+                HGDIOBJ previous = SelectObject(memDC, bitmap);
+                if (previous) {
+                    UpdateLayeredWindow(hdc, memDC, width, height);
+                    SelectObject(memDC, previous);
+                }
+                DeleteObject(bitmap);
             }
-            pixel_buffer_ = (unsigned char*)malloc(required_size);
-            if (!pixel_buffer_) {
-                buffer_size_ = 0;
-                return;
-            }
-            buffer_size_ = required_size;
+            DeleteDC(memDC);
         }
-
-        memcpy(pixel_buffer_, buffer, required_size);
-        buffer_width_ = width;
-        buffer_height_ = height;
-
-        UpdateLayeredWindow();
+        ReleaseDC(nullptr, hdc);
     }
 
-    void UpdateLayeredWindow() {
-        if (!parent_ || !pixel_buffer_ || buffer_width_ == 0 || buffer_height_ == 0) {
-            return;
+    void UpdateLayeredWindow(HDC hdc, HDC memDC, int width, int height) {
+        RECT rect{};
+        if (!GetWindowRect(parent_, &rect)) return;
+        POINT ptSrc = {0, 0};
+        POINT ptDest = {rect.left, rect.top};
+        SIZE size = {width, height};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+
+        // Transparent windows are created for composition
+        // (WS_EX_NOREDIRECTIONBITMAP); this CPU path needs a layered one.
+        const LONG exStyle = GetWindowLong(parent_, GWL_EXSTYLE);
+        if (!(exStyle & WS_EX_LAYERED)) {
+            SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
         }
 
-        HDC hdc = GetDC(NULL);
-        HDC memDC = CreateCompatibleDC(hdc);
-
-        BITMAPINFO bmi = {};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = buffer_width_;
-        bmi.bmiHeader.biHeight = -buffer_height_; // Top-down DIB
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-
-        if (hBitmap && bits) {
-            // Copy pixel buffer to DIB section
-            memcpy(bits, pixel_buffer_, buffer_size_);
-
-            HBITMAP oldBitmap = (HBITMAP)SelectObject(memDC, hBitmap);
-
-            POINT ptSrc = {0, 0};
-            SIZE size = {buffer_width_, buffer_height_};
-            BLENDFUNCTION blend = {};
-            blend.BlendOp = AC_SRC_OVER;
-            blend.SourceConstantAlpha = 255;
-            blend.AlphaFormat = AC_SRC_ALPHA;
-
-            // Get the window's current position for UpdateLayeredWindow
-            RECT rect;
-            GetWindowRect(parent_, &rect);
-            POINT ptDest = {rect.left, rect.top};
-
-            // Transparent windows are created for composition
-            // (WS_EX_NOREDIRECTIONBITMAP); this CPU path needs a layered one.
-            const LONG exStyle = GetWindowLong(parent_, GWL_EXSTYLE);
-            if (!(exStyle & WS_EX_LAYERED)) {
-                SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-            }
-
-            // Update the parent window's layer with the CEF-rendered content
-            ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
-
-            SelectObject(memDC, oldBitmap);
-            DeleteObject(hBitmap);
-        }
-
-        DeleteDC(memDC);
-        ReleaseDC(NULL, hdc);
+        ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
     }
 
     HWND GetHWND() const { return parent_; }
@@ -2064,10 +2013,6 @@ public:
 
 private:
     HWND parent_;
-    unsigned char* pixel_buffer_;
-    int buffer_width_;
-    int buffer_height_;
-    size_t buffer_size_;
     CefRefPtr<CefBrowser> browser_;
 };
 
@@ -2941,7 +2886,6 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
                              const std::wstring& uri, 
                              uint32_t webviewId);
 std::string loadViewsFile(const std::string& path);
-std::string getMimeTypeForFile(const std::string& path);
 void updateActiveWebviewForMousePosition(ContainerView* container, POINT mousePos);
 
 void log(const std::string& message) {
@@ -3477,58 +3421,12 @@ public:
 
     virtual bool isHidden() const { return isViewHidden; }
 
-    // Set navigation rules from JSON array string
     void setNavigationRulesFromJSON(const char* rulesJson) {
-        navigationRules.clear();
-        if (!rulesJson || strlen(rulesJson) == 0) {
-            return;
-        }
-
-        // Simple JSON array parser for string arrays: ["rule1", "rule2", ...]
-        std::string json(rulesJson);
-        size_t pos = json.find('[');
-        if (pos == std::string::npos) return;
-
-        pos++;
-        while (pos < json.length()) {
-            // Find start of string
-            size_t strStart = json.find('"', pos);
-            if (strStart == std::string::npos) break;
-
-            // Find end of string (handle escaped quotes)
-            size_t strEnd = strStart + 1;
-            while (strEnd < json.length()) {
-                if (json[strEnd] == '"' && json[strEnd - 1] != '\\') break;
-                strEnd++;
-            }
-            if (strEnd >= json.length()) break;
-
-            // Extract string value
-            std::string rule = json.substr(strStart + 1, strEnd - strStart - 1);
-            navigationRules.push_back(rule);
-
-            pos = strEnd + 1;
-        }
+        electrobun::setSerializedNavigationRules(navigationRules, rulesJson);
     }
 
-    // Check if URL should be allowed based on navigation rules
     bool shouldAllowNavigationToURL(const std::string& url) {
-        if (navigationRules.empty()) {
-            return true; // Default allow if no rules
-        }
-
-        bool allowed = true; // Default allow if no rules match
-
-        for (const std::string& rule : navigationRules) {
-            bool isBlockRule = !rule.empty() && rule[0] == '^';
-            std::string pattern = isBlockRule ? rule.substr(1) : rule;
-
-            if (electrobun::globMatch(pattern, url)) {
-                allowed = !isBlockRule; // Last match wins
-            }
-        }
-
-        return allowed;
+        return electrobun::checkNavigationRulesForUrl(navigationRules, url);
     }
 
     virtual void setCreationFailed(bool failed) {
@@ -7964,7 +7862,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                 // ::log("[WebView2] Loaded views file content, creating response");
 
                                                 // Create response (simplified)
-                                                const std::string mimeType = getMimeTypeForFile(filePath);
+                                                const std::string mimeType = electrobun::mimeTypeForPath(filePath);
                                                 const bool isDocument =
                                                     mimeType == "text/html";
 
@@ -9167,7 +9065,6 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                              "skipping CefShutdown before forced process exit"
                           << std::endl;
             }
-            g_shutdownComplete.store(true);
         } else {
             // Fall back to Windows message loop if CEF init fails
             MSG msg;
@@ -9180,7 +9077,6 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            g_shutdownComplete.store(true);
         }
     } else {
         // Use Windows message loop if CEF is not available
@@ -9194,8 +9090,9 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        g_shutdownComplete.store(true);
     }
+    g_hotkeys.join();
+    g_shutdownComplete.store(true);
 }
 
 
@@ -9225,6 +9122,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         return;
     }
 
+    g_hotkeys.stop();
     std::cout << "[stopEventLoop] Initiating clean event loop exit" << std::endl;
 
     if (isCEFAvailable() && g_cef_initialized.load()) {
@@ -15707,7 +15605,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     } else {
         // Handle other file requests
         responseData = loadViewsFile(path);
-        mimeType = getMimeTypeForFile(path);
+        mimeType = electrobun::mimeTypeForPath(path);
         
         if (responseData.empty()) {
             responseData = "<html><body><h1>404 - Views file not found</h1><p>Path: " + path + "</p></body></html>";
@@ -15863,125 +15761,11 @@ std::string loadViewsFile(const std::string& path) {
     return content;
 }
 
-// Shared MIME type detection function
-// Based on Bun-compatible runtime file types and web development standards
-std::string getMimeTypeForFile(const std::string& path) {
-    // Web/Code Files (Bun native support)
-    if (path.find(".html") != std::string::npos || path.find(".htm") != std::string::npos) {
-        return "text/html";
-    } else if (path.find(".js") != std::string::npos || path.find(".mjs") != std::string::npos || path.find(".cjs") != std::string::npos) {
-        return "text/javascript";
-    } else if (path.find(".ts") != std::string::npos || path.find(".mts") != std::string::npos || path.find(".cts") != std::string::npos) {
-        return "text/typescript";
-    } else if (path.find(".jsx") != std::string::npos) {
-        return "text/jsx";
-    } else if (path.find(".tsx") != std::string::npos) {
-        return "text/tsx";
-    } else if (path.find(".css") != std::string::npos) {
-        return "text/css";
-    } else if (path.find(".json") != std::string::npos) {
-        return "application/json";
-    } else if (path.find(".xml") != std::string::npos) {
-        return "application/xml";
-    } else if (path.find(".md") != std::string::npos) {
-        return "text/markdown";
-    } else if (path.find(".txt") != std::string::npos) {
-        return "text/plain";
-    } else if (path.find(".toml") != std::string::npos) {
-        return "application/toml";
-    } else if (path.find(".yaml") != std::string::npos || path.find(".yml") != std::string::npos) {
-        return "application/x-yaml";
-    
-    // Image Files
-    } else if (path.find(".png") != std::string::npos) {
-        return "image/png";
-    } else if (path.find(".jpg") != std::string::npos || path.find(".jpeg") != std::string::npos) {
-        return "image/jpeg";
-    } else if (path.find(".gif") != std::string::npos) {
-        return "image/gif";
-    } else if (path.find(".webp") != std::string::npos) {
-        return "image/webp";
-    } else if (path.find(".svg") != std::string::npos) {
-        return "image/svg+xml";
-    } else if (path.find(".ico") != std::string::npos) {
-        return "image/x-icon";
-    } else if (path.find(".avif") != std::string::npos) {
-        return "image/avif";
-    
-    // Font Files
-    } else if (path.find(".woff") != std::string::npos) {
-        return "font/woff";
-    } else if (path.find(".woff2") != std::string::npos) {
-        return "font/woff2";
-    } else if (path.find(".ttf") != std::string::npos) {
-        return "font/ttf";
-    } else if (path.find(".otf") != std::string::npos) {
-        return "font/otf";
-    
-    // Media Files
-    } else if (path.find(".mp3") != std::string::npos) {
-        return "audio/mpeg";
-    } else if (path.find(".mp4") != std::string::npos) {
-        return "video/mp4";
-    } else if (path.find(".webm") != std::string::npos) {
-        return "video/webm";
-    } else if (path.find(".ogg") != std::string::npos) {
-        return "audio/ogg";
-    } else if (path.find(".wav") != std::string::npos) {
-        return "audio/wav";
-    
-    // Document Files
-    } else if (path.find(".pdf") != std::string::npos) {
-        return "application/pdf";
-    
-    // WebAssembly (Bun support)
-    } else if (path.find(".wasm") != std::string::npos) {
-        return "application/wasm";
-    
-    // Compressed Files
-    } else if (path.find(".zip") != std::string::npos) {
-        return "application/zip";
-    } else if (path.find(".gz") != std::string::npos) {
-        return "application/gzip";
-    }
-
-    return "application/octet-stream"; // default
-}
-
 /*
  * =============================================================================
  * GLOBAL KEYBOARD SHORTCUTS
  * =============================================================================
  */
-
-// Callback type for global shortcut triggers
-typedef void (*GlobalShortcutCallback)(const char* accelerator);
-static GlobalShortcutCallback g_globalShortcutCallback = nullptr;
-
-// Custom Windows messages for hotkey thread communication
-#define WM_REGISTER_HOTKEY (WM_USER + 100)
-#define WM_UNREGISTER_HOTKEY (WM_USER + 101)
-#define WM_UNREGISTER_ALL_HOTKEYS (WM_USER + 102)
-
-// Structure to pass hotkey registration data between threads
-struct HotkeyRegisterData {
-    int hotkeyId;
-    UINT modifiers;
-    UINT vkCode;
-    std::string accelerator;
-    BOOL* result;  // Output: success/failure
-    HANDLE completionEvent;  // Signal when operation is complete
-};
-
-// Storage for registered shortcuts: accelerator string -> hotkey ID
-static std::map<std::string, int> g_globalShortcuts;
-static std::map<int, std::string> g_hotkeyIdToAccelerator;
-static int g_nextHotkeyId = 1;
-static HWND g_hotkeyWindow = NULL;
-static std::thread g_hotkeyThread;
-static bool g_hotkeyThreadRunning = false;
-static std::mutex g_hotkeyMutex;  // Protect access to g_globalShortcuts and g_hotkeyIdToAccelerator
-static std::mutex g_hotkeyThreadMutex;
 
 // Helper to parse virtual key code from key string
 static UINT getVirtualKeyCode(const std::string& key) {
@@ -15997,8 +15781,12 @@ static UINT getVirtualKeyCode(const std::string& key) {
         return '0' + (lowerKey[0] - '0');
     }
     // Function keys
-    if (lowerKey[0] == 'f' && lowerKey.length() >= 2) {
-        int fNum = std::stoi(lowerKey.substr(1));
+    if (lowerKey.length() >= 2 && lowerKey.length() <= 3 && lowerKey[0] == 'f') {
+        int fNum = 0;
+        for (size_t i = 1; i < lowerKey.size(); ++i) {
+            if (lowerKey[i] < '0' || lowerKey[i] > '9') return 0;
+            fNum = fNum * 10 + lowerKey[i] - '0';
+        }
         if (fNum >= 1 && fNum <= 24) return VK_F1 + (fNum - 1);
     }
     // Special keys
@@ -16046,234 +15834,28 @@ static UINT parseModifiers(const std::string& accelerator, std::string& outKey) 
     return modifiers;
 }
 
-// Window procedure for hotkey window
-static LRESULT CALLBACK HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_HOTKEY) {
-        int hotkeyId = (int)wParam;
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        auto it = g_hotkeyIdToAccelerator.find(hotkeyId);
-        if (it != g_hotkeyIdToAccelerator.end() && g_globalShortcutCallback) {
-            g_globalShortcutCallback(it->second.c_str());
-        }
-        return 0;
-    }
-    else if (msg == WM_REGISTER_HOTKEY) {
-        HotkeyRegisterData* data = reinterpret_cast<HotkeyRegisterData*>(lParam);
-        BOOL success = RegisterHotKey(hwnd, data->hotkeyId, data->modifiers, data->vkCode);
-        if (success) {
-            std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-            g_globalShortcuts[data->accelerator] = data->hotkeyId;
-            g_hotkeyIdToAccelerator[data->hotkeyId] = data->accelerator;
-            ::log("GlobalShortcut registered successfully: '" + data->accelerator + "' (id=" + std::to_string(data->hotkeyId) + ", total=" + std::to_string(g_globalShortcuts.size()) + ")");
-        } else {
-            DWORD error = GetLastError();
-            ::log("ERROR: Failed to register hotkey '" + data->accelerator + "' - Win32 error: " + std::to_string(error));
-        }
-        *data->result = success;
-        SetEvent(data->completionEvent);
-        return 0;
-    }
-    else if (msg == WM_UNREGISTER_HOTKEY) {
-        int hotkeyId = (int)wParam;
-        UnregisterHotKey(hwnd, hotkeyId);
-        return 0;
-    }
-    else if (msg == WM_UNREGISTER_ALL_HOTKEYS) {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        for (const auto& pair : g_globalShortcuts) {
-            UnregisterHotKey(hwnd, pair.second);
-        }
-        g_globalShortcuts.clear();
-        g_hotkeyIdToAccelerator.clear();
-        ::log("GlobalShortcut: Unregistered all shortcuts");
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+extern "C" ELECTROBUN_EXPORT void setGlobalShortcutCallback(electrobun::WindowsHotkeys::Callback callback) {
+    g_hotkeys.setCallback(callback);
 }
 
-// Message loop thread for hotkey window
-static void hotkeyMessageLoop() {
-    // Create a message-only window
-    WNDCLASSEXW wc = {};
-    wc.cbSize = sizeof(WNDCLASSEXW);
-    wc.lpfnWndProc = HotkeyWndProc;
-    wc.hInstance = GetModuleHandle(NULL);
-    wc.lpszClassName = L"ElectrobunHotkeyWindow";
-
-    RegisterClassExW(&wc);
-
-    g_hotkeyWindow = CreateWindowExW(0, L"ElectrobunHotkeyWindow", L"",
-        0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandle(NULL), NULL);
-
-    if (!g_hotkeyWindow) {
-        ::log("ERROR: Failed to create hotkey window");
-        return;
-    }
-
-    MSG msg;
-    while (g_hotkeyThreadRunning && GetMessageW(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    DestroyWindow(g_hotkeyWindow);
-    g_hotkeyWindow = NULL;
-}
-
-static void ensureHotkeyThreadRunning() {
-    std::lock_guard<std::mutex> lock(g_hotkeyThreadMutex);
-    if (g_hotkeyThreadRunning) {
-        return;
-    }
-
-    g_hotkeyThreadRunning = true;
-    g_hotkeyThread = std::thread(hotkeyMessageLoop);
-    g_hotkeyThread.detach();
-}
-
-// Set the callback for global shortcut events
-extern "C" ELECTROBUN_EXPORT void setGlobalShortcutCallback(GlobalShortcutCallback callback) {
-    g_globalShortcutCallback = callback;
-
-    // Start the hotkey message loop thread if not running
-    if (callback) {
-        ensureHotkeyThreadRunning();
-        // Wait for window to be created
-        while (!g_hotkeyWindow && g_hotkeyThreadRunning) {
-            Sleep(10);
-        }
-    }
-}
-
-// Register a global keyboard shortcut
 extern "C" ELECTROBUN_EXPORT BOOL registerGlobalShortcut(const char* accelerator) {
-    if (!accelerator) {
-        ::log("ERROR: Cannot register shortcut - invalid accelerator");
-        return FALSE;
-    }
-
-    ensureHotkeyThreadRunning();
-
-    // Wait for hotkey window to be ready (with timeout)
-    int waitCount = 0;
-    const int maxWaitMs = 5000; // 5 second timeout
-
-    while (!g_hotkeyWindow && waitCount < maxWaitMs) {
-        Sleep(10);
-        waitCount += 10;
-    }
-
-    if (!g_hotkeyWindow) {
-        ::log("ERROR: Cannot register shortcut - hotkey window not ready after " + std::to_string(waitCount) + "ms");
-        return FALSE;
-    }
-
-    std::string accelStr(accelerator);
-
-    // Check if already registered (with mutex protection)
-    {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        if (g_globalShortcuts.find(accelStr) != g_globalShortcuts.end()) {
-            ::log("GlobalShortcut already registered: " + accelStr);
-            return FALSE;
-        }
-    }
-
-    // Parse the accelerator
+    if (!accelerator) return FALSE;
     std::string key;
-    UINT modifiers = parseModifiers(accelStr, key);
-    UINT vkCode = getVirtualKeyCode(key);
-
-    if (vkCode == 0) {
-        ::log("ERROR: Unknown key: " + key);
-        return FALSE;
-    }
-
-    // Prepare registration data
-    int hotkeyId = g_nextHotkeyId++;
-    BOOL result = FALSE;
-    HANDLE completionEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
-
-    HotkeyRegisterData data;
-    data.hotkeyId = hotkeyId;
-    data.modifiers = modifiers | MOD_NOREPEAT;
-    data.vkCode = vkCode;
-    data.accelerator = accelStr;
-    data.result = &result;
-    data.completionEvent = completionEvent;
-
-    ::log("GlobalShortcut: Posting registration request for '" + accelStr + "' with modifiers=" + std::to_string(modifiers) + " vkCode=" + std::to_string(vkCode));
-
-    // Post message to hotkey thread to register the hotkey
-    PostMessage(g_hotkeyWindow, WM_REGISTER_HOTKEY, 0, reinterpret_cast<LPARAM>(&data));
-
-    // Wait for registration to complete (with timeout)
-    DWORD waitResult = WaitForSingleObject(completionEvent, 5000);
-    CloseHandle(completionEvent);
-
-    if (waitResult != WAIT_OBJECT_0) {
-        ::log("ERROR: Registration timeout for '" + accelStr + "'");
-        return FALSE;
-    }
-
-    return result;
+    const UINT modifiers = parseModifiers(accelerator, key);
+    const UINT vkCode = getVirtualKeyCode(key);
+    return vkCode != 0 && g_hotkeys.add(accelerator, modifiers, vkCode);
 }
 
-// Unregister a global keyboard shortcut
 extern "C" ELECTROBUN_EXPORT BOOL unregisterGlobalShortcut(const char* accelerator) {
-    if (!accelerator) return FALSE;
-
-    std::string accelStr(accelerator);
-    int hotkeyId = -1;
-
-    {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        auto it = g_globalShortcuts.find(accelStr);
-        if (it != g_globalShortcuts.end()) {
-            hotkeyId = it->second;
-            g_hotkeyIdToAccelerator.erase(hotkeyId);
-            g_globalShortcuts.erase(it);
-        }
-    }
-
-    if (hotkeyId != -1 && g_hotkeyWindow) {
-        PostMessage(g_hotkeyWindow, WM_UNREGISTER_HOTKEY, hotkeyId, 0);
-        ::log("GlobalShortcut unregistered: " + accelStr);
-        return TRUE;
-    }
-
-    return FALSE;
+    return accelerator && g_hotkeys.remove(accelerator);
 }
 
-// Unregister all global keyboard shortcuts
 extern "C" ELECTROBUN_EXPORT void unregisterAllGlobalShortcuts() {
-    std::vector<int> hotkeyIds;
-    {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        for (const auto& pair : g_globalShortcuts) {
-            hotkeyIds.push_back(pair.second);
-        }
-        g_globalShortcuts.clear();
-        g_hotkeyIdToAccelerator.clear();
-    }
-
-    if (g_hotkeyWindow) {
-        for (int hotkeyId : hotkeyIds) {
-            PostMessage(g_hotkeyWindow, WM_UNREGISTER_HOTKEY, hotkeyId, 0);
-        }
-    }
-    ::log("GlobalShortcut: Unregistered all shortcuts");
+    g_hotkeys.clear();
 }
 
-// Check if a shortcut is registered
 extern "C" ELECTROBUN_EXPORT BOOL isGlobalShortcutRegistered(const char* accelerator) {
-    if (!accelerator) return FALSE;
-
-    std::string accelStr(accelerator);
-    std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-    bool found = g_globalShortcuts.find(accelStr) != g_globalShortcuts.end();
-    ::log("GlobalShortcut.isRegistered: Checking '" + accelStr + "' - " + (found ? "FOUND" : "NOT FOUND") + " (total shortcuts=" + std::to_string(g_globalShortcuts.size()) + ")");
-    return found;
+    return accelerator && g_hotkeys.contains(accelerator);
 }
 
 /*

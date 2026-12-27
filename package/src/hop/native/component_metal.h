@@ -187,6 +187,7 @@ struct MetalUI {
     CAMetalLayer *uiLayer;
     CALayer *uiBitmap;
     unsigned frames;
+    unsigned timingID;
     MetalUIHistory history;
     NSData *lastGradient;
     id<MTLCommandQueue> uiQueue;
@@ -213,6 +214,7 @@ struct MetalUI {
         history = {};
         lastGradient = nil;
         frames = 0;
+        timingID = 0;
         uiLayer = nil;
         uiQueue = nil;
         uiPipeline = nil;
@@ -222,6 +224,9 @@ struct MetalUI {
     }
 
     bool initMetalUI() {
+        static unsigned nextTimingID;
+        const char *trace = getenv("HOP_UI_METAL_TIMING");
+        timingID = trace && !strcmp(trace,"1") ? __atomic_add_fetch(&nextTimingID,1,__ATOMIC_RELAXED) : 0;
         history = {};
         lastGradient = nil;
         uiLayer.presentsWithTransaction = NO;
@@ -300,7 +305,9 @@ struct MetalUI {
             return true;
         }
         if (!CGSizeEqualToSize(uiLayer.drawableSize,CGSizeMake(w,h))) uiLayer.drawableSize=CGSizeMake(w,h);
+        const double acquire = timingID ? CACurrentMediaTime() : 0;
         auto surface = [uiLayer nextDrawable];
+        const double acquired = timingID ? CACurrentMediaTime() : 0;
         if (!surface) {
             history = {};
             uiBitmap = bitmapLayer(uiLayer);
@@ -457,6 +464,23 @@ struct MetalUI {
             if (!copy) { history = {}; return false; }
             [copy copyFromTexture:history.texture toTexture:surface.texture];
             [copy endEncoding];
+        }
+        // Opt-in trace, separate from aggregate HOP_UI_PROFILE counters.
+        // Callbacks may arrive out of order, after release or slot reuse.
+        // Capture only scalar values, never the presenter or drawable.
+        if (timingID) {
+            const unsigned stream = timingID, frame = frames + 1;
+            const double submit = CACurrentMediaTime();
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                fprintf(stderr, "[hop-metal] stream=%u frame=%u acquire_s=%.9f acquired_s=%.9f submit_s=%.9f gpu_start_s=%.9f gpu_end_s=%.9f completed=%d\n",
+                        stream,frame,acquire,acquired,submit,done.GPUStartTime,done.GPUEndTime,
+                        done.status == MTLCommandBufferStatusCompleted);
+            }];
+            [surface addPresentedHandler:^(id<MTLDrawable> shown) {
+                // Zero means skipped or unavailable, never a latency sample.
+                fprintf(stderr, "[hop-metal] stream=%u frame=%u presented_s=%.9f\n",
+                        stream,frame,shown.presentedTime);
+            }];
         }
         [cmd presentDrawable:surface];
         [cmd commit];

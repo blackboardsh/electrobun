@@ -7,7 +7,7 @@
 #ifndef ELECTROBUN_GLOB_MATCH_H
 #define ELECTROBUN_GLOB_MATCH_H
 
-#include <string>
+#include <string_view>
 #include <cctype>
 
 namespace electrobun {
@@ -21,9 +21,9 @@ namespace electrobun {
 //   globMatch("exact.match.com", "exact.match.com") -> true
 //   globMatch("*.google.com", "www.bing.com") -> false
 //
-inline bool globMatch(const std::string& pattern, const std::string& text) {
+inline bool globMatch(std::string_view pattern, std::string_view text) {
     size_t p = 0, t = 0;
-    size_t starP = std::string::npos, starT = 0;
+    size_t starP = std::string_view::npos, starT = 0;
 
     while (t < text.size()) {
         if (p < pattern.size() && (std::tolower(static_cast<unsigned char>(pattern[p])) ==
@@ -35,7 +35,7 @@ inline bool globMatch(const std::string& pattern, const std::string& text) {
             // Wildcard: remember position and try matching zero characters
             starP = p++;
             starT = t;
-        } else if (starP != std::string::npos) {
+        } else if (starP != std::string_view::npos) {
             // Mismatch but we have a previous wildcard: backtrack
             p = starP + 1;
             t = ++starT;

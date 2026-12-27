@@ -26,6 +26,7 @@ server.on('upgrade', (req, socket) => {
   )
   let buf = Buffer.alloc(0)
   let step = 0
+  let firstReceipt
   socket.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk])
     while (buf.length >= 6) {
@@ -35,9 +36,13 @@ server.on('upgrade', (req, socket) => {
       const op = buf[0]
       const payload = buf.subarray(6, 6 + n).map((v, i) => v ^ buf[2 + (i % 4)])
       buf = buf.subarray(6 + n)
-      assert.equal(op, [129, 138, 130, 136][step++])
+      assert.equal(op, [129, 129, 129, 129, 138, 130, 136][step++])
       if (op === 129) {
-        assert.equal(payload.toString(), 'spark')
+        assert.equal(payload.toString(), ['one', 'two', 'three', 'spark'][step - 1])
+        if (step === 1) firstReceipt = performance.now()
+        if (step < 4) continue
+        // Report latency without a timing assertion on shared CI hosts.
+        console.log('Spark four-message burst first-to-last receipt (ms):', performance.now() - firstReceipt)
         const text = Buffer.from('東京')
         socket.write(
           Buffer.from([

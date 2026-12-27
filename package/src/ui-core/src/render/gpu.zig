@@ -190,6 +190,16 @@ pub const Renderer = struct {
         return .{ .gpa = gpa, .fonts = fonts, .atlas = atlas, .color_atlas = .{ .tex = undefined, .view = undefined, .size = 1024, .format_bpp = 4 }, .api = undefined, .ctx = undefined, .format = 0, .pipeline = undefined, .blur_pipeline = undefined, .blit_pipeline = undefined, .bgl0 = undefined, .bgl1 = undefined, .blur_bgl = undefined, .sampler = undefined, .nearest = undefined, .uniforms = undefined, .blur_uniforms = undefined, .lut = undefined, .lut_view = undefined, .dummy = undefined };
     }
 
+    /// Native presenters consume the same image records and layer commands.
+    /// Recompute the nesting budget on resize. Each layer is a full RGBA8 target.
+    pub fn configureNativeFrame(r: *Renderer, store: *const images_mod.Store, w: u32, h: u32) void {
+        r.store = store;
+        r.image_limit = 8192;
+        r.allow_backdrop = true;
+        const pixels = @as(u64, w) * h;
+        r.layer_limit = if (pixels == 0) 0 else @intCast(@min(8, (128 * 1024 * 1024 / 4) / pixels));
+    }
+
     /// Caller has already checked that the same backend/target is in use.
     /// Keep geometry, clips, atlas rows and glyphs. A linear gradient's
     /// position changes only its center, even under a parent transform.
@@ -1286,7 +1296,13 @@ test "native external presenter preserves wide pixel addresses and nested opacit
     renderer.image_limit = 1024;
     renderer.layer_limit = 1;
     try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
-    renderer.layer_limit = 2;
+    renderer.configureNativeFrame(&store, 8192, 8192);
+    try std.testing.expectEqual(0, renderer.layer_limit);
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+    renderer.configureNativeFrame(&store, 4096, 4096);
+    try std.testing.expectEqual(2, renderer.layer_limit);
+    renderer.configureNativeFrame(&store, 32, 32);
+    try std.testing.expectEqual(8, renderer.layer_limit);
     const bytes = try renderer.browserFrame(&dl, 32, 32, 1);
     try std.testing.expectEqual(4 * @sizeOf(Prim), bytes.len);
     try std.testing.expectEqual(1, renderer.image_draws.items.len);

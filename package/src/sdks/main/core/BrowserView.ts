@@ -457,7 +457,9 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	private sendQueuedHostMessageBatch(
 		queuedMessages: QueuedWebviewMessage[],
 	) {
-		if (HOST_MESSAGE_SOCKET_AVAILABLE) {
+		// Only a configured native-only runtime can bypass socket attempts.
+		// A WebSocket that is still connecting must be retried for later packets.
+		if (HOST_MESSAGE_SOCKET_AVAILABLE && ffi.internal.getRpcTransport() !== "native") {
 			for (const queuedMessage of queuedMessages) {
 				try {
 					if (

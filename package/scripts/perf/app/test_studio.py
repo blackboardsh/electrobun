@@ -1,0 +1,198 @@
+"""POSIX tests for the macOS Studio benchmark runner."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import studio
+
+
+@unittest.skipUnless(os.name == "posix", "uses POSIX process groups and selectable pipes")
+class TestStudio(unittest.TestCase):
+    def test_order_is_balanced_for_each_mode(self):
+        roles = ("baseline", "candidate")
+        initial = [(role, mode) for mode in studio.MODES for role in roles]
+        for order in ("abba", "shuffle"):
+            def schedule(seed):
+                return list(studio.schedule(studio.MODES, roles, 5, order, seed))
+
+            launches = schedule(27)
+            self.assertEqual(launches, schedule(27))
+            if order == "abba":
+                self.assertEqual(launches[:4], initial)
+            else:
+                self.assertNotEqual(launches, schedule(1))
+            self.assertEqual(len(launches), 20)
+            for i in range(0, 20, 4):
+                self.assertCountEqual(launches[i:i+4], initial)
+                self.assertEqual(launches[i][1], launches[i+1][1])
+                if i % 8:
+                    self.assertEqual(launches[i:i+4], launches[i-4:i][::-1])
+
+    def test_paired_report(self):
+        compilers = []
+        launches = []
+
+        def execute(command, **options):
+            self.assertTrue(all(p.is_absolute() for p in command[1:]))
+            if command[1].name == "hop-compiler.mjs":
+                compilers.append(command[1].parent.name)
+                command[3].write_bytes(b"guest")
+            else:
+                _, _, kit, resources, output, _ = command
+                root = output / "PerfStudio.app/Contents"
+                (root / "MacOS").mkdir(parents=True)
+                (root / "MacOS/libElectrobunCore.dylib").write_bytes(kit.name.encode())
+                shutil.copytree(resources, root / "Resources")
+
+        def launch(app, sampler, cpu, seconds, durations):
+            role = app.parent.parent.name
+            launches.append((role, seconds))
+            return {"mount_ms": len(launches) if role == "baseline" else 100}
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = ["studio", "--warmups", "2", "--samples", "2", "--mode", "releaseSmall"]
+            for role, flag in (("candidate", "--devkit"), ("baseline", "--baseline-devkit")):
+                kit = Path(folder) / role
+                kit.mkdir()
+                (kit / "native-devkit.json").write_text(json.dumps({
+                    "product": {"version": role}, "target": {"os": "macos", "arch": "arm64"}}))
+                args.extend([flag, os.path.relpath(kit)])
+            report = io.StringIO()
+            with patch("studio.sys.argv", args), patch("studio.sys.platform", "darwin"), \
+                    patch("studio.platform.machine", return_value="arm64"), patch("studio.platform.mac_ver"), \
+                    patch("studio.Sampler"), patch("studio.subprocess.run", side_effect=execute), \
+                    patch("studio.run", side_effect=launch), redirect_stdout(report):
+                studio.platform.mac_ver.return_value = ("test", (), "")
+                studio.main()
+        self.assertEqual(compilers, ["baseline"])
+        self.assertEqual(launches, [(role, seconds) for seconds in (0, 5)
+                                    for role in ("baseline", "candidate", "candidate", "baseline")])
+        result = json.loads(report.getvalue())
+        baseline = result["baseline"]
+        self.assertNotEqual(result["coreSha256"], baseline["coreSha256"])
+        self.assertEqual(set(result["workloadSha256"]), {"view.html", "style.css", "main.wasm"})
+        self.assertEqual(result["metrics"]["releaseSmall.auto.mount_ms"], 100)
+        self.assertEqual(baseline["metrics"]["releaseSmall.auto.mount_ms"], 6.5)
+        self.assertEqual([r["launchIndex"] for r in result["samples"]], [1, 2])
+        self.assertEqual([r["launchIndex"] for r in baseline["samples"]], [0, 3])
+
+    def test_invalid_baseline_stops_before_compilation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = {"target": {"os": "linux", "arch": "arm64"}}
+            (Path(folder) / "native-devkit.json").write_text(json.dumps(manifest))
+            with patch("studio.sys.argv", ["studio", "--baseline-devkit", folder]), \
+                    patch("studio.sys.platform", "darwin"), patch("studio.sys.stderr", io.StringIO()), \
+                    patch("studio.compile_fixture") as compiler, self.assertRaises(SystemExit):
+                studio.main()
+            compiler.assert_not_called()
+
+    def test_changed_fixture_fails(self):
+        def bundle(command, **options):
+            target = command[4] / "PerfStudio.app/Contents/Resources"
+            target.mkdir(parents=True)
+            (target / "main.wasm").write_bytes(b"unexpected")
+
+        with tempfile.TemporaryDirectory() as folder, patch("studio.subprocess.run", side_effect=bundle):
+            root = Path(folder)
+            with self.assertRaisesRegex(RuntimeError, "Bundler changed main.wasm"):
+                studio.build(root, root / "out", ("releaseSmall",), root, {"main.wasm": "other"}, {}, False)
+
+    def test_markers_across_reads(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb") as feed:
+            feed.write(b"Child process spawned with PID 12345\nHop ready\nThunder CPU UI\n")
+            feed.flush()
+            # Force one-byte reads to catch parsing PID before the newline.
+            read = os.read
+            with patch("studio.os.read", side_effect=lambda fd, _: read(fd, 1)):
+                pid, values = studio.await_mount(stream, time.monotonic(), True)
+        self.assertEqual(pid, 12345)
+        self.assertLessEqual(values["spawn_ms"], values["mount_ms"])
+        self.assertLessEqual(values["mount_ms"], values["bitmap_submit_ms"])
+
+    def input_report(self, sequence):
+        reader, writer = os.pipe()
+        with os.fdopen(writer, "wb") as feed:
+            feed.write(b"Child process spawned with PID 99\nHop ready\n")
+            for i in sequence:
+                feed.write(f"Studio input {i} {i * 1000000}\n".encode())
+        with os.fdopen(reader, "rb") as stream:
+            durations = []
+            _, values = studio.await_mount(stream, time.monotonic(), False, input_ms=durations)
+        return values, durations
+
+    def test_input_excludes_first_response(self):
+        values, durations = self.input_report(range(1, 22))
+        self.assertIn("first_interactive_ms", values)
+        self.assertEqual(durations, list(range(2, 22)))
+        self.assertEqual(values["input_p50_ms"], 11.5)
+        self.assertEqual(values["input_p95_ms"], 20)
+
+    def test_input_requires_ordered_acknowledgements(self):
+        for sequence in (range(1, 21), [1] * 21):
+            with self.assertRaises(RuntimeError):
+                self.input_report(sequence)
+
+    def test_input_rejects_excessive_output_before_replies(self):
+        reader, writer = os.pipe()
+        os.close(writer)  # EOF keeps the descriptor selectable during mocked reads.
+        replies = b"".join(f"Studio input {i} 1000\n".encode() for i in range(1, 22))
+        chunks = [b"Child process spawned with PID 99\nHop ready\n"]
+        chunks.extend([b"x" * 65536] * 16)
+        chunks.append(b"\n" + replies)
+        with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
+            with self.assertRaisesRegex(RuntimeError, "output exceeded"):
+                studio.await_mount(stream, time.monotonic(), False, input_ms=[])
+
+    def test_software_must_submit(self):
+        reader, writer = os.pipe()
+        with os.fdopen(writer, "wb") as feed:
+            feed.write(b"Child process spawned with PID 99\nHop ready\n")
+        with os.fdopen(reader, "rb") as stream, self.assertRaises(RuntimeError):
+            studio.await_mount(stream, time.monotonic(), True)
+
+    def test_idle_interval(self):
+        fake = Mock(seconds_per_tick=0.1)
+        fake.read.side_effect = [studio.Usage(user=5, system=7, interrupt_wakeups=10),
+                                 studio.Usage(user=8, system=9, interrupt_wakeups=50,
+                                              resident=123, footprint=110)]
+        with patch("studio.time.monotonic", side_effect=[8, 10]), patch("studio.time.sleep"):
+            values = studio.Sampler.measure(fake, 98, 1.9)
+        self.assertEqual(values, {"cpu_percent": 25, "interrupt_wakeups_per_s": 20,
+                                  "rss_bytes": 123, "footprint_bytes": 110})
+
+    def test_termination(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                   start_new_session=True, stdout=subprocess.PIPE)
+        studio.stop_group(process)
+        self.assertIsNotNone(process.poll())
+
+    def test_adjacent_differences_preserve_order_across_changing_load(self):
+        def launch(index, value):
+            return {"launchIndex": index, "mode": "releaseFast", "values": {"mount_ms": value}}
+
+        before = [launch(0, 10), launch(3, 90), launch(4, 110)]
+        after = [launch(1, 8), launch(2, 1000), launch(5, 100)]
+        self.assertEqual(studio.paired_deltas(after, before, "auto")["releaseFast.auto.mount_ms"],
+                         {"pairs": 3, "median": -2, "mad": 8, "lower": 2, "higher": 1})
+        with self.assertRaises(ValueError):
+            studio.paired_deltas(after[::-1], before, "auto")
+
+    def test_metrics_are_independent(self):
+        rows = [{"mode": mode, "values": {"mount_ms": value}} for mode, value in
+                [("releaseSmall", 4), ("releaseFast", 12), ("releaseSmall", 10), ("releaseSmall", 100)]]
+        self.assertEqual(studio.summarize(rows, "auto"),
+                         {"releaseSmall.auto.mount_ms": 10, "releaseFast.auto.mount_ms": 12})
+
+
+if __name__ == "__main__":
+    unittest.main()

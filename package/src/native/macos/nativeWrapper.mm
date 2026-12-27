@@ -1459,24 +1459,14 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 }
 
 - (BOOL)shouldAllowNavigationToURL:(NSString *)url {
-  if (!self.navigationRules || self.navigationRules.count == 0) {
-    return YES; // Default allow if no rules
+  NSArray<NSString *> *rules = self.navigationRules;
+  if (!rules.count) return YES;
+  std::string_view urlStr = url.UTF8String ?: "";
+  for (NSString *rule in rules.reverseObjectEnumerator) {
+    if (auto decision = electrobun::navigationDecision(rule.UTF8String ?: "", urlStr))
+      return *decision;
   }
-
-  BOOL allowed = YES; // Default allow if no rules match
-  std::string urlStr = [url UTF8String] ?: "";
-
-  for (NSString *rule in self.navigationRules) {
-    BOOL isBlockRule = [rule hasPrefix:@"^"];
-    NSString *pattern = isBlockRule ? [rule substringFromIndex:1] : rule;
-    std::string patternStr = [pattern UTF8String] ?: "";
-
-    if (electrobun::globMatch(patternStr, urlStr)) {
-      allowed = !isBlockRule; // Last match wins
-    }
-  }
-
-  return allowed;
+  return YES;
 }
 
 - (void)findInPage:(const char *)searchText
@@ -2142,83 +2132,33 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
     startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
   NSURL *url = urlSchemeTask.request.URL;
-  NSData *bodyData = urlSchemeTask.request.HTTPBody;
-  NSString *bodyString =
-      bodyData ? [[NSString alloc] initWithData:bodyData
-                                       encoding:NSUTF8StringEncoding]
-               : @"";
-
-  NSData *data = nil;
-  size_t contentLength = 0;
-  const char *contentPtr = NULL;
-
   NSString *urlString = url.absoluteString;
+  NSString *relativePath = nil;
+  NSData *data = nil;
 
   if ([urlString hasPrefix:@"views://"] && self.allowViews) {
-    NSString *relativePath = normalizeViewsRelativePath(urlString);
-
+    relativePath = normalizeViewsRelativePath(urlString);
     if ([relativePath isEqualToString:@"internal/index.html"]) {
-      // For internal content, call the native HTML resolver.
-      // Use stored HTML content instead of JSCallback
-      contentPtr = getWebviewHTMLContent(self.webviewId);
-      if (!contentPtr) {
-        // Fallback to default if no content set
-        contentPtr = strdup("<html><body>No content set</body></html>");
-      }
-      if (contentPtr) {
-        contentLength = strlen(contentPtr);
-        data = [NSData dataWithBytes:contentPtr length:contentLength];
+      const char *html = getWebviewHTMLContent(self.webviewId);
+      if (html) {
+        data = [NSData dataWithBytes:html length:strlen(html)];
+        free((void *)html);
       } else {
-        // Handle NULL content gracefully
-        NSError *error =
-            [NSError errorWithDomain:@"MyURLSchemeHandler"
-                                code:404
-                            userInfo:@{
-                              NSLocalizedDescriptionKey :
-                                  @"Failed to load internal content"
-                            }];
-        [urlSchemeTask didFailWithError:error];
-        return;
+        data = [@"<html><body>No content set</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
       }
     } else {
       data = readViewsFileWithRoot(urlString.UTF8String, self.viewsRoot);
-
-      if (data) {
-        contentPtr = (const char *)data.bytes;
-        contentLength = data.length;
-      }
     }
   } else if ([urlString hasPrefix:@"appdata://"] && self.allowAppData) {
+    relativePath = normalizeAppDataRelativePath(urlString);
     data = readAppDataFile(urlString.UTF8String);
-    if (data) {
-      contentPtr = (const char *)data.bytes;
-      contentLength = data.length;
-    }
   } else {
     NSLog(@"Unknown URL format: %@", urlString);
   }
 
-  if (contentPtr && contentLength > 0) {
-    // Determine MIME type using shared function
-    std::string urlStr = [urlString UTF8String];
-    std::string detectedMimeType = getMimeTypeFromUrl(urlStr);
-    const char *mimeTypePtr = strdup(detectedMimeType.c_str());
-
-    NSString *rawMimeType = mimeTypePtr
-                                ? [NSString stringWithUTF8String:mimeTypePtr]
-                                : @"application/octet-stream";
-
-    NSString *mimeType;
-    NSString *encodingName = nil;
-    if ([rawMimeType hasPrefix:@"text/html"]) {
-      mimeType = @"text/html";
-      encodingName = @"UTF-8"; // Set encoding explicitly
-    } else {
-      // For non-text content or text content that doesn't need explicit
-      // encoding
-      mimeType = rawMimeType;
-    }
-
+  if (relativePath && data.length > 0) {
+    NSString *mimeType = [NSString stringWithUTF8String:
+        electrobun::mimeTypeForPath(relativePath.UTF8String)];
     NSDictionary *headers = @{
       @"Content-Type" : mimeType,
       @"Access-Control-Allow-Origin" : @"*",
@@ -2232,11 +2172,6 @@ static void schedulePendingResizeDrain() {
     [urlSchemeTask didReceiveResponse:response];
     [urlSchemeTask didReceiveData:data];
     [urlSchemeTask didFinish];
-
-    // Clean up memory
-    if (mimeTypePtr) {
-      free((void *)mimeTypePtr);
-    }
   } else {
     // Missing and rejected paths are normal URL failures. In particular,
     // traversal tests intentionally reach this branch.
@@ -7426,21 +7361,7 @@ public:
           if (data) {
             NSLog(@"DEBUG CEF: Successfully read views file, length: %lu",
                   (unsigned long)data.length);
-            // Determine MIME type using shared function
-            std::string mimeType = getMimeTypeFromUrl(relativePath);
-            const char *mimeTypePtr = strdup(mimeType.c_str());
-            NSLog(@"DEBUG CEF: Set MIME type '%s' for file: %s",
-                  mimeType.c_str(), relativePath.c_str());
-            // REMOVED: jsUtils.getMimeType callback (now using file extension
-            // detection)
-
-            if (mimeTypePtr) {
-              mimeTypeBlock = std::string(mimeTypePtr);
-              free((void *)mimeTypePtr); // Free the strdup'd memory
-            } else {
-              mimeTypeBlock = "text/html"; // Fallback
-            }
-
+            mimeTypeBlock = electrobun::mimeTypeForPath(relativePath);
             responseDataBlock.assign((const char *)data.bytes,
                                      (const char *)data.bytes + data.length);
             hasResponseBlock = true;
@@ -7454,7 +7375,7 @@ public:
         NSData *data = normalizedPath ? readAppDataFile(urlStr.c_str()) : nil;
         if (data) {
           mimeTypeBlock =
-              getMimeTypeFromUrl(std::string([normalizedPath UTF8String]));
+              electrobun::mimeTypeForPath(normalizedPath.UTF8String);
           responseDataBlock.assign((const char *)data.bytes,
                                    (const char *)data.bytes + data.length);
           hasResponseBlock = true;

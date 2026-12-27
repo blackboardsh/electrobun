@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spark IPC benchmark</title>
+<button id="button">Waiting for Spark</button>
+<script>
+const button = document.getElementById("button")
+const count = __SAMPLES__
+let sequence = 0
+async function ack() {
+  const id = ++sequence
+  const value = await window.Spark.rpc.request("ack", id)
+  if (value !== id + 1) throw Error("Incorrect RPC response")
+  return value
+}
+
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+const elapsed = start => Math.round((performance.now() - start) * 1000)
+async function run() {
+  const result = { serial: [], batch: [], click: [], frame: [] }
+  // Exercise actual DOM click handling. Time until the host reply changes the DOM,
+  // then until the next frame callback. The callback precedes screen presentation.
+  let reply
+  button.onclick = () => {
+    reply = ack().then(value => { button.textContent = String(value) })
+  }
+  await frame()
+  const first = performance.now()
+  button.click()
+  await reply
+  result.first = elapsed(first)
+  result.interactiveEpochMs = Date.now()
+
+  for (let i = 0; i < 16; i++) await ack()
+  for (let i = 0; i < count; i++) {
+    // Amortize coarse WebView clocks over eight serial round trips.
+    let start = performance.now()
+    for (let j = 0; j < 8; j++) await ack()
+    result.serial.push(elapsed(start))
+    start = performance.now()
+    await Promise.all(Array.from({length: 8}, ack))
+    result.batch.push(elapsed(start))
+    await frame()
+    start = performance.now()
+    button.click()
+    await reply
+    result.click.push(elapsed(start))
+    await frame()
+    result.frame.push(elapsed(start))
+  }
+  result.requests = sequence
+  return result
+}
+run().then(
+  result => window.Spark.postMessage(JSON.stringify(result)),
+  error => window.Spark.postMessage(JSON.stringify({error: String(error)}))
+)
+</script>

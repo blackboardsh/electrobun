@@ -5,10 +5,13 @@
 // remains the primary-target/default task.
 const nativeUnitTestFiles = [
 	"src/shared/menu-commands.test.ts",
+	"src/shared/ui-ime.test.ts",
 	"src/shared/cef-response-filter.test.ts",
 	"src/shared/cef-find-session.test.ts",
 	"src/shared/linux-cef-lifecycle.test.ts",
 	"src/shared/linux-ui-focus.test.ts",
+	"src/shared/linux-global-shortcuts.test.ts",
+	"src/shared/linux-wrapper-build.test.ts",
 	"src/shared/linux-desktop-wm-class.test.ts",
 	"src/shared/native-cpp-harness.test.ts",
 	"src/shared/native-compile-flags.test.ts",
@@ -64,6 +67,7 @@ export default {
 		"dev:matrix": ["hutch", "scripts/dev-matrix.ts"],
 		"dev:test": ["hutch", "scripts/check-release.ts", "dev"],
 		"test:vm": ["hutch", "scripts/test-vm.ts"],
+		"test:perf": ["node", "scripts/perf/run.mjs"],
 		"clean:templates": ["node", "scripts/clean-template-artifacts.mjs"],
 		"preview:installer-ui": "node scripts/preview-installer-ui.mjs",
 		"preview:installer-ui:error":

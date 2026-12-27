@@ -13,6 +13,7 @@ export const componentFiles = [
 	"bitmap.h",
 	"component_presenter.mm",
 	"component_metal.h",
+	"component_bitmap.h",
 	"component_backdrop.h",
 	"shader.py",
 	"component_linux.cpp",

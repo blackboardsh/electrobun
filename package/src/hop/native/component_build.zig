@@ -101,6 +101,7 @@ fn addMetal(b: *std.Build, mod: *std.Build.Module, native_dir: std.Build.LazyPat
     compiler.addDirectoryArg(include);
     compiler.addFileInput(native_dir.path(b, "software.h"));
     compiler.addFileInput(native_dir.path(b, "component_metal.h"));
+    compiler.addFileInput(native_dir.path(b, "component_bitmap.h"));
     compiler.addFileInput(native_dir.path(b, "component_backdrop.h"));
     compiler.addArg("-c");
     compiler.addFileArg(native_dir.path(b, "component_presenter.mm"));

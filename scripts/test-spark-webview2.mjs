@@ -15,3 +15,13 @@ execFileSync('cl.exe', [
   'user32.lib', 'ole32.lib', 'windowsapp.lib', 'advapi32.lib', 'shlwapi.lib', 'shell32.lib',
 ], { stdio: 'inherit', cwd: work, env })
 execFileSync(exe, [work], { stdio: 'inherit', cwd: work, timeout: 90000 })
+
+// IPC receives a native event and posts a command back to the WebView.
+// Neither turn should pay a WM_TIMER interval after bootstrap.
+const dispatch = join(work, 'windows_dispatch_test.exe')
+execFileSync('cl.exe', [
+  '/EHsc', '/std:c++17', '/MT',
+  resolve('package/src/hop/native/windows_dispatch_test.cpp'),
+  '/Fe' + dispatch, 'user32.lib',
+], { stdio: 'inherit', cwd: work, env })
+execFileSync(dispatch, [], { stdio: 'inherit', cwd: work, timeout: 10000 })

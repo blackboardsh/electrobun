@@ -78,6 +78,7 @@ function strArgs(s: string): [Pointer, number] {
 export const SVG_NS = "http://www.w3.org/2000/svg";
 
 type Listener = (ev: NativeEvent) => void;
+type EventHandler = Listener | { handleEvent: Listener };
 
 export class NativeNode {
 	parentNode: NativeElement | null = null;
@@ -276,7 +277,7 @@ export class NativeElement extends NativeNode {
 	readonly tagName: string;
 	readonly localName: string;
 	private attrs = new Map<string, string>();
-	private listeners = new Map<string, Set<Listener>>();
+	private listeners = new Map<string, Set<EventHandler>>();
 	private _style: Record<string, any> | null = null;
 	private classes: Set<string> | null = null;
 	constructor(
@@ -380,10 +381,13 @@ export class NativeElement extends NativeNode {
 		// handled after the fact, so by then the user may have typed more:
 		// writing the echo would undo those keystrokes. The engine already
 		// holds the value it last reported (or that was last set), so skip it.
-		if (this.ownerDocument.valueCache.get(this.id) === s) return;
+		// Without a value listener, native edits go unreported and even a
+		// repeated assignment may need to restore the previous value.
+		const observing = this.listeners.has("input") || this.listeners.has("change");
+		if (observing && this.ownerDocument.valueCache.get(this.id) === s) return;
 		this.ownerDocument.cmd(Op.setValue).u32(this.id);
 		this.ownerDocument.buf.str(s);
-		this.ownerDocument.valueCache.set(this.id, s);
+		if (observing) this.ownerDocument.valueCache.set(this.id, s);
 	}
 	get checked(): boolean {
 		return this.ownerDocument.readChecked(this);
@@ -423,27 +427,41 @@ export class NativeElement extends NativeNode {
 	}
 
 	// ---- events ----
-	addEventListener(type: string, fn: Listener | { handleEvent: Listener }): void {
+	addEventListener(type: string, fn: EventHandler): void {
 		const name = type.toLowerCase();
 		let set = this.listeners.get(name);
 		if (!set) {
 			set = new Set();
+			// Mouse and pointer aliases share one native subscription.
+			if (!this.hasNativeListener(name)) this.ownerDocument.listen(this, name);
 			this.listeners.set(name, set);
-			this.ownerDocument.listen(this, name);
 		}
-		set.add(typeof fn === "function" ? fn : fn.handleEvent.bind(fn));
+		set.add(fn);
 	}
-	removeEventListener(type: string, fn: Listener): void {
-		const set = this.listeners.get(type.toLowerCase());
-		set?.delete(fn);
+	private hasNativeListener(name: string): boolean {
+		const canonical = EVENT_ALIASES[name] ?? name;
+		const alias = MOUSE_ALIASES.get(canonical);
+		return this.listeners.has(canonical) || (alias !== undefined && this.listeners.has(alias));
+	}
+	removeEventListener(type: string, fn: EventHandler): void {
+		const name = type.toLowerCase();
+		const set = this.listeners.get(name);
+		if (!set?.delete(fn) || set.size) return;
+		this.listeners.delete(name);
+		if (!this.hasNativeListener(name)) {
+			this.ownerDocument.unlisten(this, name, this.listeners.keys());
+		}
 	}
 	/** internal */
 	fire(type: string, ev: NativeEvent): void {
 		const set = this.listeners.get(type);
 		if (!set) return;
+		// A queued event can outlive its subscription. Only cache delivered values.
+		if (type === "input" || type === "change") this.ownerDocument.valueCache.set(this.id, ev.data);
 		for (const fn of Array.from(set)) {
 			try {
-				fn(ev);
+				if (typeof fn === "function") fn(ev);
+				else fn.handleEvent(ev);
 			} catch (err) {
 				console.error(err);
 			}
@@ -490,6 +508,8 @@ const EVENT_ALIASES: Record<string, string> = {
 	mouseout: "pointerout",
 };
 
+const MOUSE_ALIASES = new Map(Object.entries(EVENT_ALIASES).map(([alias, name]) => [name, alias]));
+
 export class NativeDocument {
 	readonly buf = new CommandBuffer();
 	readonly body: NativeElement;
@@ -497,11 +517,15 @@ export class NativeDocument {
 	readonly valueCache = new Map<number, string>();
 	private nextId = 2;
 	private scheduled = false;
-	/** nodes that can receive events (strongly held) */
-	private listening = new Map<number, NativeElement>();
+	// The mirror tree keeps connected nodes alive. An event subscription
+	// must not root a detached subtree and prevent native finalization.
+	private listening = new Map<number, WeakRef<NativeElement>>();
 	private stopped = new Set<number>();
 	private pollBuf = new Uint8Array(1 << 16);
 	private finalizer = new FinalizationRegistry<number>((id) => {
+		if (this.disposed) return;
+		this.listening.delete(id);
+		this.valueCache.delete(id);
 		this.cmd(Op.destroy).u32(id);
 	});
 	private disposed = false;
@@ -563,7 +587,14 @@ export class NativeDocument {
 
 	/** internal hooks from the node mirror */
 	attached(_node: NativeNode): void {}
-	detached(_node: NativeNode): void {}
+	detached(node: NativeNode): void {
+		// Discard input echoes, but leave handlers intact for reattachment.
+		if (!this.valueCache.size) return;
+		this.valueCache.delete(node.id);
+		for (let child = node.firstChild; child && this.valueCache.size; child = child.nextSibling) {
+			this.detached(child);
+		}
+	}
 
 	private eventType(name: string): number {
 		const n = EVENT_ALIASES[name] ?? name;
@@ -573,9 +604,19 @@ export class NativeDocument {
 	listen(el: NativeElement, name: string): void {
 		const t = this.eventType(name);
 		if (t < 0) return;
-		this.listening.set(el.id, el);
+		if (!this.listening.has(el.id)) this.listening.set(el.id, new WeakRef(el));
 		this.cmd(Op.listen).u32(el.id);
 		this.buf.u8(t);
+	}
+
+	unlisten(el: NativeElement, name: string, remaining: Iterable<string>): void {
+		const t = this.eventType(name);
+		if (t < 0) return;
+		if (name === "input" || name === "change") this.valueCache.delete(el.id);
+		this.cmd(Op.unlisten).u32(el.id);
+		this.buf.u8(t);
+		for (const other of remaining) if (this.eventType(other) >= 0) return;
+		this.listening.delete(el.id);
 	}
 
 	readValue(el: NativeElement): string {
@@ -653,13 +694,12 @@ export class NativeDocument {
 				o += 22;
 				const key = str();
 				const data = str();
-				const cur = this.listening.get(current) ?? null;
+				const cur = this.listening.get(current)?.deref() ?? null;
 				if (!cur || this.stopped.has(serial)) continue;
-				if (type === "input" || type === "change") this.valueCache.set(current, data);
 				const doc = this;
 				const ev: NativeEvent = {
 					type,
-					target: this.listening.get(target) ?? cur,
+					target: this.listening.get(target)?.deref() ?? cur,
 					currentTarget: cur,
 					clientX: x,
 					clientY: y,
@@ -685,7 +725,7 @@ export class NativeDocument {
 				};
 				// keyboard names follow the DOM
 				cur.fire(type, ev);
-				const alias = Object.entries(EVENT_ALIASES).find(([, v]) => v === type)?.[0];
+				const alias = MOUSE_ALIASES.get(type);
 				if (alias) cur.fire(alias, ev);
 			} else if (kind === 2) {
 				// template handler call: name, scope, args, event
@@ -755,5 +795,9 @@ export class NativeDocument {
 	dispose(): void {
 		this.flush();
 		this.disposed = true;
+		this.listening.clear();
+		this.valueCache.clear();
+		this.rectWatchers.clear();
+		this.onHandler = null;
 	}
 }

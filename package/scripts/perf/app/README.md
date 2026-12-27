@@ -1,0 +1,104 @@
+# Spark desktop performance on macOS
+
+Run from `package/` in a logged-in macOS desktop session. Use Python 3.9+,
+Node 24 and a trusted devkit matching the host architecture. For releaseFast,
+set `ZIG` to the devkit's Zig compiler version (the vendored binary is detected
+if present). By default the tool uses `HUTCH_ELECTROBUN_DEVKIT_ROOT` or `dist/`.
+
+```sh
+python3 -B scripts/perf/app/test_studio.py
+python3 scripts/perf/app/studio.py --devkit /absolute/path/to/devkit --samples 5 --idle-seconds 5 > studio.json
+python3 scripts/perf/app/studio.py --cpu --mode releaseSmall --samples 10 --idle-seconds 0 > software.json
+```
+
+Each invocation compiles Component Studio from the repository template and
+uses the selected devkit's Spark bundler to produce unpacked macOS development
+apps. The benchmark opens temporary windows and terminates only its own
+launcher groups. By default it excludes one warmup per mode, alternates launch order
+and emits one JSON object on stdout with raw `samples` and flat median
+`metrics` keyed by guest mode, requested renderer and measurement. Both
+modes run by default. Compilation and bundle creation are outside launch timing.
+
+- `spawn_ms`, `mount_ms` and forced software `bitmap_submit_ms` measure
+  wall time from launcher invocation until receipt of the child PID,
+  Hop ready and first successful software bitmap submission log markers.
+  Mount can precede drawing. None measures input readiness, GPU execution
+  or visibility on screen. `auto` allows fallback.
+- After a 1.5 second settling period, the runner samples the Spark child
+  with Darwin proc_pid_rusage. CPU is percentage of one logical core over
+  the actual sampling interval. Interrupt wakeups are per second. RSS and
+  physical footprint are distinct byte counts at the end of the interval.
+  The launcher, WindowServer and other processes are excluded.
+  Set `--idle-seconds 0` to skip these metrics.
+- `bundle_bytes` sums regular file sizes, without compression.
+
+Compare runs on the same machine, display configuration and revision of the
+template, with no concurrent builds. Keep the windows unobscured and do not
+interact. Record the devkit commit and hardware alongside the report. The
+Core digest distinguishes rebuilds with the same version. For idle experiments,
+sample at least 60 seconds and review the spread before drawing conclusions.
+
+## Interleaved comparison
+
+Use two compatible devkits on the same Mac. Point both paths at the same
+devkit for an A/A noise check. Both fixtures support paired runs.
+
+```sh
+python3 scripts/perf/app/studio.py --devkit /tmp/candidate --baseline-devkit /tmp/baseline \
+  --mode releaseSmall --samples 4 --warmups 2 --idle-seconds 60 > paired.json
+python3 scripts/perf/app/studio.py --devkit /tmp/candidate --baseline-devkit /tmp/baseline \
+  --input --order shuffle --seed 27 --samples 10 > paired-input.json
+```
+
+The baseline Hop compiler produces one shared guest. Both bundlers receive
+the same Wasm, HTML and CSS (digests in `workloadSha256`). Each kit runs its
+own AOT compiler in releaseFast. Use separate single-kit runs to investigate
+changes to the Hop compiler itself.
+
+`--warmups` (at least one) and `--samples` count rounds. Each round launches
+each mode once per kit, keeping the two kits adjacent for each mode. Warmups
+skip idle sampling and are excluded from results. The default `--order abba`
+starts with baseline then candidate and reverses the full sequence on the
+following round. `--order shuffle` randomizes mode order and which kit goes
+first per mode at the start of each two-round block (default seed 0), then
+reverses the sequence. Use an even sample count for balanced ordering.
+
+Top-level `metrics`, `samples`, `devkitVersion`, `coreSha256` and `binarySha256`
+describe the candidate. The `baseline` object contains the same fields for
+the baseline. Merge samples by zero-based `launchIndex` to inspect drift or
+compare adjacent pairs. Keep paired results separate from single-kit history.
+
+## First interaction and guest response
+
+```sh
+python3 scripts/perf/app/studio.py --devkit /absolute/path/to/devkit --input --samples 5 > input.json
+```
+
+The optional `spark-input` suite uses a separate single-button Spark fixture.
+It needs macOS command line tools. It links a test driver into the temporary
+bundle that re-exports its own copy of the stock wrapper, with a distinct
+install name and ad hoc signature. It makes no changes to the devkit, posts
+no system-wide input and requires no accessibility privileges.
+
+The driver dispatches AppKit mouse events directly to the fixture NSWindow.
+The real GPU UI listener runs the guest's press handler, changes its reactive
+label and sets the window title to a new sequence number. The driver checks
+that title on the next main queue turn. Missing or reordered replies fail.
+
+- `first_interactive_ms` is an upper bound from launch until the first
+  successful click acknowledgement reaches the harness. It includes driver
+  loading, startup retries (10 ms nominal spacing), and log delivery.
+- `input_p50_ms` and `input_p95_ms` measure dispatch to observed title
+  change on the main thread for the next 20 clicks per launch, separated
+  by at least 33 ms. Each row includes individual times under `inputMs`.
+  The report aggregates those per-launch statistics by median.
+- These metrics exclude physical input and screen presentation latency.
+  `--cpu` also requires the initial bitmap submission marker. No idle
+  or bundle size measurements are made in this instrumented fixture.
+
+When the machine load changes during a comparison, inspect `pairedDeltas`
+alongside each build's overall medians. Each difference uses candidate minus
+baseline for adjacent launches of the same guest mode, in the original metric
+units. The report includes the median difference, median absolute deviation
+and counts above or below zero. A difference between overall medians can have
+the opposite sign. Repeat noisy comparisons before interpreting them.

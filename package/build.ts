@@ -3,7 +3,7 @@
 import { $ } from "bun";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { platform, arch, tmpdir } from "os";
+import { availableParallelism, platform, arch, tmpdir } from "os";
 import { basename, join } from "path";
 import {
 	existsSync,
@@ -38,6 +38,7 @@ import { RUST_VERSION } from "./src/shared/rust-version";
 import { GO_VERSION } from "./src/shared/go-version";
 import { ODIN_VERSION } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
+import { compileLinuxWrapper, linuxWrapperObjects } from "./src/shared/linux-wrapper-build";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
@@ -59,6 +60,7 @@ import {
 } from "./scripts/macos-release.js";
 import {
 	formatWindowsBatchCommand,
+	macosWrapperCompileFlags,
 	serializeNativeCompileFlags,
 	type NativeCompilePlatform,
 } from "./src/shared/native-compile-flags";
@@ -1798,7 +1800,7 @@ async function vendorCEF() {
 			await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 			await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
 			await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-			await $`rm -f src/native/macos/build/nativeWrapper.o src/native/linux/build/nativeWrapper.o src/native/linux/build/wayland_screen_capture.o src/native/linux/build/wayland_pipewire_capture.o`;
+			await $`rm -f src/native/macos/build/nativeWrapper.o ${linuxWrapperObjects}`;
 		}
 	} else if (existsSync(cefDir) && !existsSync(versionFile)) {
 		// CEF dir exists but no version file (legacy state) — force re-vendor
@@ -1810,7 +1812,7 @@ async function vendorCEF() {
 		await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 		await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
 		await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-		await $`rm -f src/native/macos/build/nativeWrapper.o src/native/linux/build/nativeWrapper.o src/native/linux/build/wayland_screen_capture.o src/native/linux/build/wayland_pipewire_capture.o`;
+		await $`rm -f src/native/macos/build/nativeWrapper.o ${linuxWrapperObjects}`;
 	}
 
 	if (OS === "macos") {
@@ -2303,16 +2305,13 @@ async function buildNative() {
 		if (!sdkPath) {
 			throw new Error("xcrun did not return a macOS SDK path");
 		}
-		const compileFlags = [
-			...macosClangTargetFlags,
-			"-fobjc-arc",
-			"-fno-objc-msgsend-selector-stubs",
-			`-I${cefInclude}`,
-			...(existsSync(wgpuIncludeDir) ? [`-I${wgpuIncludeDir}`] : []),
-			"-std=c++20",
-			"-isysroot",
+		const compileFlags = macosWrapperCompileFlags({
+			channel: CHANNEL,
+			targetFlags: macosClangTargetFlags,
+			cefInclude,
+			wgpuInclude: existsSync(wgpuIncludeDir) ? wgpuIncludeDir : undefined,
 			sdkPath,
-		];
+		});
 		writeNativeCompileFlags("macos", compileFlags);
 		await $`mkdir -p src/native/macos/build`;
 		await $`xcrun --sdk macosx clang++ -c src/native/macos/nativeWrapper.mm -o src/native/macos/build/nativeWrapper.o ${compileFlags}`;
@@ -2513,36 +2512,9 @@ async function buildNative() {
 					: []),
 			];
 			writeNativeCompileFlags("linux", compileFlags);
-			const compileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/nativeWrapper.o",
-				"src/native/linux/nativeWrapper.cpp",
-			];
-
-			await $`${compileCmd}`;
-
-			const waylandCaptureCompileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/wayland_screen_capture.o",
-				"src/native/linux/wayland_screen_capture.cpp",
-			];
-			await $`${waylandCaptureCompileCmd}`;
-
-			const waylandPipeWireCaptureCompileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/wayland_pipewire_capture.o",
-				"src/native/linux/wayland_pipewire_capture.cpp",
-			];
-			await $`${waylandPipeWireCaptureCompileCmd}`;
+			await compileLinuxWrapper(availableParallelism(), async ({ source, object }) => {
+				await $`g++ -c ${compileFlags} -o ${object} ${source}`;
+			});
 
 			// Link with WebKitGTK, AppIndicator, and optionally CEF libraries using weak linking
 			await $`mkdir -p src/native/build`;
@@ -2556,9 +2528,7 @@ async function buildNative() {
 				"-shared",
 				"-o",
 				"src/native/build/libNativeWrapper.so",
-				"src/native/linux/build/nativeWrapper.o",
-				"src/native/linux/build/wayland_screen_capture.o",
-				"src/native/linux/build/wayland_pipewire_capture.o",
+				...linuxWrapperObjects,
 				asarLib,
 				...pkgConfigLibs.split(/\s+/).filter((f) => f),
 				"-ldl",
@@ -2578,9 +2548,7 @@ async function buildNative() {
 					"-shared",
 					"-o",
 					"src/native/build/libNativeWrapper_cef.so",
-					"src/native/linux/build/nativeWrapper.o",
-					"src/native/linux/build/wayland_screen_capture.o",
-					"src/native/linux/build/wayland_pipewire_capture.o",
+					...linuxWrapperObjects,
 					"src/native/linux/build/cef_loader.o",
 					asarLib,
 					...pkgConfigLibs.split(/\s+/).filter((f) => f),
