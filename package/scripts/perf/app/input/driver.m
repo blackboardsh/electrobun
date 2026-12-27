@@ -16,6 +16,39 @@ static void again(unsigned delayMs) {
                    dispatch_get_main_queue(), ^{ press(); });
 }
 
+// The window action can reach the queue on a later turn. Never inject a
+// second steady-state event when a reply is slow. Its full delay counts.
+static void observeReply(NSWindow *window, NSString *expected, NSString *reply,
+                         uint64_t start, double dispatched) {
+    if ([window.title isEqualToString:reply]) {
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        ++completed;
+#ifdef INPUT_METAL_TIMING
+        // Only accepted dispatches count. Close the last observation
+        // window on the same schedule as the other input intervals.
+        fprintf(stderr, "Studio dispatch %d %.9f\n", completed, dispatched);
+        if (completed > samples) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                fprintf(stderr, "Studio dispatch end %.9f\n", CACurrentMediaTime());
+            });
+        }
+#endif
+        fprintf(stderr, "Studio input %d %llu\n", completed, (unsigned long long)elapsed);
+        if (completed <= samples) again(33);
+    } else if ([window.title isEqualToString:expected] && completed == 0) {
+        again(10);
+    } else if ([window.title isEqualToString:expected] &&
+               clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < NSEC_PER_SEC) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            observeReply(window, expected, reply, start, dispatched);
+        });
+    } else {
+        fprintf(stderr, "Studio input failed expected '%s', observed '%s' in window %ld, visible %d, key %d\n",
+                reply.UTF8String, window.title.UTF8String, (long)window.windowNumber, window.isVisible, window.isKeyWindow);
+    }
+}
+
 static void press(void) {
     // At startup, the window can be available before its view has a layout.
     if (++attempts > 250) {
@@ -59,6 +92,8 @@ static void press(void) {
 #ifdef INPUT_METAL_TIMING
     // Use the same monotonic timebase as the native Metal presenter.
     const double dispatched = CACurrentMediaTime();
+#else
+    const double dispatched = 0;
 #endif
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #ifdef EDITOR_CARET
@@ -67,30 +102,8 @@ static void press(void) {
     [window sendEvent:pair[0]];
     [window sendEvent:pair[1]];
 #endif
-    // setTitle in the guest callback enqueues a main-thread action.
-    // Check the title behind that action to measure the entire response path.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if ([window.title isEqualToString:reply]) {
-            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-            ++completed;
-#ifdef INPUT_METAL_TIMING
-            // Only accepted dispatches count. Close the last observation
-            // window on the same schedule as the other input intervals.
-            fprintf(stderr, "Studio dispatch %d %.9f\n", completed, dispatched);
-            if (completed > samples) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
-                               dispatch_get_main_queue(), ^{
-                    fprintf(stderr, "Studio dispatch end %.9f\n", CACurrentMediaTime());
-                });
-            }
-#endif
-            fprintf(stderr, "Studio input %d %llu\n", completed, (unsigned long long)elapsed);
-            if (completed <= samples) again(33);
-        } else if (completed == 0 && [window.title isEqualToString:expected]) {
-            again(10);
-        } else {
-            fprintf(stderr, "Studio input failed\n");
-        }
+        observeReply(window, expected, reply, start, dispatched);
     });
 }
 

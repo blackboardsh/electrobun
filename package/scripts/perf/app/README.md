@@ -148,7 +148,10 @@ no system-wide input and requires no accessibility privileges.
 The driver dispatches AppKit mouse events directly to the fixture NSWindow.
 The real GPU UI listener runs the guest's press handler, changes its reactive
 label and sets the window title to a new sequence number. The driver checks
-that title on the next main queue turn. Missing or reordered replies fail.
+that title on the next main queue turn. If the previous title remains during
+a steady input, the driver checks again at 1 ms intervals for up to one second.
+It measures the entire delay without resending the input. Missing or reordered
+replies fail.
 
 - `first_interactive_ms` is an upper bound from launch until the first
   successful click acknowledgement reaches the harness. It includes driver
