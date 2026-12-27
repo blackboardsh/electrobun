@@ -506,6 +506,36 @@ pub const TrayOptions = struct {
     handler: ?StatusItemHandler = null,
 };
 
+/// System preferences independent of an app's theme override. A null field
+/// means the platform has no information about that individual preference.
+pub const SystemAppearance = struct {
+    pub const ColorScheme = enum { light, dark };
+
+    color_scheme: ?ColorScheme,
+    /// Straight-alpha sRGB in 0xRRGGBBAA order.
+    accent_rgba: ?u32,
+    high_contrast: ?bool,
+    reduced_motion: ?bool,
+
+    fn decode(available: u32, flags: u32, accent: u32) SystemAppearance {
+        return .{
+            .color_scheme = if (available & 1 == 0) null else if (flags & 1 != 0) .dark else .light,
+            .accent_rgba = if (available & 2 == 0) null else accent,
+            .high_contrast = if (available & 4 == 0) null else flags & 4 != 0,
+            .reduced_motion = if (available & 8 == 0) null else flags & 8 != 0,
+        };
+    }
+};
+
+pub const SystemAppearanceChangeHandler = *const fn (SystemAppearance) void;
+const AppearanceCallback = *const fn (u32, u32, u32) callconv(.c) void;
+var appearance_handler: std.atomic.Value(?SystemAppearanceChangeHandler) = .init(null);
+
+fn appearanceChanged(available: u32, flags: u32, accent: u32) callconv(.c) void {
+    const notify = appearance_handler.load(.acquire) orelse return;
+    notify(SystemAppearance.decode(available, flags, accent));
+}
+
 pub const DisplayChangeHandler = *const fn () callconv(.c) void;
 
 // Wire snapshots are tightly packed doubles, independent of Zig struct layout.
@@ -1512,6 +1542,7 @@ pub const Core = struct {
     // not stop another one. Normal apps use one Core handle per process.
     updater_configured: bool = false,
     notification_handler_registered: bool = false,
+    appearance_registered: bool = false,
     display_change_registered: bool = false,
     webview_lifecycle_registered: bool = false,
     launch_wake_registered: bool = false,
@@ -1614,6 +1645,8 @@ pub const Core = struct {
     const SetWindowContentLimitsFn = *const fn (u32, f64, f64, f64, f64) callconv(.c) u32;
     const SetWindowResizableFn = *const fn (u32, bool) callconv(.c) u32;
     const SetWindowParentFn = *const fn (u32, u32, bool) callconv(.c) u32;
+    const GetSystemAppearanceFn = *const fn (*u32, *u32, *u32) callconv(.c) u32;
+    const SetSystemAppearanceChangeHandlerFn = *const fn (?AppearanceCallback) callconv(.c) u32;
     const SetDisplayChangeHandlerFn = *const fn (?DisplayChangeHandler) callconv(.c) u32;
     const CopyDisplayJsonFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
     const BestDisplayFn = *const fn ([*]const DisplayGeometry, u32, *const DisplayRect, *u32) callconv(.c) u32;
@@ -1785,6 +1818,8 @@ pub const Core = struct {
         set_window_content_limits: ?SetWindowContentLimitsFn,
         set_window_resizable: ?SetWindowResizableFn,
         set_window_parent: ?SetWindowParentFn,
+        get_system_appearance: ?GetSystemAppearanceFn,
+        set_system_appearance_change_handler: ?SetSystemAppearanceChangeHandlerFn,
         set_display_change_handler: ?SetDisplayChangeHandlerFn,
         copy_display_json: ?CopyDisplayJsonFn,
         best_display: ?BestDisplayFn,
@@ -1980,6 +2015,8 @@ pub const Core = struct {
                 .set_window_content_limits = lib.lookup(SetWindowContentLimitsFn, "electrobunSetWindowContentLimits"),
                 .set_window_resizable = lib.lookup(SetWindowResizableFn, "electrobunSetWindowResizable"),
                 .set_window_parent = lib.lookup(SetWindowParentFn, "electrobunSetWindowParent"),
+                .get_system_appearance = lib.lookup(GetSystemAppearanceFn, "electrobunGetSystemAppearance"),
+                .set_system_appearance_change_handler = lib.lookup(SetSystemAppearanceChangeHandlerFn, "electrobunSetSystemAppearanceChangeHandler"),
                 .set_display_change_handler = lib.lookup(SetDisplayChangeHandlerFn, "electrobunSetDisplayChangeHandler"),
                 .copy_display_json = lib.lookup(CopyDisplayJsonFn, "electrobunCopyDisplayJSON"),
                 .best_display = lib.lookup(BestDisplayFn, "electrobunBestDisplay"),
@@ -2087,6 +2124,7 @@ pub const Core = struct {
 
     pub fn close(self: *Core) void {
         if (self.instance_primary) self.releaseInstance() catch {};
+        if (self.appearance_registered) self.setSystemAppearanceChangeHandler(null) catch {};
         if (self.display_change_registered) self.setDisplayChangeHandler(null) catch {};
         if (self.webview_lifecycle_registered) self.setWebviewLifecycleWakeHandler(null) catch {};
         if (self.launch_wake_registered) self.setLaunchWakeHandler(null) catch {};
@@ -3272,6 +3310,32 @@ pub const Core = struct {
 
     pub fn physicalToLogical(self: *Core, display: Display, pixels: Rect) !Rect {
         return convertDisplay(self.symbols.physical_to_logical, display, pixels);
+    }
+
+    /// Read once without installing an observer.
+    pub fn getSystemAppearance(self: *Core) !SystemAppearance {
+        const get = self.symbols.get_system_appearance orelse return error.Unavailable;
+        var available: u32 = 0;
+        var flags: u32 = 0;
+        var accent: u32 = 0;
+        try checkCoreStatus(get(&available, &flags, &accent));
+        return SystemAppearance.decode(available, flags, accent);
+    }
+
+    /// Register one process-wide handler, then read the initial snapshot.
+    /// The handler receives subsequent changes on the native UI thread.
+    /// Enqueue the value, serialize changes on the owner, pass null to detach.
+    pub fn setSystemAppearanceChangeHandler(self: *Core, handler: ?SystemAppearanceChangeHandler) !void {
+        const set = self.symbols.set_system_appearance_change_handler orelse return error.Unavailable;
+        if (handler != null and self.symbols.get_system_appearance == null) return error.Unavailable;
+        const previous = self.appearance_registered;
+        const old = appearance_handler.swap(handler, .acq_rel);
+        self.appearance_registered = handler != null;
+        errdefer {
+            self.appearance_registered = previous;
+            appearance_handler.store(old, .release);
+        }
+        try checkCoreStatus(set(if (handler != null) appearanceChanged else null));
     }
 
     /// One process-wide callback. Schedule a snapshot refresh on the app loop.
@@ -5485,6 +5549,57 @@ test "display geometry preserves mixed scales, negative origins and snapshot ind
     const pixels = try core.logicalToPhysical(display, logical);
     try std.testing.expectEqual(30, pixels.x);
     try std.testing.expectEqual(logical, try core.physicalToLogical(display, pixels));
+}
+
+test "system appearance keeps unknown fields distinct from false and restores failed changes" {
+    const Native = struct {
+        var status: u32 = 0;
+        var callback: ?AppearanceCallback = null;
+        var received: ?SystemAppearance = null;
+        fn get(available: *u32, flags: *u32, accent: *u32) callconv(.c) u32 {
+            available.* = 5;
+            flags.* = 8;
+            accent.* = 0xffffffff;
+            return status;
+        }
+        fn set(next: ?AppearanceCallback) callconv(.c) u32 {
+            if (status == 0) callback = next;
+            return status;
+        }
+        fn receive(value: SystemAppearance) void {
+            received = value;
+        }
+    };
+    var core: Core = undefined;
+    core.appearance_registered = false;
+    core.symbols.get_system_appearance = null;
+    core.symbols.set_system_appearance_change_handler = null;
+    try std.testing.expectError(error.Unavailable, core.getSystemAppearance());
+    try std.testing.expectError(error.Unavailable, core.setSystemAppearanceChangeHandler(Native.receive));
+    core.symbols.set_system_appearance_change_handler = Native.set;
+    try std.testing.expectError(error.Unavailable, core.setSystemAppearanceChangeHandler(Native.receive));
+    core.symbols.get_system_appearance = Native.get;
+    const snapshot = try core.getSystemAppearance();
+    try std.testing.expect(snapshot.color_scheme == .light and snapshot.accent_rgba == null);
+    try std.testing.expect(snapshot.high_contrast == false and snapshot.reduced_motion == null);
+    try std.testing.expect(!core.appearance_registered and Native.callback == null);
+    Native.status = 9;
+    try std.testing.expectError(error.Closed, core.getSystemAppearance());
+    try std.testing.expectError(error.Closed, core.setSystemAppearanceChangeHandler(Native.receive));
+    try std.testing.expect(!core.appearance_registered and appearance_handler.load(.acquire) == null);
+    Native.status = 0;
+    try core.setSystemAppearanceChangeHandler(Native.receive);
+    try std.testing.expect(core.appearance_registered and Native.received == null);
+    Native.status = 4;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.setSystemAppearanceChangeHandler(null));
+    try std.testing.expect(core.appearance_registered);
+    Native.callback.?(11, 9, 0x89abcdef);
+    const value = Native.received.?;
+    try std.testing.expect(value.color_scheme == .dark and value.accent_rgba == 0x89abcdef);
+    try std.testing.expect(value.high_contrast == null and value.reduced_motion == true);
+    Native.status = 0;
+    try core.setSystemAppearanceChangeHandler(null);
+    try std.testing.expect(!core.appearance_registered and Native.callback == null and appearance_handler.load(.acquire) == null);
 }
 
 test "display change handler may detach during a wake and failed registrations roll back" {
