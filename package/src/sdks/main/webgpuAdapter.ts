@@ -3,7 +3,8 @@ import { WGPUView } from "./core/WGPUView";
 import { GpuWindow } from "./core/GpuWindow";
 import WGPU from "./webGPU";
 import { WGPUBridge, webgpuReadbackSymbols, webgpuStatusSymbols } from "./proc/native";
-import { ptr, toArrayBuffer, type Pointer, JSCallback } from "bun:ffi";
+import { ptr, toArrayBuffer, type Pointer } from "bun:ffi";
+import { createWebgpuStatusWriter } from "./webgpuStatus";
 import { inflateSync } from "zlib";
 import {
 	mapLoadOp,
@@ -125,7 +126,6 @@ const WGPUBufferUsage_Indirect = 0x0000000000000100n;
 const WGPUBufferUsage_QueryResolve = 0x0000000000000200n;
 const WGPUMapMode_Read = 0x0000000000000001n;
 const WGPUMapMode_Write = 0x0000000000000002n;
-const WGPUCallbackMode_AllowSpontaneous = 0x00000003;
 const WGPUBufferMapState_Mapped = 0x00000003;
 const WGPUStatus_Success = 0x00000001; // MapAsync and QueueWorkDone
 const WGPUColorWriteMask_All = 0x000000000000000F;
@@ -166,41 +166,7 @@ function receiveStatus(status: number, requestId: number) {
 	STATUS_RESOLVERS.get(Number(requestId))?.(status === WGPUStatus_Success);
 }
 
-function createStatusCallbacks() {
-	const symbols = webgpuStatusSymbols();
-	if (symbols) {
-		const map = symbols.wgpuBufferMapStatusCallbackShim();
-		const queue = symbols.wgpuQueueWorkDoneStatusCallbackShim();
-		if (map && queue) return {
-			native: { map, queue },
-			notify: new JSCallback(receiveStatus, {
-				args: ["u32", "ptr"], returns: "void", threadsafe: true,
-			}),
-		};
-	}
-
-	// Older wrappers forward Dawn's callback verbatim. Microsoft x64 passes
-	// the 16-byte WGPUStringView indirectly. SysV x64 and AArch64 pass its
-	// data and length in two integer slots, including on Windows ARM64.
-	const indirect = process.platform === "win32" && process.arch === "x64";
-	return {
-		native: null,
-		notify: new JSCallback(
-			indirect
-				? (status, _message, id, _unused) => receiveStatus(status, id)
-				: (status, _data, _length, id, _unused) => receiveStatus(status, id),
-			{
-				args: indirect ? ["u32", "ptr", "ptr", "ptr"] : ["u32", "ptr", "u64", "ptr", "ptr"],
-				returns: "void",
-				threadsafe: true,
-			},
-		),
-	};
-}
-
-// One private callback lives with this worker. A timeout discards only its
-// token. Dawn may still call notify long after a queue or buffer is gone.
-let statusCallbacks: ReturnType<typeof createStatusCallbacks> | undefined;
+const makeStatusCallbackInfo = createWebgpuStatusWriter(webgpuStatusSymbols, receiveStatus);
 
 function toBigInt(value: unknown, fallback = 0n) {
 	if (typeof value === "bigint") return value;
@@ -621,17 +587,6 @@ function makeComputePassDescriptor() {
 	writePtr(view, 8, 0);
 	writeU64(view, 16, 0n);
 	writePtr(view, 24, 0);
-	return { buffer, ptr: ptr(buffer) };
-}
-
-function makeStatusCallbackInfo(kind: "map" | "queue", requestId: number) {
-	const { native, notify } = statusCallbacks ??= createStatusCallbacks();
-	const buffer = new ArrayBuffer(40);
-	const view = new DataView(buffer);
-	writeU32(view, 8, WGPUCallbackMode_AllowSpontaneous);
-	writePtr(view, 16, native?.[kind] ?? notify.ptr);
-	writePtr(view, 24, requestId);
-	writePtr(view, 32, native ? notify.ptr : 0);
 	return { buffer, ptr: ptr(buffer) };
 }
 
