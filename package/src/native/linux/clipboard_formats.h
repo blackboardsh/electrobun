@@ -54,9 +54,16 @@ inline GtkClipboard* selection() {
 // detection and report either HTML target accepted by read() as one format.
 inline std::string availableFormats() {
     auto* clipboard = selection();
+    if (!clipboard) return {};
+    // A cached target list can still describe the previous owner directly
+    // after clear. Request TARGETS from the selection itself, without
+    // asking the provider for any of its text, image or file contents.
+    std::unique_ptr<GtkSelectionData, decltype(&gtk_selection_data_free)> offered(
+        gtk_clipboard_wait_for_contents(clipboard, gdk_atom_intern_static_string("TARGETS")),
+        gtk_selection_data_free);
     g_autofree GdkAtom* targets = nullptr;
     gint count = 0;
-    if (!clipboard || !gtk_clipboard_wait_for_targets(clipboard, &targets, &count) || count <= 0)
+    if (!offered || !gtk_selection_data_get_targets(offered.get(), &targets, &count) || count <= 0)
         return {};
 
     std::string result;
