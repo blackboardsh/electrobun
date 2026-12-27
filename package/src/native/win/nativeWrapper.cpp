@@ -3669,6 +3669,12 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     g_retainedAbstractViews[view->webviewId] = view;
 }
 
+static std::shared_ptr<AbstractView> downloadView(uint32_t id) {
+    std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+    const auto it = g_retainedAbstractViews.find(id);
+    return it == g_retainedAbstractViews.end() ? nullptr : it->second;
+}
+
 static std::shared_ptr<AbstractView> findRetainedAbstractView(AbstractView* handle) {
     // The core can race a window close before reaching the native dispatcher.
     // Compare opaque addresses without dereferencing a possibly retired handle.
@@ -3910,6 +3916,7 @@ public:
         if (!isSandboxed || guard || !canInstallGuard || !pendingUrl.empty() || !pendingHtml.empty()) return 2;
         setNavigationRulesFromJSON(rules);
         guard = callback;
+        if (downloads) downloads->shutdown();
         return 0;
     }
 
@@ -3931,6 +3938,10 @@ public:
         remove();
         return false;
     }
+
+    std::shared_ptr<WebView2Downloads> downloads;
+    EventRegistrationToken downloadToken{};
+    bool hasDownloadHook = false;
 
     std::shared_ptr<WebView2Navigation> navigation;
     std::string partitionIdentifier;
@@ -4167,6 +4178,12 @@ public:
     void remove() override {
         removed = true;
         if (navigation) navigation->output.invalidate();
+        if (downloads) downloads->shutdown();
+        if (webview && hasDownloadHook) {
+            ComPtr<ICoreWebView2_4> engine;
+            if (SUCCEEDED(webview.As(&engine))) engine->remove_DownloadStarting(downloadToken);
+            hasDownloadHook = false;
+        }
         navigation.reset();
         isCreationComplete = false;
         nativeWindow.reset();
@@ -8359,7 +8376,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }).Get(), nullptr);
                             const HRESULT outputProcessFailed = webview->add_ProcessFailed(
                                 Callback<ICoreWebView2ProcessFailedEventHandler>(
-                                    [navigation](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                                    [navigation, owner](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                                        if (auto active = owner.lock(); active && active->downloads) {
+                                            COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+                                            if (SUCCEEDED(args->get_ProcessFailedKind(&kind)) &&
+                                                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                                                active->downloads->shutdown();
+                                        }
                                         if (auto current = navigation.lock()) current->processFailed(args);
                                         return S_OK;
                                     }).Get(), nullptr);
@@ -8583,9 +8606,16 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 
                             // Add file dialog handlers only for custom behavior. Standard
                             // <input type="file"> dialogs remain WebView2's responsibility.
-                            EventRegistrationToken downloadToken{};
                             const HRESULT downloadHook = electrobun::installWebView2DownloadHook(
-                                webview.Get(), owner, combinedScript.empty() ? nullptr : saveWebView2Download, &downloadToken);
+                                webview.Get(), owner, combinedScript.empty() ? nullptr : saveWebView2Download, &view->downloadToken);
+                            view->hasDownloadHook = SUCCEEDED(downloadHook);
+                            if (view->downloads && !view->hasDownloadHook) {
+                                // Opt-in can precede asynchronous controller creation.
+                                // Never replay a queued URL without its preflight.
+                                view->setCreationFailed(true);
+                                view->remove();
+                                return E_FAIL;
+                            }
                             if (!view->guardHooksReady(SUCCEEDED(popupHook) && SUCCEEDED(navigationHook) &&
                                     SUCCEEDED(permissionHook) && SUCCEEDED(downloadHook))) return E_FAIL;
 
@@ -13564,6 +13594,36 @@ ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool ena
     (void)enabled;
     // This option intentionally targets macOS WKWebView, not WebView2 or CEF.
     return false;
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewDownloads(uint32_t id, DownloadObserver observer) {
+    if (!observer) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto owner = downloadView(id);
+        if (!owner) return 6;
+        auto view = std::dynamic_pointer_cast<WebView2View>(owner);
+        if (!view) return 1; // CEF does not use WebView2 deferrals.
+        if (view->isRemoved() || view->hasCreationFailed()) return 6;
+        if (view->guarded()) return 2;
+        if (view->getWebView() && !view->hasDownloadHook) return 1;
+        if (view->downloads) return 8;
+        try { view->downloads = std::make_shared<WebView2Downloads>(id, observer); }
+        catch (...) { return 4; }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t controlWebviewDownload(
+    uint32_t id, uint32_t downloadId, uint32_t action, const char* destination) {
+    if (!downloadId || action < 1 || action > 4 || (action == 1) != (destination != nullptr)) return 5;
+    // Dispatch is synchronous. The session copies the destination before
+    // approving the deferral and does not retain the caller's pointer.
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto view = std::dynamic_pointer_cast<WebView2View>(downloadView(id));
+        if (!view || view->isRemoved() || !view->downloads) return 6;
+        if (view->guarded()) return 2;
+        return view->downloads->control(downloadId, action, destination);
+    });
 }
 
 ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
