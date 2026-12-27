@@ -532,6 +532,7 @@ static electrobun::WebviewHTML::Snapshot inlineHTMLForWebview(uint32_t id) {
 }
 
 // Global map to store container views by window handle
+static PendingResizeQueue<AbstractView> g_pendingResizeQueue;
 static std::map<HWND, std::unique_ptr<ContainerView>> g_containerViews;
 static GetMimeType g_getMimeType = nullptr;
 static GetHTMLForWebviewSync g_getHTMLForWebviewSync = nullptr;
@@ -3687,7 +3688,9 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
 
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
     webviewHTML.attach(view->webviewId, view.get());
-    g_retainedAbstractViews[view->webviewId] = view;
+    auto& slot = g_retainedAbstractViews[view->webviewId];
+    g_pendingResizeQueue.track(view, slot);
+    slot = view;
 }
 
 static std::shared_ptr<AbstractView> retainedWebviewById(uint32_t id) {
@@ -3742,7 +3745,9 @@ static void retainWGPUView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
     std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
-    g_retainedWGPUViews[view->webviewId] = view;
+    auto& slot = g_retainedWGPUViews[view->webviewId];
+    g_pendingResizeQueue.track(view, slot);
+    slot = view;
 }
 
 static std::shared_ptr<AbstractView> takeRetainedWGPUView(AbstractView* view) {
@@ -3774,21 +3779,17 @@ static void releaseRetainedWGPUView(AbstractView* view) {
 }
 
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 
 static void drainPendingResizes() {
     g_pendingResizeScheduled.store(false);
-    auto items = g_pendingResizeQueue.drain();
-    for (void* item : items) {
-        AbstractView* view = static_cast<AbstractView*>(item);
-        if (!view) continue;
+    g_pendingResizeQueue.drain([](AbstractView& view) {
         RECT frame = {};
         std::string masks;
-        if (view->consumePendingResize(frame, masks)) {
-            view->resize(frame, masks.c_str());
+        if (view.consumePendingResize(frame, masks)) {
+            view.resize(frame, masks.c_str());
         }
-    }
+    });
 }
 
 static void schedulePendingResizeDrain() {
@@ -9773,14 +9774,11 @@ ELECTROBUN_EXPORT void loadURLInWebView(AbstractView *abstractView, const char *
     });
 }
 
+static void queueResize(AbstractView*, double, double, double, double, const char*);
+
 ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView *abstractView, double x, double y, double width, double height) {
     if (!abstractView) return;
-    abstractView->setLogicalFrame(x, y, width, height);
-    const RECT bounds = electrobun::logicalToPhysicalRect(
-        x, y, width, height, abstractView->parentDpi());
-    abstractView->storePendingResize(bounds, "");
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, x, y, width, height, "");
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView *abstractView, BOOL transparent) {
@@ -14714,18 +14712,20 @@ ELECTROBUN_EXPORT void resizeWebview(AbstractView *abstractView, double x, doubl
         ::log("ERROR: Invalid AbstractView in resizeWebview");
         return;
     }
-    if (width == -1 && height == -1 && masksJson && *masksJson) {
-        abstractView->storePendingMask(masksJson);
-        g_pendingResizeQueue.enqueue(abstractView);
-        schedulePendingResizeDrain();
-        return;
-    }
-    abstractView->setLogicalFrame(x, y, width, height);
-    const RECT bounds = electrobun::logicalToPhysicalRect(
-        x, y, width, height, abstractView->parentDpi());
-    abstractView->storePendingResize(bounds, masksJson);
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, x, y, width, height, masksJson);
+}
+
+static void queueResize(AbstractView* handle, double x, double y, double width, double height, const char* masks) {
+    const bool first = g_pendingResizeQueue.enqueue(handle, [&](AbstractView* abstractView) {
+        if (width == -1 && height == -1 && masks && *masks) {
+            abstractView->storePendingMask(masks);
+            return;
+        }
+        abstractView->setLogicalFrame(x, y, width, height);
+        const RECT bounds = electrobun::logicalToPhysicalRect(x, y, width, height, abstractView->parentDpi());
+        abstractView->storePendingResize(bounds, masks);
+    });
+    if (first) schedulePendingResizeDrain();
 }
 
 // Internal function to stop window movement (without export linkage)

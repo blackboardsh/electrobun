@@ -17,6 +17,7 @@ using namespace electrobun;
 // The same GTK bootstrap used by initializeCEF(). The test owns the GLib
 // context, which lets the real wrapper dispatch to this thread inline.
 void initializeGTK();
+void runPendingResizeQueueTests();
 struct AbstractView;
 using Pointer = void (*)(void*, uint32_t, double, double, double, double, uint32_t);
 using Key = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const char*, const char*);
@@ -44,6 +45,7 @@ void* wgpuViewGetNativeDisplay(AbstractView*);
 void wgpuViewSetUIHandlers(AbstractView*, void*, Pointer, Key, Text, void (*)(void*, double));
 void wgpuViewSetUIDestroyHandler(AbstractView*, void*, void (*)(void*));
 void wgpuViewRequestFrame(AbstractView*);
+void wgpuViewSetFrame(AbstractView*, double, double, double, double);
 void wgpuViewRemove(AbstractView*);
 }
 
@@ -220,6 +222,7 @@ struct Parent {
 }
 
 int main() {
+    runPendingResizeQueueTests();
     checkOSRInput();
     initializeGTK();
     auto* context = g_main_context_default();
@@ -235,10 +238,12 @@ int main() {
         assert(parent.display != sibling.display);
         auto* child = parent.addView(parent.id * 2 + 1);
         assert(wgpuViewGetNativeDisplay(child) == parent.display);
+        wgpuViewSetFrame(child, 1, 2, 64, 32);
         wgpuViewRemove(child);
         assert(parent.destroyed == 1);
         parent.destroyed = 0;
         parent.ping();
+        wgpuViewSetFrame(parent.view, 2, 1, 64, 32);
         if (!parent.close(i & 1)) ++leaked;
         sibling.ping();
     }

@@ -553,6 +553,7 @@ static std::atomic<bool> g_checkedForCEF{false};
 
 // Browser views and WGPU views have independent ID allocators. Keep their
 // ownership registries separate so equal IDs cannot replace one another.
+static PendingResizeQueue<AbstractView> g_pendingResizeQueue;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_webviewMap;
 static std::mutex g_webviewMapMutex;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_wgpuViewMap;
@@ -2851,27 +2852,24 @@ public:
 };
 
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 
 static void drainPendingResizes() {
     g_pendingResizeScheduled.store(false);
-    auto items = g_pendingResizeQueue.drain();
-    for (void* item : items) {
-        AbstractView* view = static_cast<AbstractView*>(item);
-        if (!view) continue;
+    g_pendingResizeQueue.drain([](AbstractView& view) {
+        if (view.isRemoved) return;
         LogicalRect frame = {};
         std::string masks;
-        if (view->consumePendingResize(frame, masks)) {
+        if (view.consumePendingResize(frame, masks)) {
             if (frame.width == -1 && frame.height == -1) {
-                view->maskJSON = masks;
-                if (masks.empty() || masks == "[]") view->removeMasks();
-                else view->applyVisualMask();
+                view.maskJSON = masks;
+                if (masks.empty() || masks == "[]") view.removeMasks();
+                else view.applyVisualMask();
             } else {
-                view->resizeLogical(frame, masks.c_str());
+                view.resizeLogical(frame, masks.c_str());
             }
         }
-    }
+    });
 }
 
 static void schedulePendingResizeDrain() {
@@ -2880,6 +2878,13 @@ static void schedulePendingResizeDrain() {
         drainPendingResizes();
         return G_SOURCE_REMOVE;
     }, nullptr);
+}
+
+static void queueResize(AbstractView* handle, const LogicalRect& frame, const char* masks) {
+    const bool first = g_pendingResizeQueue.enqueue(handle, [&](AbstractView* view) {
+        view->storePendingResize(frame, masks);
+    });
+    if (first) schedulePendingResizeDrain();
 }
 
 // Helper function implementation - calls AbstractView's navigation rules method
@@ -5154,6 +5159,8 @@ public:
         // parent XID may not be destroyed until paint/input callbacks detach.
         isRemoved = true;
         osr_input_.reset();
+        // A parent close can bypass webviewRemove on the FFI thread.
+        g_pendingResizeQueue.remove(this);
 
         // Remove from global webview map first
         {
@@ -8041,7 +8048,9 @@ AbstractView* initCEFWebview(uint32_t webviewId,
             {
                 std::lock_guard<std::mutex> lock(g_webviewMapMutex);
                 webviewHTML.attach(webviewId, webview.get());
-                g_webviewMap[webviewId] = webview;
+                auto& slot = g_webviewMap[webviewId];
+                g_pendingResizeQueue.track(webview, slot);
+                slot = webview;
             }
 
             // Apply deferred initial transparent/passthrough state now that view is ready
@@ -8121,7 +8130,9 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
             {
                 std::lock_guard<std::mutex> lock(g_webviewMapMutex);
                 webviewHTML.attach(webviewId, webview.get());
-                g_webviewMap[webviewId] = webview;
+                auto& slot = g_webviewMap[webviewId];
+                g_pendingResizeQueue.track(webview, slot);
+                slot = webview;
             }
             
             // Webview created successfully
@@ -8384,7 +8395,9 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
 
     {
         std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-        g_wgpuViewMap[webviewId] = view;
+        auto& slot = g_wgpuViewMap[webviewId];
+        g_pendingResizeQueue.track(view, slot);
+        slot = view;
     }
 
     return view.get();
@@ -8401,10 +8414,7 @@ ELECTROBUN_EXPORT void loadURLInWebView(AbstractView* abstractView, const char* 
 
 ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView* abstractView, double x, double y, double width, double height) {
     if (!abstractView) return;
-    LogicalRect frame = {x, y, width, height};
-    abstractView->storePendingResize(frame, "");
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, {x, y, width, height}, "");
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView* abstractView, bool transparent) {
@@ -10711,18 +10721,9 @@ void updateActiveWebviewForMousePosition(uint32_t windowId, int mouseX, int mous
 }
 
 ELECTROBUN_EXPORT void resizeWebview(AbstractView* abstractView, double x, double y, double width, double height, const char* masksJson) {
-    if (!abstractView) {
-        return;
-    }
-    
-    if (abstractView->isRemoved) {
-        return;
-    }
-
-    LogicalRect frame = {x, y, width, height};
-    abstractView->storePendingResize(frame, masksJson);
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    if (!abstractView) return;
+    const LogicalRect frame = {x, y, width, height};
+    queueResize(abstractView, frame, masksJson);
 }
 
 ELECTROBUN_EXPORT void evaluateJavaScriptWithNoCompletion(AbstractView* abstractView, const char* js) {
@@ -12224,7 +12225,10 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
             for (auto& webview : container->abstractViews) {
                 if (webview && !dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    g_webviewMap.erase(webview->webviewId);
+                    auto it = g_webviewMap.find(webview->webviewId);
+                    if (it != g_webviewMap.end() && it->second == webview) {
+                        g_webviewMap.erase(it);
+                    }
                 }
             }
         }
