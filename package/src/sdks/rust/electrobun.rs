@@ -221,7 +221,7 @@ pub enum InstanceRole {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchError {
+pub enum DesktopError {
     Unavailable,
     Denied,
     Cancelled,
@@ -235,16 +235,19 @@ pub enum LaunchError {
     UnknownStatus(u32),
 }
 
-impl std::fmt::Display for LaunchError {
+/// Launch operations use the same status codes as the other desktop APIs.
+pub use DesktopError as LaunchError;
+
+impl std::fmt::Display for DesktopError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "launch operation failed ({self:?})")
+        write!(formatter, "desktop operation failed ({self:?})")
     }
 }
 
-impl std::error::Error for LaunchError {}
+impl std::error::Error for DesktopError {}
 
-fn launch_status(status: u32, required: u32) -> Result<(), LaunchError> {
-    use LaunchError::*;
+fn desktop_status(status: u32, required: u32) -> Result<(), DesktopError> {
+    use DesktopError::*;
     Err(match status {
         0 => return Ok(()),
         1 => Unavailable,
@@ -578,6 +581,82 @@ pub struct Display {
     pub work_area: Rect,
     pub scale_factor: f64,
     pub is_primary: bool,
+}
+
+/// Called on the UI thread. Schedule a fresh snapshot on the application
+/// loop, without blocking, unwinding or dropping the last Core reference.
+pub type DisplayChangeHandler = extern "C" fn();
+type SetDisplayChangeFn = unsafe extern "C" fn(Option<DisplayChangeHandler>) -> u32;
+type CopyDisplayFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
+type ConvertDisplayFn = unsafe extern "C" fn(*const f64, *const f64, *mut f64) -> u32;
+
+fn read_display_snapshot(copy: CopyDisplayFn, primary: bool) -> Result<String, DesktopError> {
+    let mut bytes = vec![0; 4096];
+    for _ in 0..4 {
+        let mut len = 0;
+        let status = unsafe {
+            copy(
+                primary.into(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                &mut len,
+            )
+        };
+        match desktop_status(status, len) {
+            Ok(()) if len > 0 && len as usize <= bytes.len() => {
+                bytes.truncate(len as usize);
+                return String::from_utf8(bytes).map_err(|_| DesktopError::InvalidResponse);
+            }
+            Err(DesktopError::BufferTooSmall(n)) if n > bytes.len() && n <= 1 << 20 => {
+                bytes.resize(n, 0);
+            }
+            Ok(()) | Err(DesktopError::BufferTooSmall(_)) => {
+                return Err(DesktopError::InvalidResponse)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(DesktopError::WouldBlock)
+}
+
+// Keep the Rust SDK's public layout independent of Core's packed doubles.
+fn rect_values(rect: Rect) -> [f64; 4] {
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+fn display_record(display: &Display) -> [f64; 6] {
+    let [x, y, width, height] = rect_values(display.bounds);
+    [
+        x,
+        y,
+        width,
+        height,
+        display.scale_factor,
+        u8::from(display.is_primary).into(),
+    ]
+}
+
+fn convert_rect(
+    convert: ConvertDisplayFn,
+    display: &Display,
+    input: Rect,
+) -> Result<Rect, DesktopError> {
+    let mut out = [0.0; 4];
+    desktop_status(
+        unsafe {
+            convert(
+                display_record(display).as_ptr(),
+                rect_values(input).as_ptr(),
+                out.as_mut_ptr(),
+            )
+        },
+        0,
+    )?;
+    let [x, y, width, height] = out;
+    if !out.iter().all(|n| n.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return Err(DesktopError::InvalidResponse);
+    }
+    Ok(Rect::new(x, y, width, height))
 }
 
 #[derive(Clone)]
@@ -2590,6 +2669,7 @@ pub struct Core {
     insights_configured: AtomicBool,
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
+    display_unregister: Mutex<Option<SetDisplayChangeFn>>,
     tray_owner: usize,
     updater: UpdaterBinding,
 }
@@ -2759,6 +2839,7 @@ impl Core {
             insights,
             launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
+            display_unregister: Mutex::new(None),
             tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
             insights_configured: AtomicBool::new(false),
             updater,
@@ -3223,6 +3304,45 @@ impl Core {
         }
         self.ensure_last_call_succeeded()?;
         Ok(Rect::new(x, y, width, height))
+    }
+
+    /// Change size constraints in logical content units, excluding window
+    /// decorations. Zero clears the corresponding limit. Values must be
+    /// finite and in 0..=1,000,000. Active minima cannot exceed maxima.
+    pub fn set_window_content_limits(
+        &self,
+        window_id: u32,
+        min_width: f64,
+        min_height: f64,
+        max_width: f64,
+        max_height: f64,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, f64, f64, f64, f64) -> u32 =
+            self.desktop_symbol("electrobunSetWindowContentLimits")?;
+        desktop_status(
+            unsafe { set(window_id, min_width, min_height, max_width, max_height) },
+            0,
+        )
+    }
+
+    /// Enable or disable interactive resizing of a live window.
+    pub fn set_window_resizable(&self, window_id: u32, enabled: bool) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, bool) -> u32 =
+            self.desktop_symbol("electrobunSetWindowResizable")?;
+        desktop_status(unsafe { set(window_id, enabled) }, 0)
+    }
+
+    /// Set ownership, optionally making the child modal. Pass parent ID 0
+    /// and modal=false to detach. A conflicting modal child returns WouldBlock.
+    pub fn set_window_parent(
+        &self,
+        child_id: u32,
+        parent_id: u32,
+        modal: bool,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, u32, bool) -> u32 =
+            self.desktop_symbol("electrobunSetWindowParent")?;
+        desktop_status(unsafe { set(child_id, parent_id, modal) }, 0)
     }
 
     /// Window-local content area in logical pixels, excluding decorations.
@@ -3827,22 +3947,109 @@ impl Core {
         unsafe { (self.symbols.is_dock_icon_visible)() }
     }
 
-    pub fn get_primary_display(&self) -> Result<Display, String> {
-        let ptr = unsafe { (self.symbols.get_primary_display)() };
+    fn desktop_symbol<T: Copy>(&self, name: &str) -> Result<T, DesktopError> {
+        self._lib
+            .symbol(name)
+            .map_err(|_| DesktopError::Unavailable)
+    }
+
+    // The allocating wrapper must release its own JSON. Only use legacy
+    // pointers when the copy ABI or its wrapper-side release is unavailable.
+    fn display_json(&self, primary: bool) -> Result<String, String> {
+        let copy: Result<CopyDisplayFn, _> = self.desktop_symbol("electrobunCopyDisplayJSON");
+        if let Ok(copy) = copy {
+            match read_display_snapshot(copy, primary) {
+                Ok(text) => return Ok(text),
+                Err(DesktopError::Unavailable) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let get = if primary {
+            self.symbols.get_primary_display
+        } else {
+            self.symbols.get_all_displays
+        };
+        let ptr = unsafe { get() };
         if ptr.is_null() {
             return Err(self.last_error());
         }
-        let json = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
-        Ok(parse_display_json(&json))
+        Ok(unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() })
+    }
+
+    pub fn get_primary_display(&self) -> Result<Display, String> {
+        Ok(parse_display_json(&self.display_json(true)?))
     }
 
     pub fn get_all_displays(&self) -> Result<Vec<Display>, String> {
-        let ptr = unsafe { (self.symbols.get_all_displays)() };
-        if ptr.is_null() {
-            return Err(self.last_error());
+        Ok(parse_display_array_json(&self.display_json(false)?))
+    }
+
+    /// Subscribe once the UI loop is running, then read the initial snapshot.
+    /// A wake may cover multiple changes. Pass None to detach before stopping
+    /// the UI loop. Concurrent or reentrant changes return WouldBlock.
+    pub fn set_display_change_handler(
+        &self,
+        handler: Option<DisplayChangeHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetDisplayChangeFn = self.desktop_symbol("electrobunSetDisplayChangeHandler")?;
+        let mut unregister = self
+            .display_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// Index into the supplied snapshot with the greatest overlap, or the
+    /// nearest display when the global logical rectangle is off screen.
+    pub fn best_display(&self, displays: &[Display], logical: Rect) -> Result<usize, DesktopError> {
+        let best: unsafe extern "C" fn(*const f64, u32, *const f64, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunBestDisplay")?;
+        let count = u32::try_from(displays.len()).map_err(|_| DesktopError::InvalidArgument)?;
+        let records: Vec<_> = displays.iter().map(display_record).collect();
+        let mut index = u32::MAX;
+        desktop_status(
+            unsafe {
+                best(
+                    records.as_ptr().cast(),
+                    count,
+                    rect_values(logical).as_ptr(),
+                    &mut index,
+                )
+            },
+            0,
+        )?;
+        if index >= count {
+            return Err(DesktopError::InvalidResponse);
         }
-        let json = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
-        Ok(parse_display_array_json(&json))
+        Ok(index as usize)
+    }
+
+    /// Convert a global logical rectangle to display-local backing pixels.
+    pub fn logical_to_physical(
+        &self,
+        display: &Display,
+        logical: Rect,
+    ) -> Result<Rect, DesktopError> {
+        convert_rect(
+            self.desktop_symbol("electrobunLogicalToPhysical")?,
+            display,
+            logical,
+        )
+    }
+
+    /// Convert display-local backing pixels to global logical coordinates.
+    pub fn physical_to_logical(
+        &self,
+        display: &Display,
+        pixels: Rect,
+    ) -> Result<Rect, DesktopError> {
+        convert_rect(
+            self.desktop_symbol("electrobunPhysicalToLogical")?,
+            display,
+            pixels,
+        )
     }
 
     pub fn get_cursor_screen_point(&self) -> Result<Point, String> {
@@ -4227,7 +4434,7 @@ impl Core {
             .map_err(|_| LaunchError::WouldBlock)?;
         let mut primary = u32::MAX;
         let status = unsafe { claim(request.as_ptr(), request.len() as u32, &mut primary) };
-        launch_status(status, 0)?;
+        desktop_status(status, 0)?;
         match primary {
             0 => Ok(InstanceRole::Forwarded),
             1 => {
@@ -4254,7 +4461,7 @@ impl Core {
             .launch
             .try_lock()
             .map_err(|_| LaunchError::WouldBlock)?;
-        launch_status(unsafe { set(handler) }, 0)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
         state.unregister = handler.map(|_| set);
         Ok(())
     }
@@ -4277,7 +4484,7 @@ impl Core {
         let capacity = bytes.len().min(1 << 20) as u32;
         let mut len = 0;
         let status = unsafe { read(data, capacity, &mut len) };
-        match launch_status(status, len) {
+        match desktop_status(status, len) {
             Ok(()) if len > 0 && len <= capacity => Ok(len as usize),
             Ok(()) => Err(LaunchError::InvalidResponse),
             Err(LaunchError::BufferTooSmall(_)) if len <= capacity || len > 1 << 20 => {
@@ -4448,6 +4655,14 @@ impl Drop for Core {
             unsafe { release() };
         }
         if let Some(unregister) = launch.unregister.take() {
+            unsafe { unregister(None) };
+        }
+        if let Some(unregister) = self
+            .display_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             unsafe { unregister(None) };
         }
         // Unregister all tray callbacks before native removal. Removing a
@@ -5611,6 +5826,8 @@ static void record(const char *value) {{ FILE *f = _wfopen(L{log_path}, L"ab"); 
 static void record(const char *value) {{ FILE *f = fopen({log_path}, "ab"); if (f) {{ fputs(value, f); fclose(f); }} }}
 #endif
 EB_EXPORT const char *electrobun_core_last_error(void) {{ return ""; }}
+EB_EXPORT char *getPrimaryDisplay(void) {{ record("primary\n"); return "{{\"id\":7}}"; }}
+EB_EXPORT char *getAllDisplays(void) {{ record("all\n"); return "[{{\"id\":7}}]"; }}
 EB_EXPORT void setExitOnLastWindowClosed(bool enabled) {{ (void)enabled; }}
 EB_EXPORT void setQuitRequestedHandler(void (*handler)(void)) {{ (void)handler; }}
 EB_EXPORT void stopEventLoop(void) {{ record("quit\n"); }}
@@ -5662,6 +5879,8 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             .unwrap();
         let implemented = [
             "electrobun_core_last_error",
+            "getPrimaryDisplay",
+            "getAllDisplays",
             "setExitOnLastWindowClosed",
             "setQuitRequestedHandler",
             "stopEventLoop",
@@ -5848,6 +6067,205 @@ EB_EXPORT uint32_t electrobunSidecarRelease(uint64_t id) {
         drop(second);
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "first\nsecond\nunload\n");
+    }
+
+    #[test]
+    fn window_constraints_and_parent_statuses_are_forwarded() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunSetWindowContentLimits(uint32_t id, double a, double b, double c, double d) {
+    if (id != 42) return 6;
+    if (a == 0 && b == 0 && c == 0 && d == 0) return 0;
+    return a == 123.5 && b == 51 && c == 801 && d == 402.25 ? 0 : 5;
+}
+EB_EXPORT uint32_t electrobunSetWindowResizable(uint32_t id, bool enabled) {
+    return id != 42 ? 6 : enabled ? 0 : 2;
+}
+EB_EXPORT uint32_t electrobunSetWindowParent(uint32_t child, uint32_t parent, bool modal) {
+    if (child != 42) return 6;
+    if (!parent) return modal ? 5 : 0;
+    if (parent == 12 && modal) return 0;
+    return 8;
+}
+"#,
+        );
+        core.set_window_content_limits(42, 123.5, 51., 801., 402.25)
+            .unwrap();
+        core.set_window_content_limits(42, 0., 0., 0., 0.).unwrap();
+        assert_eq!(
+            core.set_window_content_limits(42, 8., 0., 7., 0.),
+            Err(DesktopError::InvalidArgument)
+        );
+        core.set_window_resizable(42, true).unwrap();
+        assert_eq!(
+            core.set_window_resizable(42, false),
+            Err(DesktopError::Denied)
+        );
+        core.set_window_parent(42, 12, true).unwrap();
+        core.set_window_parent(42, 0, false).unwrap();
+        assert_eq!(
+            core.set_window_parent(42, 13, true),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(
+            core.set_window_parent(77, 12, false),
+            Err(DesktopError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn display_copy_retries_growth_but_only_falls_back_on_unavailable() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+static uint32_t mode;
+EB_EXPORT void setMode(uint32_t value) { mode = value; }
+EB_EXPORT uint32_t electrobunCopyDisplayJSON(uint32_t primary, uint8_t *dst, uint32_t cap, uint32_t *len) {
+    if (mode == 1) return 1;
+    if (mode == 2) { *len = 1048577; return 7; }
+    if (mode == 3) { *len = cap + 1; return 0; }
+    if (mode == 4) { *len = cap + 1; return 7; }
+    if (mode == 5) { *len = 1; dst[0] = 255; return 0; }
+    if (mode == 6) return 4;
+    const char *json = primary ? "{\"id\":9,\"scaleFactor\":1.25}" : "[{\"id\":9},{\"id\":12}]";
+    *len = primary ? (uint32_t)strlen(json) : 5000;
+    if (cap < *len) return 7;
+    memset(dst, ' ', *len);
+    memcpy(dst, json, strlen(json));
+    return 0;
+}
+"#,
+        );
+        let primary = core.get_primary_display().unwrap();
+        assert_eq!((primary.id, primary.scale_factor), (9, 1.25));
+        let all = core.get_all_displays().unwrap();
+        assert_eq!((all.len(), all[1].id), (2, 12));
+        let mode: unsafe extern "C" fn(u32) = core._lib.symbol("setMode").unwrap();
+        for value in 2..=6 {
+            unsafe { mode(value) };
+            assert!(core.get_all_displays().is_err());
+        }
+        assert!(!log.exists());
+        unsafe { mode(1) };
+        assert_eq!(core.get_primary_display().unwrap().id, 7);
+        assert_eq!(core.get_all_displays().unwrap()[0].id, 7);
+        assert_eq!(fs::read_to_string(log).unwrap(), "primary\nall\n");
+    }
+
+    #[test]
+    fn display_geometry_uses_an_index_and_display_local_backing_pixels() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunBestDisplay(const double *d, uint32_t n, const double *r, uint32_t *i) {
+    if (n == 0) return 1;
+    if (n != 2 || d[5] != 1 || d[6] != -1024 || d[7] != 128 ||
+        d[8] != 1024 || d[9] != 640 || d[10] != 1.5 || d[11] != 0) return 5;
+    *i = r[0] == -1020 ? 1 : n;
+    return 0;
+}
+EB_EXPORT uint32_t electrobunLogicalToPhysical(const double *d, const double *r, double *p) {
+    for (int j = 0; j < 4; j++) p[j] = (r[j] - (j < 2 ? d[j] : 0)) * d[4];
+    return 0;
+}
+EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p, double *r) {
+    for (int j = 0; j < 4; j++) r[j] = p[j] / d[4] + (j < 2 ? d[j] : 0);
+    return 0;
+}
+"#,
+        );
+        let displays = [
+            Display {
+                is_primary: true,
+                scale_factor: 2.,
+                ..Display::default()
+            },
+            Display {
+                id: 13,
+                bounds: Rect::new(-1024., 128., 1024., 640.),
+                scale_factor: 1.5,
+                ..Display::default()
+            },
+        ];
+        let rect = Rect::new(-1020., 127., 100.5, 20.);
+        assert_eq!(core.best_display(&displays, rect), Ok(1));
+        assert_eq!(core.best_display(&[], rect), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.best_display(&displays, Rect::default()),
+            Err(DesktopError::InvalidResponse)
+        );
+        let pixel = core.logical_to_physical(&displays[1], rect).unwrap();
+        assert_eq!(rect_values(pixel), [6., -1.5, 150.75, 30.]);
+        let inverse = core.physical_to_logical(&displays[1], pixel).unwrap();
+        assert_eq!(rect_values(inverse), rect_values(rect));
+    }
+
+    #[test]
+    fn display_subscription_survives_failed_replacement_and_detaches_on_drop() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+static void (*observer)(void);
+EB_EXPORT uint32_t electrobunSetDisplayChangeHandler(void (*wake)(void)) {
+    if (wake && observer) return 8;
+    observer = wake;
+    record(wake ? "observe\n" : "detach\n");
+    return 0;
+}
+EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
+"#,
+        );
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake() {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+        let signal: unsafe extern "C" fn() = core._lib.symbol("signalDisplay").unwrap();
+        core.set_display_change_handler(Some(wake)).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            core.set_display_change_handler(Some(wake)),
+            Err(DesktopError::WouldBlock)
+        );
+        unsafe { signal() };
+        core.set_display_change_handler(None).unwrap();
+        unsafe { signal() };
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        core.set_display_change_handler(Some(wake)).unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "observe\ndetach\nobserve\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn older_desktop_core_uses_legacy_getters_without_new_symbols() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture("");
+        assert_eq!(core.get_primary_display().unwrap().id, 7);
+        assert_eq!(core.get_all_displays().unwrap()[0].id, 7);
+        assert_eq!(
+            core.set_display_change_handler(None),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_window_parent(1, 0, false),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_window_resizable(1, false),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_window_content_limits(1, 0., 0., 0., 0.),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.best_display(&[], Rect::default()),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(fs::read_to_string(log).unwrap(), "primary\nall\n");
     }
 
     #[test]

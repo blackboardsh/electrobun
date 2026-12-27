@@ -35,6 +35,7 @@ import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
+import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
 import { listWindowIds, readClipboardImage } from "./desktop";
 import { watchLaunchEvents, claimInstance, releaseInstance, type InstanceOptions } from "./launch";
 import { normalizeNavigationRules } from "./navigationRules";
@@ -1184,6 +1185,22 @@ const wrapperImage = optionalSymbols(`libNativeWrapper.${suffix}`, clipboardImag
 const windowIds = optionalSymbols(coreFileName, {
 	electrobunListWindowIds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
 });
+const windowOps = optionalSymbols(coreFileName, {
+	electrobunSetWindowContentLimits: { args: [FFIType.u32, FFIType.f64, FFIType.f64, FFIType.f64, FFIType.f64], returns: FFIType.u32 },
+	electrobunSetWindowResizable: { args: [FFIType.u32, FFIType.bool], returns: FFIType.u32 },
+	electrobunSetWindowParent: { args: [FFIType.u32, FFIType.u32, FFIType.bool], returns: FFIType.u32 },
+});
+const displayCopy = optionalSymbols(coreFileName, {
+	electrobunCopyDisplayJSON: { args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const displayChange = optionalSymbols(coreFileName, {
+	electrobunSetDisplayChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+});
+const displayGeometry = optionalSymbols(coreFileName, {
+	electrobunBestDisplay: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunLogicalToPhysical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunPhysicalToLogical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+});
 const viewFocus = optionalSymbols(coreFileName, {
 	webviewFocus: { args: [FFIType.u32], returns: FFIType.void },
 });
@@ -2314,6 +2331,7 @@ const _ffiImpl = {
 			core_.symbols.setExitOnLastWindowClosed(params.enabled);
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
+			displayEvents.stop();
 			stopLaunchEvents();
 			shutdownUpdater();
 			core_.symbols.quitGracefully(params.code, params.timeoutMs);
@@ -2544,6 +2562,8 @@ const _ffiImpl = {
 };
 
 export const ffi = {
+	// Window ownership is process-local. Never forward it via the host proxy.
+	windowControls: createWindowControls(() => trusted ? windowOps() : undefined),
 	request: createFfiRequestProxy(_ffiImpl.request as unknown as Record<string, Function>) as typeof _ffiImpl.request,
 	internal: _ffiImpl.internal,
 };
@@ -2682,6 +2702,7 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	displayEvents.stop();
 	stopLaunchEvents();
 	shutdownUpdater();
 	if (native) {
@@ -3182,51 +3203,51 @@ export interface Point {
 	y: number;
 }
 
-// Screen module for display and cursor information
-export const Screen = {
-	/**
-	 * Get the primary display
-	 * @returns Display object for the primary monitor
-	 */
-	getPrimaryDisplay: (): Display => {
-		const jsonStr = hasFFI ? core_.symbols.getPrimaryDisplay() : null;
-		if (!jsonStr) {
-			return {
-				id: 0,
-				bounds: { x: 0, y: 0, width: 0, height: 0 },
-				workArea: { x: 0, y: 0, width: 0, height: 0 },
-				scaleFactor: 1,
-				isPrimary: true,
-			};
-		}
-		try {
-			return JSON.parse(jsonStr.toString());
-		} catch {
-			return {
-				id: 0,
-				bounds: { x: 0, y: 0, width: 0, height: 0 },
-				workArea: { x: 0, y: 0, width: 0, height: 0 },
-				scaleFactor: 1,
-				isPrimary: true,
-			};
-		}
-	},
+// A wake may already be queued when the last subscriber detaches. Reuse
+// the same rooted callback on reattach, and ignore queued wakes at shutdown.
+let displayWake: JSCallback | undefined;
+const displayEvents = displayObserver(wake => {
+	const api = trusted ? displayChange() : undefined;
+	if (!api) return;
+	if (!wake) return api.electrobunSetDisplayChangeHandler(null);
+	displayWake ??= new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	return api.electrobunSetDisplayChangeHandler(displayWake.ptr);
+}, getAllDisplays);
 
-	/**
-	 * Get all connected displays
-	 * @returns Array of Display objects
-	 */
-	getAllDisplays: (): Display[] => {
-		const jsonStr = hasFFI ? core_.symbols.getAllDisplays() : null;
-		if (!jsonStr) {
-			return [];
-		}
-		try {
-			return JSON.parse(jsonStr.toString());
-		} catch {
-			return [];
-		}
+function getAllDisplays(): Display[] {
+	if (!hasFFI) return [];
+	const value = displaySnapshot(displayCopy()?.electrobunCopyDisplayJSON, false, () => core_.symbols.getAllDisplays()?.toString());
+	return Array.isArray(value) ? value : [];
+}
+
+export const Screen = {
+	getPrimaryDisplay: (): Display => {
+		const value = hasFFI && displaySnapshot(displayCopy()?.electrobunCopyDisplayJSON, true, () => core_.symbols.getPrimaryDisplay()?.toString());
+		if (value && typeof value === "object" && !Array.isArray(value)) return value as Display;
+		return {
+			id: 0,
+			bounds: { x: 0, y: 0, width: 0, height: 0 },
+			workArea: { x: 0, y: 0, width: 0, height: 0 },
+			scaleFactor: 1,
+			isPrimary: true,
+		};
 	},
+	getAllDisplays,
+
+	/** Subscribe before taking the initial snapshot. Returns an unsubscribe function. */
+	onDisplaysChanged: displayEvents.subscribe,
+
+	/** Largest logical overlap or nearest display. Ties prefer the primary display. */
+	bestDisplay: (rect: Rectangle, displays: readonly Display[] = getAllDisplays()) =>
+		bestDisplay(displayGeometry()?.electrobunBestDisplay, rect, displays),
+
+	/** Global logical coordinates to backing pixels relative to this display. */
+	logicalToPhysical: (display: Display, rect: Rectangle) =>
+		convertRect(displayGeometry()?.electrobunLogicalToPhysical, display, rect),
+
+	/** Display-relative backing pixels to global logical coordinates. */
+	physicalToLogical: (display: Display, rect: Rectangle) =>
+		convertRect(displayGeometry()?.electrobunPhysicalToLogical, display, rect),
 
 	/**
 	 * Get the current cursor position in screen coordinates
