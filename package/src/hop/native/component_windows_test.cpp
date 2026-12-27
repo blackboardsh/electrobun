@@ -194,6 +194,21 @@ static void deadlines() {
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
 #include "component_windows.cpp"
 
+static void adapterSelection() {
+    DXGI_ADAPTER_DESC1 info = {};
+    info.VendorId = 0x1414;
+    info.DeviceId = 0x008c;
+    assert(softwareUIAdapter(info));
+    // Neither the vendor nor the device number alone identifies WARP.
+    info.DeviceId = 0x008d;
+    assert(!softwareUIAdapter(info));
+    info.VendorId = 0x1234;
+    info.DeviceId = 0x008c;
+    assert(!softwareUIAdapter(info));
+    info.Flags = DXGI_ADAPTER_FLAG_SOFTWARE;
+    assert(softwareUIAdapter(info));
+}
+
 static void warp() {
     assert(sizeof(source) > 1 && "Generate the HLSL with Naga before running the WARP test");
     auto dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -464,6 +479,7 @@ int main() {
     gdiBands();
 #endif
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
+    adapterSelection();
     warp();
 #endif
     composition();
