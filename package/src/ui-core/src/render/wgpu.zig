@@ -775,6 +775,8 @@ pub const Context = struct {
         req.finish(status, {});
     }
 
+    /// Unmap after reading. A timeout leaves the asynchronous request alive,
+    /// so the caller must unmap or destroy that buffer before reuse.
     pub fn mapRead(ctx: *const Context, buffer: Buffer, size: usize) !void {
         const req = try Pending(void).create({});
         _ = ctx.api.bufferMapAsync(buffer, map_mode_read, 0, size, .{ .callback = onMap, .userdata1 = req });
@@ -859,7 +861,7 @@ test "Dawn requests handle shutdown, late completion, borrowed instances and map
         delay: enum { adapter, device, none } = .adapter,
         pending_adapter: ?RequestAdapterCallbackInfo = null,
         pending_device: ?RequestDeviceCallbackInfo = null,
-        pending_map: ?BufferMapCallbackInfo = null,
+        pending_map: ?struct { buffer: Buffer, cb: BufferMapCallbackInfo } = null,
         map_status: ?u32 = null,
         instances_released: usize = 0,
         adapters_released: usize = 0,
@@ -887,10 +889,17 @@ test "Dawn requests handle shutdown, late completion, borrowed instances and map
             } else cb.callback.?(request_status_success, @ptrCast(current), .{}, cb.userdata1, cb.userdata2);
             return .{ .id = 2 };
         }
-        fn map(_: Buffer, _: Flags, _: usize, _: usize, cb: BufferMapCallbackInfo) callconv(.c) Future {
+        fn map(buffer: Buffer, _: Flags, _: usize, _: usize, cb: BufferMapCallbackInfo) callconv(.c) Future {
             if (current.map_status) |status| {
+                // Complete the timed-out request while the new one is
+                // pending. Their opposite results must stay independent.
+                const old = current.pending_map.?;
+                current.pending_map = null;
+                std.debug.assert(old.buffer != buffer and old.cb.userdata1 != cb.userdata1);
+                const previous_status = if (status == map_status_success) request_status_cancelled else map_status_success;
+                old.cb.callback.?(previous_status, .{}, old.cb.userdata1, old.cb.userdata2);
                 cb.callback.?(status, .{}, cb.userdata1, cb.userdata2);
-            } else current.pending_map = cb;
+            } else current.pending_map = .{ .buffer = buffer, .cb = cb };
             return .{ .id = 3 };
         }
         fn releaseAdapter(_: Adapter) callconv(.c) void {
@@ -946,14 +955,17 @@ test "Dawn requests handle shutdown, late completion, borrowed instances and map
     const ctx = try Context.createWithInstance(&api, borrowed, null);
     try t.expect(h.instances_released == 1 and h.adapters_released == 2 and h.devices_released == 1);
 
-    const buffer: Buffer = @ptrCast(&h);
-    try t.expectError(error.MapTimeout, ctx.mapRead(buffer, 256));
-    h.map_status = request_status_success;
-    try ctx.mapRead(buffer, 256);
-    const old_map = h.pending_map.?;
-    old_map.callback.?(request_status_cancelled, .{}, old_map.userdata1, old_map.userdata2);
-    h.map_status = request_status_cancelled;
-    try t.expectError(error.Map, ctx.mapRead(buffer, 256));
+    var buffers: [4]u8 = undefined;
+    for ([_]u32{ map_status_success, request_status_cancelled }, 0..) |status, i| {
+        h.map_status = null;
+        try t.expectError(error.MapTimeout, ctx.mapRead(@ptrCast(&buffers[2 * i]), 256));
+        h.map_status = status;
+        const next: Buffer = @ptrCast(&buffers[2 * i + 1]);
+        if (status == map_status_success) {
+            try ctx.mapRead(next, 256);
+        } else try t.expectError(error.Map, ctx.mapRead(next, 256));
+        try t.expect(h.pending_map == null);
+    }
 }
 
 test "Dawn Metal schedules each drawable before present and preserves the ordinary surface path" {
