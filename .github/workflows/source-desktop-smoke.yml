@@ -226,6 +226,9 @@ jobs:
         run: |
           hutch run install
           hutch build:dev
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux'
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
       - name: Check native text bitmap (macOS)
         if: runner.os == 'macOS'
         working-directory: package
