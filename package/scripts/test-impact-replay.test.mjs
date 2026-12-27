@@ -136,6 +136,41 @@ test("Windows release wrapper failures match only the exact registered command o
 	}
 });
 
+test("release subsets match their local fixture suite without claiming nearby steps", () => {
+	const win = "build (windows-2022, win32, x64, win, win)";
+	const mac = "build (macos-26, darwin, arm64, darwin, macos)";
+	const linux = "build (ubuntu-24.04, linux, x64, linux, linux)";
+	const templates = "template-acceptance (ubuntu-24.04, linux-x64)";
+	for (const [name, step, group, files] of [
+		[mac, "Test Kitchen quit exit codes", "macos/test:unit",
+			["package/src/sdks/main/__tests__/utils-quit-exit-code.test.ts"]],
+		[linux, "Test host WebView delivery and RPC backpressure", "linux/test:unit",
+			["package/src/shared/rpc.test.ts", "package/src/shared/windows-unicode-ui.test.ts",
+				"package/src/sdks/main/core/BrowserViewHostMessageQueue.test.ts"]],
+		[win, "Test cold Windows toolchain ZIP extraction", "win/test:windows-release-contract",
+			["package/scripts/windows-release-validation.test.mjs"]],
+		[templates, "Test template acceptance harness", "linux/test:templates",
+			["scripts/accept-published-template.test.mjs"]],
+	]) {
+		assert.equal(groupFor(name, step), group);
+		assert.equal(groupFor(name, step + " diagnostics"), null);
+		assert.equal(groupFor(name === templates ? linux : templates, step), null);
+		for (const file of files) {
+			const tree = { revision: "local", files: new Map([[file, ""]]) };
+			const prediction = analyze(tree, tree, [file]);
+			const evidence = { failures: [{ group }], successfulSteps: [], runnerSeconds: 0 };
+			assert.deepEqual(score(prediction, evidence, false).misses, []);
+		}
+	}
+	assert.equal(groupFor(mac, "Test cold Windows toolchain ZIP extraction"), null);
+	for (const step of ["Build Kitchen", "Typecheck Kitchen against local devkit",
+		"Test Kitchen AUTO_RUN exit propagation", "Test Kitchen renderer requirements",
+		"Test Kitchen result summary", "Test Kitchen artifact contracts"]) {
+		assert.equal(groupFor(mac, step), null);
+	}
+	assert.equal(groupFor("desktop-smoke / smoke (macos-15-intel, macos-x64, x64)", "Upload screenshots and logs"), null);
+});
+
 test("standalone release fixtures are attributed only to their own steps and platforms", () => {
 	const mac = "build (macos-15-intel, darwin, x64, darwin, macos)";
 	const win = "build (windows-11-arm, win32, arm64, win, win)";

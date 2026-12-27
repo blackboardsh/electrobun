@@ -19,6 +19,12 @@ const mappings = [
 	["build (", "test:native-symbol-contract", /^Test cross-platform native symbol contracts$/],
 	// These standalone checks can attribute failures. They do not contribute
 	// to the candidate-time estimate or change the historical baseline matrix.
+	// These commands run subsets of the named local suites. In particular
+	// Kitchen's quit test lives in src/sdks/main, unlike its runner tests.
+	["build (", "test:unit", /^Test Kitchen quit exit codes$/],
+	["build (", "test:unit", /^Test host WebView delivery and RPC backpressure$/],
+	["build (", "test:windows-release-contract", /^Test cold Windows toolchain ZIP extraction$/, ["win"]],
+	["template-acceptance (", "test:templates", /^Test template acceptance harness$/],
 	["build (", "test:rust-webview-observations", /^Test Rust Kitchen callback isolation$/],
 	["build (", "test:go-webview-observations", /^Test Go Kitchen callback isolation$/],
 	["build (", "test:zig-webview-observations", /^Test Zig Kitchen callback isolation$/],

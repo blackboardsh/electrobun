@@ -212,6 +212,19 @@ step also runs the packaged desktop relaunch test in beta.57. An earlier
 failure of this step cannot establish a relaunch failure. These mappings
 do not change the baseline matrix or earn manual candidate time.
 
+Four more release steps run subsets of existing suites. Kitchen quit
+exit codes and WebView delivery/RPC backpressure run files from
+`test:unit`. The cold Windows ZIP test filters a file from
+`test:windows-release-contract`. The template acceptance harness runs a
+`test:templates` fixture before testing published templates. The separate
+Kitchen runner tests, typecheck and artifact checks have no equivalent
+planner suite. Across the 16 saved runs through beta.59, the four
+mappings account for 204 successful steps in successful final-attempt
+jobs (48, 48, 30 and 78 respectively). None failed. The original beta.58
+and beta.59 advisories returned empty predictions on large diffs, so
+their Windows architecture and macOS desktop smoke failures respectively
+remain misses despite full validation.
+
 Only successful comparisons with the known target counts, no retry
 failures, nonempty predictions and zero fallback reasons qualify for the
 manual candidate estimate. It sums only final successful VM, architecture,
