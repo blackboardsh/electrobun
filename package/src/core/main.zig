@@ -4737,6 +4737,79 @@ export fn webviewSetSpellCheck(webview_id: u32, enabled: bool) bool {
     return webview_set_spell_check(webview, enabled);
 }
 
+// Optional restricted-view contract. The native renderer owns the immutable
+// decision callback for the view's lifetime. Host callbacks are pure and
+// callable on any thread. Later rule updates may only narrow the boundary.
+const NavigationGuardInstall = *const fn (WebviewPtr, [*:0]const u8, DecideNavigationHandler) callconv(.c) u32;
+
+export fn electrobunSetWebviewNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNavigationHandler) api.Status {
+    const install = lookupOptionalNativeSymbol(NavigationGuardInstall, "installWebviewNavigationGuard");
+    return installNavigationGuard(id, rules_json, guard, install);
+}
+
+fn installNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNavigationHandler, install: ?NavigationGuardInstall) api.Status {
+    const bind = install orelse return .unavailable;
+    const check = guard orelse return .invalid_argument;
+    const raw = policy.bounded(rules_json, 16384) orelse return .invalid_argument;
+    // Serialized-rule parsers in older wrappers disagree about escapes.
+    // The Spark host decodes and normalizes the array before this call.
+    if (std.mem.indexOfScalar(u8, raw, '\\') != null) return .invalid_argument;
+    const parsed = std.json.parseFromSlice([]const []const u8, allocator, raw, .{}) catch return .invalid_argument;
+    defer parsed.deinit();
+    if (parsed.value.len > 128) return .invalid_argument;
+
+    const ptr = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null) return .denied;
+        const ptr = view.ptr orelse return .invalid_handle;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+        break :blk ptr;
+    };
+    // The caller owns this new, empty view on its UI thread. Do not hold
+    // the registry lock across native callbacks or UI dispatch.
+    const result = bind(ptr, rules_json.?, check);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (view.ptr != ptr or !view.installing_policy) return .invalid_handle;
+    view.installing_policy = false;
+    return std.enums.fromInt(api.Status, result) orelse .failed;
+}
+
+test "navigation guard consumes an empty sandbox once and blocks loading during install" {
+    const t = std.testing;
+    const Mock = struct {
+        var calls: usize = 0;
+        fn bind(ptr: WebviewPtr, json: [*:0]const u8, check: DecideNavigationHandler) callconv(.c) u32 {
+            std.debug.assert(@intFromPtr(ptr) == 123 and check(52, json) == 1);
+            std.debug.assert(requireNavigationTarget(52) == null);
+            calls += 1;
+            return 0;
+        }
+        fn decide(_: u32, text: [*:0]const u8) callconv(.c) u32 {
+            return @intFromBool(std.mem.eql(u8, std.mem.span(text), "[\"^*\"]"));
+        }
+    };
+    var state = std.mem.zeroes(WebviewState);
+    state.ptr = @ptrFromInt(123);
+    state.policy_eligible = true;
+    try webview_registry.put(52, state);
+    defer _ = webview_registry.remove(52);
+    defer clearLastError();
+    try t.expectEqual(api.Status.unavailable, installNavigationGuard(52, "[]", Mock.decide, null));
+    try t.expectEqual(api.Status.denied, installNavigationGuard(52, "[]", Mock.decide, Mock.bind));
+    webview_registry.getPtr(52).?.sandbox = true;
+    try t.expectEqual(api.Status.invalid_argument, installNavigationGuard(52, "[12]", Mock.decide, Mock.bind));
+    try t.expectEqual(api.Status.invalid_argument, installNavigationGuard(52, "[]", null, Mock.bind));
+    try t.expectEqual(api.Status.ok, installNavigationGuard(52, "[\"^*\"]", Mock.decide, Mock.bind));
+    try t.expectEqual(api.Status.denied, installNavigationGuard(52, "[]", Mock.decide, Mock.bind));
+    try t.expectEqual(123, @intFromPtr(requireNavigationTarget(52)));
+    try t.expectEqual(1, Mock.calls);
+}
+
 export fn setWebviewNavigationRules(webview_id: u32, rules_json: [*:0]const u8) void {
     clearLastError();
     const SetWebviewNavigationRulesFn = *const fn (WebviewPtr, [*:0]const u8) callconv(.c) void;

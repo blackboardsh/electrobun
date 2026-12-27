@@ -61,6 +61,23 @@ is incomplete. Do not reconstruct missing transitions.
   reason may be empty, including for invalid UTF-8 or input beyond 4096 and
   256 bytes respectively. Never treat these strings as verified origins.
 
+## Spark navigation guard
+
+```c
+uint32_t electrobunSetWebviewNavigationGuard(uint32_t id, const char *rulesJSON,
+    uint32_t (*guard)(uint32_t id, const char *url));
+```
+
+Spark uses this optional hook on the UI thread immediately after creating
+an empty sandboxed view. It consumes the same one-time configuration slot
+as document-scoped policy. Pass a normalized JSON array of up to 128 glob
+strings without JSON escape sequences, or `[]`. The guard must remain valid
+for the lifetime of the view, run on any thread and return nonzero to allow
+a URL. It cannot call back into the renderer or guest. A navigation requires
+both guard approval and the current rules. Replacing the rules leaves the
+guard intact. Only start loading content after success. Remove the empty
+view on failure, including unavailable. This hook supplies no capabilities.
+
 ## Document-scoped WebView policy
 
 ```c
