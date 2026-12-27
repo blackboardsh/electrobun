@@ -66,6 +66,66 @@ export function windowsSigningTargets(root) {
 	return files.sort();
 }
 
+// One synchronous pass over artifacts from one completed build. Never retain
+// results across lifecycle stages: installed files can change at the same path.
+export function verifyWindowsSigningGroups(groups, { directory, signtoolPath, thumbprint },
+	{ spawn = spawnSync, powerShell = runWindowsSigningPowerShell, log = console.log } = {}) {
+	assert.ok(groups.length, "no signing groups");
+	for (const { files, label } of groups) assert.ok(files.length, `${label}: no PE signing targets found`);
+	const verificationRoot = join(directory, `verify-${randomBytes(6).toString("hex")}`);
+	mkdirSync(verificationRoot);
+	try {
+		const targets = [];
+		for (const { files, label } of groups) {
+			for (const path of files) {
+				let target = path;
+				if (![".exe", ".dll"].includes(extname(path).toLowerCase())) {
+					target = join(verificationRoot, `${targets.length}.exe`);
+					copyFileSync(path, target);
+				}
+				targets.push({ label, path, target });
+			}
+		}
+
+		// Leave room below CreateProcessW's command-line limit, counting UTF-16
+		// code units, separators and quotes around every path. Never skip a file.
+		for (let start = 0; start < targets.length;) {
+			let length = signtoolPath.length + 32;
+			let end = start;
+			while (end < targets.length) {
+				length += targets[end].target.length + 3;
+				if (length > 30000 && end > start) break;
+				end++;
+			}
+			const batch = targets.slice(start, end);
+			const result = spawn(signtoolPath, ["verify", "/pa", "/all", ...batch.map(entry => entry.target)],
+				{ encoding: "utf8", windowsHide: true, timeout: 120_000 });
+			if (result.error || result.status !== 0) {
+				const names = batch.map(({ label, path, target }) =>
+					`${label}: ${path}${path === target ? "" : ` (checked as ${target})`}`).join("\n");
+				throw new Error(`Authenticode verification failed:\n${names}\n${result.error?.message ?? ""}\n${result.stdout}\n${result.stderr}`);
+			}
+			start = end;
+		}
+
+		const manifest = join(verificationRoot, "targets.json");
+		writeFileSync(manifest, JSON.stringify(targets));
+		const verified = powerShell(`
+$targets = Get-Content -LiteralPath ${quote(manifest)} -Encoding UTF8 -Raw | ConvertFrom-Json
+$count = 0
+foreach ($entry in $targets) {
+  $signature = Get-AuthenticodeSignature -LiteralPath $entry.target
+  if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne ${quote(thumbprint)}) {
+    throw ('Wrong or invalid publisher for ' + $entry.label + ': ' + $entry.path + ': ' + $signature.Status)
+  }
+  $count++
+}
+Write-Output $count`);
+		assert.equal(verified, String(targets.length), "Incomplete Authenticode publisher verification");
+		for (const { files, label } of groups) log(`[windows-signing] verified ${files.length} PE files: ${label}`);
+	} finally { rmSync(verificationRoot, { recursive: true, force: true }); }
+}
+
 export function createWindowsTestSigner(root) {
 	assert.equal(process.platform, "win32", "test certificate creation requires Windows");
 	const signtoolPath = findWindowsSignTool();
@@ -115,32 +175,10 @@ try {
 			ELECTROBUN_WINDOWS_SIGNTOOL: signtoolPath,
 		},
 		verify(files, label) {
-			assert.ok(files.length, `${label}: no PE signing targets found`);
-			const verificationRoot = join(directory, `verify-${randomBytes(6).toString("hex")}`);
-			mkdirSync(verificationRoot, { recursive: true });
-			try {
-				const targets = files.map((path, index) => {
-					if ([".exe", ".dll"].includes(extname(path).toLowerCase())) return path;
-					const copy = join(verificationRoot, `${index}.exe`);
-					copyFileSync(path, copy);
-					return copy;
-				});
-				const result = spawnSync(signtoolPath, ["verify", "/pa", "/all", ...targets],
-					{ encoding: "utf8", windowsHide: true, timeout: 120_000 });
-				assert.equal(result.error, undefined, `${label}: ${result.error?.message}`);
-				assert.equal(result.status, 0, `${label}: Authenticode verification failed:\n${result.stdout}\n${result.stderr}`);
-				const manifest = join(verificationRoot, "targets.json");
-				writeFileSync(manifest, JSON.stringify(targets));
-				runWindowsSigningPowerShell(`
-$paths = Get-Content -LiteralPath ${quote(manifest)} -Raw | ConvertFrom-Json
-foreach ($path in $paths) {
-  $signature = Get-AuthenticodeSignature -LiteralPath $path
-  if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne ${quote(thumbprint)}) {
-    throw ('Wrong or invalid publisher for ' + $path + ': ' + $signature.Status)
-  }
-}`);
-				console.log(`[windows-signing] verified ${files.length} PE files: ${label}`);
-			} finally { rmSync(verificationRoot, { recursive: true, force: true }); }
+			verifyWindowsSigningGroups([{ files, label }], { directory, signtoolPath, thumbprint });
+		},
+		verifyGroups(groups) {
+			verifyWindowsSigningGroups(groups, { directory, signtoolPath, thumbprint });
 		},
 		verifyTamperRejected(path) {
 			const modified = join(directory, "tampered.exe");

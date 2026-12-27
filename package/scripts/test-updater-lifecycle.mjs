@@ -536,15 +536,6 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 		timeout: 20 * 60_000,
 	});
 	const artifactRoot = join(projectRoot, "artifacts");
-	if (windowsTestSigner) {
-		const platformBuildRoot = join(projectRoot, "build", `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`);
-		// Native compiler staging under build/ is intentionally unsigned: only
-		// the copies included in the packaged payload are release artifacts.
-		windowsTestSigner.verify([
-			...windowsSigningTargets(join(platformBuildRoot, artifactAppName)),
-			join(platformBuildRoot, `${artifactAppName}-Setup.exe`),
-		], `${label} outer wrapper and Setup`);
-	}
 	assert.equal(pathExists(artifactRoot), true, `${label} artifact directory missing`);
 	const destination = join(releaseRoot, label);
 	copyDirectoryContents(artifactRoot, destination);
@@ -553,6 +544,7 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 		version,
 		label,
 		previousRelease,
+		projectRoot,
 	);
 	if (macosExpanded) {
 		const builtApp = join(projectRoot, "build", `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`, `${artifactAppName}.app`);
@@ -575,7 +567,7 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 	return release;
 }
 
-async function inspectArtifacts(root, version, label, previousRelease) {
+async function inspectArtifacts(root, version, label, previousRelease, projectRoot) {
 	const names = readdirSync(root);
 	const releasePrefix = `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`;
 	const installerPrefix = `${platform.updatePlatform}-${platform.updateArch}-`;
@@ -610,10 +602,6 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		: undefined;
 	if (headlessInstallerPath) {
 		assert.equal(pathExists(headlessInstallerPath), true, `${label} headless installer artifact`);
-		// Hutch embeds developer metadata before signing, then moves this final
-		// executable into artifacts. Verify those exact distributable bytes.
-		windowsTestSigner.verify([headlessInstallerPath], `${label} configured headless installer`);
-		if (version === INITIAL_VERSION) windowsTestSigner.verifyTamperRejected(headlessInstallerPath);
 	}
 	assert.doesNotMatch(
 		basename(installerPath),
@@ -666,24 +654,40 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		const verificationRoot = join(temporaryRoot, `signed-artifacts-${label}`);
 		const archiveRoot = join(verificationRoot, "payload");
 		const installerRoot = join(verificationRoot, "installer");
-		mkdirSync(archiveRoot, { recursive: true });
-		mkdirSync(installerRoot, { recursive: true });
 		try {
+			mkdirSync(archiveRoot, { recursive: true });
+			mkdirSync(installerRoot, { recursive: true });
 			const tarPath = join(verificationRoot, "payload.tar");
 			await run(join(devkitRoot, `zig-zstd${executableSuffix}`), ["decompress", "-i", archivePath, "-o", tarPath, "--no-timing"], { label: `decompress signed ${label}` });
 			await run(systemTarBinary(), ["-xf", tarPath, "-C", archiveRoot], { label: `extract signed ${label}` });
 			rmSync(tarPath);
 			const payloadTargets = windowsSigningTargets(archiveRoot);
 			assert.ok(payloadTargets.some(path => basename(path) === "uninstall"), `${label}: extensionless bundled uninstaller missing`);
-			windowsTestSigner.verify(payloadTargets, `${label} update archive`);
-			await removeTreeWithRetry(archiveRoot);
-			// Only the executable needs Authenticode verification; the adjacent
-			// archive is already verified above and can be hundreds of megabytes.
+			// Extract only Setup. The adjacent archive can be hundreds of MB.
+			// Keep both extracted trees alive until all signatures are checked.
 			await run(systemTarBinary(), ["-xf", installerPath, "-C", installerRoot, `${artifactAppName}-Setup.exe`], { label: `unpack signed Setup ${label}` });
 			const setupTargets = windowsSigningTargets(installerRoot);
 			assert.equal(setupTargets.length, 1, `${label}: expected signed Setup executable`);
-			windowsTestSigner.verify(setupTargets, `${label} installer ZIP`);
-			if (version === INITIAL_VERSION) windowsTestSigner.verifyTamperRejected(setupTargets[0]);
+			// This build's outputs are immutable until inspection returns. No
+			// installer is launched or release published before this entire pass.
+			// Exclude unsigned compiler staging outside the packaged app.
+			const platformBuildRoot = join(projectRoot, "build", releasePrefix);
+			const groups = [{ label: `${label} outer wrapper and Setup`, files: [
+				...windowsSigningTargets(join(platformBuildRoot, artifactAppName)),
+				join(platformBuildRoot, `${artifactAppName}-Setup.exe`),
+			] }];
+			if (headlessInstallerPath) {
+				groups.push({ label: `${label} configured headless installer`, files: [headlessInstallerPath] });
+			}
+			groups.push(
+				{ label: `${label} update archive`, files: payloadTargets },
+				{ label: `${label} installer ZIP`, files: setupTargets },
+			);
+			windowsTestSigner.verifyGroups(groups);
+			if (version === INITIAL_VERSION) {
+				if (headlessInstallerPath) windowsTestSigner.verifyTamperRejected(headlessInstallerPath);
+				windowsTestSigner.verifyTamperRejected(setupTargets[0]);
+			}
 		} finally { await removeTreeWithRetry(verificationRoot); }
 	}
 	return {
