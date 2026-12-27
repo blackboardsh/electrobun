@@ -90,6 +90,17 @@ const sparkHostWorkflow = ".github/workflows/spark-host.yml";
 const webkitPartitions = "package/scripts/test-linux-webkit-partitions.mjs";
 const webkitLifecycle = "package/scripts/test-webkit-lifecycle.mjs";
 const webkitFocus = native + "linux/tests/run_webkit_focus.sh";
+const uiWorkflow = ".github/workflows/ui-core.yml";
+const uiData = src + "ui-core/testdata/";
+const uiDataModule = uiData + "testdata.zig";
+const uiComponents = src + "browser/gpu-ui/components/";
+const uiPanels = uiComponents + "panels.test.mjs";
+const browserHop = src + "browser/hop/";
+const browserBuild = browserHop + "build.mjs";
+const browserProbes = new Set(["accessibility", "accessibility-stream", "window"]
+	.map(name => browserHop + "test-" + name + ".mjs"));
+const browserFonts = [uiData + "fonts/Roboto-Subset.ttf", uiData + "fonts/LICENSE-Roboto.txt",
+	uiComponents + "JetBrainsMono-Regular.ttf", uiComponents + "LICENSE-JetBrainsMono.txt"];
 const sparkTemplates = "templates/test-hop.mjs";
 const sparkTemplateSources = ["main.ts", "cube.ts", "artwork.ts", "shaders.ts", "electrobun.config.ts"];
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
@@ -98,6 +109,9 @@ const observationTasks = new Map();
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
 	[linuxRpc, ["rpc.js"]],
+	[browserHop + "test-window.mjs", ["surface.js"]],
+	[browserHop + "test-accessibility.mjs", ["runtime.js"]],
+	[browserHop + "test-accessibility-stream.mjs", ["accessibility.js"]],
 	["package/scripts/validate-native-devkit.test.mjs", ["build.ts", "cottontail-version.ts",
 		"verify-macho-deployment-target.js", "verify-macho-code-signing.js", "verify-linux-elf-abi.js"]],
 	[sparkTemplates, [...sparkTemplateSources, "view.html", "index.ts", "thunder.ts", "thumper.ts"]],
@@ -336,7 +350,10 @@ featureEdges.push(
 		src + "sdks/zig/thunder.zig"].map(name => [name, nativeBuild]),
 	[nativeBuild, nativeBuildTest],
 	[nativeBuild, stageSdkTest],
-	[src + "browser/hop/build.mjs", "package/scripts/stage-spark-sdk.test.mjs"],
+	[browserBuild, "package/scripts/stage-spark-sdk.test.mjs"],
+	...browserFonts.map(asset => [asset, browserBuild]),
+	...["html", "css", "json"].map(ext => [uiData + "components/panels." + ext, uiPanels]),
+	[uiData + "fonts/Roboto-Subset.ttf", uiPanels],
 	...["aot/compile.mjs", "aot/gen-bridge.mjs", "aot/bridge.c", "spark-bundle.mjs"]
 		.map(name => [src + "hop/native/" + name, "package/scripts/verify-spark-devkit.test.mjs"]),
 	[stageShaders, metalPresenters],
@@ -420,8 +437,9 @@ const externalEdges = [
 	[stageShaders, "@native-shaders"],
 	["@native-shaders", src + "hop/native/main.zig"],
 	[src + "ui-core/src/browser.zig", "@ui.wasm"],
-	["@ui.wasm", src + "browser/hop/build.mjs"],
-	[src + "browser/hop/build.mjs", "@mobile-browser-kit"],
+	[src + "ui-core/build-browser.sh", "@ui.wasm"],
+	["@ui.wasm", browserBuild],
+	[browserBuild, "@mobile-browser-kit"],
 	[src + "core/main.zig", "@Core-ABI"],
 	["@Core-ABI", src + "shared/native-symbol-contract.test.ts"],
 	[src + "core/updater_spawn.c", src + "core/main.zig"],
@@ -514,10 +532,11 @@ function snapshot(cwd, commit) {
 		const i = record.indexOf("\t");
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		const file = record.slice(i + 1);
-		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
+		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/") ||
+			file.startsWith(uiData)) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
-		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow) && mode.startsWith("100"));
+		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === uiWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -582,6 +601,10 @@ function workflowProbeEdges(files, edge) {
 			([linuxSpark, sparkSockets, webkitPartitions, webkitLifecycle].includes(runner) || linuxHarness.test(runner))) {
 			edge(sparkHostWorkflow, runner);
 		}
+	}
+	for (const [, name] of files.get(uiWorkflow)?.replace(/#.*/g, "").matchAll(/\bnode\s+(test-[\w-]+\.mjs)\b/g) ?? []) {
+		const runner = browserHop + name;
+		if (browserProbes.has(runner) && files.has(runner)) edge(uiWorkflow, runner);
 	}
 }
 
@@ -654,8 +677,15 @@ function reverseGraph(files, inputPaths) {
 		if (file.startsWith(src + "ui-core/src/") && files.has(stageSdk)) edge(file, stageSdk);
 		function local(relative) {
 			const candidate = path.join(path.dirname(file), relative);
-			if (files.has(candidate) || candidate === preload || (candidate === vmGuest && inputPaths?.has(candidate))) edge(candidate, file);
+			if (files.has(candidate) || candidate === preload ||
+				((candidate === vmGuest || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) edge(candidate, file);
 		}
+		if ((file.startsWith(uiComponents) && file.endsWith(".test.mjs")) || browserProbes.has(file)) {
+			if (body.includes("ui.wasm") || body.includes("SPARK_BROWSER_OUT")) edge("@ui.wasm", file);
+			if (body.includes("JetBrainsMono-Regular.ttf")) edge(uiComponents + "JetBrainsMono-Regular.ttf", file);
+		}
+		if (file === browserHop + "test-window.mjs") local("../gpu-ui/components/surface.js");
+		if (file === browserHop + "test-accessibility.mjs") local("runtime.js");
 		// Follow local sources and nested shell/Node commands only when
 		// registered by that revision's host runner.
 		if (file === linuxSpark || file === linuxApplications) {
@@ -691,7 +721,9 @@ function reverseGraph(files, inputPaths) {
 		}
 		if (file.endsWith(".zig")) {
 			for (const [, dep] of body.matchAll(/@(?:import|embedFile)\s*\(\s*"([^"]+)"/g)) {
-				if (Object.hasOwn(zigModules, dep)) {
+				if (dep === "testdata" && file.startsWith(src + "ui-core/src/") && files.has(uiDataModule)) {
+					edge(uiDataModule, file);
+				} else if (Object.hasOwn(zigModules, dep)) {
 					for (const module of zigModules[dep]) edge(module, file);
 				} else local(dep);
 			}
@@ -719,7 +751,7 @@ function reverseGraph(files, inputPaths) {
 				}
 			}
 		}
-		if (file.startsWith(src + "sdks/hop/")) edge(file, src + "browser/hop/build.mjs");
+		if (file.startsWith(src + "sdks/hop/")) edge(file, browserBuild);
 		if (file.startsWith(src + "native/") && /\/nativeWrapper\.(?:mm|cpp)$/.test(file)) {
 			edge(file, src + "shared/native-symbol-contract.test.ts");
 		}
@@ -818,6 +850,28 @@ export function analyze(base, head, changed) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (file === uiWorkflow) probe("ui-core");
+				if (browserProbes.has(file)) {
+					tests.add(file);
+					if (graph.consumers.get(uiWorkflow)?.has(file)) probe("ui-core", ["linux"]);
+					continue;
+				}
+				if (file.startsWith(uiComponents) && file.endsWith(".test.mjs")) {
+					probe("ui-core", file === uiPanels ? platforms : ["linux"]);
+				}
+				// The named testdata module is present only in the Zig test build.
+				// Do not follow its imports in renderer modules into the shipped SDK.
+				if (file === uiDataModule) {
+					for (const next of consumers ?? []) {
+						if (fixture.test(next)) tests.add(next);
+						suggest("ui-core", platforms, true, next);
+					}
+					continue;
+				}
+				if (file.startsWith(uiData) || browserFonts.includes(file)) {
+					for (const next of consumers ?? []) if (!parents.has(next)) parents.set(next, file);
+					continue;
+				}
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
 				if (file === syncBuilder || (syncContracts.includes(file) && tree.files.has(syncBuilder))) {
 					probe("windows-core-fixtures", ["linux"]);

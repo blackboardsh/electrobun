@@ -318,6 +318,80 @@ test("the Linux host runs retained frame recovery and the SDK suite checks build
 	}
 });
 
+test("UI fixtures use the named Zig test module while only shipped fonts and panels reach browser checks", () => {
+	const core = src + "ui-core/";
+	const data = core + "testdata/";
+	const module = data + "testdata.zig";
+	const native = core + "src/component_parity_test.zig";
+	const gpu = src + "browser/gpu-ui/components/";
+	const panels = gpu + "panels.test.mjs";
+	const editor = gpu + "editor-wasm.test.mjs";
+	const kit = src + "browser/hop/build.mjs";
+	const stage = "package/scripts/stage-spark-sdk.test.mjs";
+	const roboto = data + "fonts/Roboto-Subset.ttf";
+	const mono = gpu + "JetBrainsMono-Regular.ttf";
+	const png = data + "images/g1.png";
+	const old = { revision: "empty", files: new Map() };
+	const current = trackedFiles(module, core + "build-browser.sh");
+	current.inputPaths = new Set([roboto, mono, png, data + "fonts/LICENSE-Roboto.txt", gpu + "LICENSE-JetBrainsMono.txt"]);
+	current.files.set(native, 'const data = @import("testdata");');
+	current.files.set(core + "src/text/portable.zig", 'const data = @import("testdata");');
+	current.files.set("package/scripts/stage-zig-sdk.mjs", "");
+	current.files.set(panels, 'read("testdata/components/panels." + ext); read("testdata/fonts/Roboto-Subset.ttf"); load("ui.wasm")');
+	current.files.set(editor, 'read("JetBrainsMono-Regular.ttf"); load("ui.wasm")');
+	current.files.set(kit, "");
+	current.files.set(stage, "");
+	for (const ext of ["html", "css", "json"]) current.inputPaths.add(data + "components/panels." + ext);
+	for (const input of current.inputPaths) {
+		const result = analyze(old, current, [input]);
+		assert.ok(result.fallback.length, input);
+		assert.equal(result.requiredCoverage, "full");
+		const browserData = input.startsWith(data + "components/");
+		assert.equal(result.testFiles.includes(panels), browserData || input === roboto, input);
+		assert.equal(result.testFiles.includes(editor), input === mono, input);
+		assert.equal(result.testFiles.includes(stage), !browserData && input !== png, input);
+		if (browserData || input === png) {
+			assert.ok(result.testFiles.includes(native), input);
+			assert.deepEqual(targets(result, "spark-native-build"), [], input);
+			assert.deepEqual(targets(result, "ui-core"), ["linux", "macos", "win"], input);
+		}
+	}
+	const image = analyze(current, old, [png]);
+	assert.deepEqual(image.recommendations.find(s => s.suite === "ui-core")?.chain, [png, module, native]);
+	assert.deepEqual(targets(image, "spark-sdk"), []);
+});
+
+test("UI workflow links the browser Wasm output, surface entry point and individual input probes", () => {
+	const hop = src + "browser/hop/";
+	const components = src + "browser/gpu-ui/components/";
+	const workflow = ".github/workflows/ui-core.yml";
+	const window = hop + "test-window.mjs";
+	const stream = hop + "test-accessibility-stream.mjs";
+	const accessibility = hop + "test-accessibility.mjs";
+	const surface = components + "surface.js";
+	const entry = src + "ui-core/src/browser.zig";
+	const panels = components + "panels.test.mjs";
+	const old = { revision: "local", files: new Map([
+		[entry, ""], [panels, 'load("ui.wasm")'], [surface, ""], ["unrelated/surface.js", ""],
+		[window, 'entryPoints: [new URL("../gpu-ui/components/surface.js", import.meta.url)]; read("ui.wasm")'],
+		[stream, 'import "./accessibility.js"'], [hop + "accessibility.js", ""],
+		[accessibility, 'entryPoints: ["runtime.js"]; load("ui.wasm")'], [hop + "runtime.js", ""],
+		[workflow, "  run: |\n    (cd ../browser/hop && node test-accessibility.mjs)"],
+	]) };
+	const current = { revision: "CI", files: new Map([...old.files,
+		[workflow, "  run: |\n    cd ../browser/hop\n    node test-accessibility-stream.mjs\n    node test-accessibility.mjs\n    node test-window.mjs"],
+	]) };
+	const built = analyze(old, current, [entry]);
+	for (const file of [panels, window, accessibility]) assert.ok(built.testFiles.includes(file), file);
+	const selected = analyze(old, current, [workflow]);
+	for (const file of [window, stream, accessibility]) assert.ok(selected.testFiles.includes(file), file);
+	assert.ok(analyze(old, current, [surface]).testFiles.includes(window));
+	assert.ok(!analyze(old, current, ["unrelated/surface.js"]).testFiles.includes(window));
+	assert.ok(analyze(old, current, [hop + "accessibility.js"]).testFiles.includes(stream));
+	assert.deepEqual(targets(analyze(old, current, [window]), "ui-core"), ["linux"]);
+	assert.deepEqual(targets(analyze(old, old, [workflow]), "ui-core"), ["linux", "macos", "win"]);
+});
+
 test("the staged component VM test follows its checked-in guest and Zig imports without reading binary fixtures", () => {
 	const native = src + "hop/native/";
 	const sdk = "package/scripts/stage-zig-sdk.test.mjs";
