@@ -30,6 +30,7 @@ function run(label, binary, args, cwd, childEnv = env) {
 
 try {
   run("Zig SDK", zig, ["test", "electrobun.zig", "-lc"], join(packageRoot, "src", "sdks", "zig"));
+  run("Zig window state", zig, ["test", "--dep", "electrobun", "-Mroot=window_state.zig", "-Melectrobun=electrobun.zig", "-lc"], join(packageRoot, "src", "sdks", "zig"));
   const goEnv = {
     ...env, CGO_ENABLED: "1", GOENV: "off", GOWORK: "off", GOTOOLCHAIN: "local",
     GOROOT: join(vendors, "go"),

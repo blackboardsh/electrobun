@@ -1,4 +1,4 @@
-// Run with node --test window-commands.test.mjs and asc on PATH (or set ASC).
+import { fileURLToPath } from "node:url"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -35,7 +35,10 @@ export function unsupported(): void {
   if (bestDisplay([d],r) || logicalToPhysical(d,r) || physicalToLogical(d,r)) unreachable()
 }
 `)
-execFileSync(process.env.ASC || "asc", ["fixture.ts", "-o", "fixture.wasm", "--runtime", "stub"], { cwd: work })
+const compiler = process.env.ASC ? [process.env.ASC] : [
+  process.execPath, fileURLToPath(new URL("../../browser/hop/node_modules/assemblyscript/bin/asc.js", import.meta.url)),
+]
+execFileSync(compiler[0], [...compiler.slice(1), "fixture.ts", "-o", "fixture.wasm", "--runtime", "stub"], { cwd: work })
 const module = new WebAssembly.Module(readFileSync(join(work, "fixture.wasm")))
 function instantiate(windowCommand) {
   return new WebAssembly.Instance(module, { hop: { windowCommand }, env: { abort() { assert.fail("guest aborted") } } }).exports
