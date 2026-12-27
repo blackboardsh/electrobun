@@ -66,6 +66,13 @@ function buildAndRun(optimize) {
     })
     const app = join(cwd, 'build', 'dev-' + target.os + '-' + target.arch, 'Sidecar Probe-dev.app')
     execFileSync('codesign', ['--verify', '--strict', '--deep', app], { stdio: 'inherit' })
+    // The app seal treats this helper as data. Verify the actual executable
+    // from the manifest too, including on Intel where unsigned code can run.
+    const sidecars = join(app, 'Contents/Resources/sidecars')
+    const { echo } = JSON.parse(readFileSync(join(sidecars, 'sidecars.json'), 'utf8')).sidecars
+    assert.equal(echo.runtime, 'spark')
+    assert.equal(echo.executable, '_runtimes/spark')
+    execFileSync('codesign', ['--verify', '--strict', join(sidecars, echo.executable)], { stdio: 'inherit' })
     // A successful launch alone can't detect a silent fallback to the interpreter.
     assert.equal(existsSync(join(app, 'Contents/Resources/main.wasm')), optimize === 'releaseSmall')
     assert.equal(existsSync(join(app, 'Contents/MacOS/spark-guest.dylib')), optimize === 'releaseFast')
