@@ -108,6 +108,58 @@ console.log({
 `trafficLightOffset` and `setWindowButtonPosition()` affect macOS windows with
 `titleBarStyle: "hiddenInset"`; they are ignored on Windows and Linux.
 
+## Drag and drop files
+
+In a trusted Bun or Cottontail main process, register a handler on the
+receiving `WGPUView`. A `GpuWindow` exposes its view as `win.wgpuView`.
+The handler receives one event per file. Coordinates are logical units
+from the view's top left. Keep paths in the host and validate each file
+before reading it.
+
+```ts
+import type { FileDropEvent, WGPUView } from "electrobun/main";
+
+function acceptFiles(view: WGPUView, receive: (event: FileDropEvent) => void) {
+  const status = view.setFileDrop(receive, ["copy", "link"]);
+  if (status !== "ok") throw new Error("Cannot accept files (" + status + ")");
+  return () => view.setFileDrop(null);
+}
+
+// Call while the primary pointer is still down on this view.
+async function exportFile(view: WGPUView, authorizedPath: string) {
+  const result = await view.dragFiles([authorizedPath], ["copy"]);
+  if (result.status === "ok") return result.action;
+  if (result.status === "cancelled") return null;
+  throw new Error("Drag failed (" + result.status + ")");
+}
+```
+
+`setFileDrop` replaces the current receiver and takes precedence over
+the GPU UI's default drop handling. Call the cleanup function while that
+registration is current. Passing `null` restores default handling.
+Replacing or detaching the receiver discards unread drops. Keep any
+access you grant to a guest scoped to this view and registration.
+
+`dragFiles` takes 1–64 absolute paths the app is authorized to share.
+A missing gesture can return `denied` and a second drag on the same view
+can return `would_block`. Both methods default to copy. A negotiated
+action is either `"copy"` or `"link"`. Never delete the source.
+
+These methods leave WebView drag behavior unchanged. On Linux they
+require a GTK window using the X11 backend. Handle `unavailable` on
+unsupported backends, including native Wayland.
+
+| Native SDK | Receive drops | Start a drag |
+| --- | --- | --- |
+| Zig and Odin | `setFileDrop` | `dragFiles` |
+| Rust | `set_file_drop` | `drag_files` |
+| Go | `SetFileDrop` | `DragFiles` |
+
+Use the WGPU view ID for native registrations. Drain pending files on
+the owning event loop after a wake and release each outgoing request
+when finished. [Spark file drops](/electrobun/guides/spark-storage/#drag-and-drop-files)
+supply read-only handles to the guest.
+
 ## Embedded GPU Surfaces
 
 Use [`<electrobun-wgpu>`](/electrobun/apis/browser/electrobun-wgpu-tag) when a
