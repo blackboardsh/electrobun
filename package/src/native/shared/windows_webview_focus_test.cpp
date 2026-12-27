@@ -27,9 +27,13 @@ static void until(const std::function<bool()>& predicate, const char* message, U
 
 // Run Win32 operations on the owning UI thread without using Electrobun's
 // activateWindow/showWindow(..., true), which already explicitly focus a view
-// and would conceal the WM_ACTIVATE regression. No desktop input is injected.
+// and would conceal the WM_ACTIVATE regression. The scenarios inject no input.
 constexpr UINT runOnUI = WM_APP + 73;
+constexpr ULONG_PTR fixtureClick = 0x45424643;
+static std::atomic<bool> fixtureReleased{false};
 static LRESULT CALLBACK commandProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_LBUTTONUP && GetMessageExtraInfo() == fixtureClick)
+        fixtureReleased = true;
     if (message == runOnUI) {
         (*reinterpret_cast<const std::function<void()>*>(lParam))();
         return 0;
@@ -40,6 +44,100 @@ static HWND commandWindow = nullptr;
 static void onUI(const std::function<void()>& action) {
     SendMessageW(commandWindow, runOnUI, 0, reinterpret_cast<LPARAM>(&action));
 }
+// Explicit precondition for disposable hosted ARM64 Windows jobs only. No
+// foreground grants, changes to system policy, or input to the WebView tests.
+static bool hostedArmRunner() {
+#if defined(_M_ARM64)
+    auto matches = [](const wchar_t* name, const wchar_t* expected) {
+        wchar_t text[64]{};
+        const DWORD n = GetEnvironmentVariableW(name, text, 64);
+        return n && n < 64 && std::wstring(text, n) == expected;
+    };
+    return matches(L"GITHUB_ACTIONS", L"true") && matches(L"RUNNER_ENVIRONMENT", L"github-hosted") &&
+           matches(L"RUNNER_ARCH", L"ARM64") && matches(L"RUNNER_OS", L"Windows");
+#else
+    return false;
+#endif
+}
+
+static bool idleDesktop() {
+    DWORD session = 0;
+    BOOL input = FALSE;
+    USEROBJECTFLAGS flags{};
+    GUITHREADINFO info{sizeof(info)};
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session ||
+        session != WTSGetActiveConsoleSessionId() ||
+        !GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), nullptr) ||
+        !(flags.dwFlags & WSF_VISIBLE) ||
+        !GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO, &input, sizeof(input), nullptr) ||
+        !input || GetSystemMetrics(SM_SWAPBUTTON) || !GetGUIThreadInfo(0, &info) ||
+        info.hwndCapture || info.hwndMenuOwner || info.hwndMoveSize || GetCapture()) return false;
+    for (int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                    VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN}) {
+        if (GetAsyncKeyState(key) & 0x8000) return false;
+    }
+    return true;
+}
+
+static const char* prepareFixture(bool& clicked) {
+    DWORD owner = 0;
+    POINT cursor{};
+    if (GetWindowThreadProcessId(commandWindow, &owner) != GetCurrentThreadId() ||
+        owner != GetCurrentProcessId() || !idleDesktop() || !GetCursorPos(&cursor))
+        return "Fixture requires an idle interactive console desktop";
+
+    // Move only the blank helper, never the cursor. No WebViews exist yet.
+    ShowWindow(commandWindow, SW_SHOWNOACTIVATE);
+    if (!SetWindowPos(commandWindow, HWND_TOPMOST, cursor.x - 200, cursor.y - 150, 400, 300,
+                      SWP_SHOWWINDOW | SWP_NOACTIVATE)) return "Position blank fixture";
+    if (SetForegroundWindow(commandWindow) && GetForegroundWindow() == commandWindow) return nullptr;
+
+    POINT current{}, client = cursor;
+    RECT rect{};
+    if (!IsWindowVisible(commandWindow) || !IsWindowEnabled(commandWindow) ||
+        !GetClientRect(commandWindow, &rect) || !ScreenToClient(commandWindow, &client) ||
+        !PtInRect(&rect, client) || GetWindowThreadProcessId(commandWindow, &owner) != GetCurrentThreadId() ||
+        owner != GetCurrentProcessId() || !idleDesktop() || !GetCursorPos(&current) ||
+        current.x != cursor.x || current.y != cursor.y ||
+        WindowFromPoint(current) != commandWindow) return "Unsafe blank fixture click target";
+
+    INPUT click[2]{};
+    click[0].type = click[1].type = INPUT_MOUSE;
+    click[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    click[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    click[0].mi.dwExtraInfo = click[1].mi.dwExtraInfo = fixtureClick;
+    const UINT sent = SendInput(2, click, sizeof(INPUT));
+    if (sent == 1) {
+        // Never repeat a press. Complete a partial insertion with only the
+        // release before returning an error, keeping the helper in place.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (SendInput(1, click + 1, sizeof(INPUT)) == 1)
+                return "Partial fixture click released";
+        }
+        return "Failed to release partial fixture click";
+    }
+    if (sent != 2) return "Incomplete fixture click";
+    clicked = true;
+    return nullptr;
+}
+
+static void establishForeground() {
+    const char* error = "Fixture dispatcher unavailable";
+    bool clicked = false;
+    onUI([&] { error = prepareFixture(clicked); });
+    if (error) throw std::runtime_error(error);
+    until([&] {
+        return (!clicked || fixtureReleased.load()) && GetForegroundWindow() == commandWindow &&
+               !(GetAsyncKeyState(VK_LBUTTON) & 0x8000);
+    }, "Blank fixture did not receive activation and release", 3000);
+    BOOL restored = FALSE;
+    onUI([&] {
+        restored = SetWindowPos(commandWindow, HWND_NOTOPMOST, 510, 60, 300, 200, SWP_NOACTIVATE);
+    });
+    require(restored && GetForegroundWindow() == commandWindow, "Restore activated fixture position");
+    std::printf("Hosted ARM64 fixture foreground established (click=%d)\n", int(fixtureReleased.load()));
+}
+
 static HWND keyboardFocus(HWND window) {
     GUITHREADINFO information{sizeof(information)};
     require(GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &information) != FALSE,
@@ -134,7 +232,12 @@ static void message(uint32_t id, const char* value) {
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool localOnly = argc == 3 && std::wstring(argv[2]) == L"--local-siblings";
-    require(argc == 2 || localOnly, "Pass the freshly built native wrapper DLL [--local-siblings]");
+    const bool activateFixture = argc == 3 && std::wstring(argv[2]) == L"--activate-fixture";
+    if (activateFixture && !hostedArmRunner()) {
+        std::fprintf(stderr, "Fixture activation requires a GitHub-hosted Windows ARM64 runner\n");
+        return 1;
+    }
+    require(argc == 2 || localOnly || activateFixture, "Pass the freshly built native wrapper DLL");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "Load native wrapper");
     auto loop = symbol<void(*)(const char*, const char*, const char*)>(module, "startEventLoop");
@@ -165,7 +268,7 @@ int wmain(int argc, wchar_t** argv) {
     commandWindow = CreateWindowExW(0, controlClass.lpszClassName, L"Focus regression helper",
         WS_OVERLAPPEDWINDOW, 510, 60, 300, 200, nullptr, nullptr, controlClass.hInstance, nullptr);
     require(commandWindow != nullptr, "Create UI command window");
-    HWND originalForeground = localOnly ? nullptr : GetForegroundWindow();
+    HWND originalForeground = (localOnly || activateFixture) ? nullptr : GetForegroundWindow();
     if (!localOnly) reportDesktop();
     std::atomic<int> failures{0};
     std::thread worker([&] {
@@ -179,6 +282,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            if (activateFixture) establishForeground();
             auto state = [&](uint32_t id) {
                 char buffer[4096]{};
                 require(getState(id, buffer, sizeof(buffer)), "Inspect real WebView2 controller");
