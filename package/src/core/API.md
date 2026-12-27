@@ -129,3 +129,29 @@ To exercise cold and warm delivery on an interactive Mac, run
 `bash package/scripts/test-macos-launch-events.sh <devkit>` from the repo root
 with a staged launcher, Core, native wrapper and libasar. The smoke app is
 ad hoc signed, targeted explicitly and never registers a default handler.
+
+### Opt-in instance ownership
+
+Call `electrobunClaimInstance(const uint8_t *json, uint32_t len, uint32_t *primary)`
+once at startup, before creating a window. Install the launch wake handler
+first to transfer pending OS opens. The request is UTF-8 JSON, for example
+`{"identifier":"org.example.app","channel":"stable","profile":"work","argv":["--","doc"]}`.
+Use the actual application arguments, excluding the executable. Pass an
+optional absolute `cwd` or let Core use the launcher's original directory
+(ELECTROBUN_LAUNCH_CWD), falling back to the process directory.
+Profile defaults to the empty string. Use a consistent identifier, channel
+and profile across launches. Apps that skip this call remain multi-instance.
+
+Only inspect the role on success. A primary (1) owns the listener until
+`electrobunReleaseInstance()` or shutdown. A secondary (0) has received
+acknowledgement of queue admission and should exit without making windows.
+The primary chooses which window to focus when draining events. An error is
+never permission to assume ownership. Treat forwarded arguments and cwd as
+untrusted, even for local users. An acknowledgement does not imply that
+the application has opened a file or processed the event. Automatic retries
+of a single transport request use a bounded deduplication cache. A new
+claim is a new request.
+
+The wake callback can run on the listener thread. Schedule work on the app
+thread and return promptly. Claim and release return would_block from a
+forwarding callback. Release is idempotent and may wait for the listener.

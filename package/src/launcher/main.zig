@@ -473,6 +473,13 @@ pub fn main(init: std.process.Init) !void {
 
     // Child processes inherit the launcher's environment plus our overrides.
     const env_map = init.environ_map;
+    // The child starts in the binary directory. Keep its caller's actual
+    // working directory for relative document paths on secondary launches.
+    // Never forward an override inherited from a previous launcher.
+    _ = env_map.swapRemove("ELECTROBUN_LAUNCH_CWD");
+    if (std.process.currentPathAlloc(io, arena_alloc)) |cwd| {
+        try env_map.put("ELECTROBUN_LAUNCH_CWD", cwd);
+    } else |_| {}
     const installed_channel_root = try configureInstallRootEnv(
         arena_alloc,
         io,

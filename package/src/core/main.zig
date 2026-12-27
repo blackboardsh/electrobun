@@ -5162,6 +5162,116 @@ export fn sessionClearStorageData(
     session_clear_storage_data(partition_identifier, storage_types_json);
 }
 
+const instances = @import("single_instance.zig");
+const InstanceOwner = struct {
+    mutex: synchronization.Mutex = .init,
+    primary: ?*instances.Instance = null,
+    terminal: bool = false,
+
+    fn claim(self: *InstanceOwner, json: []const u8, primary: *u32) api.Status {
+        primary.* = 0;
+        if (json.len == 0 or json.len > launch.max_event) return .invalid_argument;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch return .invalid_argument;
+        if (value != .object) return .invalid_argument;
+        const identifier = value.object.get("identifier") orelse return .invalid_argument;
+        const channel = value.object.get("channel") orelse return .invalid_argument;
+        const profile = value.object.get("profile") orelse std.json.Value{ .string = "" };
+        const argv = value.object.get("argv") orelse return .invalid_argument;
+        if (identifier != .string or channel != .string or profile != .string or argv != .array or argv.array.items.len > 4096)
+            return .invalid_argument;
+        const args = a.alloc([]const u8, argv.array.items.len) catch return .failed;
+        for (argv.array.items, args) |arg, *out| {
+            if (arg != .string) return .invalid_argument;
+            out.* = arg.string;
+        }
+        const cwd = if (value.object.get("cwd")) |path| blk: {
+            if (path != .string) return .invalid_argument;
+            break :blk path.string;
+        } else originalLaunchDirectory(a) catch return .failed;
+        if (!std.fs.path.isAbsolute(cwd)) return .invalid_argument;
+
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (self.terminal) return .closed;
+        if (self.primary != null) return .invalid_argument;
+        const instance = allocator.create(instances.Instance) catch return .failed;
+        defer if (self.primary == null) allocator.destroy(instance);
+        const forwarded = instance.elect(allocator, coreIo(), .{
+            .identifier = identifier.string,
+            .channel = channel.string,
+            .profile = profile.string,
+        }, args, cwd, receiveInstance) catch |err| return switch (err) {
+            error.InvalidIdentity, error.InvalidArguments => .invalid_argument,
+            else => .failed,
+        };
+        if (forwarded) |status| return status;
+        self.primary = instance;
+        primary.* = 1;
+        return .ok;
+    }
+
+    fn stop(self: *InstanceOwner, terminal: bool) api.Status {
+        // Never join the calling listener. Its wake callback must post
+        // shutdown to the app thread, just like primary event handling.
+        if (in_instance_callback) return .would_block;
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (terminal) self.terminal = true;
+        if (self.primary) |instance| {
+            instance.stop();
+            allocator.destroy(instance);
+            self.primary = null;
+        }
+        return .ok;
+    }
+};
+
+const launch_cwd_key = "ELECTROBUN_LAUNCH_CWD";
+fn originalLaunchDirectory(a: std.mem.Allocator) ![]const u8 {
+    if (builtin.os.tag == .windows) {
+        if ((std.process.Environ{ .block = .global }).getAlloc(a, launch_cwd_key)) |path| return path else |_| {}
+    } else if (std.c.getenv(launch_cwd_key)) |path| {
+        return a.dupe(u8, std.mem.span(path));
+    }
+    return std.process.currentPathAlloc(coreIo(), a);
+}
+
+var instance_owner: InstanceOwner = .{};
+threadlocal var in_instance_callback = false;
+fn receiveInstance(argv: []const []const u8, cwd: []const u8) api.Status {
+    in_instance_callback = true;
+    defer in_instance_callback = false;
+    return enqueueSecondInstance(argv, cwd);
+}
+
+export fn electrobunClaimInstance(data: ?[*]const u8, len: u32, primary: ?*u32) api.Status {
+    const out = primary orelse return .invalid_argument;
+    out.* = 0;
+    if (data == null or len > launch.max_event) return .invalid_argument;
+    if (in_instance_callback) return .would_block;
+    return instance_owner.claim(data.?[0..len], out);
+}
+
+export fn electrobunReleaseInstance() api.Status {
+    return instance_owner.stop(false);
+}
+
+test "instance claims reject malformed inputs before opening a listener" {
+    var role: u32 = 42;
+    for ([_][]const u8{
+        "null",                                                       "{}",                                                                       "{\"identifier\":[],\"channel\":\"dev\",\"argv\":[]}",
+        "{\"identifier\":\"app\",\"channel\":\"dev\",\"argv\":[42]}", "{\"identifier\":\"app\",\"channel\":\"dev\",\"argv\":[],\"cwd\":\"../\"}",
+    }) |bad| {
+        try std.testing.expectEqual(.invalid_argument, electrobunClaimInstance(bad.ptr, @intCast(bad.len), &role));
+        try std.testing.expectEqual(0, role);
+    }
+    try std.testing.expectEqual(.invalid_argument, electrobunClaimInstance(null, 1, &role));
+    try std.testing.expectEqual(.ok, electrobunReleaseInstance());
+}
+
 var launch_events: launch.Queue = .{ .allocator = allocator };
 var launch_bridge_mutex: synchronization.Mutex = .init;
 var launch_bridge: enum { idle, attached, closed } = .idle;
@@ -5200,6 +5310,7 @@ fn installLaunchBridge() api.Status {
 }
 
 fn shutdownLaunchEvents() void {
+    _ = instance_owner.stop(true);
     launch_events.close(coreIo());
     if (builtin.os.tag == .macos) {
         launch_bridge_mutex.lockUncancelable(coreIo());
@@ -5813,4 +5924,44 @@ test "launch ABI validates storage and consumes exactly one complete payload" {
     try std.testing.expectEqual(.ok, electrobunReadLaunchEvent(bytes.ptr, n, &n));
     try std.testing.expectEqualStrings("{\"kind\":\"second-instance\",\"argv\":[\"one\",\"two\"],\"cwd\":\"/tmp\"}", bytes);
     try std.testing.expectEqual(.would_block, electrobunReadLaunchEvent(null, 0, &n));
+}
+
+test "instance claims forward once and release permits a new primary" {
+    const t = std.testing;
+    var nonce: [16]u8 = undefined;
+    try t.io.randomSecure(&nonce);
+    const name = std.fmt.bytesToHex(nonce, .lower);
+    const cwd = if (builtin.os.tag == .windows) "C:\\Launch 雪" else "/Launch 雪";
+    const args = [_][]const u8{ "--", "", "same", "same" };
+    const request = try std.json.Stringify.valueAlloc(t.allocator, .{
+        .identifier = @as([]const u8, &name),
+        .channel = "dev",
+        .argv = args,
+        .cwd = cwd,
+    }, .{});
+    defer t.allocator.free(request);
+    defer {
+        launch_events.close(coreIo());
+        launch_events = .{ .allocator = allocator };
+    }
+    var first: InstanceOwner = .{};
+    var second: InstanceOwner = .{};
+    defer _ = first.stop(true);
+    defer _ = second.stop(true);
+    var role: u32 = 42;
+    try t.expectEqual(.ok, first.claim(request, &role));
+    try t.expectEqual(1, role);
+    try t.expectEqual(.invalid_argument, first.claim(request, &role));
+    try t.expectEqual(.ok, second.claim(request, &role));
+    try t.expectEqual(0, role);
+    var bytes: [512]u8 = undefined;
+    var n: u32 = 0;
+    try t.expectEqual(.ok, electrobunReadLaunchEvent(&bytes, bytes.len, &n));
+    const expected = try std.json.Stringify.valueAlloc(t.allocator, .{ .kind = "second-instance", .argv = args, .cwd = cwd }, .{});
+    defer t.allocator.free(expected);
+    try t.expectEqualStrings(expected, bytes[0..n]);
+    try t.expectEqual(.would_block, electrobunReadLaunchEvent(null, 0, &n));
+    try t.expectEqual(.ok, first.stop(false));
+    try t.expectEqual(.ok, second.claim(request, &role));
+    try t.expectEqual(1, role);
 }
