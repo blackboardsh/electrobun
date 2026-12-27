@@ -342,9 +342,15 @@ fn openExternal(c: *Caller, p: i32) void {
 }
 
 fn storageAccess(c: *Caller, op: i32, p: i32, ptr: i32, len: i32) i32 {
-    const path = string(c, p) catch return -1;
+    const path = string(c, p) catch {
+        storage.discardListing();
+        return -1;
+    };
     defer a.free(path);
-    const bytes = destination(c, ptr, len) orelse return -1;
+    const bytes = destination(c, ptr, len) orelse {
+        storage.discardListing();
+        return -1;
+    };
     return storage.access(op, path, bytes) catch -1;
 }
 
