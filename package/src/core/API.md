@@ -181,6 +181,51 @@ valid in caller storage with no trailing NUL. Empty text can return ok and
 zero. Discard outputs on other errors. Each call reads the current clipboard,
 which can change between calls. Bound retries for growing data.
 
+## Host-controlled WebView downloads
+
+```c
+uint32_t electrobunConfigureWebviewDownloads(uint32_t view, void (*wake)(uint32_t));
+uint32_t electrobunReadWebviewDownload(uint32_t view, uint8_t *dst,
+                                       uint32_t capacity, uint32_t *out_length);
+uint32_t electrobunControlWebviewDownload(uint32_t view, uint32_t download_id,
+                                          uint32_t action, const char *destination);
+```
+
+Configure once on a newly created empty view before navigating. Wait for
+success before loading content. Unsupported engines return unavailable.
+The host must remove the view on setup failure if it requires preflight.
+Unconfigured views retain legacy behavior. Navigation guards and strict
+policies exclude this API and block downloads. Keep file selection and
+control in trusted host code. A suggested filename and URL are untrusted.
+
+The wake callback must remain valid until view removal. It may run on a
+native UI thread. Schedule a single consumer to drain records until
+would_block and return promptly. A null destination buffer with zero
+capacity probes the next size. A short buffer returns buffer_too_small
+and pins that record. One successful read returns one UTF-8 JSON object
+of at most 256 KiB, without a trailing NUL.
+
+```json
+{"webviewId":7,"downloadId":1,"phase":"requested","canPause":false,"canResume":false,"receivedBytes":0,"totalBytes":-1,"url":"https://app.example.org/report","filename":"report.txt","destinationPath":"","errorMessage":""}
+```
+
+A download ID belongs to one view. A total of −1 means unknown. Missing
+strings are empty. The host has 30 seconds to answer a requested event.
+No file is written before approval. Pass action 1 with a NUL-terminated
+absolute UTF-8 file path of at most 16 KiB. Existing files are never
+silently overwritten. A denied selection can be retried while pending.
+Use a null path with action 2 to cancel, 3 to pause or 4 to resume.
+Check canPause and canResume on the latest record. Unsupported actions
+return unavailable. Concurrent controls for one ID can return would_block.
+
+A successful approval initiates a transfer. Watch for started, progress
+and paused snapshots followed by completed, cancelled or failed. Terminal
+records can also arrive before start on cancellation or failure. Use
+destinationPath on completed for the actual final path. Progress and
+paused snapshots may coalesce. Each view admits 16 concurrent requests
+including unread terminal records. A full queue refuses new requests.
+Removing a view invalidates its IDs and discards unread events.
+
 ## Window enumeration
 
 ```c

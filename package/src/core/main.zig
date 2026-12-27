@@ -189,6 +189,8 @@ const WebviewState = struct {
     sandbox: bool = false,
     policy_eligible: bool = false,
     installing_policy: bool = false,
+    guarded: bool = false,
+    downloads: ?*downloads.Queue = null,
     policy: ?*policy.Policy = null,
     ptr: WebviewPtr,
     window_id: u32,
@@ -4374,10 +4376,185 @@ fn releaseWebviewPolicy(p: *policy.Policy) void {
     p.destroy();
 }
 
+const downloads = @import("webview_downloads.zig");
+
+export fn electrobunConfigureWebviewDownloads(id: u32, wake: ?downloads.Wake) api.Status {
+    return configureWebviewDownloads(id, wake, lookupOptionalNativeSymbol);
+}
+
+fn configureWebviewDownloads(id: u32, wake: ?downloads.Wake, comptime lookup: anytype) api.Status {
+    const handler = wake orelse return .invalid_argument;
+    const install = lookup(downloads.Install, "installWebviewDownloads") orelse return .unavailable;
+    const control = lookup(downloads.Control, "controlWebviewDownload") orelse return .unavailable;
+    const q = allocator.create(downloads.Queue) catch return .failed;
+    q.* = .{ .allocator = allocator, .wake = handler, .control = control };
+    {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse {
+            q.destroy();
+            return .invalid_handle;
+        };
+        if (view.ptr == null) {
+            q.destroy();
+            return .invalid_handle;
+        }
+        if (view.guarded or view.installing_policy or view.policy != null or view.downloads != null) {
+            q.destroy();
+            return .denied;
+        }
+        view.downloads = q;
+    }
+    // A wrapper may dispatch to the UI thread. Reject callbacks until
+    // installation succeeds, including after a concurrent view removal.
+    const status = install(id, nativeDownloadEvent);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (view.downloads != q) return .invalid_handle;
+    if (status == .ok) q.installed = true else {
+        view.downloads = null;
+        q.destroy();
+    }
+    return status;
+}
+
+fn currentDownloads(id: u32) ?*downloads.Queue {
+    const view = webview_registry.getPtr(id) orelse return null;
+    const q = view.downloads orelse return null;
+    return if (q.installed) q else null;
+}
+
+fn nativeDownloadEvent(id: u32, download: u32, phase: u32, caps: u32, received: i64, total: i64, url: ?[*:0]const u8, name: ?[*:0]const u8, destination: ?[*:0]const u8, message: ?[*:0]const u8) callconv(.c) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const q = currentDownloads(id) orelse return .denied;
+    const status = q.push(id, download, phase, caps, received, total, url, name, destination, message);
+    if (status != .ok or q.waking != null or !q.notify) return status;
+    q.waking = std.Thread.getCurrentId();
+    while (q.notify) {
+        q.notify = false;
+        webview_registry_mutex.unlock(coreIo());
+        q.wake(id);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+    q.waking = null;
+    if (q.destroy_after_wake) q.destroy();
+    webview_dispatch_complete.broadcast(coreIo());
+    return .ok;
+}
+
+// Called after detaching the queue under the registry lock. Native
+// webviewRemove owns engine cancellation and cleanup of partial files.
+fn releaseWebviewDownloads(q: *downloads.Queue) void {
+    q.notify = false;
+    if (q.waking == std.Thread.getCurrentId()) {
+        q.destroy_after_wake = true;
+        return;
+    }
+    while (q.waking != null) webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+    q.destroy();
+}
+
+export fn electrobunReadWebviewDownload(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (capacity != 0 and dst == null) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const q = currentDownloads(id) orelse return .invalid_handle;
+    return q.read(dst, capacity, length);
+}
+
+export fn electrobunControlWebviewDownload(id: u32, download: u32, action: u32, destination: ?[*:0]const u8) api.Status {
+    const control = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const q = currentDownloads(id) orelse return .invalid_handle;
+        const status = q.begin(download, action, destination);
+        if (status != .ok) return status;
+        break :blk q.control;
+    };
+    const result = control(id, download, action, destination);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (currentDownloads(id)) |q| q.end(download, action, result);
+    return result;
+}
+
+test "WebView downloads reject guarded and stale requests and allow reentrant removal" {
+    const t = std.testing;
+    const Mock = struct {
+        var sink: downloads.Observer = undefined;
+        var wakes: usize = 0;
+        var nested: api.Status = .failed;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "installWebviewDownloads")) return install;
+            if (comptime std.mem.eql(u8, name, "controlWebviewDownload")) return control;
+            return null;
+        }
+        fn install(id: u32, observer: downloads.Observer) callconv(.c) api.Status {
+            sink = observer;
+            if (id == 74) return .unavailable;
+            return .ok;
+        }
+        fn control(id: u32, download: u32, action: u32, _: ?[*:0]const u8) callconv(.c) api.Status {
+            if (action != 2) return .failed;
+            return sink(id, download, 4, 0, 0, -1, null, null, null, null);
+        }
+        fn wake(id: u32) callconv(.c) void {
+            wakes += 1;
+            if (wakes == 1) {
+                var dst: [1024]u8 = undefined;
+                var n: u32 = 0;
+                if (electrobunReadWebviewDownload(id, &dst, dst.len, &n) != .ok) return;
+                nested = electrobunControlWebviewDownload(id, 1, 2, null);
+            } else remove(id);
+        }
+        fn remove(id: u32) void {
+            if (webview_registry.getPtr(id)) |view| view.ptr = null;
+            webviewRemove(id);
+        }
+    };
+    defer {
+        for (71..75) |id| Mock.remove(@intCast(id));
+        shutdownWebviewEvents();
+    }
+    var state = std.mem.zeroes(WebviewState);
+    state.ptr = @ptrFromInt(123);
+    for (71..75) |id| try webview_registry.put(@intCast(id), state);
+    webview_registry.getPtr(73).?.ptr = null;
+    try t.expectEqual(api.Status.invalid_handle, configureWebviewDownloads(73, Mock.wake, Mock.lookup));
+    webview_registry.getPtr(73).?.ptr = state.ptr;
+    webview_registry.getPtr(72).?.guarded = true;
+    try t.expectEqual(api.Status.denied, configureWebviewDownloads(72, Mock.wake, Mock.lookup));
+    try t.expectEqual(api.Status.unavailable, configureWebviewDownloads(74, Mock.wake, Mock.lookup));
+    try t.expect(webview_registry.getPtr(74).?.downloads == null);
+    try t.expectEqual(api.Status.ok, configureWebviewDownloads(71, Mock.wake, Mock.lookup));
+    try t.expectEqual(api.Status.denied, configureWebviewDownloads(71, Mock.wake, Mock.lookup));
+    try t.expectEqual(api.Status.denied, Mock.sink(73, 1, 0, 0, 0, -1, null, null, null, null));
+    try t.expectEqual(api.Status.ok, Mock.sink(71, 1, 0, 0, 0, -1, null, null, null, null));
+    try t.expectEqual(api.Status.ok, Mock.nested);
+    try t.expectEqual(@as(usize, 2), Mock.wakes);
+    try t.expectEqual(api.Status.denied, Mock.sink(71, 2, 0, 0, 0, -1, null, null, null, null));
+    try t.expectEqual(api.Status.ok, configureWebviewDownloads(73, Mock.wake, Mock.lookup));
+    shutdownWebviewEvents();
+    try t.expectEqual(api.Status.denied, Mock.sink(73, 2, 0, 0, 0, -1, null, null, null, null));
+}
+
 fn shutdownWebviewEvents() void {
     _ = electrobunSetWebviewLifecycleWakeHandler(null);
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
+    while (true) {
+        var views = webview_registry.valueIterator();
+        while (views.next()) |view| {
+            const q = view.downloads orelse continue;
+            view.downloads = null;
+            releaseWebviewDownloads(q);
+            break;
+        } else break;
+    }
     while (policy_count != 0) {
         var views = webview_registry.valueIterator();
         while (views.next()) |view| {
@@ -4407,7 +4584,7 @@ fn configureWebviewPolicy(id: u32, json: ?[*:0]const u8, wake: ?lifecycle.Wake, 
         webview_registry_mutex.lockUncancelable(coreIo());
         defer webview_registry_mutex.unlock(coreIo());
         const view = webview_registry.getPtr(id) orelse return .invalid_handle;
-        if (!view.sandbox or !view.policy_eligible or view.policy != null) return .denied;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null or view.downloads != null) return .denied;
         view.policy_eligible = false;
         view.installing_policy = true;
     }
@@ -4424,6 +4601,7 @@ fn configureWebviewPolicy(id: u32, json: ?[*:0]const u8, wake: ?lifecycle.Wake, 
         webview_event_setter = attach;
         attach(nativeWebviewLifecycle);
     }
+    view.guarded = true;
     view.policy = p;
     policy_count += 1;
     owned = false;
@@ -4692,6 +4870,7 @@ export fn webviewRemove(webview_id: u32) void {
 
     webview_registry_mutex.lockUncancelable(coreIo());
     const removed = webview_registry.fetchRemove(webview_id);
+    if (removed) |entry| if (entry.value.downloads) |q| releaseWebviewDownloads(q);
     if (removed) |entry| if (entry.value.policy) |p| releaseWebviewPolicy(p);
     if (removed != null and webview_wake != null) {
         webview_events.record(webview_id, .destroyed, null, 0, null);
@@ -4786,7 +4965,7 @@ fn installNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNav
         webview_registry_mutex.lockUncancelable(coreIo());
         defer webview_registry_mutex.unlock(coreIo());
         const view = webview_registry.getPtr(id) orelse return .invalid_handle;
-        if (!view.sandbox or !view.policy_eligible or view.policy != null) return .denied;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null or view.downloads != null) return .denied;
         const ptr = view.ptr orelse return .invalid_handle;
         view.policy_eligible = false;
         view.installing_policy = true;
@@ -4800,6 +4979,7 @@ fn installNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNav
     const view = webview_registry.getPtr(id) orelse return .invalid_handle;
     if (view.ptr != ptr or !view.installing_policy) return .invalid_handle;
     view.installing_policy = false;
+    view.guarded = result == 0;
     return std.enums.fromInt(api.Status, result) orelse .failed;
 }
 
