@@ -744,6 +744,146 @@ pub const NotificationCapabilities = struct {
 
 pub const NotificationHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
 
+/// Immutable host image. Serialize operations on the owning Core and use a
+/// worker for expensive conversions. Copies refer to the same handle. Release
+/// each created image exactly once before closing or moving Core.
+pub const NativeImage = struct {
+    owner: *Core,
+    id: u32,
+
+    pub const Info = struct {
+        width: u32,
+        height: u32,
+        /// Thousandths of a scale factor, so 1000 means 1x.
+        scale: u32 = 1000,
+
+        fn valid(self: Info) bool {
+            return validSize(self.width, self.height) and validScale(self.scale);
+        }
+    };
+    pub const DecodeOptions = struct {
+        /// Zero preserves full resolution. Thumbnails do not enlarge images.
+        max_edge: u32 = 0,
+        scale: u32 = 1000,
+    };
+    /// JPEG takes quality 1..100 and flattens transparency over white.
+    pub const Format = union(enum) { rgba, png, jpeg: u8 };
+
+    const max_encoded = 32 << 20;
+    const Api = struct {
+        const Create = *const fn ([*]const u8, u32, u32, u32, u32, *u32) callconv(.c) u32;
+        const Decode = *const fn ([*]const u8, u32, u32, u32, *u32) callconv(.c) u32;
+        const Inspect = *const fn (u32, *[3]u32) callconv(.c) u32;
+        const Transform = *const fn (u32, u32, u32, u32, u32, u32, *u32) callconv(.c) u32;
+        const Copy = *const fn (u32, u32, u32, ?[*]u8, u32, *u32) callconv(.c) u32;
+        const Action = *const fn (u32) callconv(.c) u32;
+        const Tray = *const fn (u32, u32) callconv(.c) u32;
+
+        release: Action,
+        create: ?Create = null,
+        decode: ?Decode = null,
+        inspect: ?Inspect = null,
+        transform: ?Transform = null,
+        copy: ?Copy = null,
+        tray: ?Tray = null,
+        clipboard: ?Action = null,
+
+        fn load(lib: *DynamicLibrary) !Api {
+            return .{
+                .release = lib.lookup(Action, "electrobunImageRelease") orelse return error.Unavailable,
+                .create = lib.lookup(Create, "electrobunImageCreate"),
+                .decode = lib.lookup(Decode, "electrobunImageDecode"),
+                .inspect = lib.lookup(Inspect, "electrobunImageInfo"),
+                .transform = lib.lookup(Transform, "electrobunImageTransform"),
+                .copy = lib.lookup(Copy, "electrobunImageCopy"),
+                .tray = lib.lookup(Tray, "electrobunSetTrayNativeImage"),
+                .clipboard = lib.lookup(Action, "electrobunWriteClipboardImage"),
+            };
+        }
+    };
+
+    fn validSize(width: u32, height: u32) bool {
+        return width > 0 and height > 0 and width <= 8192 and height <= 8192 and width * height <= 16777216;
+    }
+
+    fn validScale(scale: u32) bool {
+        return scale > 0 and scale <= 16000;
+    }
+
+    fn init(owner: *Core, id: u32) !NativeImage {
+        if (id == 0) return error.ElectrobunCoreFailure;
+        return .{ .owner = owner, .id = id };
+    }
+
+    pub fn info(self: NativeImage) !Info {
+        const inspect = self.owner.image_api.?.inspect orelse return error.Unavailable;
+        var fields: [3]u32 = @splat(0);
+        try checkCoreStatus(inspect(self.id, &fields));
+        const result: Info = .{ .width = fields[0], .height = fields[1], .scale = fields[2] };
+        if (!result.valid()) return error.ElectrobunCoreFailure;
+        return result;
+    }
+
+    fn transform(self: NativeImage, op: u32, x: u32, y: u32, w: u32, h: u32) !NativeImage {
+        const run = self.owner.image_api.?.transform orelse return error.Unavailable;
+        var id: u32 = 0;
+        try checkCoreStatus(run(self.id, op, x, y, w, h, &id));
+        return init(self.owner, id);
+    }
+
+    pub fn resize(self: NativeImage, width: u32, height: u32) !NativeImage {
+        if (!validSize(width, height)) return error.InvalidArgument;
+        return self.transform(1, 0, 0, width, height);
+    }
+
+    pub fn crop(self: NativeImage, x: u32, y: u32, width: u32, height: u32) !NativeImage {
+        if (!validSize(width, height) or x > 8192 - width or y > 8192 - height) return error.InvalidArgument;
+        return self.transform(2, x, y, width, height);
+    }
+
+    pub fn scaleVariant(self: NativeImage, scale: u32) !NativeImage {
+        if (!validScale(scale)) return error.InvalidArgument;
+        return self.transform(3, 0, 0, scale, 0);
+    }
+
+    /// Caller frees returned bytes with the owning Core allocator.
+    pub fn copy(self: NativeImage, format: Format) ![]u8 {
+        const run = self.owner.image_api.?.copy orelse return error.Unavailable;
+        const kind: u32 = switch (format) {
+            .rgba => 1,
+            .png => 2,
+            .jpeg => 3,
+        };
+        const quality: u32 = if (format == .jpeg) format.jpeg else 0;
+        if (kind == 3 and (quality == 0 or quality > 100)) return error.InvalidArgument;
+        const limit: u32 = if (kind == 1) 64 << 20 else max_encoded;
+        const allocator = self.owner.allocator;
+        var bytes: []u8 = &.{};
+        errdefer allocator.free(bytes);
+        for (0..3) |attempt| {
+            var used: u32 = 0;
+            const status = run(self.id, kind, quality, if (bytes.len == 0) null else bytes.ptr, @intCast(bytes.len), &used);
+            if (status == 7) {
+                if (used <= bytes.len or used > limit) return error.ElectrobunCoreFailure;
+                if (attempt == 2) return error.BufferTooSmall;
+                allocator.free(bytes);
+                bytes = &.{};
+                bytes = try allocator.alloc(u8, used);
+                continue;
+            }
+            try checkCoreStatus(status);
+            if (used == 0 or used > bytes.len or (kind == 1 and used % 4 != 0)) return error.ElectrobunCoreFailure;
+            if (used == bytes.len) return bytes;
+            return try allocator.realloc(bytes, used);
+        }
+        unreachable;
+    }
+
+    pub fn release(self: NativeImage) !void {
+        try checkCoreStatus(self.owner.image_api.?.release(self.id));
+    }
+};
+
 pub const ClipboardFormat = enum(u32) {
     text = 1,
     html = 2,
@@ -1833,6 +1973,7 @@ pub const Core = struct {
     allocator: std.mem.Allocator,
     lib: DynamicLibrary,
     symbols: Symbols,
+    image_api: ?NativeImage.Api = null,
     // The updater is process-global. Only a handle that configured it owns
     // automatic teardown; a handle whose configuration never succeeded must
     // not stop another one. Normal apps use one Core handle per process.
@@ -4337,6 +4478,43 @@ pub const Core = struct {
         const accelerator_z = try self.dupeZ(accelerator);
         defer self.allocator.free(accelerator_z);
         return self.symbols.is_global_shortcut_registered(accelerator_z.ptr);
+    }
+
+    fn imageApi(self: *Core) !*const NativeImage.Api {
+        if (self.image_api == null) self.image_api = try NativeImage.Api.load(&self.lib);
+        return &self.image_api.?;
+    }
+
+    /// Borrow tightly packed, top-down straight RGBA8 pixels for this call.
+    pub fn createImage(self: *Core, rgba: []const u8, info: NativeImage.Info) !NativeImage {
+        if (!info.valid() or rgba.len != info.width * info.height * 4) return error.InvalidArgument;
+        const create = (try self.imageApi()).create orelse return error.Unavailable;
+        var id: u32 = 0;
+        try checkCoreStatus(create(rgba.ptr, @intCast(rgba.len), info.width, info.height, info.scale, &id));
+        return NativeImage.init(self, id);
+    }
+
+    /// Decode PNG or JPEG bytes supplied by the host.
+    pub fn decodeImage(self: *Core, encoded: []const u8, options: NativeImage.DecodeOptions) !NativeImage {
+        if (encoded.len == 0 or encoded.len > NativeImage.max_encoded or options.max_edge > 8192 or
+            !NativeImage.validScale(options.scale)) return error.InvalidArgument;
+        const decode = (try self.imageApi()).decode orelse return error.Unavailable;
+        var id: u32 = 0;
+        try checkCoreStatus(decode(encoded.ptr, @intCast(encoded.len), options.max_edge, options.scale, &id));
+        return NativeImage.init(self, id);
+    }
+
+    /// The tray retains the image on success. Release the caller's handle normally.
+    pub fn setTrayNativeImage(self: *Core, tray_id: u32, image: NativeImage) !void {
+        if (image.owner != self) return error.InvalidHandle;
+        const set = (try self.imageApi()).tray orelse return error.Unavailable;
+        try checkCoreStatus(set(tray_id, image.id));
+    }
+
+    pub fn writeClipboardImage(self: *Core, image: NativeImage) !void {
+        if (image.owner != self) return error.InvalidHandle;
+        const write = (try self.imageApi()).clipboard orelse return error.Unavailable;
+        try checkCoreStatus(write(image.id));
     }
 
     /// Trusted hosts only. Publish every supplied format in one native call.
@@ -7685,4 +7863,130 @@ test "session network omits absent fields and preserves nullable counters withou
     const stats = try session.readNetwork();
     defer stats.deinit();
     try t.expectEqualSlices(?u64, &.{ null, 0, 9007199254740991 }, stats.value.matches);
+}
+
+test "native image handles validate sizes, preserve ownership and balance transforms" {
+    const Stub = struct {
+        var live: u32 = 0;
+        var tray_id: u32 = 0;
+        fn make(out: *u32, id: u32) u32 {
+            live |= @as(u32, 1) << @intCast(id);
+            out.* = id;
+            return 0;
+        }
+        fn create(bytes: [*]const u8, len: u32, w: u32, h: u32, scale: u32, out: *u32) callconv(.c) u32 {
+            std.debug.assert(w == 2 and h == 1 and scale == 1000 and len == 8 and bytes[3] == 32);
+            return make(out, 1);
+        }
+        fn decode(_: [*]const u8, len: u32, edge: u32, scale: u32, out: *u32) callconv(.c) u32 {
+            std.debug.assert(len == 3 and edge == 256 and scale == 2000);
+            return make(out, 2);
+        }
+        fn inspect(id: u32, out: *[3]u32) callconv(.c) u32 {
+            if (id != 1 or live & 2 == 0) return 6;
+            out.* = .{ 2, 1, 1000 };
+            return 0;
+        }
+        fn transform(id: u32, op: u32, x: u32, y: u32, w: u32, h: u32, out: *u32) callconv(.c) u32 {
+            std.debug.assert(id == 1 and y == 0);
+            switch (op) {
+                1 => std.debug.assert(x == 0 and w == 4 and h == 2),
+                2 => std.debug.assert(x == 1 and w == 1 and h == 1),
+                3 => std.debug.assert(x == 0 and w == 1500 and h == 0),
+                else => unreachable,
+            }
+            return make(out, op + 2);
+        }
+        fn release(id: u32) callconv(.c) u32 {
+            const bit = @as(u32, 1) << @intCast(id);
+            if (live & bit == 0) return 6;
+            live &= ~bit;
+            return 0;
+        }
+        fn tray(target: u32, id: u32) callconv(.c) u32 {
+            std.debug.assert(id == 1);
+            tray_id = target;
+            return 0;
+        }
+        fn clipboard(id: u32) callconv(.c) u32 {
+            std.debug.assert(id == 1);
+            return 1;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.image_api = .{ .create = Stub.create, .inspect = Stub.inspect, .transform = Stub.transform, .release = Stub.release };
+    const pixels = [_]u8{ 255, 0, 0, 32, 0, 0, 255, 255 };
+    try t.expectError(error.InvalidArgument, core.createImage(&pixels, .{ .width = 8192, .height = 8192 }));
+    try t.expectError(error.InvalidArgument, core.createImage(&pixels, .{ .width = 1, .height = 1 }));
+    try t.expectError(error.Unavailable, core.decodeImage("png", .{}));
+    const image = try core.createImage(&pixels, .{ .width = 2, .height = 1 });
+    const meta = try image.info();
+    try t.expect(meta.width == 2 and meta.height == 1 and meta.scale == 1000);
+    try t.expectError(error.InvalidArgument, image.crop(0xffffffff, 0, 1, 1));
+    try t.expectError(error.InvalidArgument, image.resize(0, 2));
+    try t.expectError(error.InvalidArgument, image.scaleVariant(16001));
+    try (try image.crop(1, 0, 1, 1)).release();
+    try (try image.resize(4, 2)).release();
+    try (try image.scaleVariant(1500)).release();
+    try t.expectError(error.Unavailable, core.setTrayNativeImage(3, image));
+    var other: Core = undefined;
+    try t.expectError(error.InvalidHandle, other.writeClipboardImage(image));
+    core.image_api.?.decode = Stub.decode;
+    core.image_api.?.tray = Stub.tray;
+    core.image_api.?.clipboard = Stub.clipboard;
+    try (try core.decodeImage("png", .{ .max_edge = 256, .scale = 2000 })).release();
+    try core.setTrayNativeImage(3, image);
+    try t.expectError(error.Unavailable, core.writeClipboardImage(image));
+    try image.release();
+    try t.expectEqual(3, Stub.tray_id);
+    try t.expectEqual(0, Stub.live);
+    try t.expectError(error.InvalidHandle, image.release());
+    try t.expectError(error.InvalidHandle, image.info());
+}
+
+test "native image copies bound output and release buffers across retries and failures" {
+    const Stub = struct {
+        var failure: u32 = 0;
+        fn release(_: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn copy(id: u32, format: u32, quality: u32, dst: ?[*]u8, capacity: u32, used: *u32) callconv(.c) u32 {
+            std.debug.assert(id == 1 and (dst == null) == (capacity == 0));
+            std.debug.assert(if (format == 3) quality == 90 else quality == 0);
+            if (failure == 7) {
+                used.* = NativeImage.max_encoded + 1;
+                return 7;
+            }
+            if (capacity > 0 and failure != 0) return failure;
+            used.* = switch (capacity) {
+                0 => 2,
+                2 => 8,
+                else => 4,
+            };
+            if (capacity < used.*) return 7;
+            @memcpy(dst.?[0..4], "data");
+            return 0;
+        }
+        fn exercise(allocator: std.mem.Allocator) !void {
+            var core: Core = undefined;
+            core.allocator = allocator;
+            core.image_api = .{ .copy = copy, .release = release };
+            const image = try NativeImage.init(&core, 1);
+            const bytes = try image.copy(.{ .jpeg = 90 });
+            defer allocator.free(bytes);
+            try std.testing.expectEqualStrings("data", bytes);
+        }
+    };
+    const t = std.testing;
+    try t.checkAllAllocationFailures(t.allocator, Stub.exercise, .{});
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.image_api = .{ .copy = Stub.copy, .release = Stub.release };
+    const image = try NativeImage.init(&core, 1);
+    try t.expectError(error.InvalidArgument, image.copy(.{ .jpeg = 101 }));
+    Stub.failure = 7;
+    try t.expectError(error.ElectrobunCoreFailure, image.copy(.png));
+    Stub.failure = 4;
+    try t.expectError(error.ElectrobunCoreFailure, image.copy(.rgba));
 }
