@@ -20,30 +20,9 @@ struct Job {
 static void *symbol(const char *name) {
     return (void *)GetProcAddress(GetModuleHandleW(L"libNativeWrapper.dll"), name);
 }
-// SetTimer allocates IDs on the current message thread. Use the allocated
-// ID to retrieve the job, including when scheduling from a running callback.
-struct Timer {
-    UINT_PTR id;
-    Job job;
-};
-static Timer timers[32];
-static void CALLBACK runJob(HWND, UINT, UINT_PTR id, DWORD) {
-    KillTimer(nullptr, id);
-    for (auto &timer : timers)
-        if (timer.id == id) {
-            auto job = timer.job;
-            timer = {};
-            job.callback(job.context);
-            return;
-        }
-}
+#include "windows_dispatch.h"
 extern "C" bool hopSchedule(uint32_t ms, void *ctx, Task fn) {
-    for (auto &timer : timers)
-        if (!timer.id) {
-            timer = {SetTimer(nullptr, 0, ms, runJob), {fn, ctx}};
-            return timer.id != 0;
-        }
-    return false;
+    return spark_dispatch::schedule(ms, ctx, fn);
 }
 #include "d3d12_backend.h"
 #else
