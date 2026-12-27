@@ -11566,7 +11566,6 @@ static WGPUProcTextureDestroy p_wgpuTextureDestroy = nullptr;
 static WGPUProcTextureGetUsage p_wgpuTextureGetUsage = nullptr;
 static WGPUProcTextureAddRef p_wgpuTextureAddRef = nullptr;
 static WGPUProcTextureRelease p_wgpuTextureRelease = nullptr;
-static WGPUProcSurfaceRelease p_wgpuSurfaceRelease = nullptr;
 static bool g_dcompSymbolsLoaded = false;
 static HMODULE loadWgpuLibrary();  // forward declaration
 
@@ -11592,7 +11591,6 @@ static bool ensureDCompSymbols() {
     LOAD_DCOMP_SYM(wgpuTextureGetUsage);
     LOAD_DCOMP_SYM(wgpuTextureAddRef);
     LOAD_DCOMP_SYM(wgpuTextureRelease);
-    LOAD_DCOMP_SYM(wgpuSurfaceRelease);
 #undef LOAD_DCOMP_SYM
     g_dcompSymbolsLoaded = true;
     // All symbols loaded
@@ -12257,9 +12255,10 @@ ELECTROBUN_EXPORT void wgpuReleaseSurfaceForView(void* surface) {
     }
 
     destroyDCompBridgeOnMainThread(std::move(bridge));
-    if (ensureDCompSymbols() && p_wgpuSurfaceRelease) {
-        p_wgpuSurfaceRelease((WGPUSurface)surface);
-    }
+    // Normal HWND surfaces still need release when optional DComp exports
+    // are unavailable. Core delegates ownership as soon as it finds this shim.
+    auto release = reinterpret_cast<WGPUProcSurfaceRelease>(lookupWgpuSymbol("wgpuSurfaceRelease"));
+    if (release) release(static_cast<WGPUSurface>(surface));
 }
 
 // The DComp bridge's texture for the next frame, as a WGPUSurfaceTexture.
