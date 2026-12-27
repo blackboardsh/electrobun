@@ -82,6 +82,7 @@
 #include "../shared/windows_resource_paths.h"
 #include "../shared/windows_dpi.h"
 #include "display_observer.h"
+#include "appearance_observer.h"
 #include "window_controls.h"
 #include "save_as.h"
 #include "file_drag.h"
@@ -5764,6 +5765,7 @@ typedef struct {
 } WindowData;
 
 static DisplayObserver displayObserver;
+static AppearanceObserver appearanceObserver;
 LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
 
 // HWNDs can be reused while a worker is waiting for the UI dispatcher.
@@ -5889,23 +5891,6 @@ static void dispatchWindowText(WindowData* data, wchar_t codeUnit) {
     }
 
     handler(data->windowId, codePoint);
-}
-
-static bool readAppsUseDarkTheme(BOOL* useDarkTheme) {
-    DWORD appsUseLightTheme = 1;
-    DWORD valueSize = sizeof(appsUseLightTheme);
-    LONG status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &appsUseLightTheme,
-        &valueSize);
-    if (status != ERROR_SUCCESS) return false;
-
-    *useDarkTheme = appsUseLightTheme == 0 ? TRUE : FALSE;
-    return true;
 }
 
 static void updateWindowTheme(HWND hwnd) {
@@ -9304,6 +9289,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
         }
     }
     g_saveAs.shutdown();
+    appearanceObserver.set(g_hInstanceDll, nullptr);
     displayObserver.set(g_hInstanceDll, nullptr);
     g_hotkeys.join();
     g_shutdownComplete.store(true);
@@ -16243,6 +16229,27 @@ static std::string serializeWindowsDisplay(
     json << "\"isPrimary\":" << (monitor.primary ? "true" : "false");
     json << "}";
     return json.str();
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t getSystemAppearance(
+    uint32_t* available, uint32_t* flags, uint32_t* accentRGBA) {
+    if (!available || !flags || !accentRGBA) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        const auto sample = WindowsAppearance::read();
+        if (!sample.available) return 1;
+        *available = sample.available;
+        *flags = sample.flags;
+        *accentRGBA = sample.rgba;
+        return 0;
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t setSystemAppearanceChangeHandler(
+    AppearanceObserver::Handler handler) {
+    if (!handler && !MainThreadDispatcher::message_window()) return 0;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return appearanceObserver.set(g_hInstanceDll, handler);
+    });
 }
 
 extern "C" ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(DisplayObserver::Handler handler) {
