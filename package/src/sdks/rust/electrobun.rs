@@ -2221,7 +2221,7 @@ pub struct Core {
     installation: InstallationSymbols,
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
-    notification_handler_registered: AtomicBool,
+    notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
     tray_owner: usize,
     updater: UpdaterBinding,
 }
@@ -2389,7 +2389,7 @@ impl Core {
             symbols,
             installation,
             insights,
-            notification_handler_registered: AtomicBool::new(false),
+            notification_unregister: Mutex::new(None),
             tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
             insights_configured: AtomicBool::new(false),
             updater,
@@ -3581,17 +3581,23 @@ impl Core {
 
     /// Replace the process-wide click handler on the app's single Core or pass None
     /// to detach. Unregister before shutting down the event loop. A callback
-    /// already in progress can finish after removal.
+    /// already in progress can finish after removal. Concurrent or reentrant
+    /// changes return an error. Retry after the current change finishes.
     pub fn set_notification_handler(
         &self,
         handler: Option<NotificationHandler>,
     ) -> Result<(), String> {
+        // Commit native and Rust state together. A wrapper may synchronously
+        // dispatch to the UI thread, so waiting here could deadlock it.
+        let mut unregister = self
+            .notification_unregister
+            .try_lock()
+            .map_err(|_| "notification handler registration busy")?;
         let set: SetNotificationHandlerFn = self._lib.symbol("setNotificationHandler")?;
         if !unsafe { set(handler) } {
             return Err("notification callbacks unavailable".into());
         }
-        self.notification_handler_registered
-            .store(handler.is_some(), Ordering::Release);
+        *unregister = handler.map(|_| set);
         Ok(())
     }
 
@@ -3994,8 +4000,15 @@ impl Drop for Core {
         for id in trays {
             unsafe { (self.symbols.remove_tray)(id) };
         }
-        if self.notification_handler_registered.load(Ordering::Acquire) {
-            let _ = self.set_notification_handler(None);
+        // Exclusive access on drop. Use the exact setter that registered the
+        // handler, while its library is still loaded.
+        if let Some(unregister) = self
+            .notification_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
         }
         // The core joins its updater worker before the library can unload.
         self.updater.shutdown_if_configured();
@@ -5386,6 +5399,55 @@ EB_EXPORT bool showNotificationWithOptions(const char *json) {
                 (first, "empty".into()),
                 (second, "empty".into())
             ]
+        );
+    }
+
+    #[test]
+    fn notification_registration_rejects_overlapping_changes_and_detaches_on_drop() {
+        use std::sync::{Arc, Weak};
+        let _lock = TEST_LOCK.lock().unwrap();
+        static APP: Mutex<Weak<Core>> = Mutex::new(Weak::new());
+        static RESULTS: Mutex<Vec<Result<(), String>>> = Mutex::new(Vec::new());
+
+        extern "C" fn during_install(_: u32, _: *const c_char) {
+            let app = APP.lock().unwrap().upgrade().unwrap();
+            let reentrant = app.set_notification_handler(None);
+            let concurrent = std::thread::spawn(move || app.set_notification_handler(None))
+                .join()
+                .unwrap();
+            RESULTS.lock().unwrap().extend([reentrant, concurrent]);
+        }
+
+        let (_dir, log, core) = load_fixture(
+            r#"
+static bool registered;
+EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
+    if (handler && registered) return false;
+    registered = handler != NULL;
+    record(handler ? "register\n" : "unregister\n");
+    if (handler) handler(0, "{}");
+    return true;
+}
+"#,
+        );
+        let app = Arc::new(core);
+        *APP.lock().unwrap() = Arc::downgrade(&app);
+        app.set_notification_handler(Some(during_install)).unwrap();
+        let results = RESULTS.lock().unwrap();
+        assert_eq!(results.len(), 2);
+        for result in results.iter() {
+            assert_eq!(
+                result.as_ref().unwrap_err(),
+                "notification handler registration busy"
+            );
+        }
+        drop(results);
+        // A rejected replacement must not erase the original registration.
+        assert!(app.set_notification_handler(Some(during_install)).is_err());
+        drop(app);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "register\nunregister\nunload\n"
         );
     }
 
