@@ -14,7 +14,7 @@ type Launch = {
 
 type Options = {
 	[K in Source]: K extends "spark" | "hop"
-		? Omit<NonNullable<Build[K]>, "view">
+		? Omit<NonNullable<Build[K]>, "view" | "optimize"> & (K extends "spark" ? { optimize?: "releaseSmall" } : {})
 		: NonNullable<Build[K]>;
 };
 type SourceConfig = {
@@ -171,7 +171,7 @@ function sourceOptions(runtime: Source, value: unknown, label: string) {
 				if (typeof v === "boolean" || v === "inline" || v === "linked" || v === "external") break;
 				throw new Error(`Invalid ${field}`);
 			case "optimize":
-				if (v === "releaseFast" || v === "releaseSmall") break;
+				if (v === "releaseSmall") break;
 				throw new Error(`Invalid ${field}`);
 		}
 	}

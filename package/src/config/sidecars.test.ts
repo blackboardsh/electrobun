@@ -89,6 +89,7 @@ describe("sidecar plans", () => {
 		for (const tool of [
 			null, {}, [], { mainProcess: "node" },
 			{ mainProcess: "spark", spark: { view: "view.html" } },
+			{ mainProcess: "spark", spark: { optimize: "releaseFast" } },
 			{ mainProcess: "go", go: { package: "-o" } },
 			{ mainProcess: "rust", rust: { binary: "../a" } },
 			{ mainProcess: "zig", zig: { version: "latest" } },
