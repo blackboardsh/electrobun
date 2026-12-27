@@ -83,6 +83,7 @@
 #include "../shared/cache_migration.h"
 #include "../shared/console_forwarding.h"
 #include "native_file_dialog.h"
+#include "save_as.h"
 #include "../shared/dialog_paths.h"
 #include "../shared/cef_find_session.h"
 #include "../shared/linux_dpi.h"
@@ -11252,6 +11253,28 @@ void showNotification(const char* title, const char* body, const char* subtitle,
     }
 }
 
+static LinuxSaveAs saveAsDialogs([](void* raw, uint32_t id, GtkWindow** owner) -> uint32_t {
+    if (g_eventLoopStopping.load()) return LinuxSaveAs::closed;
+    const auto window = ManagedLinuxWindow::lookup(raw, id);
+    // CEF uses a raw X11 owner. GtkFileChooserNative requires a GtkWindow
+    // transient parent, so never open an unowned modal on that backend.
+    if (window.x11) return LinuxSaveAs::unavailable;
+    if (!window.gtk) return LinuxSaveAs::invalidHandle;
+    *owner = window.gtk;
+    return LinuxSaveAs::ok;
+});
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSaveAs(
+    void* window, uint32_t windowId, const char* folder, const char* filename,
+    const char* extensions, uint64_t token, LinuxSaveAs::Done done) {
+    if (g_eventLoopStopping.load()) return LinuxSaveAs::closed;
+    return saveAsDialogs.start(window, windowId, folder, filename, extensions, token, done);
+}
+
+ELECTROBUN_EXPORT void electrobunNativeCancelSaveAs(uint64_t token) {
+    saveAsDialogs.cancel(token);
+}
+
 ELECTROBUN_EXPORT const char* openFileDialog(const char* startingFolder, const char* allowedFileTypes, int canChooseFiles, int canChooseDirectories, int allowsMultipleSelection) {
     // This function needs to run on the main thread
     return dispatch_sync_main([&]() -> const char* {
@@ -11823,6 +11846,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     runOnMainThreadAsyncVoid([]() {
         displayWake = nullptr;
         displayObserver.stop();
+        saveAsDialogs.stop();
         notificationController.stop();
         wayland_screen_capture::shutdown();
         if (g_cefInitialized.load()) {
