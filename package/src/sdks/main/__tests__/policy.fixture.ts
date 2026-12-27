@@ -9,6 +9,7 @@ import type { RPCTransport } from "../../../shared/rpc";
 const calls: string[] = [];
 let code = 0;
 let remote = false;
+let legacyCore = false;
 let expectedPartition: string | null = null;
 const networkPartition = "persist:configured-network";
 const profileError = "Profile network configuration is pending or unsupported by this renderer";
@@ -50,6 +51,13 @@ mock.module("../proc/native", () => ({
 		webviewPolicy,
 		webviewResources,
 		downloads,
+		rollbackWindow(id: number) {
+			assert.equal(id, 5);
+			assert.equal(BrowserWindow.getById(id), undefined);
+			if (legacyCore) return false;
+			calls.push("rollback");
+			return true;
+		},
 		request: {
 			setExitOnLastWindowClosed() {},
 			createWindow({ url }: { url: string }) {
@@ -121,14 +129,20 @@ assert.throws(() => view.loadHTML("page"), /denied/);
 assert.throws(() => BrowserView.adoptExisting(7, options), /denied/);
 await assert.rejects(view.queueHostMessageToWebview({}), /denied/);
 view.remove();
-assert.deepEqual(calls.splice(0), ["remove"]);
+win.close();
+assert.deepEqual(calls.splice(0), ["remove", "close"]);
 
 for (code of [1, 2, 4]) {
 	assert.throws(() => new BrowserWindow(options), /Desktop operation failed/);
-	assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "remove", "close"]);
+	assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "remove", "rollback"]);
 	assert.equal(BrowserView.getById(7), undefined);
 	assert.equal(BrowserWindow.getById(5), undefined);
 }
+
+legacyCore = true;
+assert.throws(() => new BrowserWindow(options), /Desktop operation failed/);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "remove", "close"]);
+legacyCore = false;
 
 code = 0;
 const grantsOnly = new BrowserView({ windowId: 5, url, policy: { origin, grants: ["camera"] } });
@@ -146,7 +160,7 @@ const rpc = {
 };
 assert.throws(() => new BrowserWindow({ frame: options.frame, renderer: "cef", partition: networkPartition, rpc }),
 	(error: unknown) => error === profileError);
-assert.deepEqual(calls.splice(0), ["window", "reject-profile", "close"]);
+assert.deepEqual(calls.splice(0), ["window", "reject-profile", "rollback"]);
 assert.equal(BrowserWindow.getById(5), undefined);
 assert.equal(BrowserView.getById(7), undefined);
 
@@ -170,7 +184,7 @@ assert.throws(() => new BrowserWindow({
 	frame: options.frame, renderer: "native", partition: networkPartition,
 	rpc: { setTransport() { calls.push("reject-bind"); throw new Error("bind failed"); } },
 }), /bind failed/);
-assert.deepEqual(calls.splice(0), ["window", "ordinary", "reject-bind", "remove", "close"]);
+assert.deepEqual(calls.splice(0), ["window", "ordinary", "reject-bind", "remove", "rollback"]);
 assert.equal(BrowserWindow.getById(5), undefined);
 assert.equal(BrowserView.getById(8), undefined);
 
@@ -183,7 +197,7 @@ optedIn.webview.remove();
 assert.deepEqual(calls.splice(0), ["remove"]);
 downloadCode = 1;
 assert.throws(() => new BrowserWindow(downloadOptions), /unavailable/);
-assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "close"]);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "rollback"]);
 isResource = true;
 expectedPartition = null;
 const resourceOptions = {
@@ -199,7 +213,7 @@ resourceWindow.webview.remove();
 assert.deepEqual(calls.splice(0), ["remove"]);
 resourceCode = 1;
 assert.throws(() => new BrowserWindow(resourceOptions), /unavailable/);
-assert.deepEqual(calls.splice(0), ["window", "empty", "resources", "remove", "close"]);
+assert.deepEqual(calls.splice(0), ["window", "empty", "resources", "remove", "rollback"]);
 remote = true;
 assert.throws(() => new BrowserWindow(resourceOptions), /unavailable/);
 assert.throws(() => new BrowserWindow({ url, onDownload() {} }), /unavailable/);
