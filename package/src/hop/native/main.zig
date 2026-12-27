@@ -1606,6 +1606,9 @@ pub fn main(init: std.process.Init) !void {
     defer power.shutdown();
     defer appearance.listen(null) catch {};
     storage.configure(app_info);
+    defer storage.shutdown();
+    defer desktop.shutdownPicker();
+    defer system_api.shutdownPicker();
     defer socket_stopped.store(true, .release);
     desktop_running = true;
     defer sidecars.shutdown();
