@@ -2,14 +2,17 @@ import { expect, mock, spyOn, test } from "bun:test";
 import * as ffi from "bun:ffi";
 
 const callbacks = new Map<number, (...args: any[]) => void>();
+const callbackArgs = new Map<number, string[]>();
+const legacy = process.env.ELECTROBUN_TEST_WGPU_LEGACY === "1";
 let callbackId = 100;
 mock.module("bun:ffi", () => ({
 	...ffi,
 	JSCallback: class {
 		ptr: number;
-		constructor(callback: (...args: any[]) => void) {
+		constructor(callback: (...args: any[]) => void, options: { args: string[] }) {
 			this.ptr = callbackId++;
 			callbacks.set(this.ptr, callback);
+			callbackArgs.set(this.ptr, options.args);
 		}
 	},
 }));
@@ -20,16 +23,33 @@ const entryPoint = (descriptor: DataView, offset: number) => {
 	if (!pointer) return length === 0xffffffffffffffffn ? undefined : "";
 	return new TextDecoder().decode(ffi.toArrayBuffer(pointer, 0, Number(length)));
 };
-const mapCalls: Array<{ callback: number; request: number }> = [];
-const workCalls: Array<{ callback: number; request: number }> = [];
-const workDone = (index: number, success: boolean) => {
-	const call = workCalls[index]!;
-	callbacks.get(call.callback)!(success ? 1 : 2, 0, call.request, 0);
+const readCallback = (pointer: number, typed: number) => {
+	const descriptor = view(pointer, 40);
+	const target = Number(descriptor.getBigUint64(16, true));
+	const request = Number(descriptor.getBigUint64(24, true));
+	const notify = Number(descriptor.getBigUint64(32, true));
+	return {
+		request,
+		complete(success: boolean) {
+			const status = success ? 1 : 2;
+			if (!legacy) {
+				expect(target).toBe(typed);
+				expect(callbackArgs.get(notify)).toEqual(["u32", "ptr"]);
+				callbacks.get(notify)!(status, request);
+			} else if (process.platform === "win32" && process.arch === "x64") {
+				expect(callbackArgs.get(target)).toEqual(["u32", "ptr", "ptr", "ptr"]);
+				callbacks.get(target)!(status, 0x100, request, 0);
+			} else {
+				expect(callbackArgs.get(target)).toEqual(["u32", "ptr", "u64", "ptr", "ptr"]);
+				callbacks.get(target)!(status, 0x100, 42n, request, 0);
+			}
+		},
+	};
 };
-const complete = (index: number, success: boolean) => {
-	const call = mapCalls[index]!;
-	callbacks.get(call.callback)!(success ? 1 : 2, 0, call.request, 0);
-};
+const mapCalls: Array<ReturnType<typeof readCallback>> = [];
+const workCalls: Array<ReturnType<typeof readCallback>> = [];
+const workDone = (index: number, success: boolean) => workCalls[index]!.complete(success);
+const complete = (index: number, success: boolean) => mapCalls[index]!.complete(success);
 let mapThrows = false;
 const pipelineEntries: unknown[] = [];
 const sizes: Array<[number, number]> = [];
@@ -63,14 +83,13 @@ const symbols = {
 };
 const bridge = {
 	queueOnSubmittedWorkDone: (_queue: number, pointer: number) => {
-		const descriptor = view(pointer, 40);
-		workCalls.push({ callback: Number(descriptor.getBigUint64(16, true)), request: Number(descriptor.getBigUint64(24, true)) });
+		workCalls.push(readCallback(pointer, 310));
 		return 1n;
 	},
 	bufferMapAsync: (_buffer: number, _mode: bigint, _offset: bigint, _size: bigint, pointer: number) => {
 		if (mapThrows) throw new Error("injected FFI error");
-		const descriptor = view(pointer, 40);
-		mapCalls.push({ callback: Number(descriptor.getBigUint64(16, true)), request: Number(descriptor.getBigUint64(24, true)) });
+		mapCalls.push(readCallback(pointer, 311));
+		return 1n;
 	},
 	createSurfaceForView: () => 41,
 	surfaceCapabilitiesFreeMembers: () => {},
@@ -95,7 +114,13 @@ class FakeWindow {
 	getSize() { return { width: 320, height: 240 }; }
 }
 mock.module("../webGPU", () => ({ default: { native: { symbols } } }));
-mock.module("../proc/native", () => ({ WGPUBridge: bridge }));
+mock.module("../proc/native", () => ({
+	WGPUBridge: bridge,
+	webgpuStatusSymbols: () => legacy ? undefined : {
+		wgpuQueueWorkDoneStatusCallbackShim: () => 310,
+		wgpuBufferMapStatusCallbackShim: () => 311,
+	},
+}));
 mock.module("../core/WGPUView", () => ({ WGPUView: FakeView }));
 mock.module("../core/GpuWindow", () => ({ GpuWindow: FakeWindow }));
 const { webgpu, GPUDevice, GPUBuffer } = await import("../webgpuAdapter");
@@ -124,6 +149,22 @@ test("overlapping queue completions settle only their own submission", async () 
 	workDone(start + 1, false);
 	workDone(start, true);
 	expect(await Promise.all([first, second])).toEqual([true, false]);
+});
+
+test("one scalar callback separates map requests from queue fences", async () => {
+	const owner = device();
+	const buffer = new GPUBuffer(12, 16, 1n, owner);
+	const pending = buffer.mapAsync(1);
+	const work = owner.queue.onSubmittedWorkDone();
+	expect(callbacks.size).toBe(1);
+	expect(mapCalls.at(-1)!.request).not.toBe(workCalls.at(-1)!.request);
+	workDone(workCalls.length - 1, false);
+	expect(await work).toBe(false);
+	expect(buffer.mapState).toBe("pending");
+	complete(mapCalls.length - 1, true);
+	await pending;
+	expect(buffer.mapState).toBe("mapped");
+	buffer.unmap();
 });
 
 test("one queue poll expires only old submissions and ignores their late callbacks", async () => {
@@ -222,6 +263,10 @@ test("failed native maps and FFI failures reject and reset the state", async () 
 	mapThrows = true;
 	try { await expect(buffer.mapAsync(1)).rejects.toThrow("injected FFI error"); }
 	finally { mapThrows = false; }
+	expect(buffer.mapState).toBe("unmapped");
+	const native = spyOn(bridge, "bufferMapAsync").mockReturnValueOnce(0n);
+	try { await expect(buffer.mapAsync(1)).rejects.toMatchObject({ name: "OperationError" }); }
+	finally { native.mockRestore(); }
 	expect(buffer.mapState).toBe("unmapped");
 });
 

@@ -2832,6 +2832,13 @@ export const ffi = {
 	internal: _ffiImpl.internal,
 };
 
+// Optional wrapper extensions are resolved from the same library the raw
+// WebGPU shims came from, and only when an adapter actually needs them.
+export const webgpuStatusSymbols = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	wgpuBufferMapStatusCallbackShim: { args: [], returns: FFIType.ptr },
+	wgpuQueueWorkDoneStatusCallbackShim: { args: [], returns: FFIType.ptr },
+});
+
 export const WGPUBridge = {
 	available: !!native?.symbols?.wgpuInstanceCreateSurfaceMainThread,
 	instanceCreateSurface: (instancePtr: Pointer, descriptorPtr: Pointer): Pointer =>

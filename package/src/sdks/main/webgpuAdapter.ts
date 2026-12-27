@@ -2,7 +2,7 @@
 import { WGPUView } from "./core/WGPUView";
 import { GpuWindow } from "./core/GpuWindow";
 import WGPU from "./webGPU";
-import { WGPUBridge } from "./proc/native";
+import { WGPUBridge, webgpuStatusSymbols } from "./proc/native";
 import { ptr, toArrayBuffer, type Pointer, JSCallback } from "bun:ffi";
 import { inflateSync } from "zlib";
 import {
@@ -127,8 +127,7 @@ const WGPUMapMode_Read = 0x0000000000000001n;
 const WGPUMapMode_Write = 0x0000000000000002n;
 const WGPUCallbackMode_AllowSpontaneous = 0x00000003;
 const WGPUBufferMapState_Mapped = 0x00000003;
-const WGPUMapAsyncStatus_Success = 0x00000001;
-const WGPUQueueWorkDoneStatus_Success = 0x00000001;
+const WGPUStatus_Success = 0x00000001; // MapAsync and QueueWorkDone
 const WGPUColorWriteMask_All = 0x000000000000000F;
 const WGPUBlendOperation_Add = 0x00000001;
 const WGPUBlendFactor_One = 0x00000002;
@@ -155,52 +154,53 @@ const WGPUStorageTextureAccess_ReadWrite = 0x00000004;
 const WGPU_STRLEN = 0xffffffffffffffffn;
 const WGPU_DEPTH_SLICE_UNDEFINED = 0xffffffff;
 
-// Only callbacks cross the synchronous FFI call boundary. Descriptor buffers
-// stay live through their local stack frame and must not accumulate globally.
-const WGPU_CALLBACK_KEEPALIVE: any[] = [];
 const VIEW_CONTEXTS = new WebgpuContextRegistry<GPUCanvasContext>();
 const PRESENTATION_STATE = new WebgpuPresentationState<
 	GPUQueue,
 	GPUCanvasContext
 >();
-const MAP_ASYNC_RESOLVERS = new Map<number, (mapped: boolean) => void>();
-let nextMapRequestId = 1;
-const WORK_DONE_RESOLVERS = new Map<number, (ok: boolean) => void>();
-let nextWorkRequestId = 1;
+const STATUS_RESOLVERS = new Map<number, (ok: boolean) => void>();
+let nextStatusRequestId = 1;
 
-const bufferMapCallback = new JSCallback(
-	(status: number, _message: number, userdata1: number, _userdata2: number) => {
-		const key = Number(userdata1);
-		const resolve = MAP_ASYNC_RESOLVERS.get(key);
-		if (resolve) {
-			MAP_ASYNC_RESOLVERS.delete(key);
-			resolve(status === WGPUMapAsyncStatus_Success);
-		}
-	},
-	{
-		args: ["u32", "ptr", "ptr", "ptr"],
-		returns: "void",
-		threadsafe: true,
-	},
-);
-WGPU_CALLBACK_KEEPALIVE.push(bufferMapCallback);
+function receiveStatus(status: number, requestId: number) {
+	STATUS_RESOLVERS.get(Number(requestId))?.(status === WGPUStatus_Success);
+}
 
-const queueWorkDoneCallback = new JSCallback(
-	(status: number, _message: number, userdata1: number, _userdata2: number) => {
-		const key = Number(userdata1);
-		const resolve = WORK_DONE_RESOLVERS.get(key);
-		if (resolve) {
-			WORK_DONE_RESOLVERS.delete(key);
-			resolve(status === WGPUQueueWorkDoneStatus_Success);
-		}
-	},
-	{
-		args: ["u32", "ptr", "ptr", "ptr"],
-		returns: "void",
-		threadsafe: true,
-	},
-);
-WGPU_CALLBACK_KEEPALIVE.push(queueWorkDoneCallback);
+function createStatusCallbacks() {
+	const symbols = webgpuStatusSymbols();
+	if (symbols) {
+		const map = symbols.wgpuBufferMapStatusCallbackShim();
+		const queue = symbols.wgpuQueueWorkDoneStatusCallbackShim();
+		if (map && queue) return {
+			native: { map, queue },
+			notify: new JSCallback(receiveStatus, {
+				args: ["u32", "ptr"], returns: "void", threadsafe: true,
+			}),
+		};
+	}
+
+	// Older wrappers forward Dawn's callback verbatim. Microsoft x64 passes
+	// the 16-byte WGPUStringView indirectly. SysV x64 and AArch64 pass its
+	// data and length in two integer slots, including on Windows ARM64.
+	const indirect = process.platform === "win32" && process.arch === "x64";
+	return {
+		native: null,
+		notify: new JSCallback(
+			indirect
+				? (status, _message, id, _unused) => receiveStatus(status, id)
+				: (status, _data, _length, id, _unused) => receiveStatus(status, id),
+			{
+				args: indirect ? ["u32", "ptr", "ptr", "ptr"] : ["u32", "ptr", "u64", "ptr", "ptr"],
+				returns: "void",
+				threadsafe: true,
+			},
+		),
+	};
+}
+
+// One private callback lives with this worker. A timeout discards only its
+// token. Dawn may still call notify long after a queue or buffer is gone.
+let statusCallbacks: ReturnType<typeof createStatusCallbacks> | undefined;
 
 function toBigInt(value: unknown, fallback = 0n) {
 	if (typeof value === "bigint") return value;
@@ -624,35 +624,14 @@ function makeComputePassDescriptor() {
 	return { buffer, ptr: ptr(buffer) };
 }
 
-function makeBufferMapCallbackInfo(
-	callbackPtr: number,
-	userdata1: number,
-	userdata2: number,
-) {
+function makeStatusCallbackInfo(kind: "map" | "queue", requestId: number) {
+	const { native, notify } = statusCallbacks ??= createStatusCallbacks();
 	const buffer = new ArrayBuffer(40);
 	const view = new DataView(buffer);
-	writePtr(view, 0, 0);
 	writeU32(view, 8, WGPUCallbackMode_AllowSpontaneous);
-	writeU32(view, 12, 0);
-	writePtr(view, 16, callbackPtr);
-	writePtr(view, 24, userdata1);
-	writePtr(view, 32, userdata2);
-	return { buffer, ptr: ptr(buffer) };
-}
-
-function makeQueueWorkDoneCallbackInfo(
-	callbackPtr: number,
-	userdata1: number,
-	userdata2: number,
-) {
-	const buffer = new ArrayBuffer(40);
-	const view = new DataView(buffer);
-	writePtr(view, 0, 0);
-	writeU32(view, 8, WGPUCallbackMode_AllowSpontaneous);
-	writeU32(view, 12, 0);
-	writePtr(view, 16, callbackPtr);
-	writePtr(view, 24, userdata1);
-	writePtr(view, 32, userdata2);
+	writePtr(view, 16, native?.[kind] ?? notify.ptr);
+	writePtr(view, 24, requestId);
+	writePtr(view, 32, native ? notify.ptr : 0);
 	return { buffer, ptr: ptr(buffer) };
 }
 
@@ -1190,17 +1169,12 @@ class GPUQueue {
 		const devicePtr = this._device.ptr;
 		// Multiple fences can be pending on one queue. A retired fence may
 		// also fire long after its queue's address has been reused.
-		const requestId = nextWorkRequestId++;
-		const callbackPtr = (queueWorkDoneCallback as any).ptr ?? queueWorkDoneCallback;
-		const info = makeQueueWorkDoneCallbackInfo(
-			Number(callbackPtr),
-			requestId,
-			0,
-		);
+		const requestId = nextStatusRequestId++;
+		const info = makeStatusCallbackInfo("queue", requestId);
 		return new Promise<boolean>((resolve) => {
 			const finish = (ok: boolean) => {
 				if (!this._workDeadlines.delete(requestId)) return;
-				WORK_DONE_RESOLVERS.delete(requestId);
+				STATUS_RESOLVERS.delete(requestId);
 				if (!this._workDeadlines.size && this._workTimer !== undefined) {
 					clearTimeout(this._workTimer);
 					this._workTimer = undefined;
@@ -1208,7 +1182,7 @@ class GPUQueue {
 				resolve(ok && this.ptr === queuePtr && this._device?.ptr === devicePtr);
 			};
 			this._workDeadlines.set(requestId, performance.now() + 5000);
-			WORK_DONE_RESOLVERS.set(requestId, finish);
+			STATUS_RESOLVERS.set(requestId, finish);
 			try {
 				const future = WGPUBridge.queueOnSubmittedWorkDone(
 					queuePtr as any,
@@ -1224,7 +1198,7 @@ class GPUQueue {
 	}
 	private _cancelWork() {
 		for (const id of this._workDeadlines.keys()) {
-			WORK_DONE_RESOLVERS.get(id)?.(false);
+			STATUS_RESOLVERS.get(id)?.(false);
 		}
 	}
 	private _scheduleWorkPoll() {
@@ -1246,7 +1220,7 @@ class GPUQueue {
 			// Requests are added in increasing deadline order.
 			for (const [id, deadline] of this._workDeadlines) {
 				if (deadline > now) break;
-				WORK_DONE_RESOLVERS.get(id)?.(false);
+				STATUS_RESOLVERS.get(id)?.(false);
 			}
 			this._scheduleWorkPoll();
 		}, 5);
@@ -1832,19 +1806,14 @@ class GPUBuffer {
 		const bufferPtr = this.ptr;
 		// A callback from a canceled map must never settle a newer request for
 		// the same native buffer (or a subsequently reused native pointer).
-		const requestId = nextMapRequestId++;
+		const requestId = nextStatusRequestId++;
 		const mapMode =
 			mode ??
 			((this.usage & WGPUBufferUsage_MapRead) !== 0n
 				? Number(WGPUMapMode_Read)
 				: Number(WGPUMapMode_Write));
 		const mapSize = size ?? this.size - offset;
-		const callbackPtr = (bufferMapCallback as any).ptr ?? bufferMapCallback;
-		const info = makeBufferMapCallbackInfo(
-			Number(callbackPtr),
-			requestId,
-			0,
-		);
+		const info = makeStatusCallbackInfo("map", requestId);
 		this._mapState = "pending";
 		return new Promise<void>((resolve, reject) => {
 			let done = false;
@@ -1857,7 +1826,7 @@ class GPUBuffer {
 				}
 				done = true;
 				if (timer !== undefined) clearTimeout(timer);
-				MAP_ASYNC_RESOLVERS.delete(requestId);
+				STATUS_RESOLVERS.delete(requestId);
 				this._cancelMap = undefined;
 				this._mapState = mapped ? "mapped" : "unmapped";
 				if (mapped) this._mapMode = mapMode;
@@ -1866,9 +1835,9 @@ class GPUBuffer {
 			};
 
 			this._cancelMap = () => finish(false, bufferMapError("WebGPU buffer mapping was canceled", "AbortError"));
-			MAP_ASYNC_RESOLVERS.set(requestId, finish);
+			STATUS_RESOLVERS.set(requestId, finish);
 			try {
-				WGPUBridge.bufferMapAsync(
+				const future = WGPUBridge.bufferMapAsync(
 					bufferPtr as any,
 					BigInt(mapMode),
 					BigInt(offset),
@@ -1876,6 +1845,7 @@ class GPUBuffer {
 					info.ptr as any,
 				);
 				void info.buffer;
+				if (!future) finish(false);
 			} catch (error) {
 				finish(false, error instanceof Error ? error : undefined);
 				return;
