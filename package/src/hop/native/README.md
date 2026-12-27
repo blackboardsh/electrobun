@@ -112,6 +112,20 @@ until after startup and verifies both `onLaunch` and legacy `onOpenURL`
 delivery. The test uses a unique app identifier and cleans up its temporary
 bundle and private event files. It leaves default URL and file handlers alone.
 
+## Desktop relaunch
+
+Run `node test-relaunch.mjs <native-devkit>` in an interactive desktop session
+on macOS, Windows or Linux. Add `--release-fast` for the native guest. A hidden
+Spark app vetoes one request, approves a second, then checks that its replacement
+can claim primary ownership. Each test uses a unique identity.
+
+For a headless regression check from the package directory, set
+`ELECTROBUN_TEST_LAUNCHER` to the freshly built launcher beside Core, then run
+`node --test scripts/desktop-relaunch.test.mjs`. The fixture compiles with the
+vendor Zig toolchain or `ZIG_BINARY`. It uses a small wrapper that fails with
+exit 85 if Core waits for shutdown inside the event loop. The replacement
+verifies exact arguments before exiting with 77.
+
 ## Headless Spark sidecars
 
 A declared Spark helper runs in a separate process. The devkit stages
