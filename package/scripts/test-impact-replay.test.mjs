@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { collect, groupFor, replay, score } from "./test-impact-replay.mjs";
+import { analyze } from "./test-impact.mjs";
 
 const run = { id: 10, run_attempt: 1, head_sha: "a".repeat(40), conclusion: "success" };
 const timing = { started_at: "2026-11-01T00:00:00Z", completed_at: "2026-11-01T00:00:10Z" };
@@ -89,6 +90,37 @@ test("all pages preserve the first failure after retry and deduplicate carried-f
 	assert.equal(r.qualifying, false);
 	assert.equal(r.misses.length, 2);
 	assert.equal(r.estimatedManualCandidateSeconds, 0);
+});
+
+test("Windows release wrapper failures match only the exact registered command on both architectures", () => {
+	const steps = [
+		["menus", "Verify Windows menu command routing"],
+		["browser-behavior", "Verify Windows browser behavior"],
+		["webview-focus", "Verify Windows WebView focus"],
+		["cef-lifecycle", "Verify Windows CEF teardown and resources"],
+	];
+	const workflow = ".github/workflows/release.yml";
+	const script = name => "scripts/test-windows-" + name + ".mjs";
+	const old = { revision: "local", files: new Map(steps.map(([name]) => ["package/" + script(name), ""])) };
+	for (const [name, step] of steps) {
+		const registered = { revision: "release", files: new Map([...old.files,
+			[workflow, "- name: " + step + "\n  working-directory: package\n  run: |\n    node " + script(name)],
+		]) };
+		const prediction = analyze(old, registered, [workflow]);
+		assert.equal(prediction.requiredCoverage, "full");
+		assert.deepEqual(prediction.testFiles, ["package/" + script(name)]);
+		for (const job of ["build (windows-2022, win32, x64, win, win)", "build (windows-11-arm, win32, arm64, win, win)"]) {
+			const failures = steps.map(([, label]) => ({ group: groupFor(job, label) }));
+			const scored = score(prediction, { failures, successfulSteps: [], runnerSeconds: 0 }, false);
+			assert.equal(groupFor(job, step), "win/test:windows-" + name);
+			assert.deepEqual(scored.misses, failures.filter(f => f.group !== "win/test:windows-" + name));
+			assert.equal(scored.misses.length, steps.length - 1);
+			assert.equal(groupFor(job, step + " diagnostics"), null);
+		}
+		for (const job of ["build (linux-x64)", "build (macos-arm64)", "test-vm / test:vm (windows-2022)"]) {
+			assert.equal(groupFor(job, step), null);
+		}
+	}
 });
 
 test("standalone release fixtures are attributed only to their own steps and platforms", () => {

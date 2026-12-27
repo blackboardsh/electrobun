@@ -77,3 +77,34 @@ Inspect `pairing.control` to confirm matching packaged binaries for A/A.
 Runner images, display settings and host load may differ across invocations.
 Keep any performance conclusion scoped to matched pairs. These manual results
 do not populate a shared historical baseline or alter release gates.
+
+## Replay a collection of trusted artifacts
+
+Keep complete, extracted paired artifacts in separate directories. Retain
+the original reports and add new directories over time. Run from the repo
+root with Node 24 and supply the directories containing `releases.json`.
+
+```sh
+node package/scripts/perf/app/published-history.mjs \
+  evidence/run-1/studio-* evidence/run-2/studio-* > observations.json
+node package/scripts/perf/app/published-history.mjs --jsonl \
+  evidence/run-1/studio-* evidence/run-2/studio-* > pairs.jsonl
+```
+
+Use only artifacts from trusted runs. Replay reads the recorded launch
+measurements and balanced deltas locally. It checks release receipts for
+consistency, reconstructs sample IDs and profile keys, and re-applies the
+advisory thresholds in observation order. It does not download or authenticate
+archives. Copying an artifact or changing the input order leaves the result
+unchanged. Incomplete artifacts and conflicting copies fail validation.
+
+`observations.json` shows the candidate minus baseline median and median
+absolute deviation across balanced blocks in the original units. Each
+eligible metric includes its own threshold. Only earlier controls with a
+matching profile count. A hosted run with its own ID can be tracked over
+time without pooling its noise estimates with another machine.
+
+`--jsonl` emits the deduplicated records in the format used by
+`run.mjs --paired-history`. For a dedicated host reuse the exact runner
+label from the report, including the target and `-local-` prefix. Generate
+the file from all archives together to keep backfilled controls in order.
