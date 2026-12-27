@@ -94,6 +94,7 @@
 #include "../shared/accelerator_parser.h"
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
+#include "../shared/webview2_download.h"
 #include "../shared/webview2_window.h"
 #include "../shared/webview2_clip.h"
 #include "../shared/webview2_session.h"
@@ -3766,6 +3767,105 @@ bool checkNavigationRules(AbstractView* view, const std::string& url) {
         return true; // Allow navigation if no view
     }
     return view->shouldAllowNavigationToURL(url);
+}
+
+// Existing automatic destination selection for unguarded views with preloads.
+static HRESULT saveWebView2Download(ICoreWebView2DownloadStartingEventArgs* args) {
+    printf("WebView2: Download starting\n");
+
+    // Get the download operation
+    Microsoft::WRL::ComPtr<ICoreWebView2DownloadOperation> downloadOp;
+    args->get_DownloadOperation(&downloadOp);
+
+    if (downloadOp) {
+        // Get suggested filename from URI
+        wchar_t* uriWStr = nullptr;
+        downloadOp->get_Uri(&uriWStr);
+
+        // Get the content disposition filename if available
+        wchar_t* contentDisp = nullptr;
+        downloadOp->get_ContentDisposition(&contentDisp);
+
+        // Get Downloads folder path
+        wchar_t* downloadsPath = nullptr;
+        HRESULT hr = SHGetKnownFolderPath(FOLDERID_Downloads, 0, NULL, &downloadsPath);
+
+        if (SUCCEEDED(hr) && downloadsPath) {
+            // Get the suggested filename from the args
+            wchar_t* resultFilePath = nullptr;
+            args->get_ResultFilePath(&resultFilePath);
+
+            std::wstring suggestedName;
+            if (resultFilePath) {
+                // Extract just the filename from the full path
+                std::wstring fullPath(resultFilePath);
+                size_t lastSlash = fullPath.find_last_of(L"\\/");
+                if (lastSlash != std::wstring::npos) {
+                    suggestedName = fullPath.substr(lastSlash + 1);
+                } else {
+                    suggestedName = fullPath;
+                }
+                CoTaskMemFree(resultFilePath);
+            } else if (uriWStr) {
+                // Extract filename from URI
+                std::wstring uri(uriWStr);
+                size_t lastSlash = uri.find_last_of(L'/');
+                size_t queryStart = uri.find(L'?');
+                if (lastSlash != std::wstring::npos) {
+                    if (queryStart != std::wstring::npos && queryStart > lastSlash) {
+                        suggestedName = uri.substr(lastSlash + 1, queryStart - lastSlash - 1);
+                    } else {
+                        suggestedName = uri.substr(lastSlash + 1);
+                    }
+                } else {
+                    suggestedName = L"download";
+                }
+            } else {
+                suggestedName = L"download";
+            }
+
+            // Build full destination path
+            std::wstring destPath = downloadsPath;
+            destPath += L"\\";
+            destPath += suggestedName;
+
+            // Handle duplicate filenames
+            std::wstring basePath = destPath;
+            std::wstring extension;
+            size_t dotPos = destPath.find_last_of(L'.');
+            size_t slashPos = destPath.find_last_of(L"\\/");
+            if (dotPos != std::wstring::npos && (slashPos == std::wstring::npos || dotPos > slashPos)) {
+                basePath = destPath.substr(0, dotPos);
+                extension = destPath.substr(dotPos);
+            }
+
+            int counter = 1;
+            while (GetFileAttributesW(destPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                destPath = basePath + L" (" + std::to_wstring(counter) + L")" + extension;
+                counter++;
+            }
+
+            // Set the download destination
+            args->put_ResultFilePath(destPath.c_str());
+
+            // Hide the default download dialog
+            args->put_Handled(TRUE);
+
+            std::string utf8Path;
+            if (electrobun::wideToUtf8(destPath, utf8Path)) {
+                printf("WebView2: Downloading to %s\n", utf8Path.c_str());
+            }
+
+            CoTaskMemFree(downloadsPath);
+        } else {
+            printf("WebView2: Could not get Downloads folder, using default behavior\n");
+        }
+
+        if (uriWStr) CoTaskMemFree(uriWStr);
+        if (contentDisp) CoTaskMemFree(contentDisp);
+    }
+
+    return S_OK;
 }
 
 // WebView2View class - implements AbstractView for WebView2
@@ -8423,122 +8523,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         }).Get(),
                                     nullptr);
                                 
+                            // Add file dialog handlers only for custom behavior. Standard
+                            // <input type="file"> dialogs remain WebView2's responsibility.
+                            EventRegistrationToken downloadToken{};
+                            const HRESULT downloadHook = electrobun::installWebView2DownloadHook(
+                                webview.Get(), owner, combinedScript.empty() ? nullptr : saveWebView2Download, &downloadToken);
                             if (!view->guardHooksReady(SUCCEEDED(popupHook) && SUCCEEDED(navigationHook) &&
-                                    SUCCEEDED(permissionHook))) return E_FAIL;
-
-                            if (!combinedScript.empty()) {
-                                // Add file dialog handler only if custom behavior is needed;
-                                // WebView2 handles standard <input type="file"> dialogs automatically.
-
-                                // Add download handler - requires ICoreWebView2_4
-                                Microsoft::WRL::ComPtr<ICoreWebView2_4> webview4;
-                                if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&webview4)))) {
-                                    webview4->add_DownloadStarting(
-                                        Callback<ICoreWebView2DownloadStartingEventHandler>(
-                                            [](ICoreWebView2* sender, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
-                                                printf("WebView2: Download starting\n");
-
-                                                // Get the download operation
-                                                Microsoft::WRL::ComPtr<ICoreWebView2DownloadOperation> downloadOp;
-                                                args->get_DownloadOperation(&downloadOp);
-
-                                                if (downloadOp) {
-                                                    // Get suggested filename from URI
-                                                    wchar_t* uriWStr = nullptr;
-                                                    downloadOp->get_Uri(&uriWStr);
-
-                                                    // Get the content disposition filename if available
-                                                    wchar_t* contentDisp = nullptr;
-                                                    downloadOp->get_ContentDisposition(&contentDisp);
-
-                                                    // Get Downloads folder path
-                                                    wchar_t* downloadsPath = nullptr;
-                                                    HRESULT hr = SHGetKnownFolderPath(FOLDERID_Downloads, 0, NULL, &downloadsPath);
-
-                                                    if (SUCCEEDED(hr) && downloadsPath) {
-                                                        // Get the suggested filename from the args
-                                                        wchar_t* resultFilePath = nullptr;
-                                                        args->get_ResultFilePath(&resultFilePath);
-
-                                                        std::wstring suggestedName;
-                                                        if (resultFilePath) {
-                                                            // Extract just the filename from the full path
-                                                            std::wstring fullPath(resultFilePath);
-                                                            size_t lastSlash = fullPath.find_last_of(L"\\/");
-                                                            if (lastSlash != std::wstring::npos) {
-                                                                suggestedName = fullPath.substr(lastSlash + 1);
-                                                            } else {
-                                                                suggestedName = fullPath;
-                                                            }
-                                                            CoTaskMemFree(resultFilePath);
-                                                        } else if (uriWStr) {
-                                                            // Extract filename from URI
-                                                            std::wstring uri(uriWStr);
-                                                            size_t lastSlash = uri.find_last_of(L'/');
-                                                            size_t queryStart = uri.find(L'?');
-                                                            if (lastSlash != std::wstring::npos) {
-                                                                if (queryStart != std::wstring::npos && queryStart > lastSlash) {
-                                                                    suggestedName = uri.substr(lastSlash + 1, queryStart - lastSlash - 1);
-                                                                } else {
-                                                                    suggestedName = uri.substr(lastSlash + 1);
-                                                                }
-                                                            } else {
-                                                                suggestedName = L"download";
-                                                            }
-                                                        } else {
-                                                            suggestedName = L"download";
-                                                        }
-
-                                                        // Build full destination path
-                                                        std::wstring destPath = downloadsPath;
-                                                        destPath += L"\\";
-                                                        destPath += suggestedName;
-
-                                                        // Handle duplicate filenames
-                                                        std::wstring basePath = destPath;
-                                                        std::wstring extension;
-                                                        size_t dotPos = destPath.find_last_of(L'.');
-                                                        size_t slashPos = destPath.find_last_of(L"\\/");
-                                                        if (dotPos != std::wstring::npos && (slashPos == std::wstring::npos || dotPos > slashPos)) {
-                                                            basePath = destPath.substr(0, dotPos);
-                                                            extension = destPath.substr(dotPos);
-                                                        }
-
-                                                        int counter = 1;
-                                                        while (GetFileAttributesW(destPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                                                            destPath = basePath + L" (" + std::to_wstring(counter) + L")" + extension;
-                                                            counter++;
-                                                        }
-
-                                                        // Set the download destination
-                                                        args->put_ResultFilePath(destPath.c_str());
-
-                                                        // Hide the default download dialog
-                                                        args->put_Handled(TRUE);
-
-                                                        std::string utf8Path;
-                                                        if (electrobun::wideToUtf8(destPath, utf8Path)) {
-                                                            printf("WebView2: Downloading to %s\n", utf8Path.c_str());
-                                                        }
-
-                                                        CoTaskMemFree(downloadsPath);
-                                                    } else {
-                                                        printf("WebView2: Could not get Downloads folder, using default behavior\n");
-                                                    }
-
-                                                    if (uriWStr) CoTaskMemFree(uriWStr);
-                                                    if (contentDisp) CoTaskMemFree(contentDisp);
-                                                }
-
-                                                return S_OK;
-                                            }).Get(),
-                                        nullptr);
-                                    printf("WebView2: Download handler registered successfully\n");
-                                } else {
-                                    printf("WebView2: Warning - Could not get ICoreWebView2_4 interface for download handling\n");
-                                }
-
-                            }
+                                    SUCCEEDED(permissionHook) && SUCCEEDED(downloadHook))) return E_FAIL;
 
                             // Navigate to URL or load pending HTML
                             if (!view->pendingHtml.empty()) {

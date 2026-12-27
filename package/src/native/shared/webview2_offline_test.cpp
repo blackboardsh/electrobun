@@ -1,5 +1,6 @@
 // Exercise the offline session lifecycle on real WebView2 without a desktop build.
 #include "webview2_session.h"
+#include "webview2_download.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -70,6 +71,64 @@ static void checkCookies(const Controller& controller, UINT expected) {
     require(count == expected, "Wrong cookie count");
 }
 
+struct DownloadOwner {
+    bool guard = false;
+    bool removed = false;
+    bool guarded() const { return guard; }
+    bool isRemoved() const { return removed; }
+};
+
+static unsigned legacyCalls = 0;
+static HRESULT legacyDownload(ICoreWebView2DownloadStartingEventArgs*) {
+    ++legacyCalls;
+    return S_OK;
+}
+
+static void checkDownloads(const Controller& controller) {
+    ComPtr<ICoreWebView2> view;
+    winrt::check_hresult(controller->get_CoreWebView2(&view));
+    ComPtr<ICoreWebView2_4> downloads;
+    winrt::check_hresult(view.As(&downloads));
+
+    for (bool preload : {false, true}) {
+        auto owner = std::make_shared<DownloadOwner>();
+        EventRegistrationToken hook{}, observer{};
+        winrt::check_hresult(installWebView2DownloadHook(view.Get(), std::weak_ptr(owner),
+            preload ? legacyDownload : nullptr, &hook));
+
+        // Observe the actual event after the production handler. Always cancel
+        // in this test, even on a regression, so no file or dialog escapes.
+        bool seen = false;
+        BOOL cancelled = FALSE, handled = FALSE;
+        winrt::check_hresult(downloads->add_DownloadStarting(
+            Callback<ICoreWebView2DownloadStartingEventHandler>(
+                [&](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                    args->get_Cancel(&cancelled);
+                    args->get_Handled(&handled);
+                    args->put_Cancel(TRUE);
+                    args->put_Handled(TRUE);
+                    seen = true;
+                    return S_OK;
+                }).Get(), &observer));
+        for (int state = 0; state < 4; ++state) {
+            if (state == 1) owner->guard = true; // guard installed after controller
+            if (state == 2) { owner->guard = false; owner->removed = true; }
+            if (state == 3) owner.reset();
+            seen = false;
+            legacyCalls = 0;
+            winrt::check_hresult(view->NavigateToString(
+                LR"(<a download="fixture.txt" href="data:text/plain,fixture"></a><script>document.querySelector('a').click()</script>)"));
+            pump([&]{ return seen; });
+            require(bool(cancelled) == (state != 0) && bool(handled) == (state != 0),
+                "Incorrect guarded download cancellation");
+            require(legacyCalls == (state == 0 && preload ? 1u : 0u), "Unexpected automatic save");
+        }
+        winrt::check_hresult(downloads->remove_DownloadStarting(observer));
+        winrt::check_hresult(downloads->remove_DownloadStarting(hook));
+    }
+    std::cout << "WebView2 guarded and legacy download behavior passed\n";
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -78,6 +137,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto b = std::wstring(argv[1]) + L"\\b";
     auto second = openProfile(b);
     auto first = openProfile(a);
+    checkDownloads(second);
     for (int attempt = 0; attempt < 5; ++attempt) {
         auto completion = std::make_shared<WebView2SessionCompletion>();
         completion->offlineDirectory = a;
