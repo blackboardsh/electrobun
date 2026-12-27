@@ -9,6 +9,12 @@ With native MSVC configured, Hutch on PATH and the pinned Windows Zig in
 python -B package/scripts/perf/windows/zig_build.py --pairs 2 --output zig-build.json
 ```
 
+To run the same diagnostic on GitHub Actions, dispatch `performance.yml`
+with `windows_zig=arm64` or `windows_zig=x64` and `zig_pairs=2`. This selects
+only the experiment. The downloaded artifact contains `zig-build.json`.
+Both Windows diagnostics use GitHub-hosted runners. The x64 release build
+uses Namespace, so its hardware can differ.
+
 Each pair compares the current synchronous runner with two asynchronous
 project slots. The second pair reverses order. Each mode gets a fresh Zig
 cache and an immediate repeat using the same caches and empty install

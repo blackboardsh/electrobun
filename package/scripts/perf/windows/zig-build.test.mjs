@@ -8,6 +8,20 @@ import { isolatedCommands, runProjects, verifyOutputs } from "./zig-build.mjs";
 const names = ["extractor", "core", "ui-core", "launcher"];
 const commands = names.map(project => ({ project, cwd: join("src", project), args: ["build", "-Dcpu=baseline"] }));
 
+test("only an explicit manual Windows choice runs the isolated build experiment", () => {
+  const workflow = readFileSync(new URL("../../../../.github/workflows/performance.yml", import.meta.url), "utf8")
+    .replaceAll("\r\n", "\n");
+  const [header, rest] = workflow.split("\n  windows-zig:\n");
+  const [job, report] = rest.split("\n  report:\n");
+  assert.match(header, /windows_zig:[\s\S]*?default: 'off'/);
+  assert.match(job, /^    if: github.event_name == 'workflow_dispatch' && \(inputs.windows_zig == 'arm64' \|\| inputs.windows_zig == 'x64'\)\n/);
+  assert.match(report, /^    if: github.event_name != 'workflow_dispatch' \|\| \(inputs.windows_zig != 'arm64' && inputs.windows_zig != 'x64'\)\n/);
+  assert.match(job, /uses: ilammy\/msvc-dev-cmd@v1\s+with:\s+arch: \$\{\{ inputs.windows_zig \}\}/);
+  assert.match(job, /uses: \.\/\.github\/actions\/vendor-compiler/);
+  assert.match(job, /zig_build\.py --pairs "\$env:ZIG_PAIRS" --output zig-build\.json/);
+  assert.doesNotMatch(job, /cache\/save|package-release|kitchen|publish|secrets\./i);
+});
+
 test("Windows benchmark captures the four actual release builds and keeps the normal synchronous path", () => {
   const source = readFileSync(new URL("../../../build.ts", import.meta.url), "utf8");
   assert.match(source, /if \(zigSample\) \{[\s\S]+?verifyVendoredZig\(\);\s+await Promise.all\(zigProjects\(\)\)/);
