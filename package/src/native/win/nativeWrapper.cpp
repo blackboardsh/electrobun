@@ -11566,11 +11566,15 @@ static WGPUProcTextureDestroy p_wgpuTextureDestroy = nullptr;
 static WGPUProcTextureGetUsage p_wgpuTextureGetUsage = nullptr;
 static WGPUProcTextureAddRef p_wgpuTextureAddRef = nullptr;
 static WGPUProcTextureRelease p_wgpuTextureRelease = nullptr;
-static bool g_dcompSymbolsLoaded = false;
 static HMODULE loadWgpuLibrary();  // forward declaration
 
 static bool ensureDCompSymbols() {
-    if (g_dcompSymbolsLoaded) return true;
+    // Publish the entire table together. Failed loads remain retryable.
+    static std::atomic<bool> ready{false};
+    if (ready.load(std::memory_order_acquire)) return true;
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (ready.load(std::memory_order_relaxed)) return true;
     HMODULE handle = loadWgpuLibrary();
     if (!handle) return false;
 #define LOAD_DCOMP_SYM(name) \
@@ -11592,8 +11596,7 @@ static bool ensureDCompSymbols() {
     LOAD_DCOMP_SYM(wgpuTextureAddRef);
     LOAD_DCOMP_SYM(wgpuTextureRelease);
 #undef LOAD_DCOMP_SYM
-    g_dcompSymbolsLoaded = true;
-    // All symbols loaded
+    ready.store(true, std::memory_order_release);
     return true;
 }
 
@@ -11750,11 +11753,12 @@ static HMODULE loadWgpuLibrary() {
 }
 
 static bool ensureWgpuSymbols() {
-    if (p_wgpuInstanceCreateSurface && p_wgpuSurfaceConfigure && p_wgpuSurfaceGetCurrentTexture && p_wgpuSurfacePresent
-        && p_wgpuQueueOnSubmittedWorkDone && p_wgpuBufferMapAsync && p_wgpuInstanceWaitAny
-        && p_wgpuBufferGetMappedRange && p_wgpuBufferUnmap) {
-        return true;
-    }
+    // Publish the entire table together. Failed loads remain retryable.
+    static std::atomic<bool> ready{false};
+    if (ready.load(std::memory_order_acquire)) return true;
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (ready.load(std::memory_order_relaxed)) return true;
     HMODULE handle = loadWgpuLibrary();
     if (!handle) return false;
     p_wgpuInstanceCreateSurface = (PFN_wgpuInstanceCreateSurface)GetProcAddress(handle, "wgpuInstanceCreateSurface");
@@ -11773,6 +11777,7 @@ static bool ensureWgpuSymbols() {
         ::log("WGPU: missing symbols");
         return false;
     }
+    ready.store(true, std::memory_order_release);
     return true;
 }
 

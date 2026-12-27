@@ -4505,13 +4505,12 @@ static void *loadWgpuLibrary() {
 }
 
 static bool ensureWgpuSymbols() {
-  if (p_wgpuInstanceCreateSurface && p_wgpuSurfaceConfigure &&
-      p_wgpuSurfaceGetCurrentTexture && p_wgpuSurfacePresent &&
-      p_wgpuQueueOnSubmittedWorkDone && p_wgpuBufferMapAsync &&
-      p_wgpuInstanceWaitAny && p_wgpuBufferGetMappedRange &&
-      p_wgpuBufferUnmap) {
-    return true;
-  }
+  // Publish the entire table together. Failed loads remain retryable.
+  static std::atomic<bool> ready{false};
+  if (ready.load(std::memory_order_acquire)) return true;
+  static std::mutex initMutex;
+  std::lock_guard<std::mutex> lock(initMutex);
+  if (ready.load(std::memory_order_relaxed)) return true;
   void *handle = loadWgpuLibrary();
   if (!handle)
     return false;
@@ -4545,6 +4544,7 @@ static bool ensureWgpuSymbols() {
           p_wgpuSurfaceGetCurrentTexture, p_wgpuSurfacePresent);
     return false;
   }
+  ready.store(true, std::memory_order_release);
   return true;
 }
 
