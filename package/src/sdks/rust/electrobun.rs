@@ -572,6 +572,53 @@ impl WebviewLifecycleEvent {
     }
 }
 
+/// Latest native main-document activity, independent of the event backlog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebviewLifecycleState {
+    pub webview_id: u32,
+    pub sequence: u64,
+    /// Zero when there is no active navigation.
+    pub navigation_id: u64,
+    pub document_epoch: u64,
+    pub loading: bool,
+    pub renderer_gone: bool,
+    /// Last observed commit, possibly before the active navigation. Excludes
+    /// same-document changes and can be empty if no URL was observed.
+    pub committed_url: String,
+}
+
+impl WebviewLifecycleState {
+    fn decode(view_id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(json).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let state = Self {
+            webview_id: get("webviewId")?.parse().map_err(|_| InvalidResponse)?,
+            sequence: get("sequence")?.parse().map_err(|_| InvalidResponse)?,
+            navigation_id: get("navigationId")?.parse().map_err(|_| InvalidResponse)?,
+            document_epoch: get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?,
+            loading: get("loading")?.parse().map_err(|_| InvalidResponse)?,
+            renderer_gone: get("rendererGone")?.parse().map_err(|_| InvalidResponse)?,
+            committed_url: insights_decode_string(get("committedURL")?).ok_or(InvalidResponse)?,
+        };
+        if state.webview_id == 0
+            || state.webview_id != view_id
+            || state.sequence == 0
+            || state.loading != (state.navigation_id != 0)
+            || (state.loading && state.renderer_gone)
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(state)
+    }
+}
+
 fn read_webview_json<T>(
     read: ReadWebviewJsonFn,
     webview_id: u32,
@@ -6596,6 +6643,23 @@ impl Core {
         })
     }
 
+    /// Recover after a sequence gap or drain without consuming events. Apply
+    /// only events newer than `sequence` when updating this snapshot. Returns
+    /// Unavailable on older cores or without a lifecycle wake handler, WouldBlock
+    /// before the first observation, and InvalidHandle after removal.
+    pub fn get_webview_lifecycle_state(
+        &self,
+        webview_id: u32,
+    ) -> Result<WebviewLifecycleState, DesktopError> {
+        if webview_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let get = self.desktop_symbol("electrobunGetWebviewLifecycleState")?;
+        read_webview_json(get, webview_id, 32768, |bytes| {
+            WebviewLifecycleState::decode(webview_id, bytes)
+        })
+    }
+
     pub fn create_webview(&self, options: WebviewOptions<'_>) -> Result<u32, String> {
         let renderer = to_c_string(options.renderer.as_str(), "renderer")?;
         let url = to_c_string(options.url, "webview url")?;
@@ -10211,6 +10275,112 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
     }
 
     #[test]
+    fn webview_lifecycle_state_preserves_exact_values_and_rejects_incomplete_snapshots() {
+        let sample = r#"{"webviewId":42,"sequence":18446744073709551615,"navigationId":0,"documentEpoch":9007199254740993,"loading":false,"rendererGone":true,"committedURL":"","future":true}"#;
+        let decode = |json: &str| WebviewLifecycleState::decode(42, json.as_bytes());
+        assert_eq!(
+            decode(sample).unwrap(),
+            WebviewLifecycleState {
+                webview_id: 42,
+                sequence: u64::MAX,
+                navigation_id: 0,
+                document_epoch: 9007199254740993,
+                loading: false,
+                renderer_gone: true,
+                committed_url: String::new(),
+            }
+        );
+        for invalid in [
+            sample.replace("42", "43"),
+            sample.replace("18446744073709551615", "0"),
+            sample.replace("18446744073709551615", "18446744073709551616"),
+            sample.replace("\"navigationId\":0,", ""),
+            sample.replace("\"navigationId\":0", "\"navigationId\":3"),
+            sample.replace("false", "true").replace(":0,", ":3,"),
+            sample.replace("false", "\"false\""),
+            sample.replace("\"rendererGone\":true,", ""),
+            sample.replace("\"\"", "null"),
+            sample.replace("\"future\"", "\"loading\""),
+        ] {
+            assert_eq!(decode(&invalid), Err(DesktopError::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn webview_lifecycle_state_does_not_subscribe_or_drain() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static void (*observer)(uint32_t);
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        observer = wake;
+        record(wake ? "subscribe\n" : "detach\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewLifecycleEvent(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int drained;
+        if (!observer) return 1;
+        if (id != 42) return 6;
+        if (drained++) return 8;
+        const char json[] = "{\"webviewId\":42,\"sequence\":47,\"navigationId\":12,\"documentEpoch\":5,\"phase\":\"started\",\"url\":\"views://a/new\",\"code\":0,\"reason\":\"\"}";
+        *len = sizeof(json)-1;
+        if (cap < *len) return 7;
+        memcpy(dst, json, *len);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunGetWebviewLifecycleState(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (!observer) return 1;
+        if (id == 9) return 8;
+        if (id == 10) { *len = 32769; return 7; }
+        if (id == 11) { *len = cap+1; return 0; }
+        if (id != 42) return 6;
+        const char json[] = "{\"webviewId\":42,\"sequence\":47,\"navigationId\":12,\"documentEpoch\":5,\"loading\":true,\"rendererGone\":false,\"committedURL\":\"views://a/\\u96ea\"}";
+        *len = 32768;
+        if (cap < *len) return 7;
+        memset(dst, ' ', *len);
+        memcpy(dst, json, sizeof(json)-1);
+        return 0;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        let snapshot = |id| core.get_webview_lifecycle_state(id);
+        assert_eq!(snapshot(42), Err(DesktopError::Unavailable));
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        let expected = WebviewLifecycleState {
+            webview_id: 42,
+            sequence: 47,
+            navigation_id: 12,
+            document_epoch: 5,
+            loading: true,
+            renderer_gone: false,
+            committed_url: "views://a/雪".to_string(),
+        };
+        assert_eq!(snapshot(42).unwrap(), expected);
+        let event = core.read_webview_lifecycle_event(42).unwrap();
+        assert_eq!(event.sequence, expected.sequence);
+        assert_eq!(event.url, "views://a/new");
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(snapshot(42).unwrap(), expected);
+        assert_eq!(snapshot(0), Err(DesktopError::InvalidArgument));
+        assert_eq!(snapshot(7), Err(DesktopError::InvalidHandle));
+        assert_eq!(snapshot(9), Err(DesktopError::WouldBlock));
+        for id in [10, 11] {
+            assert_eq!(snapshot(id), Err(DesktopError::InvalidResponse));
+        }
+        core.set_webview_lifecycle_wake_handler(None).unwrap();
+        assert_eq!(snapshot(42), Err(DesktopError::Unavailable));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "subscribe\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
     fn webview_lifecycle_drains_growth_and_detaches_before_unloading() {
         let _lock = TEST_LOCK.lock().unwrap();
         let (_dir, log, core) = load_fixture(
@@ -10251,6 +10421,11 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
         );
         core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
         assert_eq!(VIEW.load(Ordering::Acquire), 42);
+        // A Core with the event stream but no state export still delivers events.
+        assert_eq!(
+            core.get_webview_lifecycle_state(42),
+            Err(DesktopError::Unavailable)
+        );
         let event = core.read_webview_lifecycle_event(42).unwrap();
         assert_eq!(event.phase, WebviewLifecyclePhase::Destroyed);
         assert_eq!(event.sequence, 33);

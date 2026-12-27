@@ -868,7 +868,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunGetPowerState", "electrobunSetPowerEventHandler",
 		"electrobunAcquireSleepInhibitor", "electrobunReleaseSleepInhibitor", "electrobunReleaseAllSleepInhibitors",
 		"electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler",
-		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
+		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent", "electrobunGetWebviewLifecycleState",
 		"electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload",
 		"electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
 		"electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput",

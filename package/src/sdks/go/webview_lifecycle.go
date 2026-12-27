@@ -50,6 +50,20 @@ type WebviewLifecycleEvent struct {
 	Reason        string       `json:"reason"`
 }
 
+// WebviewLifecycleState describes the latest observed main-document activity.
+// NavigationID is zero when there is no active navigation. CommittedURL
+// records the last native commit, which can precede the active navigation.
+// It excludes same-document changes and can be empty if no URL was observed.
+type WebviewLifecycleState struct {
+	WebviewID     uint32 `json:"webviewId"`
+	Sequence      uint64 `json:"sequence"`
+	NavigationID  uint64 `json:"navigationId"`
+	DocumentEpoch uint64 `json:"documentEpoch"`
+	Loading       bool   `json:"loading"`
+	RendererGone  bool   `json:"rendererGone"`
+	CommittedURL  string `json:"committedURL"`
+}
+
 var webviewWake desktopWake[func(uint32)]
 
 //export electrobunGoWebviewLifecycleWake
@@ -113,7 +127,49 @@ func (c *Core) ReadWebviewLifecycleEvent(webviewID uint32) (WebviewLifecycleEven
 	return event, nil
 }
 
-// Lifecycle events and policy requests share the Core read ABI. Decode
+// GetWebviewLifecycleState recovers the current state after a sequence gap
+// or drain without consuming events. Apply only events newer than Sequence
+// when updating this snapshot. It returns DesktopUnavailable on older Cores
+// or without a lifecycle wake handler, DesktopWouldBlock before the first
+// observation, and DesktopInvalidHandle after removal.
+func (c *Core) GetWebviewLifecycleState(webviewID uint32) (WebviewLifecycleState, error) {
+	var empty WebviewLifecycleState
+	if webviewID == 0 {
+		return empty, DesktopInvalidArgument
+	}
+	fn := c.symbol("electrobunGetWebviewLifecycleState")
+	if fn == nil {
+		return empty, DesktopUnavailable
+	}
+	buf := webviewEventBuffers.Get().(*webviewEventBuffer)
+	defer webviewEventBuffers.Put(buf)
+	// Zero, false and the empty URL are all meaningful. Reject omitted or
+	// null fields instead of interpreting an incomplete snapshot as idle.
+	var state struct {
+		WebviewID     uint32  `json:"webviewId"`
+		Sequence      uint64  `json:"sequence"`
+		NavigationID  *uint64 `json:"navigationId"`
+		DocumentEpoch *uint64 `json:"documentEpoch"`
+		Loading       *bool   `json:"loading"`
+		RendererGone  *bool   `json:"rendererGone"`
+		CommittedURL  *string `json:"committedURL"`
+	}
+	if err := readWebviewJSON(fn, webviewID, buf[:], &state); err != nil {
+		return empty, err
+	}
+	if state.WebviewID != webviewID || state.Sequence == 0 || state.NavigationID == nil ||
+		state.DocumentEpoch == nil || state.Loading == nil || state.RendererGone == nil || state.CommittedURL == nil ||
+		*state.Loading != (*state.NavigationID != 0) || (*state.Loading && *state.RendererGone) {
+		return empty, DesktopFailed
+	}
+	return WebviewLifecycleState{
+		WebviewID: state.WebviewID, Sequence: state.Sequence, NavigationID: *state.NavigationID,
+		DocumentEpoch: *state.DocumentEpoch, Loading: *state.Loading, RendererGone: *state.RendererGone,
+		CommittedURL: *state.CommittedURL,
+	}, nil
+}
+
+// Lifecycle events, state and policy requests share the Core read ABI. Decode
 // before returning the buffer to the pool so no borrowed bytes escape.
 func readWebviewJSON(fn unsafe.Pointer, id uint32, buf []byte, out any) error {
 	var length C.uint32_t
