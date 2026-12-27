@@ -41,6 +41,7 @@ static bool wgpuDebugEnabled() {
 #include "menu_builder.h"
 #include "dock.h"
 #include "window_geometry.h"
+#include "window_controls.h"
 #include "window_input.h"
 #include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
@@ -8116,6 +8117,7 @@ private:
     ElectrobunWindow *host = (ElectrobunWindow *)window;
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
+    electrobun::windowClosing(window);
   }
   if (self.closeHandler) {
     self.closeHandler(self.windowId);
@@ -9526,6 +9528,7 @@ extern "C" void showWindow(NSWindow *window, bool activate) {
     } else {
       [window orderFrontRegardless];
     }
+    electrobun::windowShown(window);
 
     runOnMainThreadAsyncVoid(^{
       WindowDelegate *delegate = (WindowDelegate *)[window delegate];
@@ -9552,6 +9555,7 @@ extern "C" void activateWindow(NSWindow *window) {
 
 extern "C" void hideWindow(NSWindow *window) {
   runOnMainThreadSyncVoid(^{
+    electrobun::suspendOwnership(window);
     [window orderOut:nil];
   });
 }
@@ -9757,6 +9761,50 @@ extern "C" void getWindowButtonPosition(NSWindow *window, double *x,
   });
 }
 
+static uint32_t identifyWindow(NSWindow *window) {
+  if (![window isKindOfClass:ElectrobunWindow.class] ||
+      ((ElectrobunWindow *)window).webFocusClosing ||
+      ![window.delegate isKindOfClass:WindowDelegate.class]) return 0;
+  return ((WindowDelegate *)window.delegate).windowId;
+}
+
+static uint32_t withLiveWindow(void *ptr, uint32_t windowId, uint32_t (^operation)(NSWindow *)) {
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t result = 6;
+  electrobun::runMacOSMainThread(^{
+    NSWindow *window = electrobun::liveWindow(ptr, windowId, identifyWindow);
+    if (window) result = operation(window);
+  });
+  return result;
+}
+
+extern "C" uint32_t electrobunNativeSetWindowContentLimits(void *ptr, uint32_t windowId,
+    double minW, double minH, double maxW, double maxH) {
+  return withLiveWindow(ptr, windowId, ^uint32_t(NSWindow *window) {
+    return electrobun::setContentLimits(window, minW, minH, maxW, maxH);
+  });
+}
+
+extern "C" uint32_t electrobunNativeSetWindowResizable(void *ptr, uint32_t windowId, bool enabled) {
+  return withLiveWindow(ptr, windowId, ^uint32_t(NSWindow *window) {
+    WindowDelegate *delegate = (WindowDelegate *)window.delegate;
+    if (delegate.fullscreenTransitioning) return 8;
+    uint32_t result = electrobun::setResizable(window, enabled);
+    if (result == 0 && delegate.hasCustomButtonPosition)
+      applyWindowButtonPosition(window, delegate.buttonPositionX, delegate.buttonPositionY);
+    return result;
+  });
+}
+
+extern "C" uint32_t electrobunNativeSetWindowParent(void *child, uint32_t childId,
+    void *parent, uint32_t parentId, bool modal) {
+  return withLiveWindow(child, childId, ^uint32_t(NSWindow *window) {
+    NSWindow *owner = electrobun::liveWindow(parent, parentId, identifyWindow);
+    if ((parent || parentId) && !owner) return 6;
+    return electrobun::setOwner(window, owner, modal);
+  });
+}
+
 extern "C" void setWindowSize(NSWindow *window, double width, double height) {
   runOnMainThreadAsyncVoid(^{
     if (!window)
@@ -9768,7 +9816,7 @@ extern "C" void setWindowSize(NSWindow *window, double width, double height) {
     frame.size.height = height;
     // Adjust y to keep top-left corner fixed (macOS uses bottom-left origin)
     frame.origin.y += (oldHeight - height);
-    [window setFrame:frame display:YES animate:NO];
+    [window setFrame:electrobun::constrainWindowFrame(window, frame) display:YES animate:NO];
   });
 }
 
@@ -9782,7 +9830,7 @@ extern "C" void setWindowFrame(NSWindow *window, double x, double y,
     CGFloat screenHeight = [NSScreen screens].firstObject.frame.size.height;
     CGFloat adjustedY = screenHeight - y - height;
     NSRect frame = NSMakeRect(x, adjustedY, width, height);
-    [window setFrame:frame display:YES animate:NO];
+    [window setFrame:electrobun::constrainWindowFrame(window, frame) display:YES animate:NO];
   });
 }
 
