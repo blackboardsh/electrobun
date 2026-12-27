@@ -1,48 +1,19 @@
-name: Native Spark assets and retained opacity measurements
+name: Measure D3D12 fence waits and validate release desktop setup
 on:
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
-  shader:
-    runs-on: namespace-profile-linux-x64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52167032210'
-          name: scene-driver
-          path: shared
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24.22.1
-          package-manager-cache: false
-      - run: |
-          tar -xzf shared/scene-driver.tgz -C shared naga
-          shared/naga --version
-          PATH="$PWD/shared:$PATH" NAGA="$PWD/shared/naga" node package/scripts/stage-spark-shaders.mjs "$PWD/shaders"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: shaders
-          path: shaders
-          if-no-files-found: error
   native:
-    needs: shader
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: namespace-profile-macos-arm, target: macos-arm64, archive: macos-arm64}
-          - {runner: namespace-profile-linux-x64, target: linux-x64, archive: linux-x64}
-          - {runner: namespace-profile-linux-arm, target: linux-arm64, archive: linux-arm64}
-          - {runner: windows-2025, target: windows-x64, archive: win-x64}
-          - {runner: windows-11-arm, target: windows-arm64, archive: win-arm64}
+          - {runner: windows-2025, target: windows-x64}
+          - {runner: windows-11-arm, target: windows-arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 32
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
@@ -68,49 +39,53 @@ jobs:
           arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
       - uses: actions/download-artifact@v7
         with:
+          run-id: 52176543216
+          github-token: ${{ github.token }}
           name: shaders
           path: shaders
-      - name: Compare and verify archive indexes on the same host
-        if: runner.os != 'macOS'
-        shell: bash
+      - name: Validate disposable desktop preparation
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: github
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
         run: |
-          python -B package/scripts/perf/windows/asar.py
-      - name: Verify Windows buffered reads and measure alternating runs
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        working-directory: package/src/native/shared
+          & ./scripts/prepare-windows-desktop.ps1
+      - name: Render offscreen and compare CPU submission, gaps, waits and final drain
         shell: pwsh
         run: |
-          cl.exe /nologo /O2 /std:c++17 /EHsc /utf-8 webview_html_test.cpp webview_html.cpp /Fe:html.exe
-          if ($LASTEXITCODE) { throw "HTML build failed" }
-          .\html.exe
-          if ($LASTEXITCODE) { throw "HTML failed" }
-          cl.exe /nologo /std:c++17 /EHsc /O2 asset_read_bench.cpp /Fe:bench.exe
-          if ($LASTEXITCODE) { throw "Asset build failed" }
-          .\bench.exe
-          if ($LASTEXITCODE) { throw "Asset verification failed" }
-      - name: Verify Linux assets and measure alternating runs
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        working-directory: package/src/native/shared
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libglib2.0-dev libegl1 libgl1-mesa-dri
-          c++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread webview_html_test.cpp webview_html.cpp -o html
-          ./html
-          c++ -std=c++17 -Wall -Wextra -Werror ../linux/tests/view_asset_test.cpp -o asset-test $(pkg-config --cflags --libs gio-2.0)
-          G_DEBUG=fatal-warnings ./asset-test
-          c++ -std=c++17 -O3 asset_read_bench.cpp -o bench
-          ./bench
-      - name: Test Metal and bitmap pixels including explicit and folded layers
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: |
-          HOP_UI_METAL_TIMING=1 sh package/src/hop/native/test-macos-presenters.sh "$PWD/shaders"
-      - name: Check translated retained renderer with software devices
-        if: ${{ !cancelled() && runner.os != 'macOS' }}
+          New-Item -Type Directory -Path "legacy","results" | Out-Null
+          git archive --format=tar -o old.tar 722e2728 package/src/hop/native package/src/ui-core/src
+          if ($LASTEXITCODE) { throw "old checkout" }
+          tar -xf old.tar -C legacy
+          $out = "$PWD/results"
+          $shaders = "$PWD/shaders"
+          foreach ($rev in @('before','after')) {
+            $root = if ($rev -eq 'before') { './legacy' } else { '.' }
+            Push-Location "$root/package/src/hop/native"
+            zig c++ -std=c++17 -Os -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc++ -nostdlib++ -UNDEBUG -DHOP_SPARK_RUNNER -DHOP_TEST_WARP -DHOP_TEST_D3D_FENCE -I $shaders component_windows_test.cpp -luser32 -lgdi32 -o "$out/$rev.exe"
+            if ($LASTEXITCODE) { throw "D3D12 build $rev" }
+            Pop-Location
+          }
+          foreach ($adapter in @('warp','hardware')) {
+            for ($round=0; $round -lt 3; $round++) {
+              $idx = 0
+              foreach ($rev in @('before','after','after','before')) {
+                $idx++
+                $log = "$out/$adapter-$round-$idx-$rev.jsonl"
+                & "$out/$rev.exe" $adapter | Tee-Object -FilePath $log
+                if ($LASTEXITCODE -eq 77 -and $adapter -eq 'hardware') { break }
+                if ($LASTEXITCODE) { throw "D3D12 $rev $adapter" }
+                if ((Get-Content $log | Where-Object { $_.StartsWith('{') }).Count -ne 3) { throw "incomplete D3D12 report" }
+              }
+              if ($LASTEXITCODE -eq 77) { break }
+            }
+          }
+          exit 0
+      - name: Check actual WARP presenter behavior with production flags
+        if: ${{ !cancelled() }}
         run: node package/src/hop/native/test-presenters.mjs shaders
-      - name: Validate real pinned dependencies and projected component guest
-        if: ${{ !cancelled() && matrix.target == 'linux-x64' }}
-        run: |
-          git init -q zw
-          git -C zw fetch -q --depth=1 https://github.com/zwasm/zwasm.git 1b638b7b067ae08f6ec25216f51e065cd29cf55b
-          git -C zw checkout -q --detach FETCH_HEAD
-          ZIG="$(which zig)" ZWASM_SRC="$PWD/zw" node --test --test-name-pattern='projected Spark VM' package/scripts/stage-zig-sdk.test.mjs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fence-${{ matrix.target }}
+          path: results/*.jsonl
+          if-no-files-found: warn
