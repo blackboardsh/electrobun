@@ -2739,58 +2739,12 @@ public:
     AbstractView(uint32_t webviewId) : webviewId(webviewId) {}
     virtual ~AbstractView() {}
 
-    // Set navigation rules from JSON array string
     void setNavigationRulesFromJSON(const char* rulesJson) {
-        navigationRules.clear();
-        if (!rulesJson || strlen(rulesJson) == 0) {
-            return;
-        }
-
-        // Simple JSON array parser for string arrays: ["rule1", "rule2", ...]
-        std::string json(rulesJson);
-        size_t pos = json.find('[');
-        if (pos == std::string::npos) return;
-
-        pos++;
-        while (pos < json.length()) {
-            // Find start of string
-            size_t strStart = json.find('"', pos);
-            if (strStart == std::string::npos) break;
-
-            // Find end of string (handle escaped quotes)
-            size_t strEnd = strStart + 1;
-            while (strEnd < json.length()) {
-                if (json[strEnd] == '"' && json[strEnd - 1] != '\\') break;
-                strEnd++;
-            }
-            if (strEnd >= json.length()) break;
-
-            // Extract string value
-            std::string rule = json.substr(strStart + 1, strEnd - strStart - 1);
-            navigationRules.push_back(rule);
-
-            pos = strEnd + 1;
-        }
+        electrobun::setSerializedNavigationRules(navigationRules, rulesJson);
     }
 
-    // Check if URL should be allowed based on navigation rules
     bool shouldAllowNavigationToURL(const std::string& url) {
-        if (navigationRules.empty()) {
-            return true; // Default allow if no rules
-        }
-
-        bool allowed = true; // Default allow if no rules match
-
-        for (const std::string& rule : navigationRules) {
-            bool isBlockRule = !rule.empty() && rule[0] == '^';
-            std::string pattern = isBlockRule ? rule.substr(1) : rule;
-
-            if (electrobun::globMatch(pattern, url)) {
-                allowed = !isBlockRule; // Last match wins
-            }
-        }
-
-        return allowed;
+        return electrobun::checkNavigationRulesForUrl(navigationRules, url);
     }
     
     // Pure virtual methods that must be implemented by derived classes

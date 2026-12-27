@@ -1459,24 +1459,14 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 }
 
 - (BOOL)shouldAllowNavigationToURL:(NSString *)url {
-  if (!self.navigationRules || self.navigationRules.count == 0) {
-    return YES; // Default allow if no rules
+  NSArray<NSString *> *rules = self.navigationRules;
+  if (!rules.count) return YES;
+  std::string_view urlStr = url.UTF8String ?: "";
+  for (NSString *rule in rules.reverseObjectEnumerator) {
+    if (auto decision = electrobun::navigationDecision(rule.UTF8String ?: "", urlStr))
+      return *decision;
   }
-
-  BOOL allowed = YES; // Default allow if no rules match
-  std::string urlStr = [url UTF8String] ?: "";
-
-  for (NSString *rule in self.navigationRules) {
-    BOOL isBlockRule = [rule hasPrefix:@"^"];
-    NSString *pattern = isBlockRule ? [rule substringFromIndex:1] : rule;
-    std::string patternStr = [pattern UTF8String] ?: "";
-
-    if (electrobun::globMatch(patternStr, urlStr)) {
-      allowed = !isBlockRule; // Last match wins
-    }
-  }
-
-  return allowed;
+  return YES;
 }
 
 - (void)findInPage:(const char *)searchText

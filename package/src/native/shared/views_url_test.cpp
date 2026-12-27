@@ -1,5 +1,6 @@
 #include "views_url.h"
 #include "mime_types.h"
+#include "navigation_rules.h"
 
 #include <cassert>
 #include <string>
@@ -29,7 +30,38 @@ static void expectMime(const std::string& url, std::string_view expected) {
     assert(electrobun::mimeTypeForPath(path) == expected);
 }
 
+static void testNavigationRules() {
+    using electrobun::checkNavigationRulesForUrl;
+    using electrobun::setSerializedNavigationRules;
+    std::vector<std::string> rules;
+    setSerializedNavigationRules(rules,
+        R"(["^*", "views://example/*", "^views://example/private/*", "views://example/private/a,b"])");
+    assert(!checkNavigationRulesForUrl(rules, "https://external.example/"));
+    assert(checkNavigationRulesForUrl(rules, "views://EXAMPLE/index.html"));
+    assert(!checkNavigationRulesForUrl(rules, "views://example/private/b"));
+    assert(checkNavigationRulesForUrl(rules, "views://example/private/a,b"));
+
+    // Replacing a rule list clears the previous policy. Keep the desktop
+    // wrappers' existing handling of serialized backslashes and quotes.
+    setSerializedNavigationRules(rules, R"(["^http://*", "views://\"quoted\""])");
+    assert(rules.size() == 2);
+    assert(rules[1] == R"(views://\"quoted\")");
+    assert(checkNavigationRulesForUrl(rules, "https://unmatched/"));
+    assert(!checkNavigationRulesForUrl(rules, "https://unmatched/", false));
+    setSerializedNavigationRules(rules, R"(["^*", ""])");
+    assert(checkNavigationRulesForUrl(rules, ""));
+    assert(!checkNavigationRulesForUrl(rules, "views://index.html"));
+    setSerializedNavigationRules(rules, "[]");
+    assert(rules.empty());
+    assert(checkNavigationRulesForUrl(rules, "views://index.html"));
+    setSerializedNavigationRules(rules, R"(["^*"])");
+    setSerializedNavigationRules(rules, nullptr);
+    assert(rules.empty());
+}
+
 int main() {
+    testNavigationRules();
+
     expectMime("views://", "text/html");
     expectMime("views://icons.js/logo.PNG?cache=file.js#view.html", "image/png");
     expectMime("appdata://data.json", "application/json");
