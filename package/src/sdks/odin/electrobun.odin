@@ -3687,6 +3687,106 @@ showNotificationWithOptions :: proc(self: ^Core, options: InteractiveNotificatio
 	return .None
 }
 
+// Trusted host only. The store identity comes from the packaged application.
+// These synchronous operations belong on a worker. Join it before coreClose.
+// Keep service statuses separate from CoreStatus and never log native errors.
+SecretStatus :: enum u32 {
+	Ok = 0,
+	Unavailable = 1,
+	Denied = 2,
+	Cancelled = 3,
+	Failed = 4,
+	InvalidArgument = 5,
+	WouldBlock = 8,
+	NotFound = 10,
+	Locked = 11,
+}
+
+SECRET_VALUE_LIMIT :: 2048
+
+@(private)
+SecretFn :: proc "c" (u32, [^]u8, u32, [^]u8, u32, ^u32) -> u32
+
+@(private)
+SecretOp :: enum u32 { Get = 1, Set = 2, Delete = 3 }
+
+// Resolve only for a store operation. No mutable lazy cache shared by workers.
+@(private = "file")
+secret_symbol :: proc(self: ^Core) -> SecretFn {
+	if self.symbols.__handle == nil { return nil }
+	address, found := dynlib.symbol_address(self.symbols.__handle, "electrobunSecret", context.allocator)
+	if !found { return nil }
+	return SecretFn(address)
+}
+
+@(private)
+secret_call :: proc(call: SecretFn, op: SecretOp, key: string, data: []u8) -> (n: int, status: SecretStatus) {
+	if call == nil { return 0, .Unavailable }
+	if len(key) == 0 || !valid_launch_text(key, 256) { return 0, .InvalidArgument }
+	switch op {
+	case .Get:
+		if len(data) != SECRET_VALUE_LIMIT { return 0, .InvalidArgument }
+	case .Set:
+		if len(data) == 0 || len(data) > SECRET_VALUE_LIMIT { return 0, .InvalidArgument }
+	case .Delete:
+		if raw_data(data) != nil || len(data) != 0 { return 0, .InvalidArgument }
+	}
+	if len(data) > 0 {
+		k, d := uintptr(raw_data(key)), uintptr(raw_data(data))
+		if k < d + uintptr(len(data)) && d < k + uintptr(len(key)) { return 0, .InvalidArgument }
+	}
+	used: u32
+	code := call(u32(op), raw_data(key), u32(len(key)), raw_data(data), u32(len(data)), &used)
+	switch code {
+	case 0:
+		if op == .Get {
+			if used == 0 || used > SECRET_VALUE_LIMIT { return 0, .Failed }
+			return int(used), .Ok
+		}
+		if used != 0 { return 0, .Failed }
+		return 0, .Ok
+	case 1, 2, 3, 4, 5, 8, 10, 11:
+		return 0, SecretStatus(code)
+	case: return 0, .Failed
+	}
+}
+
+@(private)
+secret_get :: proc(call: SecretFn, key: string, allocator: runtime.Allocator) -> ([]u8, SecretStatus) {
+	scratch: [SECRET_VALUE_LIMIT]u8
+	defer mem.zero_explicit(&scratch, len(scratch))
+	n, status := secret_call(call, .Get, key, scratch[:])
+	if status != .Ok { return nil, status }
+	value, err := make([]u8, n, allocator)
+	if err != nil { return nil, .Failed }
+	copy(value, scratch[:n])
+	return value, .Ok
+}
+
+// Worker only. The returned binary bytes are owned by the caller. Wipe and
+// release them with freeSecret using the same allocator immediately after use.
+getSecret :: proc(self: ^Core, key: string, allocator := context.allocator) -> ([]u8, SecretStatus) {
+	return secret_get(secret_symbol(self), key, allocator)
+}
+
+freeSecret :: proc(value: []u8, allocator := context.allocator) {
+	if len(value) == 0 { return }
+	mem.zero_explicit(raw_data(value), len(value))
+	delete(value, allocator)
+}
+
+// Worker only. The input is borrowed. Wipe your own buffer after use.
+setSecret :: proc(self: ^Core, key: string, value: []u8) -> SecretStatus {
+	_, status := secret_call(secret_symbol(self), .Set, key, value)
+	return status
+}
+
+// Worker only. NotFound distinguishes an absent key from a successful delete.
+deleteSecret :: proc(self: ^Core, key: string) -> SecretStatus {
+	_, status := secret_call(secret_symbol(self), .Delete, key, nil)
+	return status
+}
+
 // Trusted host access only. Select exactly one format per read. Files are
 // returned as a UTF-8 JSON array of absolute paths, never read implicitly.
 ClipboardFormat :: enum u32 { Text = 1, HTML = 2, PNG = 4, Files = 8 }
