@@ -57,7 +57,7 @@ async function probe(imports) {
 // real native launches. It can report unsupported lifecycle operations.
 const nativeOnly = new Set([
   'claimInstance', 'releaseInstance', 'onLaunch', 'launchEventJSON', 'sidecar',
-  'clipboardWriteHTML', 'clipboardReadHTML',
+  'clipboardWriteHTML', 'clipboardReadHTML', 'browserViewOutput',
 ])
 for (const name of nativeOnly) {
   assert.ok(names.has(name))
@@ -236,6 +236,7 @@ simulated.exports.clicked()
 }
 await import('./test-lifecycle.mjs')
 await import('./test-view-lifecycle.mjs')
+await import('./test-view-output.mjs')
 
 // Exercise the same submodule projection used by the native compiler. Check
 // that the guest passes its window handle through to each scoped operation.

@@ -2,6 +2,7 @@
 // the guest synchronously during another guest call or while a UI lock is held.
 const std = @import("std");
 const eb = @import("electrobun");
+const output = @import("view_output.zig");
 const lifecycle = @import("view_lifecycle.zig");
 const delivery = lifecycle.Delivery(drainLifecycle);
 const windows = @import("windows.zig");
@@ -25,6 +26,8 @@ const View = struct {
     lifecycle_handler: []const u8 = "",
     gone: bool = false,
     observed: bool = false,
+    ready_epoch: u64 = 0,
+    last_sequence: u64 = 0,
     token: [64]u8 = @splat(0),
     local: bool = false,
     partition: []const u8 = "",
@@ -37,7 +40,13 @@ const View = struct {
             if (d.view == self.handle) d.view = 0;
         }
     }
+    fn invalidateOutput(self: *View) void {
+        self.ready_epoch = 0;
+        _ = outputs.cancel(self.handle);
+    }
+
     fn release(self: *View) void {
+        self.invalidateOutput();
         self.cancelDeadlines();
         a.free(self.handler);
         a.free(self.lifecycle_handler);
@@ -56,6 +65,22 @@ fn lookup(id: i32) ?*View {
     };
     return null;
 }
+
+pub const outputs = output.Output(struct {
+    pub fn backend() *eb.Core {
+        return core;
+    }
+    pub fn resolve(handle: i32, refresh: bool) !output.Source {
+        const v = lookup(handle) orelse return error.InvalidHandle;
+        if (!v.local) return error.Denied;
+        if (!v.observed) return error.Unavailable;
+        // Only refresh on a subsequent desktop turn, outside guest dispatch.
+        if (refresh) readLifecycle(v);
+        if (v.handle != handle or v.gone or v.native == 0 or windows.resolve(v.owner) != v.parent) return error.InvalidHandle;
+        if (v.ready_epoch == 0) return error.WouldBlock;
+        return .{ .window = v.parent, .view = v.native, .epoch = v.ready_epoch };
+    }
+});
 
 pub fn removeForWindow(native_id: u32) void {
     if (native_id == 0) return;
@@ -195,6 +220,19 @@ var current_lifecycle: ?eb.WebviewLifecycleEvent = null;
 
 fn deliverLifecycle(v: *View, record: eb.WebviewLifecycleEvent) void {
     if (record.webviewId != v.native or v.native == 0) return;
+    if (v.local) {
+        if (record.sequence != v.last_sequence +% 1) v.invalidateOutput();
+        v.last_sequence = record.sequence;
+        switch (record.phase) {
+            .finished => {
+                if (validUrl(record.url) and std.mem.startsWith(u8, record.url, "views://")) {
+                    v.ready_epoch = record.documentEpoch;
+                } else v.invalidateOutput();
+            },
+            .blocked => {}, // No change to the active document.
+            else => v.invalidateOutput(),
+        }
+    }
     if (record.phase == .@"renderer-gone") {
         v.gone = true;
         v.cancelDeadlines();
@@ -221,8 +259,10 @@ fn readLifecycle(v: *View) void {
     if (!v.observed or id == 0) return;
     while (v.handle == handle) {
         const parsed = core.readWebviewLifecycleEvent(id) catch |err| switch (err) {
-            error.WouldBlock, error.InvalidHandle => return,
+            error.WouldBlock => return,
             else => {
+                v.invalidateOutput();
+                if (err == error.InvalidHandle) return;
                 std.log.warn("Spark view lifecycle: {s}", .{@errorName(err)});
                 return;
             },
@@ -845,4 +885,31 @@ test "guard installation precedes any target URL and cannot widen the original s
     try t.expectEqual(123, try guardedLoad(&host, Mock.install, view, opts, "views://main/index.html"));
     try t.expectEqual(0, command(2, 9, url, 0));
     try t.expectEqual(2, host.loaded);
+}
+
+test "only bundled views with observed completed navigation can request output" {
+    const t = std.testing;
+    const v = &views[0];
+    v.* = .{ .handle = 7, .native = 42, .parent = 5 };
+    defer v.release();
+    const cb = struct {
+        fn done(_: []const u8, _: i32, _: i32) void {
+            unreachable;
+        }
+    }.done;
+    try t.expectEqual(0, outputs.capabilities(7));
+    try t.expectEqual(-2, outputs.request(7, 2, "done", &.{}, cb));
+    v.local = true;
+    try t.expectEqual(-1, outputs.request(7, 2, "done", &.{}, cb));
+    var record = eb.WebviewLifecycleEvent{ .webviewId = 42, .sequence = 1, .navigationId = 1, .documentEpoch = 5, .phase = .finished, .url = "https://example.org/", .code = 0, .reason = "" };
+    deliverLifecycle(v, record);
+    try t.expectEqual(0, v.ready_epoch);
+    record.url = "views://main/index.html";
+    record.sequence += 1;
+    deliverLifecycle(v, record);
+    try t.expectEqual(5, v.ready_epoch);
+    record.phase = .started;
+    record.sequence += 1;
+    deliverLifecycle(v, record);
+    try t.expectEqual(0, v.ready_epoch);
 }

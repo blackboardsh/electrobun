@@ -789,6 +789,27 @@ declare function browserView(op: i32, id: i32, argument: string, param: i32): i3
 @external("hop", "browserViewEvent")
 declare function browserViewEvent(id: i32, field: i32, ptr: usize, cap: i32): i32
 
+@external("hop", "browserViewOutput")
+declare function browserViewOutput(op: i32, id: i32, handler: string, settings: usize): i32
+
+export enum WebviewOutputCapability {
+  Print = 1, PDF = 2, Snapshot = 4, PrintSettings = 8, PDFSettings = 16, PrintDialogOnly = 32,
+}
+
+export enum WebviewOutputStatus {
+  Ok = 0, Unavailable = -1, Denied = -2, Cancelled = -3, Failed = -4, InvalidArgument = -5,
+  InvalidHandle = -6, BufferTooSmall = -7, WouldBlock = -8, Closed = -9,
+}
+
+// Page dimensions and margins in points (72 per inch).
+export class WebviewPageSettings {
+  constructor(
+    public width: f64, public height: f64,
+    public marginTop: f64 = 0, public marginRight: f64 = 0,
+    public marginBottom: f64 = 0, public marginLeft: f64 = 0,
+  ) {}
+}
+
 // Host-authenticated main document events. Sequence gaps indicate missing
 // records. The originating view is the guest handle passed to the callback.
 export class BrowserViewLifecycle {
@@ -815,6 +836,30 @@ export class BrowserView {
     this.id = ok ? browserView(0, windowId, url, autoResize ? 0 : 1) : 0
     if (this.id && handler.length) this.onEvent(handler)
   }
+  // Native desktop, bundled views only. Zero accepts a request. Its handler
+  // receives (viewId: i32, status: i32) and never the Save As destination.
+  outputCapabilities(): i32 { return browserViewOutput(0, this.id, "", 0) }
+  private output(kind: i32, handler: string, settings: WebviewPageSettings | null): i32 {
+    if (settings === null) return browserViewOutput(kind, this.id, handler, 0)
+    const page = new Float64Array(6)
+    page[0] = settings.width
+    page[1] = settings.height
+    page[2] = settings.marginTop
+    page[3] = settings.marginRight
+    page[4] = settings.marginBottom
+    page[5] = settings.marginLeft
+    return browserViewOutput(kind, this.id, handler, page.dataStart)
+  }
+  print(handler: string, settings: WebviewPageSettings | null = null): i32 {
+    return this.output(WebviewOutputCapability.Print, handler, settings)
+  }
+  savePDF(handler: string, settings: WebviewPageSettings | null = null): i32 {
+    return this.output(WebviewOutputCapability.PDF, handler, settings)
+  }
+  saveSnapshot(handler: string): i32 {
+    return this.output(WebviewOutputCapability.Snapshot, handler, null)
+  }
+  cancelOutput(): i32 { return browserViewOutput(-1, this.id, "", 0) }
   private call(op: i32, arg: string = "", param: i32 = 0): bool {
     return browserView(op, this.id, arg, param) > 0
   }
