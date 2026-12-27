@@ -291,6 +291,30 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		}
 	}
 
+	canGoBack(): boolean {
+		return !this.isRemoved && ffi.request.webviewCanGoBack({ id: this.id });
+	}
+
+	canGoForward(): boolean {
+		return !this.isRemoved && ffi.request.webviewCanGoForward({ id: this.id });
+	}
+
+	goBack(): void {
+		if (!this.isRemoved) ffi.request.webviewGoBack({ id: this.id });
+	}
+
+	goForward(): void {
+		if (!this.isRemoved) ffi.request.webviewGoForward({ id: this.id });
+	}
+
+	reload(): void {
+		if (!this.isRemoved) ffi.request.webviewReload({ id: this.id });
+	}
+
+	focus(): void {
+		if (!this.isRemoved) ffi.request.webviewFocus({ id: this.id });
+	}
+
 	setNavigationRules(rules: string[]) {
 		this.navigationRules = JSON.stringify(rules);
 		const rulesJson = JSON.stringify(rules);

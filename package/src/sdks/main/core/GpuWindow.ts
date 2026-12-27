@@ -311,6 +311,12 @@ export class GpuWindow {
 		return frame;
 	}
 
+	/** Content area in window-local logical units, or null if unavailable. */
+	getContentBounds(): { x: number; y: number; width: number; height: number } | null {
+		const { width, height } = ffi.request.getWindowContentSize({ winId: this.id });
+		return width > 0 && height > 0 ? { x: 0, y: 0, width, height } : null;
+	}
+
 	getPosition(): { x: number; y: number } {
 		const frame = this.getFrame();
 		return { x: frame.x, y: frame.y };

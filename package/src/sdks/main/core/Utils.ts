@@ -14,6 +14,12 @@ import {
 } from "./notificationOptions";
 export type { NotificationClick, NotificationData, NotificationOptions } from "./notificationOptions";
 
+/**
+ * Snapshot live BrowserWindow and GpuWindow IDs in ascending order, including
+ * hidden windows. IDs are borrowed until close. Older Core builds return null.
+ */
+export const listWindowIds = (): number[] | null => ffi.request.listWindowIds();
+
 export const moveToTrash = (path: string) => {
 	return ffi.request.moveToTrash({ path });
 };
@@ -379,7 +385,8 @@ export const screenCapture = {
 
 /**
  * Read image from the system clipboard as PNG data.
- * @returns PNG image data as Uint8Array, or null if no image is available
+ * @returns PNG bytes, or null if no image is available or the native
+ * wrapper lacks a matching clipboard buffer release operation.
  */
 export const clipboardReadImage = (): Uint8Array | null => {
 	return ffi.request.clipboardReadImage();

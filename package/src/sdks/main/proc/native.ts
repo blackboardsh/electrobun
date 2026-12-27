@@ -25,7 +25,6 @@ import {
 	CString,
 	ptr,
 	FFIType,
-	toArrayBuffer,
 	type Pointer,
 } from "bun:ffi";
 import { parseWebviewEventBridgeMessage } from "./eventBridge";
@@ -36,6 +35,7 @@ import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
+import { listWindowIds, readClipboardImage } from "./desktop";
 import { normalizeNavigationRules } from "./navigationRules";
 
 function getElectrobunLibraryPathCandidates(fileName: string) {
@@ -119,13 +119,11 @@ function ensureWebviewRuntimeConfigured() {
 	configuredRpcTransport = transport;
 }
 
+const coreFileName =
+	process.platform === "win32" ? "ElectrobunCore.dll" : `libElectrobunCore.${suffix}`;
 let coreLoadError: unknown = null;
 const core = (() => {
 	try {
-		const coreFileName =
-			process.platform === "win32"
-				? "ElectrobunCore.dll"
-				: `libElectrobunCore.${suffix}`;
 		return tryDlopenCandidates(coreFileName, {
 			electrobun_core_last_error: {
 				args: [],
@@ -681,10 +679,6 @@ const core = (() => {
 				args: [FFIType.cstring],
 				returns: FFIType.void,
 			},
-			clipboardReadImage: {
-				args: [FFIType.ptr],
-				returns: FFIType.ptr,
-			},
 			clipboardWriteImage: {
 				args: [FFIType.ptr, FFIType.u64],
 				returns: FFIType.void,
@@ -1161,6 +1155,42 @@ export const native = (() => {
 		return null;
 	}
 })();
+
+// Resolve additions lazily and independently. A missing symbol must never
+// disable the main library or select a different Core or wrapper on disk.
+function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FFIType }>>(
+	fileName: string,
+	symbols: T,
+) {
+	const open = (path: string) => dlopen(path, symbols);
+	let library: ReturnType<typeof open> | null | undefined;
+	return () => {
+		if (library === undefined) {
+			const path = loadedLibraryPaths.get(fileName);
+			try {
+				library = path ? open(path) : null;
+			} catch {
+				library = null;
+			}
+		}
+		return library?.symbols;
+	};
+}
+
+const clipboardImageSymbols = {
+	clipboardReadImage: { args: [FFIType.ptr], returns: FFIType.ptr },
+	clipboardFreeImage: { args: [FFIType.ptr], returns: FFIType.void },
+} satisfies Record<string, { args: FFIType[]; returns: FFIType }>;
+const coreImage = optionalSymbols(coreFileName, clipboardImageSymbols);
+// Older Core builds did not forward the release operation. Bind both symbols
+// from one library to avoid mixing allocators across wrappers (Windows CRT).
+const wrapperImage = optionalSymbols(`libNativeWrapper.${suffix}`, clipboardImageSymbols);
+const windowIds = optionalSymbols(coreFileName, {
+	electrobunListWindowIds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const viewFocus = optionalSymbols(coreFileName, {
+	webviewFocus: { args: [FFIType.u32], returns: FFIType.void },
+});
 
 // Load this newer macOS capability independently so an older native wrapper
 // can continue using the legacy drag path without disabling the rest of FFI.
@@ -1940,6 +1970,7 @@ const _ffiImpl = {
 
 			return { x: xBuf[0]!, y: yBuf[0]! };
 		},
+		listWindowIds: () => listWindowIds(windowIds()?.electrobunListWindowIds),
 		getWindowContentSize: (params: {
 			winId: number;
 		}): { width: number; height: number } => {
@@ -2064,6 +2095,9 @@ const _ffiImpl = {
 				toCString(params.script),
 				params.allFrames,
 			);
+		},
+		webviewFocus: (params: { id: number }) => {
+			viewFocus()?.webviewFocus(params.id);
 		},
 		webviewCanGoBack: (params: { id: number }) => {
 			return core_.symbols.webviewCanGoBack(params.id);
@@ -2318,6 +2352,8 @@ const _ffiImpl = {
 		setTrayImage: (params: { id: number; image: string }): void => {
 			const { id, image } = params;
 			core_.symbols.setTrayImage(id, toCString(image));
+			const error = getCoreLastError();
+			if (error) throw new Error(error);
 		},
 		setTrayMenu: (params: {
 			id: number;
@@ -2326,6 +2362,8 @@ const _ffiImpl = {
 		}): void => {
 			const { id, menuConfig } = params;
 			core_.symbols.setTrayMenu(id, toCString(menuConfig));
+			const error = getCoreLastError();
+			if (error) throw new Error(error);
 		},
 
 		removeTray: (params: { id: number }): void => {
@@ -2467,25 +2505,7 @@ const _ffiImpl = {
 			core_.symbols.clipboardWriteText(toCString(params.text));
 		},
 		clipboardReadImage: (): Uint8Array | null => {
-			// Allocate a buffer for the size output
-			const sizeBuffer = new BigUint64Array(1);
-			const dataPtr = core_.symbols.clipboardReadImage(ptr(sizeBuffer));
-
-			if (!dataPtr) return null;
-
-			const size = Number(sizeBuffer[0]);
-			if (size === 0) return null;
-
-			// Copy the data to a Uint8Array
-			const result = new Uint8Array(size);
-			const sourceView = new Uint8Array(toArrayBuffer(dataPtr, 0, size));
-			result.set(sourceView);
-
-			// Note: The native code allocated this memory with malloc
-			// We should free it, but Bun's FFI doesn't expose free directly
-			// The memory will be reclaimed when the process exits
-
-			return result;
+			return readClipboardImage(coreImage() ?? wrapperImage());
 		},
 		clipboardWriteImage: (params: { pngData: Uint8Array }): void => {
 			const { pngData } = params;

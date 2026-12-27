@@ -90,21 +90,25 @@ export class Tray {
 	}
 
 	setImage(imgPath: string) {
+		if (this.id) {
+			ffi.request.setTrayImage({
+				id: this.id,
+				image: this.resolveImagePath(imgPath),
+			});
+		}
 		this.image = imgPath;
-		if (!this.id) return;
-		ffi.request.setTrayImage({
-			id: this.id,
-			image: this.resolveImagePath(imgPath),
-		});
 	}
 
 	setMenu(menu: Array<MenuItemConfig>) {
-		this.menu = menu;
-		if (!this.id) return;
+		if (!this.id) {
+			this.menu = menu;
+			return;
+		}
 		const scope = ffi.internal.createMenuActionScope();
 		try {
 			const menuWithDefaults = menuConfigWithDefaults(menu, scope);
 			ffi.request.setTrayMenu({ id: this.id, menuConfig: JSON.stringify(menuWithDefaults) });
+			this.menu = menu;
 			this.menuActions?.dispose();
 			this.menuActions = scope;
 		} catch (error) {
