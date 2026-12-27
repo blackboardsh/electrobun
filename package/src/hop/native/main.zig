@@ -541,6 +541,8 @@ fn displays(c: *Caller, ptr: i32, capacity: i32, primary: i32) i32 {
 }
 
 const windows = @import("windows.zig");
+const display_commands = @import("display_commands.zig");
+const display_changes = display_commands.Changes(DesktopHost);
 const views = @import("views.zig");
 const children_ui = @import("child_ui.zig");
 var handler_names: std.ArrayList(*const []const u8) = .empty;
@@ -566,9 +568,32 @@ fn handleDispatch(action: []const u8, handle: i32) void {
 
 fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
     if (op == 24) return windows.listWindowIds(destination(c, x, y) orelse return 0);
+    if (op >= 29 and op <= 31) {
+        const len = display_commands.bufferSize(op, y) orelse return 0;
+        return display_commands.geometry(&core, op, destination(c, x, len) orelse return 0);
+    }
     const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
     defer a.free(payload);
-    return windows.command(op, handle, payload, x, y, if (op == 16 or op == 23) destination(c, x, 32) else if (op == 22) destination(c, x, 16) else null);
+    if (op == 28) {
+        const action: ?[]const u8 = if (payload.len == 0) null else for (handler_names.items) |item| {
+            if (eq(payload, item.*)) break item.*;
+        } else return 0;
+        if (action) |name| if (!DesktopHost.validLaunchHandler(name)) return 0;
+        display_changes.listen(action) catch return 0;
+        return 1;
+    }
+    if (op >= 25 and op <= 27 and payload.len != 0) {
+        const sig = guest.exportFuncSig(payload) orelse return 0;
+        if (aot) {
+            if (!eq(sig, "vii")) return 0;
+        } else if (sig.results.len != 0 or sig.params.len != 2 or sig.params[0] != .i32 or sig.params[1] != .i32) return 0;
+    }
+    const data = switch (op) {
+        16, 23 => destination(c, x, 32),
+        22, 25 => destination(c, x, 16),
+        else => null,
+    };
+    return windows.command(op, handle, payload, x, y, data);
 }
 
 fn windowEvent(action: []const u8, handle: i32, event: i32) void {
@@ -1362,6 +1387,7 @@ pub fn main(init: std.process.Init) !void {
     }
     launches.configure(app_info, args[first..]);
     defer launches.shutdown();
+    defer display_changes.listen(null) catch {};
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);
     try core.runMainThread(app_info);

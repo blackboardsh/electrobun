@@ -171,6 +171,45 @@ export function getAllDisplays(): Display[] {
   for (let i = 0; i < n; i++) result.push(displayAt(a, i * 11))
   return result
 }
+// Desktop only. Register a zero-argument export before taking the initial
+// snapshot. Refresh the snapshot on each wake. An empty name unsubscribes.
+export function onDisplayChange(handler: string): bool {
+  return windowCommand(28, 0, handler, 0, 0) == 1
+}
+function geometryRecord(a: Float64Array, i: i32, rect: Rect): void {
+  a[i] = rect.x
+  a[i+1] = rect.y
+  a[i+2] = rect.width
+  a[i+3] = rect.height
+}
+function monitorRecord(a: Float64Array, i: i32, d: Display): void {
+  geometryRecord(a, i, d.bounds)
+  a[i+4] = d.scaleFactor
+  a[i+5] = d.isPrimary ? 1 : 0
+}
+// Returns an element of the same snapshot, even if the desktop changed.
+export function bestDisplay(displays: Display[], logical: Rect): Display | null {
+  const n = displays.length
+  if (n < 1 || n > 32) return null
+  const a = new Float64Array(4 + 6 * n)
+  geometryRecord(a, 0, logical)
+  for (let i = 0; i < n; i++) monitorRecord(a, 4 + i * 6, displays[i])
+  const index = windowCommand(29, 0, "", i32(a.dataStart), n) - 1
+  return index >= 0 && index < n ? displays[index] : null
+}
+function convertDisplay(op: i32, display: Display, rect: Rect): Rect | null {
+  const a = new Float64Array(10)
+  geometryRecord(a, 0, rect)
+  monitorRecord(a, 4, display)
+  return windowCommand(op, 0, "", i32(a.dataStart), 1) == 1 ? rectAt(a, 0) : null
+}
+// Logical coordinates are global. Backing pixels are local to this display.
+export function logicalToPhysical(display: Display, logical: Rect): Rect | null {
+  return convertDisplay(30, display, logical)
+}
+export function physicalToLogical(display: Display, pixels: Rect): Rect | null {
+  return convertDisplay(31, display, pixels)
+}
 export function getCursorScreenPoint(): Point | null {
   const a = new Float64Array(2)
   if (!readCursorPoint(a.dataStart)) return null
@@ -563,6 +602,12 @@ export function listWindowIds(): Int32Array | null {
   return result > 0 && result <= ids.length + 1 ? ids.subarray(0, result - 1) : null
 }
 
+// Accept only guest IDs returned by listWindowIds. Like BrowserWindow.focus,
+// this requests focus through the desktop queue.
+export function focusWindow(id: i32): bool {
+  return id >= 0 && windowCommand(32, id, "", 0, 0) == 1
+}
+
 export class BrowserWindow {
   readonly id: i32
 
@@ -604,6 +649,25 @@ export class BrowserWindow {
   setFrame(x: i32, y: i32, width: i32, height: i32): bool {
     if (width < 64 || height < 64 || width > 8192 || height > 8192) return false
     return this.send(18, width.toString() + "," + height.toString(), x, y) != 0
+  }
+  // These return true only if queued. The optional completion export receives
+  // (guestWindowId: i32, coreStatus: i32), with zero indicating success.
+  // Each zero limit leaves that dimension unconstrained, in logical units.
+  setContentLimits(minWidth: i32, minHeight: i32, maxWidth: i32 = 0, maxHeight: i32 = 0, completion: string = ""): bool {
+    const limits = new Int32Array(4)
+    limits[0] = minWidth
+    limits[1] = minHeight
+    limits[2] = maxWidth
+    limits[3] = maxHeight
+    return this.send(25, completion, i32(limits.dataStart)) == 1
+  }
+  setResizable(enabled: bool, completion: string = ""): bool {
+    return this.send(26, completion, i32(enabled)) == 1
+  }
+  // null detaches. The primary window (ID zero) is a real parent.
+  setParent(parent: BrowserWindow | null, modal: bool = false, completion: string = ""): bool {
+    if (parent && parent.id < 0) return false
+    return this.send(27, completion, parent ? parent.id : -1, i32(modal)) == 1
   }
   setVisibleOnAllWorkspaces(enabled: bool): bool { return this.send(19, "", i32(enabled)) != 0 }
   isVisibleOnAllWorkspaces(): bool { return this.send(20) == 1 }
