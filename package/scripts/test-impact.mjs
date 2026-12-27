@@ -109,6 +109,8 @@ const windowsContracts = new Set(["windows-release-validation", "windows-signing
 	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const linuxSpark = src + "hop/native/test-linux.sh";
+const aotTest = src + "hop/native/aot/compile.test.mjs";
+const rayBatchTest = src + "hop/native/ray/test_batch.cpp";
 const linuxApplications = src + "hop/native/test-applications.sh";
 const linuxRpc = src + "hop/native/test-rpc.mjs";
 const sparkHostWorkflow = ".github/workflows/spark-host.yml";
@@ -140,6 +142,7 @@ const skipBasenames = new Map([
 	...[wgpuTemplates, wgpuTemplateTest].map(runner => [runner, wgpuInputs.map(file => path.basename(file))]),
 	[linuxAutomation, ["main.zig", "automation.zig", "nativeWrapper.cpp", "view_asset_test.cpp"]],
 	[linuxRpc, ["rpc.js"]],
+	[aotTest, ["compile.mjs"]],
 	[browserHop + "test-window.mjs", ["surface.js"]],
 	[browserHop + "test-accessibility.mjs", ["runtime.js"]],
 	[browserHop + "test-accessibility-stream.mjs", ["accessibility.js"]],
@@ -178,9 +181,11 @@ const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
 const cefTests = native + "linux/tests/";
 const cefIsolated = cefTests + "verify_cef_isolated.sh";
 const cefBuild = cefTests + "build_cef_output.sh";
+const retentionTest = cefTests + "test_cef_output_retention.py";
+const retentionProbe = cefTests + "cef_output_retention.py";
 const cefProbes = [native + "shared/cef_viewport_png_test.cpp", cefTests + "cef_output_test.cpp",
 	cefTests + "cef_output_wrapper_test.cpp", cefTests + "cef_resources_test.cpp"];
-const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated,
+const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated, retentionProbe, retentionTest,
 	cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile"]);
 const linuxCefLifecycle = "package/scripts/test-linux-cef-lifecycle.mjs";
 const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
@@ -806,7 +811,17 @@ function reverseGraph(files, inputPaths, includes) {
 		// Follow local sources and nested shell/Node commands only when
 		// registered by that revision's host runner.
 		if (file === linuxSpark || file === linuxApplications) {
-			for (const [, relative] of body.replace(/#.*/g, "").matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp|sh|mjs))\b/g)) local(relative);
+			const commands = body.replace(/#.*/g, "");
+			for (const [, relative] of commands.matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp|sh|mjs))\b/g)) local(relative);
+			// The CPU test links bvh.cpp alongside the fixture, outside the include graph.
+			if (file === linuxSpark && files.has(rayBatchTest) && commands.includes("ray/bvh.cpp ray/test_batch.cpp")) {
+				edge(src + "hop/native/ray/bvh.cpp", rayBatchTest);
+			}
+		}
+		if (file === aotTest && body.includes("fixture/component-vm/fixture.wasm")) edge(vmGuest, file);
+		if (file === retentionTest && /^import cef_output_retention\b/m.test(body)) local("cef_output_retention.py");
+		if (file === cefIsolated && /\bpython3 -B -m unittest -q test_cef_output_retention\b/.test(body.replace(/#.*/g, ""))) {
+			local("test_cef_output_retention.py");
 		}
 		if (file === linuxRpc) local("rpc.js");
 		if (file === webkitPartitions) {
@@ -1017,6 +1032,14 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (file === aotTest || file === rayBatchTest) {
+					tests.add(file);
+					if (consumers?.has(linuxSpark)) {
+						tests.add(linuxSpark);
+						suggest("spark-host", ["linux"], true, linuxSpark);
+					}
+					continue;
+				}
 				if (file === cubeRunner) probe("wgpu-cube");
 				if (file === macTextTest) probe("macos-text", ["macos"]);
 				if (file === macWrapperScript) {

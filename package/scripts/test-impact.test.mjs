@@ -358,6 +358,63 @@ test("the Linux Spark host follows nested application and RPC probes only when l
 	assert.deepEqual(software.chain, [headerFile, unitFile, host]);
 });
 
+test("Linux CPU ray and offline compiler checks follow actual host commands on either revision", () => {
+	const native = src + "hop/native/";
+	const host = native + "test-linux.sh";
+	const ray = native + "ray/test_batch.cpp";
+	const bvh = native + "ray/bvh.cpp";
+	const header = native + "ray/bvh.h";
+	const aot = native + "aot/compile.test.mjs";
+	const compiler = native + "aot/compile.mjs";
+	const guest = native + "fixture/component-vm/fixture.wasm";
+	const source = native + "fixture/component-vm/fixture.ts";
+	const current = trackedFiles(host, ray, bvh, header, aot, compiler, source);
+	current.files.set("other/compile.mjs", "");
+	current.inputPaths = new Set([guest]);
+	const script = current.files.get(host);
+	assert.match(script, /-DTHUNDER_CPU_ONLY -UNDEBUG ray\/bvh\.cpp ray\/test_batch\.cpp/);
+	assert.match(script, /"\$work\/ray-batch" 1\n/);
+	assert.match(script, /DASH_RELEASE_OFFLINE=1 SPARK_AOT_CROSS=0 node --test aot\/compile\.test\.mjs/);
+	const old = { ...current, revision: "manual", files: new Map(current.files).set(host,
+		"# c++ ray/bvh.cpp ray/test_batch.cpp\n# node --test aot/compile.test.mjs") };
+	for (const input of [ray, bvh, header, compiler, aot, guest, source]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "spark-host"), [], input);
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "spark-host"), ["linux"], input);
+			const probe = result.recommendations.find(r => r.suite === "spark-host");
+			assert.equal(probe.revision, current.revision);
+			assert.ok(result.testFiles.includes(host));
+			assert.ok(result.testFiles.includes([ray, bvh, header].includes(input) ? ray : aot));
+			if (input === source) assert.deepEqual(probe.chain, [source, guest, aot, host]);
+			if (input === compiler) assert.deepEqual(probe.chain, [compiler, aot, host]);
+		}
+	}
+	assert.deepEqual(targets(analyze(old, current, ["other/compile.mjs"]), "spark-host"), []);
+});
+
+test("CEF retention analysis reaches the isolated check only through its synthetic unittest", () => {
+	const folder = src + "native/linux/tests/";
+	const probe = folder + "cef_output_retention.py";
+	const unit = folder + "test_cef_output_retention.py";
+	const runner = folder + "verify_cef_isolated.sh";
+	const current = trackedFiles(probe, unit, runner);
+	const old = { revision: "manual", files: new Map(current.files).set(runner, "# python3 -B -m unittest -q test_cef_output_retention") };
+	for (const input of [probe, unit]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "cef-isolated"), []);
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(result.recommendations.map(r => r.suite), ["cef-isolated"]);
+			const [hit] = result.recommendations;
+			assert.equal(hit.platform, "linux");
+			assert.equal(hit.revision, current.revision);
+			assert.deepEqual(hit.chain, input === probe ? [probe, unit, runner] : [unit, runner]);
+			assert.ok(result.testFiles.includes(unit) && result.testFiles.includes(runner));
+			assert.equal(result.requiredCoverage, "full");
+		}
+	}
+});
+
 test("WebKit partition checks follow generated mask filenames and focus follows its workflow registration", () => {
 	const linux = src + "native/linux/";
 	const script = "package/scripts/test-linux-webkit-partitions.mjs";

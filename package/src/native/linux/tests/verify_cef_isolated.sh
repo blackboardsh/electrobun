@@ -3,6 +3,8 @@
 # public fixture inputs and their own network, display, temp files and PID space.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+# Synthetic process trees and protocol checks need no CEF process or display.
+(cd "$here" && python3 -B -m unittest -q test_cef_output_retention)
 package=$(cd "$here/../../../.." && pwd)
 vendor=$(realpath "${CEF_ROOT:-$package/vendors/cef}")
 dist=$(realpath "${1:-$package/dist}")

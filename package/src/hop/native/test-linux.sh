@@ -6,14 +6,19 @@ cd "$(dirname "$0")"
 export ZIG
 node test-rpc.mjs
 node test-sockets.mjs
+# Exercise the compiler's offline checks without fetching WABT or cross-building.
+DASH_RELEASE_OFFLINE=1 SPARK_AOT_CROSS=0 node --test aot/compile.test.mjs
 sh test-applications.sh
 (
   work=$(mktemp -d)
-  trap 'rm -f "$work/indexed" "$work/software"; rmdir "$work"' EXIT
+  trap 'rm -f "$work/indexed" "$work/software" "$work/ray-batch"; rmdir "$work"' EXIT
   "${CXX:-c++}" -std=c++17 indexed_test.cpp -o "$work/indexed"
   "$work/indexed"
   "${CXX:-c++}" -std=c++17 software_test.cpp -o "$work/software"
   "$work/software"
+  # Cross the 16,384-ray batch boundary with one triangle and require THUNDER_CPU.
+  "${CXX:-c++}" -std=c++17 -DTHUNDER_CPU_ONLY -UNDEBUG ray/bvh.cpp ray/test_batch.cpp -o "$work/ray-batch"
+  "$work/ray-batch" 1
 )
 "$ZIG" test guest_string.zig
 "$ZIG" test -lc --dep electrobun_ui -Mroot=component_device_test.zig -Melectrobun_ui=../../ui-core/src/root.zig
