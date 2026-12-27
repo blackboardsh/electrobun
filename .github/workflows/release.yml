@@ -455,11 +455,16 @@ jobs:
             cargo install naga-cli --version 30.0.2 --locked
           fi
 
+      - name: Test Linux runtime symbol staging
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/linux-release-symbols.mjs') != '')
+        run: node --test package/scripts/linux-release-symbols.test.mjs
+
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
           ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
           ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
+          ELECTROBUN_LINUX_SYMBOLS_DIR: ${{ runner.temp }}/linux-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
 
@@ -505,6 +510,14 @@ jobs:
         with:
           name: macos-runtime-symbols-${{ matrix.arch }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/macos-runtime-symbols
+          if-no-files-found: error
+
+      - name: Archive original Linux runtime symbols
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/linux-release-symbols.mjs') != '')
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-runtime-symbols-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux-runtime-symbols
           if-no-files-found: error
 
       - name: Prepare secondary Windows desktop shell

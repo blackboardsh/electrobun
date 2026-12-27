@@ -185,6 +185,22 @@ level 6. Resources count unchanged in the stripped total. Use this estimate
 to identify which components grew. It excludes archive metadata and any
 subsequent signing changes. The measured apps stay intact.
 
+### Linux release symbols
+
+Linux releases save both native wrappers, the extractor and the headless
+installer before removing symbol or debug data. Download the
+`linux-runtime-symbols-<arch>-<attempt>` Actions artifact while the workflow
+artifacts are retained. Its `manifest.json` pairs the SHA-256 of each
+published file with the SHA-256 of the corresponding original. For an
+installer, compare against the original kit stub before the app payload
+was appended. Use the matching unstripped file with a debugger.
+
+Staging compares ELF program headers, allocated sections and notes,
+including dynamic symbols, unwind tables and build IDs. The release then
+runs the normal ABI checks and desktop and installer tests on staged files.
+Local builds keep the original files unless `ELECTROBUN_LINUX_SYMBOLS_DIR`
+points to a new directory outside the kit.
+
 ### macOS release symbols
 
 The release job saves original copies of Core, the native wrapper, hop
