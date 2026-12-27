@@ -10752,6 +10752,39 @@ ELECTROBUN_EXPORT uint32_t replyWebviewRequest(
     return 1;
 }
 
+static uint32_t withDownloadView(uint32_t id, const std::function<uint32_t(WebKitWebView*)>& perform) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it != g_webviewMap.end()) owner = it->second;
+        }
+        if (!owner || owner->isRemoved) return 6;
+        auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get());
+        if (!view) return 1; // CEF
+        if (!view->webview || view->focusRetired.load()) return 6;
+        return perform(WEBKIT_WEB_VIEW(view->webview));
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewDownloads(uint32_t view, DownloadObserver observer) {
+    return withDownloadView(view, [observer](WebKitWebView* page) {
+        return WebKitDownloads::install(page, observer);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t controlWebviewDownload(
+    uint32_t view, uint32_t id, uint32_t action, const char* destination) {
+    std::string path = destination ? destination : "";
+    const bool hasPath = destination != nullptr;
+    return withDownloadView(view, [=](WebKitWebView* page) {
+        return WebKitDownloads::control(page, id, action, hasPath ? path.c_str() : nullptr);
+    });
+}
+
 ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
     AbstractView* raw, const char* rules, DecideNavigationCallback guard) {
     if (!raw) return 6;

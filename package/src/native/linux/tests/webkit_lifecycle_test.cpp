@@ -176,6 +176,91 @@ void testDownloads(const std::string& origin) {
     g_object_unref(second);
 }
 
+void testDownloadApproval(const std::string& origin) {
+    auto* page = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    g_object_ref_sink(page);
+    WebKitDownloads::watch(page, 45, [](WebKitDownload*, uint32_t) { g_error("legacy fallback"); });
+    static std::vector<uint32_t> phases;
+    static uint32_t current = 0;
+    static bool refuse = false;
+    static WebKitWebView* cancelOnStart = nullptr;
+    g_autofree gchar* scratch = g_dir_make_tmp("electrobun-approval-XXXXXX", nullptr);
+    assert(scratch);
+    static std::string path = std::string(scratch) + "/approved file #1.txt";
+    auto observer = +[](uint32_t view, uint32_t id, uint32_t phase, uint32_t caps,
+                        int64_t received, int64_t total, const char* url, const char* filename,
+                        const char* destination, const char*) -> uint32_t {
+        assert(view == 45 && id == current && caps == 0 && received >= 0 && total >= -1);
+        assert(url && strstr(url, "/file") && filename && *filename);
+        if (phase == 0) assert(!*destination && received == 0);
+        if (phase == 1 || phase == 3) assert(destination == path);
+        phases.push_back(phase);
+        if (phase == 1 && cancelOnStart)
+            assert(WebKitDownloads::control(cancelOnStart, id, 2, nullptr) == 0);
+        return refuse ? 1 : 0;
+    };
+    const auto installed = WebKitDownloads::install(page, observer, 500);
+    if (webkit_get_major_version() == 2 && webkit_get_minor_version() < 40) {
+        assert(installed == 1);
+        g_object_unref(page);
+        return;
+    }
+    assert(installed == 0);
+    assert(WebKitDownloads::install(page, observer) == 2);
+    auto request = [&] {
+        ++current;
+        phases.clear();
+        auto* item = webkit_web_view_download_uri(page, (origin + "/file").c_str());
+        waitFor([] { return !phases.empty(); });
+        assert(phases.front() == 0 && !webkit_download_get_destination(item));
+        g_object_unref(item);
+    };
+    auto control = [&](uint32_t action, const char* dest = nullptr) {
+        return WebKitDownloads::control(page, current, action, dest);
+    };
+    request();
+    assert(!g_file_test(path.c_str(), G_FILE_TEST_EXISTS));
+    assert(control(1, "relative") == 5);
+    assert(control(3) == 1 && control(4) == 1);
+    assert(control(1, path.c_str()) == 0);
+    waitFor([] { return phases.back() >= 3; });
+    assert(phases.size() >= 3 && phases[1] == 1 && phases.back() == 3);
+    assert(control(2) == 6);
+    g_autofree gchar* contents = nullptr;
+    assert(g_file_get_contents(path.c_str(), &contents, nullptr, nullptr));
+    assert(strcmp(contents, "<p>Ready</p>") == 0);
+
+    request();
+    assert(control(1, path.c_str()) == 2); // No overwrite.
+    assert(control(2) == 0);
+    assert((phases == std::vector<uint32_t>{0, 4}));
+    request();
+    assert(control(1, (path + "/child").c_str()) == 0); // Parent is a regular file.
+    waitFor([] { return phases.back() == 5; });
+    assert((phases == std::vector<uint32_t>{0, 5}));
+    assert(unlink(path.c_str()) == 0);
+    refuse = true;
+    request();
+    assert((phases == std::vector<uint32_t>{0, 4}));
+    refuse = false;
+    request();
+    waitFor([] { return phases.back() == 4; }); // Expired without a decision.
+    assert(control(1, path.c_str()) == 6);
+    request();
+    cancelOnStart = page;
+    assert(control(1, path.c_str()) == 0);
+    waitFor([] { return phases.back() == 4; });
+    cancelOnStart = nullptr;
+    assert((phases == std::vector<uint32_t>{0, 1, 4}));
+    request();
+    gtk_widget_destroy(GTK_WIDGET(page));
+    assert((phases == std::vector<uint32_t>{0, 4}));
+    g_object_unref(page);
+    // WebKit may have created a partial file before running cancellation.
+    unlink(path.c_str());
+    rmdir(scratch);
+}
+
 void testGuard(const std::string& origin) {
     auto* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     auto* page = WEBKIT_WEB_VIEW(webkit_web_view_new());
@@ -304,7 +389,7 @@ int main(int argc, char** argv) {
     load("/cancel");
     waitFor([] { return pending != nullptr; });
     webkit_web_view_stop_loading(page);
-    waitFor([] { return events.back().phase == cancelled; });
+    waitFor([] { return !events.empty() && events.back().phase == cancelled; });
     expect({started, cancelled});
 #if SOUP_CHECK_VERSION(3, 2, 0)
     soup_server_message_unpause(pending);
@@ -326,6 +411,7 @@ int main(int argc, char** argv) {
     setHandler(nullptr);
     g_object_unref(page);
     testDownloads(origin);
+    testDownloadApproval(origin);
     testGuard(origin);
     g_object_unref(server);
     g_print("PASS WebKitGTK main-document lifecycle and navigation guard\n");
