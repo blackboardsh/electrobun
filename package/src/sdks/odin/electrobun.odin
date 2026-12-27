@@ -86,6 +86,7 @@ WebviewPostMessageHandler :: proc "c" (u32, cstring)
 StatusItemHandler :: proc "c" (u32, cstring)
 GlobalShortcutHandler :: proc "c" (cstring)
 QuitRequestedHandler :: proc "c" ()
+LaunchWakeHandler :: proc "c" ()
 URLOpenHandler :: proc "c" (cstring)
 AppReopenHandler :: proc "c" ()
 
@@ -1004,6 +1005,10 @@ SessionGetCookiesFn :: proc "c" (cstring, cstring) -> cstring
 SessionSetCookieFn :: proc "c" (cstring, cstring) -> bool
 InsightsTrackFn :: proc "c" (cstring, cstring) -> bool
 SessionRemoveCookieFn :: proc "c" (cstring, cstring, cstring) -> bool
+SetLaunchWakeHandlerFn :: proc "c" (LaunchWakeHandler) -> u32
+ReadLaunchEventFn :: proc "c" ([^]u8, u32, ^u32) -> u32
+ClaimInstanceFn :: proc "c" ([^]u8, u32, ^u32) -> u32
+ReleaseInstanceFn :: proc "c" () -> u32
 SetURLOpenHandlerFn :: proc "c" (URLOpenHandler)
 SetAppReopenHandlerFn :: proc "c" (AppReopenHandler)
 SetQuitRequestedHandlerFn :: proc "c" (QuitRequestedHandler)
@@ -1150,6 +1155,10 @@ Symbols :: struct {
 	sessionRemoveCookie:                    SessionRemoveCookieFn,
 	sessionClearCookies:                    CstringVoidFn,
 	sessionClearStorageData:                proc "c" (cstring, cstring),
+	electrobunSetLaunchWakeHandler:         SetLaunchWakeHandlerFn,
+	electrobunReadLaunchEvent:              ReadLaunchEventFn,
+	electrobunClaimInstance:                ClaimInstanceFn,
+	electrobunReleaseInstance:              ReleaseInstanceFn,
 	setURLOpenHandler:                      SetURLOpenHandlerFn,
 	setAppReopenHandler:                    SetAppReopenHandlerFn,
 	setQuitRequestedHandler:                SetQuitRequestedHandlerFn,
@@ -1172,6 +1181,8 @@ Symbols :: struct {
 Core :: struct {
 	allocator: runtime.Allocator,
 	symbols:   Symbols,
+	launch_registration: u64,
+	instance_primary: bool,
 	notification_registration: u64,
 	updater_configured: bool,
 }
@@ -1213,6 +1224,13 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 }
 
 coreClose :: proc(self: ^Core) {
+	if self.launch_registration != 0 && self.launch_registration == launch_generation {
+		setLaunchWakeHandler(self, nil)
+	}
+	if self.instance_primary {
+		self.symbols.electrobunReleaseInstance()
+		self.instance_primary = false
+	}
 	release_notification_handler(self)
 	// Join workers started through this application handle before unloading.
 	// Normal applications use one Core handle; an unused secondary handle
@@ -3037,6 +3055,93 @@ sessionClearStorageData :: proc(self: ^Core, partition: string, storage_types_js
 	return ensure_last_call_succeeded(self)
 }
 
+// An opt-in process claim. argv contains only application arguments, including
+// a literal "--" when present. Omit cwd to use the original launcher directory.
+InstanceOptions :: struct {
+	identifier: string,
+	channel:    string,
+	profile:    string `json:"profile,omitempty"`,
+	argv:       []string,
+	cwd:        string `json:"cwd,omitempty"`,
+}
+
+@(private = "file")
+LAUNCH_JSON_LIMIT :: 1024 * 1024
+
+@(private = "file")
+valid_launch_text :: proc(value: string, limit: int) -> bool {
+	return len(value) <= limit && !strings.contains(value, "\x00") && utf8.valid_string(value)
+}
+
+// Claim before creating windows. On Ok only, true means primary and false
+// means a secondary launch was accepted. The caller chooses whether to exit.
+// Core owns the listener until approved shutdown or coreClose.
+claimInstance :: proc(self: ^Core, options: InstanceOptions) -> (primary: bool, status: CoreStatus) {
+	claim := self.symbols.electrobunClaimInstance
+	if claim == nil || self.symbols.electrobunReleaseInstance == nil { return false, .Unavailable }
+	if len(options.identifier) == 0 || !valid_launch_text(options.identifier, 4096) ||
+	   !valid_launch_text(options.channel, 4096) || !valid_launch_text(options.profile, 4096) ||
+	   len(options.argv) > 4096 || !valid_launch_text(options.cwd, 256 * 1024) {
+		return false, .InvalidArgument
+	}
+	remaining := 256 * 1024 - len(options.cwd)
+	for arg in options.argv {
+		if !valid_launch_text(arg, remaining) { return false, .InvalidArgument }
+		remaining -= len(arg)
+	}
+	// Size for the actual arguments instead of reserving a full MiB on a
+	// typical startup. Escaped JSON is checked before crossing the ABI.
+	data, err := json.marshal(options, {spec = .JSON}, self.allocator)
+	if err != nil { return false, .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > LAUNCH_JSON_LIMIT { return false, .InvalidArgument }
+
+	result: u32
+	status = core_status(claim(raw_data(data), u32(len(data)), &result))
+	if status != .Ok { return false, status }
+	if result > 1 { return false, .Failed }
+	if result == 1 { self.instance_primary = true }
+	return result == 1, .Ok
+}
+
+@(private = "file")
+launch_generation: u64
+
+// Register on the application thread before draining. The process-wide C
+// callback may run immediately or on a producer thread. Only schedule a drain
+// there. Never wait for the application loop or close Core in this callback.
+// Pass nil to detach and restore legacy URL handling.
+setLaunchWakeHandler :: proc(self: ^Core, handler: LaunchWakeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetLaunchWakeHandler
+	if set == nil || (handler != nil && self.symbols.electrobunReadLaunchEvent == nil) {
+		return .Unavailable
+	}
+	before := launch_generation
+	status := core_status(set(handler))
+	// A synchronous wake may already have detached or replaced the handler.
+	if status == .Ok && before == launch_generation {
+		launch_generation += 1
+		self.launch_registration = handler != nil ? launch_generation : 0
+	}
+	return status
+}
+
+// Single reader. Drain until WouldBlock. On Ok, dst[:n] holds one UTF-8 JSON
+// event without a terminator. On BufferTooSmall, n is the required size and
+// the event remains queued. Pass nil for a probe.
+readLaunchEvent :: proc(self: ^Core, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadLaunchEvent
+	if read == nil { return 0, .Unavailable }
+	if u64(len(dst)) > u64(max(u32)) { return 0, .InvalidArgument }
+	size: u32
+	status = core_status(read(raw_data(dst), u32(len(dst)), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > LAUNCH_JSON_LIMIT || (status == .Ok) != (int(size) <= len(dst)) {
+		return 0, .Failed
+	}
+	return int(size), status
+}
+
 setURLOpenHandler :: proc(self: ^Core, handler: URLOpenHandler) -> Error {
 	self.symbols.setURLOpenHandler(handler)
 	return ensure_last_call_succeeded(self)
@@ -3248,6 +3353,9 @@ optional_core_symbol :: proc(name: string) -> bool {
 	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
 		return true
 	case "updaterConfigure", "updaterRequest", "updaterGetState", "updaterGetEvents", "updaterShutdown":
+		return true
+	case "electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent",
+	     "electrobunClaimInstance", "electrobunReleaseInstance":
 		return true
 	case "installationConfigure", "getInstallationId":
 		return true
