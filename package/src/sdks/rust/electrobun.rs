@@ -632,6 +632,158 @@ pub struct Display {
     pub is_primary: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMode {
+    Normal,
+    Maximized,
+    Minimized,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy)]
+pub struct WindowPlacement {
+    pub frame: Rect,
+    pub maximized: bool,
+}
+
+/// Opt-in logical window placement, compatible with Zig window_state.zig v1.
+/// The application supplies a stable label, storage and save timing. Seed
+/// this with a normal frame, then observe settled changes only. Keep app
+/// defaults if decoding fails or the current desktop cannot be queried.
+#[derive(Clone)]
+pub struct WindowState {
+    label: String,
+    normal_bounds: Rect,
+    maximized: bool,
+}
+
+impl WindowState {
+    fn valid(r: Rect) -> bool {
+        r.x.is_finite()
+            && r.y.is_finite()
+            && r.width >= 1.0
+            && r.height >= 1.0
+            && (r.x + r.width).is_finite()
+            && (r.y + r.height).is_finite()
+    }
+
+    pub fn new(label: &str, normal_bounds: Rect) -> Result<Self, DesktopError> {
+        if label.is_empty()
+            || label.len() > 256
+            || label.contains('\0')
+            || !Self::valid(normal_bounds)
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        Ok(Self {
+            label: label.into(),
+            normal_bounds,
+            maximized: false,
+        })
+    }
+
+    /// Never save a transient, maximized or fullscreen frame as normal bounds.
+    pub fn observe(&mut self, mode: WindowMode, frame: Rect) -> Result<(), DesktopError> {
+        match mode {
+            WindowMode::Normal => {
+                if !Self::valid(frame) {
+                    return Err(DesktopError::InvalidArgument);
+                }
+                self.normal_bounds = frame;
+                self.maximized = false;
+            }
+            WindowMode::Maximized => self.maximized = true,
+            WindowMode::Minimized | WindowMode::Fullscreen => {}
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> String {
+        let r = self.normal_bounds;
+        format!(
+            r#"{{"schemaVersion":1,"label":{},"normalBounds":{{"x":{:?},"y":{:?},"width":{:?},"height":{:?}}},"maximized":{}}}"#,
+            json_string_literal(&self.label),
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+            self.maximized
+        )
+    }
+
+    pub fn decode(label: &str, json: &str) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidArgument;
+        if json.len() > 4096 {
+            return Err(InvalidArgument);
+        }
+        let fields = insights_json_object_fields(json).ok_or(InvalidArgument)?;
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(k, v)| (k == key).then_some(*v))
+                .ok_or(InvalidArgument)
+        };
+        if field("schemaVersion")? != "1"
+            || insights_decode_string(field("label")?).as_deref() != Some(label)
+        {
+            return Err(InvalidArgument);
+        }
+        let bounds = insights_json_object_fields(field("normalBounds")?).ok_or(InvalidArgument)?;
+        let number = |key: &str| {
+            bounds
+                .iter()
+                .find_map(|(k, v)| (k == key).then_some(*v))
+                .and_then(|v| v.parse::<f64>().ok())
+                .ok_or(InvalidArgument)
+        };
+        let mut state = Self::new(
+            label,
+            Rect::new(
+                number("x")?,
+                number("y")?,
+                number("width")?,
+                number("height")?,
+            ),
+        )?;
+        state.maximized = match field("maximized")? {
+            "true" => true,
+            "false" => false,
+            _ => return Err(InvalidArgument),
+        };
+        Ok(state)
+    }
+
+    /// Use a single get_all_displays snapshot. Apply the returned frame
+    /// first, then maximize if requested. No backing-scale conversion.
+    pub fn restore(
+        &self,
+        core: &Core,
+        displays: &[Display],
+    ) -> Result<WindowPlacement, DesktopError> {
+        let index = core.best_display(displays, self.normal_bounds)?;
+        self.fit(displays[index].work_area)
+    }
+
+    /// Fit the full frame inside an already selected logical work area.
+    pub fn fit(&self, area: Rect) -> Result<WindowPlacement, DesktopError> {
+        if !Self::valid(area) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let saved = self.normal_bounds;
+        let width = saved.width.min(area.width);
+        let height = saved.height.min(area.height);
+        Ok(WindowPlacement {
+            frame: Rect::new(
+                saved.x.clamp(area.x, area.x + (area.width - width)),
+                saved.y.clamp(area.y, area.y + (area.height - height)),
+                width,
+                height,
+            ),
+            maximized: self.maximized,
+        })
+    }
+}
+
 /// Called on the UI thread. Schedule a fresh snapshot on the application
 /// loop, without blocking, unwinding or dropping the last Core reference.
 pub type DisplayChangeHandler = extern "C" fn();
@@ -6616,6 +6768,83 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
         );
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn window_state_preserves_normal_geometry_across_transient_modes() {
+        let normal = Rect::new(-1010.5, -120., 900., 600.);
+        let area = Rect::new(-1440., -340., 1440., 900.);
+        let label = "editor/雪\"";
+        let mut state = WindowState::new(label, normal).unwrap();
+        for mode in [
+            WindowMode::Maximized,
+            WindowMode::Minimized,
+            WindowMode::Fullscreen,
+        ] {
+            state.observe(mode, Rect::default()).unwrap();
+        }
+        let invalid = Rect::new(f64::NAN, 0., 1., 1.);
+        assert!(state.observe(WindowMode::Normal, invalid).is_err());
+        let json = state.encode();
+        assert!(WindowState::decode("other", &json).is_err());
+        let mut saved = WindowState::decode(label, &json).unwrap();
+        let placed = saved.fit(area).unwrap();
+        assert_eq!(rect_values(placed.frame), rect_values(normal));
+        assert!(placed.maximized);
+        assert!(saved.fit(invalid).is_err());
+        let shifted = saved.fit(Rect::new(-1440., -320., 1200., 700.)).unwrap();
+        assert_eq!(rect_values(shifted.frame), [-1140., -220., 900., 600.]);
+        saved.observe(WindowMode::Normal, area).unwrap();
+        assert!(!saved.fit(area).unwrap().maximized);
+    }
+
+    #[test]
+    fn window_state_rejects_unknown_schema_missing_values_and_invalid_bounds() {
+        let json = r#"{"schemaVersion":1,"label":"a","normalBounds":{"x":0,"y":0,"width":1,"height":1},"maximized":false}"#;
+        for bad in [
+            json.replace(":1,", ":2,"),
+            json.replace("\"x\":0,", ""),
+            json.replace("\"x\":0,", "\"x\":0,\"x\":1,"),
+            json.replace("\"width\":1", "\"width\":0"),
+            json.replace("\"height\":1", "\"height\":1e999"),
+            json.replace("false", "\"false\""),
+            json.to_owned() + &" ".repeat(4096),
+        ] {
+            assert!(WindowState::decode("a", &bad).is_err());
+        }
+        for label in ["", "a\0b", &"雪".repeat(86)] {
+            assert!(WindowState::new(label, Rect::new(0., 0., 1., 1.)).is_err());
+        }
+    }
+
+    #[test]
+    fn window_state_restores_from_core_selected_logical_work_area() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunBestDisplay(const double *d, uint32_t n, const double *r, uint32_t *i) {
+    if (n != 2 || r[0] != -1010.5 || r[2] != 900) return 1;
+    *i = 1;
+    return 0;
+}
+"#,
+        );
+        let state = WindowState::decode("editor/雪", r#"{"schemaVersion":1,"label":"editor/\u96ea","normalBounds":{"x":-1010.5,"y":-120,"width":9e2,"height":600},"maximized":true,"future":1}"#).unwrap();
+        let displays = [
+            Display::default(),
+            Display {
+                work_area: Rect::new(0., 32., 800., 500.),
+                scale_factor: 2.,
+                ..Display::default()
+            },
+        ];
+        assert!(matches!(
+            state.restore(&core, &[]),
+            Err(DesktopError::Unavailable)
+        ));
+        let placement = state.restore(&core, &displays).unwrap();
+        assert_eq!(rect_values(placement.frame), [0., 32., 800., 500.]);
+        assert!(placement.maximized);
     }
 
     #[test]
