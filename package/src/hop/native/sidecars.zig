@@ -28,18 +28,18 @@ pub const Event = enum(i32) { start = 1, wait, release, ready };
 pub const Callback = *const fn (String, i32, Event, i32, u32, u32) void;
 var api: Api = undefined;
 var callback: Callback = undefined;
-var initialized = false;
+var initialized = std.atomic.Value(bool).init(false);
 var stopped = std.atomic.Value(bool).init(false);
 var slots: [16]Slot = @splat(.{});
 var serial: i32 = 0;
 
 pub fn init(core: *eb.Core, notify: Callback) bool {
-    if (initialized) return true;
+    if (initialized.load(.acquire)) return true;
     inline for (@typeInfo(Api).@"struct".field_names) |field| {
         @field(api, field) = core.lib.lookup(@FieldType(Api, field), "electrobunSidecar" ++ field) orelse return false;
     }
     callback = notify;
-    initialized = true;
+    initialized.store(true, .release);
     return true;
 }
 
@@ -142,8 +142,14 @@ const Task = struct {
     }
 };
 
+// Fatal errors can originate off the event thread. Only stop the native
+// supervisor here. Slot memory and worker joins belong to the event thread.
+pub fn abortHelpers() void {
+    if (initialized.load(.acquire)) _ = api.Shutdown(0);
+}
+
 pub fn shutdown() void {
-    if (!initialized or stopped.swap(true, .acq_rel)) return;
+    if (!initialized.load(.acquire) or stopped.swap(true, .acq_rel)) return;
     // Idempotent after approved Core quit. Also unblock any workers if the
     // event loop returned early. Posted callbacks observe stopped first.
     _ = api.Shutdown(0);
@@ -155,7 +161,7 @@ pub fn shutdown() void {
 }
 
 pub fn start(request: String, name: String) i32 {
-    if (!initialized) return unavailable;
+    if (!initialized.load(.acquire)) return unavailable;
     if (stopped.load(.acquire)) return closed;
     if (request.len == 0 or request.len > 65536 or name.len == 0 or name.len > 256) return invalid_argument;
     if (serial == std.math.maxInt(i32)) return failed;
@@ -238,7 +244,10 @@ test "only opaque IDs cross the bridge, and release follows all outstanding wake
             code.* = 42;
             return 0;
         }
-        fn stop(_: u32) callconv(.c) u32 {
+        var stopped_helpers = false;
+        fn stop(grace_ms: u32) callconv(.c) u32 {
+            std.debug.assert(grace_ms == 0);
+            stopped_helpers = true;
             return 0;
         }
         fn event(name: String, id: i32, kind: Event, status: i32, detail: u32, code: u32) void {
@@ -257,7 +266,7 @@ test "only opaque IDs cross the bridge, and release follows all outstanding wake
     try expect(unavailable, start("{}", "notify"));
     api = .{ .Start = Fake.launch, .Read = Fake.read, .Write = Fake.write, .CloseInput = Fake.action, .Cancel = Fake.action, .Wait = Fake.wait, .Ready = Fake.ready, .Release = Fake.action, .Shutdown = Fake.stop };
     callback = Fake.event;
-    initialized = true;
+    initialized.store(true, .release);
     defer shutdown();
     const request = "{\"name\":\"reader\"}";
     const denied = start("{}", "notify");
@@ -288,6 +297,8 @@ test "only opaque IDs cross the bridge, and release follows all outstanding wake
     // Teardown also joins in-flight starts. An already posted callback
     // cannot call the guest after the Wasm memory has gone away.
     try std.testing.expect(start(request, "notify") > id);
+    abortHelpers();
+    try std.testing.expect(Fake.stopped_helpers);
     shutdown();
     Task.deliver(&tasks[0]);
     try expect(7, Fake.n);

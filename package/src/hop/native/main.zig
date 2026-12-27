@@ -1049,6 +1049,7 @@ fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
 
 fn fatal(e: anyerror) noreturn {
     std.debug.print("Hop failed: {s}\n", .{@errorName(e)});
+    sidecars.abortHelpers();
     std.process.exit(1);
 }
 

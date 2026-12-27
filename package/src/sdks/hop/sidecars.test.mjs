@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -30,7 +31,10 @@ export function testBindings(): void {
   assert(sidecarRelease(id) == 0)
 }
 `)
-  execFileSync(process.env.ASC || "asc", ["suite.ts", "-o", "suite.wasm", "--runtime", "stub"], { cwd })
+  const compiler = process.env.ASC ? [process.env.ASC] : [
+    process.execPath, fileURLToPath(new URL("../../browser/hop/node_modules/assemblyscript/bin/asc.js", import.meta.url)),
+  ]
+  execFileSync(compiler[0], [...compiler.slice(1), "suite.ts", "-o", "suite.wasm", "--runtime", "stub"], { cwd })
   const calls = []
   const { instance } = await WebAssembly.instantiate(readFileSync(join(cwd, "suite.wasm")), {
     env: { abort() { assert.fail("guest assertion failed") } },
