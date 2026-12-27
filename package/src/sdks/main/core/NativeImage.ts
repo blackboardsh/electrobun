@@ -1,3 +1,4 @@
+import { JSCallback, ptr, toArrayBuffer, type Pointer } from "bun:ffi";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { ffi } from "../proc/native";
@@ -73,6 +74,54 @@ function readFile(path: string): Uint8Array {
 	}
 }
 
+// ImageCopyTo borrows its bytes only for a synchronous call on this thread.
+// Reuse the trampoline, but keep output and context scoped to each call, even
+// if native code reenters the SDK. Never enqueue these borrowed pointers.
+type Capture = { context: Uint8Array; output?: Uint8Array | null };
+let active: Capture | undefined;
+let sink: JSCallback | null | undefined;
+
+function receive(context: Pointer, data: Pointer, length: number): number {
+	const capture = active;
+	if (!capture) return 4;
+	try {
+		if (capture.output !== undefined || !data || !integer(length, 1, maxEncoded) ||
+			context !== ptr(capture.context)) {
+			capture.output = null;
+			return 4;
+		}
+		capture.output = new Uint8Array(toArrayBuffer(data, 0, length)).slice();
+		return 0;
+	} catch {
+		capture.output = null;
+		return 4;
+	}
+}
+
+function copyEncoded(id: number, kind: number, quality: number) {
+	const copy = ffi.images.copyTo();
+	if (!copy) return;
+	if (sink === undefined) {
+		try {
+			sink = new JSCallback(receive, { args: ["ptr", "ptr", "u32"], returns: "u32", threadsafe: false });
+		} catch {
+			sink = null;
+		}
+	}
+	if (!sink?.ptr) return;
+	const previous = active;
+	const capture: Capture = { context: new Uint8Array(1) };
+	active = capture;
+	try {
+		// The codec can fail after emission. Check its final status first.
+		check(copy(id, kind, quality, capture.context, sink.ptr));
+		if (!capture.output) throw new DesktopError("failed");
+		return capture.output;
+	} finally {
+		active = previous;
+	}
+}
+
 /** Immutable, synchronous host image. Release each image, including transform
  * results, in a finally block. Large operations belong off the UI thread. */
 export class NativeImage {
@@ -140,6 +189,10 @@ export class NativeImage {
 		const kind = format === "rgba" ? 1 : format === "png" ? 2 : format === "jpeg" ? 3 : 0;
 		if (!kind || (kind === 3 ? !integer(quality, 1, 100) : quality !== 0)) throw new DesktopError("invalid_argument");
 		const id = handle(this);
+		if (kind !== 1) {
+			const bytes = copyEncoded(id, kind, quality);
+			if (bytes) return bytes;
+		}
 		const copy = api().electrobunImageCopy;
 		const used = new Uint32Array(1);
 		// Compute the exact RGBA allocation without copying twice. Small encoded

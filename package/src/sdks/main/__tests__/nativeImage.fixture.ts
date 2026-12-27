@@ -1,3 +1,4 @@
+import { CFunction, ptr, type Pointer } from "bun:ffi";
 import { mock } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -7,6 +8,22 @@ import { tmpdir } from "node:os";
 let supported = true;
 let rejectTray = true;
 let next = 0;
+let sinkMode: "missing" | "ok" | "fail" | "duplicate" | "empty" | "oversized" | "reenter" = "missing";
+let sinkCalls = 0;
+function copyTo(id: number, format: number, quality: number, context: Uint8Array, callback: Pointer) {
+	assert.equal(id, 1);
+	assert.ok(format === 2 || format === 3);
+	assert.equal(quality, format === 2 ? 0 : 90);
+	sinkCalls++;
+	const emit = CFunction({ ptr: callback, args: ["ptr", "ptr", "u32"], returns: "u32" });
+	const borrowed = new Uint8Array(5000).fill(format);
+	if (sinkMode === "empty") return 0;
+	if (sinkMode === "reenter" && format === 2) assert.equal(image.copy("jpeg")[0], 3);
+	const code = emit(ptr(context), ptr(borrowed), sinkMode === "oversized" ? 0xffffffff : borrowed.length);
+	borrowed.fill(0);
+	if (sinkMode === "duplicate") return emit(ptr(context), ptr(borrowed), borrowed.length);
+	return sinkMode === "fail" ? 5 : code;
+}
 let length = 5000;
 const released: number[] = [];
 const published: number[] = [];
@@ -43,6 +60,7 @@ const abi = {
 mock.module("../proc/native", () => ({ ffi: {
 	images: {
 		core: () => supported ? abi : undefined,
+		copyTo: () => sinkMode === "missing" ? undefined : copyTo,
 		decoder: () => (bytes: Uint8Array, n: number, edge: number, scale: number, out: Uint32Array) => {
 			assert.deepEqual([bytes.length, n, edge, scale], [3, 3, 128, 1000]);
 			out[0] = ++next;
@@ -84,6 +102,22 @@ length = 93;
 assert.equal(image.copy("jpeg", 91).buffer.byteLength, 93);
 length = 0xffffffff;
 assert.throws(() => image.copy("png"), /buffer_too_small/);
+
+// Independent optional ABI. An encoded result larger than the legacy initial
+// capacity must take one call, and stay intact after native storage changes.
+sinkMode = "ok";
+assert.deepEqual(image.copy("png"), new Uint8Array(5000).fill(2));
+assert.equal(sinkCalls, 1);
+assert.deepEqual(image.copy("rgba"), new Uint8Array(8).fill(42));
+assert.equal(sinkCalls, 1);
+sinkMode = "fail";
+assert.throws(() => image.copy("jpeg"), /invalid_argument/);
+for (const mode of ["empty", "duplicate", "oversized"] as const) {
+	sinkMode = mode;
+	assert.throws(() => image.copy("png"), /failed/);
+}
+sinkMode = "reenter";
+assert.equal(image.copy("png")[0], 2);
 
 const tray = new Tray({ image: "original.png" });
 assert.throws(() => tray.setNativeImage(image), /failed/);

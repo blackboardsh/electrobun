@@ -1204,6 +1204,11 @@ const imageSymbols = optionalSymbols(coreFileName, {
 	},
 	electrobunImageRelease: { args: [FFIType.u32], returns: FFIType.u32 },
 });
+const imageSink = optionalSymbols(coreFileName, {
+	electrobunImageCopyTo: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32,
+	},
+});
 const imageDecoder = optionalSymbols(coreFileName, {
 	electrobunImageDecode: {
 		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
@@ -2783,6 +2788,7 @@ export const ffi = {
 	// Native image ownership stays local to the trusted host.
 	images: {
 		core: () => trusted ? imageSymbols() : undefined,
+		copyTo: () => trusted ? imageSink()?.electrobunImageCopyTo : undefined,
 		decoder: () => trusted ? imageDecoder()?.electrobunImageDecode : undefined,
 		tray: () => trusted ? nativeTrayImage()?.electrobunSetTrayNativeImage : undefined,
 		clipboard: () => trusted ? nativeClipboardImage()?.electrobunWriteClipboardImage : undefined,
