@@ -75,6 +75,7 @@
 #include "../shared/mime_types.h"
 #include "../shared/ui_ime.h"
 #include "../shared/asar.h"
+#include "../shared/asset_read.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
 #include "../shared/webview_html.h"
@@ -581,9 +582,7 @@ static bool readContainedFile(const std::filesystem::path& rootPath,
     if (!std::filesystem::is_regular_file(target, ec) || ec) return false;
     std::ifstream stream(target, std::ios::binary);
     if (!stream) return false;
-    data.assign(
-        std::istreambuf_iterator<char>(stream),
-        std::istreambuf_iterator<char>());
+    data = electrobun::readAssetBytes(*stream.rdbuf());
     return true;
 }
 

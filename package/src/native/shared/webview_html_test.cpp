@@ -1,4 +1,6 @@
 #include "webview_html.h"
+#include "asset_read.h"
+#include <sstream>
 #include <atomic>
 #include <cassert>
 #include <cstdlib>
@@ -140,7 +142,62 @@ static void responseReads() {
     assert(std::string(buffer, count) == "<html><body>No content set</body></html>");
 }
 
+// A non-seekable source that grows after its initial chunk, returns short
+// bulk reads, then offers a transient EOF. Reading past EOF is a bug.
+class ChangingAsset final : public std::streambuf {
+public:
+    bool fail = false;
+    unsigned fills = 0;
+    unsigned bulk = 0;
+
+private:
+    std::string chunk;
+    int_type underflow() override {
+        switch (++fills) {
+        case 1: chunk.assign(8193, 'a'); break;
+        case 2: chunk.assign("\0\xffz", 3); break;
+        case 3:
+            if (fail) throw std::ios_base::failure("asset read failed");
+            return traits_type::eof();
+        default: assert(false); return traits_type::eof();
+        }
+        setg(chunk.data(), chunk.data(), chunk.data() + chunk.size());
+        return traits_type::to_int_type(*gptr());
+    }
+
+    std::streamsize xsgetn(char* dest, std::streamsize count) override {
+        assert(count > 0 && count <= egptr() - gptr());
+        if (++bulk == 1) return 0;
+        return std::streambuf::xsgetn(dest, count < 127 ? count : 127);
+    }
+};
+
+static void assetReads() {
+    for (size_t length : {0, 1, 255, 8191, 8192, 8193, 65537}) {
+        std::string expected(length, '\0');
+        for (size_t i = 0; i < length; ++i) expected[i] = static_cast<char>(i);
+        std::stringbuf input(expected);
+        assert(electrobun::readAssetBytes(input) == expected);
+    }
+
+    ChangingAsset changing;
+    assert(electrobun::readAssetBytes(changing) ==
+           std::string(8193, 'a') + std::string("\0\xffz", 3));
+    assert(changing.fills == 3 && changing.bulk > 1);
+
+    ChangingAsset broken;
+    broken.fail = true;
+    std::string output = "previous";
+    try {
+        output = electrobun::readAssetBytes(broken);
+        assert(false);
+    } catch (const std::ios_base::failure&) {
+        assert(output == "previous");
+    }
+}
+
 int main() {
+    assetReads();
     responseReads();
     ffiCopiesAndEmptyHTML();
     delayedCloseAndReuse();

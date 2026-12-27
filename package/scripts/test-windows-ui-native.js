@@ -102,6 +102,7 @@ function resolveNativeWrapper() {
 			"windows_dpi.h",
 			"windows_hotkeys.h",
 			"windows_resource_paths.h",
+			"asset_read.h",
 			"windows_ui_frame_schedule.h",
 			"windows_utf.h",
 		].map((name) => join(packageRoot, "src", "native", "shared", name)),

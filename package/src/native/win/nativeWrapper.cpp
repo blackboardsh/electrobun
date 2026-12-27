@@ -1229,11 +1229,7 @@ static std::string loadAppDataFile(const std::string& url) {
     }
     if (!std::filesystem::is_regular_file(target, ec) || ec) return "";
     std::ifstream stream(electrobun::windowsExtendedLengthPath(target), std::ios::binary);
-    return stream
-        ? std::string(
-            std::istreambuf_iterator<char>(stream),
-            std::istreambuf_iterator<char>())
-        : "";
+    return stream ? electrobun::readAssetBytes(*stream.rdbuf()) : "";
 }
 
 // CEF Resource Handler for views:// scheme (based on Mac implementation)
