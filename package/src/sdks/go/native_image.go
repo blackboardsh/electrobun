@@ -49,6 +49,7 @@ import "C"
 import (
 	"runtime/cgo"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -86,7 +87,7 @@ func (c *Core) imageAPI() *imageAPI {
 type NativeImage struct{ owner *imageOwner }
 type imageOwner struct {
 	core *Core
-	id   C.uint32_t
+	id   atomic.Uint32
 }
 
 // ImageInfo reports physical pixels. Scale is in thousandths (1000 means 1x).
@@ -114,7 +115,9 @@ func (c *Core) imageResult(r C.eb_image_result) (NativeImage, error) {
 	if r.value == 0 {
 		return NativeImage{}, DesktopFailed
 	}
-	return NativeImage{owner: &imageOwner{core: c, id: r.value}}, nil
+	owner := &imageOwner{core: c}
+	owner.id.Store(uint32(r.value))
+	return NativeImage{owner: owner}, nil
 }
 
 // CreateNativeImage copies tightly packed top-down straight RGBA8 pixels.
@@ -143,10 +146,18 @@ func (c *Core) DecodeNativeImage(encoded []byte, maxEdge, scale uint32) (NativeI
 	return c.imageResult(C.eb_image_decode(fn, (*C.uint8_t)(unsafe.SliceData(encoded)), C.uint32_t(len(encoded)), C.uint32_t(maxEdge), C.uint32_t(scale)))
 }
 
-func (img NativeImage) active() bool { return img.owner != nil && img.owner.id != 0 }
+// Keep a single handle across probes and copies. Core pins the image during
+// each call and rejects a stale handle if release wins between calls.
+func (img NativeImage) handle() C.uint32_t {
+	if img.owner == nil {
+		return 0
+	}
+	return C.uint32_t(img.owner.id.Load())
+}
 
 func (img NativeImage) Info() (ImageInfo, error) {
-	if !img.active() {
+	id := img.handle()
+	if id == 0 {
 		return ImageInfo{}, DesktopInvalidHandle
 	}
 	fn := img.owner.core.images.info
@@ -154,7 +165,7 @@ func (img NativeImage) Info() (ImageInfo, error) {
 		return ImageInfo{}, DesktopUnavailable
 	}
 	var raw [3]C.uint32_t
-	if err := desktopResult(C.eb_image_info(fn, img.owner.id, &raw[0])); err != nil {
+	if err := desktopResult(C.eb_image_info(fn, id, &raw[0])); err != nil {
 		return ImageInfo{}, err
 	}
 	info := ImageInfo{uint32(raw[0]), uint32(raw[1]), uint32(raw[2])}
@@ -165,7 +176,8 @@ func (img NativeImage) Info() (ImageInfo, error) {
 }
 
 func (img NativeImage) transform(op, x, y, w, h uint32) (NativeImage, error) {
-	if !img.active() {
+	id := img.handle()
+	if id == 0 {
 		return NativeImage{}, DesktopInvalidHandle
 	}
 	c := img.owner.core
@@ -180,7 +192,7 @@ func (img NativeImage) transform(op, x, y, w, h uint32) (NativeImage, error) {
 	} else if !validImageSize(w, h) || x > 8192-w || y > 8192-h {
 		return NativeImage{}, DesktopInvalidArgument
 	}
-	return c.imageResult(C.eb_image_transform(fn, img.owner.id, C.uint32_t(op), C.uint32_t(x), C.uint32_t(y), C.uint32_t(w), C.uint32_t(h)))
+	return c.imageResult(C.eb_image_transform(fn, id, C.uint32_t(op), C.uint32_t(x), C.uint32_t(y), C.uint32_t(w), C.uint32_t(h)))
 }
 
 // Resize returns a new image with exact physical dimensions.
@@ -222,7 +234,8 @@ func electrobunGoImageSink(handle C.uintptr_t, data *C.uint8_t, length C.uint32_
 // Copy returns Go-owned pixels or encoded bytes. Use quality 0 for RGBA
 // and PNG. JPEG requires 1..100 and flattens transparency onto white.
 func (img NativeImage) Copy(format ImageFormat, quality uint32) ([]byte, error) {
-	if !img.active() {
+	id := img.handle()
+	if id == 0 {
 		return nil, DesktopInvalidHandle
 	}
 	api := &img.owner.core.images
@@ -252,7 +265,7 @@ func (img NativeImage) Copy(format ImageFormat, quality uint32) ([]byte, error) 
 		sink := imageSink{limit: limit}
 		handle := cgo.NewHandle(&sink)
 		defer handle.Delete()
-		status := C.eb_image_copy_to(api.copyTo, img.owner.id, C.uint32_t(format), C.uint32_t(quality), C.uintptr_t(handle))
+		status := C.eb_image_copy_to(api.copyTo, id, C.uint32_t(format), C.uint32_t(quality), C.uintptr_t(handle))
 		if err := desktopResult(status); err != nil {
 			return nil, err
 		}
@@ -260,7 +273,7 @@ func (img NativeImage) Copy(format ImageFormat, quality uint32) ([]byte, error) 
 	} else {
 		var err error
 		buf, err = readDesktopBytes(limit, DesktopFailed, func(buf []byte) (uint32, DesktopError) {
-			r := C.eb_image_copy(api.copy, img.owner.id, C.uint32_t(format), C.uint32_t(quality), (*C.uint8_t)(unsafe.SliceData(buf)), C.uint32_t(len(buf)))
+			r := C.eb_image_copy(api.copy, id, C.uint32_t(format), C.uint32_t(quality), (*C.uint8_t)(unsafe.SliceData(buf)), C.uint32_t(len(buf)))
 			return uint32(r.value), DesktopError(r.status)
 		})
 		if err != nil {
@@ -276,34 +289,41 @@ func (img NativeImage) Copy(format ImageFormat, quality uint32) ([]byte, error) 
 // Release invalidates all Go copies of this image. Separately transformed
 // images and successful tray assignments retain their own references.
 func (img NativeImage) Release() error {
-	if !img.active() {
+	if img.owner == nil {
 		return DesktopInvalidHandle
 	}
-	err := desktopResult(C.eb_image_call(img.owner.core.images.release, img.owner.id))
-	if err == nil || err == DesktopInvalidHandle {
-		img.owner.id = 0
+	id := img.owner.id.Swap(0)
+	if id == 0 {
+		return DesktopInvalidHandle
+	}
+	err := desktopResult(C.eb_image_call(img.owner.core.images.release, C.uint32_t(id)))
+	if err != nil && err != DesktopInvalidHandle {
+		// Preserve the existing ability to retry a failed release.
+		img.owner.id.Store(id)
 	}
 	return err
 }
 
 // SetTrayNativeImage retains the image for the tray on success.
 func (c *Core) SetTrayNativeImage(trayID uint32, img NativeImage) error {
-	if !img.active() || img.owner.core != c {
+	id := img.handle()
+	if id == 0 || img.owner.core != c {
 		return DesktopInvalidHandle
 	}
 	if c.images.tray == nil {
 		return DesktopUnavailable
 	}
-	return desktopResult(C.eb_image_tray(c.images.tray, C.uint32_t(trayID), img.owner.id))
+	return desktopResult(C.eb_image_tray(c.images.tray, C.uint32_t(trayID), id))
 }
 
 // WriteClipboardImage publishes the image as PNG from the trusted host.
 func (c *Core) WriteClipboardImage(img NativeImage) error {
-	if !img.active() || img.owner.core != c {
+	id := img.handle()
+	if id == 0 || img.owner.core != c {
 		return DesktopInvalidHandle
 	}
 	if c.images.clipboard == nil {
 		return DesktopUnavailable
 	}
-	return desktopResult(C.eb_image_call(c.images.clipboard, img.owner.id))
+	return desktopResult(C.eb_image_call(c.images.clipboard, id))
 }

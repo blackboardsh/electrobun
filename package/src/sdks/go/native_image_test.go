@@ -266,3 +266,91 @@ func TestNativeImageSinkOnly(t *testing.T) {
 		}
 	}
 }
+
+// Invoke a Go test hook between probe and copy through the existing display
+// callback ABI. No OS APIs, shared mutable C handles or timing assumptions.
+const imageRaceFixture = `
+#include <stdint.h>
+static void (*between)(void);
+FIXTURE_EXPORT uint32_t electrobunSetDisplayChangeHandler(void (*wake)(void)){
+	between=wake;
+	return 0;
+}
+FIXTURE_EXPORT uint32_t electrobunImageCreate(const uint8_t* data,uint32_t len,uint32_t w,uint32_t h,uint32_t scale,uint32_t* id){
+	*id=len==8?101:100;
+	return 0;
+}
+FIXTURE_EXPORT uint32_t electrobunImageCopy(uint32_t id,uint32_t fmt,uint32_t quality,uint8_t* dst,uint32_t cap,uint32_t* n){
+	if(id!=100)return 5;
+	if(!dst){
+		if(fmt==1 && between)between();
+		*n=4;
+		return 7;
+	}
+	return 6; // Core retired the original ID between calls.
+}
+FIXTURE_EXPORT uint32_t electrobunImageRelease(uint32_t id){
+	static int attempts;
+	if(id==101)return attempts++ ? 0:4;
+	// Deliberately accept every release of the original ID to detect duplicate dispatch.
+	return id==100?0:5;
+}
+`
+
+func TestNativeImageReleaseDuringCopy(t *testing.T) {
+	c := loadCoreFixture(t, false, imageRaceFixture)
+	img, err := c.CreateNativeImage(make([]byte, 4), 1, 1, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := img
+	entered, resume := make(chan struct{}), make(chan struct{})
+	if err := c.SetDisplayChangeHandler(func() { close(entered); <-resume }); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.SetDisplayChangeHandler(nil) })
+	copied := make(chan error, 1)
+	go func() { _, err := img.Copy(ImageRGBA, 0); copied <- err }()
+	select {
+	case <-entered:
+	case err := <-copied:
+		t.Fatalf("no probe: %v", err)
+	}
+	// Race a fresh copy and two releases while the original probe is
+	// suspended. Only one release may reach Core.
+	start := make(chan struct{})
+	released := make(chan error, 2)
+	concurrent := make(chan error, 1)
+	go func() { <-start; _, err := alias.Copy(ImagePNG, 0); concurrent <- err }()
+	for range 2 {
+		go func() { <-start; released <- alias.Release() }()
+	}
+	close(start)
+	a, b := <-released, <-released
+	close(resume)
+	raced := <-concurrent
+	if err := <-copied; err != DesktopInvalidHandle {
+		t.Fatalf("stale probe: %v", err)
+	}
+	if raced != DesktopInvalidHandle {
+		t.Fatalf("concurrent copy: %v", raced)
+	}
+	if !(a == nil && b == DesktopInvalidHandle || b == nil && a == DesktopInvalidHandle) {
+		t.Fatalf("releases: %v %v", a, b)
+	}
+	if _, err := img.Copy(ImageRGBA, 0); err != DesktopInvalidHandle {
+		t.Fatalf("retired image: %v", err)
+	}
+}
+
+func TestNativeImageRetryFailedRelease(t *testing.T) {
+	c := loadCoreFixture(t, false, imageRaceFixture)
+	img, err := c.CreateNativeImage(make([]byte, 8), 2, 1, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := img
+	if img.Release() != DesktopFailed || alias.Release() != nil || img.Release() != DesktopInvalidHandle {
+		t.Fatal("failed release lost ownership")
+	}
+}
