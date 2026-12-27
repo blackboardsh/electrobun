@@ -121,7 +121,11 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)));
         return EXCEPTION_EXECUTE_HANDLER;
     });
-    require(argc == 2, "Pass the freshly built native wrapper DLL");
+    require(argc == 2 || argc == 3, "Pass the freshly built native wrapper DLL and optional cube fixture");
+    // The cube fixture runs in its own process. Load on the UI thread so the
+    // fake can check that the wrapper never calls the driver on the worker.
+    HMODULE cube = argc == 3 ? LoadLibraryW(argv[2]) : nullptr;
+    require(argc == 2 || cube != nullptr, "Load the test Dawn DLL");
     // Enable the wrapper's environment/controller and completion HRESULTs in
     // this process only, including when testing a previously archived DLL.
     require(SetEnvironmentVariableW(L"ELECTROBUN_DEBUG_SESSIONS", L"1") != FALSE,
@@ -170,6 +174,17 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            if (cube) {
+                auto dispatch = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
+                until([&] {
+                    DWORD actual = 0;
+                    dispatch([](void* id) { *static_cast<DWORD*>(id) = GetCurrentThreadId(); }, &actual);
+                    return actual == uiThread;
+                }, "Cube dispatcher did not reach the UI thread");
+                symbol<void(*)(HMODULE)>(cube, "runWindowsCube")(module);
+                stop();
+                return;
+            }
             static std::atomic<unsigned> blocked{0}, completions{0};
             static const ElectrobunNetworkRule rule{"http://127.0.0.1:32145", "", "", "", 2};
             auto install = [&](const char* partition) {
@@ -310,6 +325,7 @@ int wmain(int argc, wchar_t** argv) {
     });
     loop("dev.electrobun.session-regression", "Session regression", "dev");
     worker.join();
+    if (cube && !status) symbol<void(*)()>(cube, "finishWindowsCube")();
     DestroyWindow(parent);
     // Keep the wrapper loaded until process teardown; its static UI objects
     // can still release references after the native loop has drained.
