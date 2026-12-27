@@ -14,6 +14,7 @@ import {
 } from "../../../preload/.generated/compiled";
 
 import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
+import { createGlobalShortcuts } from "./globalShortcuts";
 
 // todo: set up FFI, this is already in the webworker.
 
@@ -3039,10 +3040,7 @@ const getHTMLForWebviewSync = new JSCallback(
 
 if (native) native_.symbols.setJSUtils(getMimeType, getHTMLForWebviewSync);
 
-// Native-only init: URL scheme handlers, quit handler, global shortcuts.
-// Skipped when running without FFI (carrot mode).
-const globalShortcutHandlers = new Map<string, () => void>();
-
+// Native-only init: URL scheme handlers and quit handler.
 if (native) {
 	const urlOpenCallback = new JSCallback(
 		(urlPtr) => {
@@ -3080,16 +3078,6 @@ if (native) {
 		{ args: [], returns: "void", threadsafe: true },
 	);
 	core_.symbols.setQuitRequestedHandler(quitRequestedCallback);
-
-	const globalShortcutCallback = new JSCallback(
-		(acceleratorPtr) => {
-			const accelerator = readOwnedRuntimeCallbackPayload(acceleratorPtr);
-			const handler = globalShortcutHandlers.get(accelerator);
-			if (handler) handler();
-		},
-		{ args: [FFIType.ptr], returns: "void", threadsafe: true },
-	);
-	core_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
 }
 
 // Keep this callback rooted for the process lifetime. Core owns its payload
@@ -3107,35 +3095,20 @@ export const hasNotificationCallbacks = Boolean(
 	native && core_.symbols.setNotificationHandler(notificationCallback),
 );
 
-// GlobalShortcut module for external use
-export const GlobalShortcut = {
-	/**
-	 * Register a global keyboard shortcut
-	 * @param accelerator - The shortcut string (e.g., "CommandOrControl+Shift+Space")
-	 * @param callback - Function to call when the shortcut is triggered
-	 * @returns true if registered successfully, false otherwise
-	 */
-	register: (accelerator: string, callback: () => void): boolean => {
-		if (!native || globalShortcutHandlers.has(accelerator)) return false;
-		const result = native_.symbols.registerGlobalShortcut(toCString(accelerator));
-		if (result) globalShortcutHandlers.set(accelerator, callback);
-		return result;
+export const GlobalShortcut = createGlobalShortcuts(native ? {
+	install(dispatch) {
+		const callback = new JSCallback(
+			(acceleratorPtr) => dispatch(readOwnedRuntimeCallbackPayload(acceleratorPtr)),
+			{ args: [FFIType.ptr], returns: "void", threadsafe: true },
+		);
+		core_.symbols.setGlobalShortcutCallback(callback);
+		return callback;
 	},
-	unregister: (accelerator: string): boolean => {
-		if (!native) return false;
-		const result = native_.symbols.unregisterGlobalShortcut(toCString(accelerator));
-		if (result) globalShortcutHandlers.delete(accelerator);
-		return result;
-	},
-	unregisterAll: (): void => {
-		if (native) native_.symbols.unregisterAllGlobalShortcuts();
-		globalShortcutHandlers.clear();
-	},
-	isRegistered: (accelerator: string): boolean => {
-		if (!native) return false;
-		return native_.symbols.isGlobalShortcutRegistered(toCString(accelerator));
-	},
-};
+	register: (key) => native_.symbols.registerGlobalShortcut(toCString(key)),
+	unregister: (key) => native_.symbols.unregisterGlobalShortcut(toCString(key)),
+	unregisterAll: () => native_.symbols.unregisterAllGlobalShortcuts(),
+	isRegistered: (key) => native_.symbols.isGlobalShortcutRegistered(toCString(key)),
+} : null);
 
 // Types for Screen API
 export interface Rectangle {
