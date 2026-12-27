@@ -4246,6 +4246,152 @@ deleteSecret :: proc(self: ^Core, key: string) -> SecretStatus {
 	return status
 }
 
+// Trusted host only. Resolve once on first use. The table borrows Core and
+// must not outlive it. Serialize calls with tray mutations. Perform expensive
+// image operations off the UI thread. All handles are immutable and owned
+// individually, including transformed variants. Defer imageRelease on success.
+ImageAPI :: struct {
+	electrobunImageCreate: proc "c" ([^]u8, u32, u32, u32, u32, ^u32) -> u32,
+	electrobunImageDecode: proc "c" ([^]u8, u32, u32, u32, ^u32) -> u32,
+	electrobunImageInfo: proc "c" (u32, [^]u32) -> u32,
+	electrobunImageTransform: proc "c" (u32, u32, u32, u32, u32, u32, ^u32) -> u32,
+	electrobunImageCopy: proc "c" (u32, u32, u32, [^]u8, u32, ^u32) -> u32,
+	electrobunImageRelease: proc "c" (u32) -> u32,
+	electrobunSetTrayNativeImage: proc "c" (u32, u32) -> u32,
+	electrobunWriteClipboardImage: proc "c" (u32) -> u32,
+}
+ImageHandle :: distinct u32
+ImageFormat :: enum u32 { RGBA = 1, PNG = 2, JPEG = 3 }
+ImageInfo :: struct {
+	width, height: u32, // Physical pixels.
+	scale: u32, // Thousandths. 1000 means 1x.
+}
+
+loadImageAPI :: proc(self: ^Core) -> (api: ImageAPI, status: CoreStatus) {
+	if self.symbols.__handle == nil { return {}, .Unavailable }
+	for field in reflect.struct_fields_zipped(ImageAPI) {
+		address, found := dynlib.symbol_address(self.symbols.__handle, field.name, context.allocator)
+		if found { (^rawptr)(uintptr(&api) + field.offset)^ = address }
+	}
+	if api.electrobunImageRelease == nil { return {}, .Unavailable }
+	return api, .Ok
+}
+
+@(private = "file")
+valid_image_dimensions :: proc(w, h: u32) -> bool {
+	return w > 0 && w <= 8192 && h > 0 && h <= 8192 && w*h <= 16777216
+}
+
+@(private = "file")
+image_result :: proc(code, raw: u32) -> (ImageHandle, CoreStatus) {
+	status := core_status(code)
+	if status != .Ok { return 0, status }
+	if raw == 0 { return 0, .Failed }
+	return ImageHandle(raw), .Ok
+}
+
+// Tight, top-down, unpremultiplied RGBA8. The input is borrowed for this call.
+imageCreate :: proc(api: ^ImageAPI, rgba: []u8, width, height: u32, scale: u32 = 1000) -> (ImageHandle, CoreStatus) {
+	create := api.electrobunImageCreate
+	if create == nil || api.electrobunImageRelease == nil { return 0, .Unavailable }
+	if !valid_image_dimensions(width, height) || len(rgba) != int(width*height*4) ||
+	   scale == 0 || scale > 16000 { return 0, .InvalidArgument }
+	raw: u32
+	code := create(raw_data(rgba), u32(len(rgba)), width, height, scale, &raw)
+	return image_result(code, raw)
+}
+
+// PNG or JPEG. A positive max_edge requests a proportional thumbnail without enlargement.
+imageDecode :: proc(api: ^ImageAPI, encoded: []u8, max_edge: u32 = 0, scale: u32 = 1000) -> (ImageHandle, CoreStatus) {
+	decode := api.electrobunImageDecode
+	if decode == nil || api.electrobunImageRelease == nil { return 0, .Unavailable }
+	if len(encoded) == 0 || len(encoded) > 32 << 20 || max_edge > 8192 || scale == 0 || scale > 16000 {
+		return 0, .InvalidArgument
+	}
+	raw: u32
+	code := decode(raw_data(encoded), u32(len(encoded)), max_edge, scale, &raw)
+	return image_result(code, raw)
+}
+
+imageInfo :: proc(api: ^ImageAPI, image: ImageHandle) -> (info: ImageInfo, status: CoreStatus) {
+	get := api.electrobunImageInfo
+	if get == nil { return {}, .Unavailable }
+	if image == 0 { return {}, .InvalidHandle }
+	data: [3]u32
+	status = core_status(get(u32(image), raw_data(data[:])))
+	if status != .Ok { return {}, status }
+	if !valid_image_dimensions(data[0], data[1]) || data[2] == 0 || data[2] > 16000 { return {}, .Failed }
+	return {data[0], data[1], data[2]}, .Ok
+}
+
+@(private = "file")
+image_transform :: proc(api: ^ImageAPI, image: ImageHandle, op, x, y, w, h: u32) -> (ImageHandle, CoreStatus) {
+	transform := api.electrobunImageTransform
+	if transform == nil || api.electrobunImageRelease == nil { return 0, .Unavailable }
+	if image == 0 { return 0, .InvalidHandle }
+	if op == 3 {
+		if w == 0 || w > 16000 { return 0, .InvalidArgument }
+	} else if !valid_image_dimensions(w, h) || x > 8192-w || y > 8192-h {
+		return 0, .InvalidArgument
+	}
+	raw: u32
+	code := transform(u32(image), op, x, y, w, h, &raw)
+	return image_result(code, raw)
+}
+
+imageResize :: proc(api: ^ImageAPI, image: ImageHandle, width, height: u32) -> (ImageHandle, CoreStatus) {
+	return image_transform(api, image, 1, 0, 0, width, height)
+}
+
+imageCrop :: proc(api: ^ImageAPI, image: ImageHandle, x, y, width, height: u32) -> (ImageHandle, CoreStatus) {
+	return image_transform(api, image, 2, x, y, width, height)
+}
+
+// Resample to preserve logical size at the new scale.
+imageScaleVariant :: proc(api: ^ImageAPI, image: ImageHandle, scale: u32) -> (ImageHandle, CoreStatus) {
+	return image_transform(api, image, 3, 0, 0, scale, 0)
+}
+
+// A nil buffer probes size. On BufferTooSmall retry with n bytes. On Ok
+// dst[:n] contains the result. JPEG requires quality 1..100 and uses a white
+// matte. RGBA and PNG require zero quality and preserve alpha.
+imageCopy :: proc(api: ^ImageAPI, image: ImageHandle, format: ImageFormat, dst: []u8, quality: u32 = 0) -> (n: int, status: CoreStatus) {
+	read := api.electrobunImageCopy
+	if read == nil { return 0, .Unavailable }
+	if image == 0 { return 0, .InvalidHandle }
+	if format == .JPEG {
+		if quality == 0 || quality > 100 { return 0, .InvalidArgument }
+	} else if (format != .RGBA && format != .PNG) || quality != 0 { return 0, .InvalidArgument }
+	limit := 64 << 20 if format == .RGBA else 32 << 20
+	capacity := min(len(dst), limit)
+	size: u32
+	status = core_status(read(u32(image), u32(format), quality, raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || int(size) > limit || (format == .RGBA && size % 4 != 0) ||
+	   (status == .Ok) != (int(size) <= capacity) { return 0, .Failed }
+	return int(size), status
+}
+
+imageRelease :: proc(api: ^ImageAPI, image: ImageHandle) -> CoreStatus {
+	if api.electrobunImageRelease == nil { return .Unavailable }
+	if image == 0 { return .InvalidHandle }
+	return core_status(api.electrobunImageRelease(u32(image)))
+}
+
+// On success the tray retains its own reference. Release the caller's handle as usual.
+setTrayNativeImage :: proc(api: ^ImageAPI, tray_id: u32, image: ImageHandle) -> CoreStatus {
+	if api.electrobunSetTrayNativeImage == nil { return .Unavailable }
+	if image == 0 || tray_id == 0 { return .InvalidHandle }
+	return core_status(api.electrobunSetTrayNativeImage(tray_id, u32(image)))
+}
+
+// Publish PNG only. For a multi-format write, copy PNG and use writeClipboard.
+writeClipboardImage :: proc(api: ^ImageAPI, image: ImageHandle) -> CoreStatus {
+	if api.electrobunWriteClipboardImage == nil { return .Unavailable }
+	if image == 0 { return .InvalidHandle }
+	return core_status(api.electrobunWriteClipboardImage(u32(image)))
+}
+
 // Trusted host access only. Select exactly one format per read. Files are
 // returned as a UTF-8 JSON array of absolute paths, never read implicitly.
 ClipboardFormat :: enum u32 { Text = 1, HTML = 2, PNG = 4, Files = 8 }
