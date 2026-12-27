@@ -46,6 +46,7 @@
 #include "x11_event_source.h"
 #include "x11_parent_connection.h"
 #include "cef_deferred_close.h"
+#include "process_executable.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_session_network.h"
@@ -619,34 +620,13 @@ static bool IsPortAvailable(int port) {
 
 // Get the directory of the current executable
 std::string getExecutableDir() {
-    char path[1024];
-    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (len != -1) {
-        path[len] = '\0';
-        std::string exePath(path);
-        size_t lastSlash = exePath.find_last_of('/');
-        if (lastSlash != std::string::npos) {
-            return exePath.substr(0, lastSlash);
-        }
-    }
-    return "."; // fallback to current directory
+    const auto path = electrobun::linuxProcessExecutable();
+    return path.empty() ? "." : path.parent_path().string();
 }
 
 std::string getExecutableBaseName() {
-    char path[1024];
-    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (len != -1) {
-        path[len] = '\0';
-        std::string exePath(path);
-        size_t lastSlash = exePath.find_last_of('/');
-        std::string fileName = lastSlash != std::string::npos
-            ? exePath.substr(lastSlash + 1)
-            : exePath;
-        if (!fileName.empty()) {
-            return fileName;
-        }
-    }
-    return "bun";
+    const auto path = electrobun::linuxProcessExecutable();
+    return path.empty() ? "bun" : path.filename().string();
 }
 
 static bool x11GetWindowAttributesSafe(Display* display, Window window, XWindowAttributes* outAttrs) {
@@ -2594,45 +2574,19 @@ bool initializeCEF() {
     // CEF internally calls GTK initialization, so we must do this first
     gtk_disable_setlocale();
     
-    // Get command line arguments
-    int argc = 0;
-    char** argv = nullptr;
-    
-    // Read /proc/self/cmdline for arguments
-    FILE* cmdline = fopen("/proc/self/cmdline", "r");
-    if (cmdline) {
-        fseek(cmdline, 0, SEEK_END);
-        long size = ftell(cmdline);
-        fseek(cmdline, 0, SEEK_SET);
-        
-        char* buffer = (char*)malloc(size + 1);
-        fread(buffer, 1, size, cmdline);
-        buffer[size] = '\0';
-        fclose(cmdline);
-        
-        // Count arguments
-        for (long i = 0; i < size; i++) {
-            if (buffer[i] == '\0') argc++;
-        }
-        
-        argv = (char**)malloc(sizeof(char*) * argc);
-        int argIndex = 0;
-        char* start = buffer;
-        
-        for (long i = 0; i <= size; i++) {
-            if (buffer[i] == '\0') {
-                argv[argIndex++] = strdup(start);
-                start = buffer + i + 1;
-            }
-        }
-        free(buffer);
-    }
-    
-    CefMainArgs main_args(argc, argv);
+    // App arguments belong to the host. Chromium switches come from the
+    // package configuration in OnBeforeCommandLineProcessing. procfs cmdline
+    // is not a seekable argument list and reports a zero file size.
+    auto executable = electrobun::linuxProcessExecutable();
+    if (executable.empty()) executable = "./bun";
+    const std::string execDir = executable.parent_path().string();
+    std::string program = executable.string();
+    char* argv[] = {program.data(), nullptr};
+    CefMainArgs main_args(1, argv);
     g_app = new ElectrobunApp();
 
     // Read user-defined chromium flags from build.json
-    std::string buildJsonPath = getExecutableDir() + "/../Resources/build.json";
+    std::string buildJsonPath = execDir + "/../Resources/build.json";
     std::string buildJsonContent = electrobun::readFileToString(buildJsonPath);
     if (!buildJsonContent.empty()) {
         g_userChromiumFlags = electrobun::parseChromiumFlags(buildJsonContent);
@@ -2671,14 +2625,13 @@ bool initializeCEF() {
     initializeGTK();
     
     // Set the resource directory to where CEF files are located
-    std::string execDir = getExecutableDir();
     // Resources are in the same directory as the executable for Linux
     CefString(&settings.resources_dir_path) = execDir;
     CefString(&settings.locales_dir_path) = execDir + "/locales";
     
     // Match the helper name to the actual host executable (Cottontail or native main).
     CefString(&settings.browser_subprocess_path) =
-        execDir + "/" + getExecutableBaseName() + " Helper";
+        executable.string() + " Helper";
     
     // Set cache path with identifier/channel structure (consistent with CLI and updater)
     // Use ~/.cache/identifier/channel/CEF
@@ -2700,14 +2653,6 @@ bool initializeCEF() {
     
     bool result = CefInitialize(main_args, settings, g_app.get(), nullptr);
 
-    // Cleanup
-    if (argv) {
-        for (int i = 0; i < argc; i++) {
-            free(argv[i]);
-        }
-        free(argv);
-    }
-    
     if (!result) {
         printf("CEF: [INIT] ERROR - CefInitialize failed\n");
         return false;
