@@ -1,12 +1,11 @@
 #include "wgpu_cube.h"
+#include "wgpu_request.h"
 
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <new>
-#include <utility>
 
 #if !defined(_WIN32)
 #pragma GCC visibility push(hidden)
@@ -43,45 +42,6 @@ struct Procs {
 };
 #undef CUBE_PROCS
 
-// A spontaneous completion can arrive inline, on another thread, or after
-// the corresponding window has gone away. Only the UI thread sees Session.
-// The callback and the UI each leave once. The last one disposes of any
-// handle the UI did not take, including an unexpected handle on failure.
-template<typename Handle>
-struct Request {
-    using Release = void (*)(Handle);
-    explicit Request(Release fn) : release(fn) {}
-
-    const Release release;
-    std::atomic<bool> ready{false};
-    std::atomic<unsigned> owners{2};
-    bool success = false;
-    Handle handle = nullptr;
-
-    void leave() {
-        if (owners.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (handle) release(handle);
-            delete this;
-        }
-    }
-
-    void complete(bool ok, Handle result) {
-        handle = result;
-        success = ok;
-        ready.store(true, std::memory_order_release);
-        leave();
-    }
-
-    static Handle consume(Request*& pending) {
-        Request* request = std::exchange(pending, nullptr);
-        Handle result = request->success ? std::exchange(request->handle, nullptr) : nullptr;
-        request->leave();
-        return result;
-    }
-};
-
-using AdapterRequest = Request<WGPUAdapter>;
-using DeviceRequest = Request<WGPUDevice>;
 using Clock = std::chrono::steady_clock;
 
 struct Session {
@@ -94,8 +54,8 @@ struct Session {
     WGPURenderPipeline primary = nullptr;
     WGPURenderPipeline alternate = nullptr;
     WGPUBuffer vertices = nullptr;
-    AdapterRequest* pendingAdapter = nullptr;
-    DeviceRequest* pendingDevice = nullptr;
+    wgpu::AdapterRequest* pendingAdapter = nullptr;
+    wgpu::DeviceRequest* pendingDevice = nullptr;
     Clock::time_point deadline;
     WGPUTextureFormat format = WGPUTextureFormat_Undefined;
     uint32_t width = 0, height = 0;
@@ -105,8 +65,8 @@ struct Session {
     bool useAlternate = false;
 
     ~Session() {
-        if (pendingDevice) pendingDevice->leave();
-        if (pendingAdapter) pendingAdapter->leave();
+        wgpu::retire(pendingDevice);
+        wgpu::retire(pendingAdapter);
         if (format != WGPUTextureFormat_Undefined) api.SurfaceUnconfigure(surface);
         if (vertices) api.BufferRelease(vertices);
         if (alternate) api.RenderPipelineRelease(alternate);
@@ -133,25 +93,16 @@ Session* start(Lookup lookup, const WGPUSurfaceDescriptor& descriptor, bool pref
     session->surface = session->api.InstanceCreateSurface(session->instance, &descriptor);
     if (!session->surface) return nullptr;
 
-    session->pendingAdapter = new (std::nothrow) AdapterRequest(session->api.AdapterRelease);
-    if (!session->pendingAdapter) return nullptr;
     WGPURequestAdapterOptions options{};
     options.compatibleSurface = session->surface;
-    WGPURequestAdapterCallbackInfo callback{};
-    callback.mode = WGPUCallbackMode_AllowSpontaneous;
-    callback.userdata1 = session->pendingAdapter;
-    callback.callback = [](WGPURequestAdapterStatus status, WGPUAdapter result, WGPUStringView,
-                           void* request, void*) {
-        static_cast<AdapterRequest*>(request)->complete(status == WGPURequestAdapterStatus_Success, result);
-    };
     session->deadline = Clock::now() + std::chrono::seconds(30);
-    session->api.InstanceRequestAdapter(session->instance, &options, callback);
+    session->pendingAdapter = wgpu::requestAdapter(session->api.InstanceRequestAdapter,
+                                                   session->api.AdapterRelease, session->instance, options);
+    if (!session->pendingAdapter) return nullptr;
     return session.release();
 }
 
 bool Session::requestDevice() {
-    pendingDevice = new (std::nothrow) DeviceRequest(api.DeviceRelease);
-    if (!pendingDevice) return false;
     WGPUDeviceDescriptor descriptor{};
     descriptor.label = {"Electrobun WGPU Device", WGPU_STRLEN};
     descriptor.uncapturedErrorCallbackInfo.callback = [](WGPUDevice const*, WGPUErrorType type,
@@ -160,16 +111,9 @@ bool Session::requestDevice() {
         const int length = message.length > 2048 ? 2048 : static_cast<int>(message.length);
         std::fprintf(stderr, "WGPU cube error %u: %.*s\n", static_cast<unsigned>(type), length, message.data);
     };
-    WGPURequestDeviceCallbackInfo callback{};
-    callback.mode = WGPUCallbackMode_AllowSpontaneous;
-    callback.userdata1 = pendingDevice;
-    callback.callback = [](WGPURequestDeviceStatus status, WGPUDevice result, WGPUStringView,
-                           void* request, void*) {
-        static_cast<DeviceRequest*>(request)->complete(status == WGPURequestDeviceStatus_Success, result);
-    };
     deadline = Clock::now() + std::chrono::seconds(30);
-    api.AdapterRequestDevice(adapter, &descriptor, callback);
-    return true;
+    pendingDevice = wgpu::requestDevice(api.AdapterRequestDevice, api.DeviceRelease, adapter, descriptor);
+    return pendingDevice != nullptr;
 }
 
 static const float kCubeVertices[] = {
@@ -445,15 +389,13 @@ bool Session::draw(const Frame& frame) {
 bool tick(Session* session, const Frame& frame) {
     if (!session) return false;
     if (session->pendingAdapter) {
-        if (!session->pendingAdapter->ready.load(std::memory_order_acquire))
-            return Clock::now() < session->deadline;
-        session->adapter = AdapterRequest::consume(session->pendingAdapter);
+        if (!wgpu::ready(session->pendingAdapter)) return Clock::now() < session->deadline;
+        session->adapter = wgpu::consume(session->pendingAdapter);
         if (!session->adapter || !session->requestDevice()) return false;
     }
     if (session->pendingDevice) {
-        if (!session->pendingDevice->ready.load(std::memory_order_acquire))
-            return Clock::now() < session->deadline;
-        session->device = DeviceRequest::consume(session->pendingDevice);
+        if (!wgpu::ready(session->pendingDevice)) return Clock::now() < session->deadline;
+        session->device = wgpu::consume(session->pendingDevice);
         if (!session->device) return false;
         session->queue = session->api.DeviceGetQueue(session->device);
     }
