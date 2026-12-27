@@ -193,8 +193,11 @@ static void deadlines() {
 
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
 #include "component_windows.cpp"
+#ifdef HOP_TEST_D3D_FENCE
+#include "component_windows_fence_bench.h"
+#endif
 
-static void warp() {
+static int offscreen(bool hardware) {
     assert(sizeof(source) > 1 && "Generate the HLSL with Naga before running the WARP test");
     auto dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -204,12 +207,36 @@ static void warp() {
     auto deviceFn = (decltype(&D3D12CreateDevice))GetProcAddress(d3d, "D3D12CreateDevice");
     assert(factoryFn && deviceFn);
     IDXGIFactory4 *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
+    IDXGIAdapter1 *adapter = nullptr;
+    DXGI_ADAPTER_DESC1 info = {};
     WindowsUI ui{};
     auto &gpu = ui.gpu;
     assert(SUCCEEDED(factoryFn(IID_PPV_ARGS(&factory))));
-    assert(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))));
-    assert(SUCCEEDED(deviceFn(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&gpu.dev))));
+    if (hardware) {
+        for (UINT i=0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
+            if (SUCCEEDED(adapter->GetDesc1(&info)) && !(info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                SUCCEEDED(deviceFn(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&gpu.dev)))) break;
+            drop(adapter);
+        }
+        if (!gpu.dev) {
+            drop(factory);
+            FreeLibrary(compiler);
+            FreeLibrary(d3d);
+            FreeLibrary(dxgi);
+            puts("SKIP no D3D12 hardware adapter");
+            return 77;
+        }
+    } else {
+        // WARP is explicitly selected for offscreen CI only. The shipped
+        // component presenter uses its bitmap path on a software-only host.
+        assert(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))));
+        assert(SUCCEEDED(adapter->GetDesc1(&info)));
+        assert(SUCCEEDED(deviceFn(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&gpu.dev))));
+    }
+    char adapterName[512] = {};
+    WideCharToMultiByte(CP_UTF8,0,info.Description,-1,adapterName,sizeof adapterName,nullptr,nullptr);
+    fprintf(stderr,"D3D12 %s: %s (vendor=%04x device=%04x flags=%u)\n",
+            hardware ? "hardware" : "WARP",adapterName,info.VendorId,info.DeviceId,info.Flags);
     drop(adapter);
     drop(factory);
     D3D12_COMMAND_QUEUE_DESC q = {};
@@ -305,6 +332,9 @@ static void warp() {
     instances[1][2] = instances[1][6] = 32;
     const uint32_t blur[][2] = {{2,2},{0,4},{64,64},{0x3f000000,1},{0x3f800000,0x3e800000}};
     pixel({nullptr,0,blur,5,0,0}, 2, 0, 191);
+#ifdef HOP_TEST_D3D_FENCE
+    benchmarkFence(ui,info,hardware,color,readback);
+#endif
     drop(readback);
     drop(color);
     ui.disableGPU();
@@ -312,7 +342,8 @@ static void warp() {
     FreeLibrary(compiler);
     FreeLibrary(d3d);
     FreeLibrary(dxgi);
-    puts("Windows Thunder WARP pixels passed");
+    puts(hardware ? "Windows Thunder hardware pixels passed" : "Windows Thunder WARP pixels passed");
+    return 0;
 }
 #endif
 
@@ -458,13 +489,22 @@ static void gdiDamage() {
 }
 #endif
 
-int main() {
+int main(int argc, char **argv) {
+#if defined(_WIN32) && defined(HOP_TEST_WARP) && defined(HOP_TEST_D3D_FENCE)
+    if (argc!=2 || (strcmp(argv[1],"warp") && strcmp(argv[1],"hardware"))) {
+        fprintf(stderr,"usage: fence.exe warp|hardware\n");
+        return 2;
+    }
+    return offscreen(!strcmp(argv[1],"hardware"));
+#else
+    (void)argc;
+    (void)argv;
 #ifdef _WIN32
     gdiDamage();
     gdiBands();
 #endif
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
-    warp();
+    assert(offscreen(false)==0);
 #endif
     composition();
     backdropPass();
@@ -472,4 +512,5 @@ int main() {
     malformed();
     deadlines();
     puts("Windows Thunder frame and wake tests passed");
+#endif
 }

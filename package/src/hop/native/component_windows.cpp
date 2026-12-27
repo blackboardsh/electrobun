@@ -230,6 +230,7 @@ struct WindowsUI {
     bool justPresented;
     ComponentGdiBitmap bitmap;
     Surface gpu;
+    bool framePending;
     ID3D12DescriptorHeap *textures;
     ID3D12PipelineState *blurPipeline;
     unsigned rtvStride, srvStride;
@@ -559,21 +560,43 @@ struct WindowsUI {
         return true;
     }
 
+    bool prepare(Frame &frame, unsigned w, unsigned h, size_t len) {
+        return frame.validate(w, h, len) && (!frame.backdrop.pairs || blurPipeline) &&
+               prepareLayers(frame, w, h) && prepareImages(frame);
+    }
+
+    bool finishFrame() {
+        if (!framePending) return true;
+        if (!gpu.wait()) return false;
+        framePending = false;
+        for (auto &image : images) drop(image.bitmap.staging);
+        return true;
+    }
+
+    // Offscreen tests use the same recording, submission and fence lifecycle
+    // without a window or a vsync wait.
+    template<class Display>
+    bool submit(ID3D12Resource *back, const Frame &frame, unsigned w, unsigned h, float scale,
+                const void *bytes, size_t len, Display display) {
+        if (!record(back, frame, w, h, scale, bytes, len)) return false;
+        CHECK(gpu.cmd->Close());
+        ID3D12CommandList *lists[] = {gpu.cmd};
+        gpu.queue->ExecuteCommandLists(1, lists);
+        HRESULT result = display();
+        if (!gpu.signal()) return false;
+        framePending = true;
+        if (!finishFrame()) return false;
+        CHECK(result);
+        return true;
+    }
+
     bool present(const Frame &frame, unsigned w, unsigned h, float scale,
                  const void *bytes, size_t len) {
         if ((gpu.width != w || gpu.height != h) && !gpu.resize(w, h)) return false;
         ID3D12Resource *back = nullptr;
         LocalRelease<ID3D12Resource> cleanup{back};
         CHECK(gpu.swap->GetBuffer(gpu.swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)));
-        if (!record(back, frame, w, h, scale, bytes, len)) return false;
-        CHECK(gpu.cmd->Close());
-        ID3D12CommandList *lists[] = {gpu.cmd};
-        gpu.queue->ExecuteCommandLists(1, lists);
-        HRESULT result = gpu.swap->Present(1, 0);
-        if (!gpu.sync()) return false;
-        CHECK(result);
-        for (auto &image : images) drop(image.bitmap.staging);
-        return true;
+        return submit(back, frame, w, h, scale, bytes, len, [&] { return gpu.swap->Present(1, 0); });
     }
 };
 #undef CHECK
@@ -662,9 +685,7 @@ extern "C" bool componentNativeRender(WindowsUI *ui, unsigned w, unsigned h, flo
     }
     if (componentNativeSoftware(ui) || !(scale > 0) || !isfinite(scale)) return false;
     Frame frame{images, imageCount, layers, layerCount, 0, 0};
-    if (!frame.validate(w, h, len) || (frame.backdrop.pairs && !ui->blurPipeline) ||
-        !ui->prepareLayers(frame, w, h) ||
-        !ui->prepareImages(frame)) return false;
+    if (!ui->prepare(frame, w, h, len)) return false;
     if (ui->present(frame, w, h, scale, bytes, len)) return true;
     ui->disableGPU();
     return false;

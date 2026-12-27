@@ -288,11 +288,28 @@ struct Surface {
     }
 
 #endif
-    bool sync() {
+    bool signal() {
         HR(queue->Signal(fence, ++serial));
-        HR(fence->SetEventOnCompletion(serial, event));
-        return WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+        return true;
     }
+#ifdef HOP_TEST_D3D_FENCE
+    UINT64 waitTicks, waitCalls;
+#endif
+    bool wait() {
+#ifdef HOP_TEST_D3D_FENCE
+        LARGE_INTEGER start, end;
+        QueryPerformanceCounter(&start);
+#endif
+        HR(fence->SetEventOnCompletion(serial, event));
+        const bool ok = WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+#ifdef HOP_TEST_D3D_FENCE
+        QueryPerformanceCounter(&end);
+        waitTicks += end.QuadPart - start.QuadPart;
+        ++waitCalls;
+#endif
+        return ok;
+    }
+    bool sync() { return signal() && wait(); }
     bool resize(UINT w, UINT h) {
         drop(depth);
         HR(swap->ResizeBuffers(2, w, h, format, 0));
