@@ -1,5 +1,11 @@
 // cl /std:c++17 /EHsc /utf-8 save_as_test.cpp user32.lib shell32.lib ole32.lib uuid.lib
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "uuid.lib")
 #undef NDEBUG
 #include "save_as.h"
 #include <cassert>
