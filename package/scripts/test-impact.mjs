@@ -84,6 +84,19 @@ const symbolStages = [
 const nativeBuildInputs = new Set(["hop/native/build.zig.zon", "hop/native/zwasm-hop-jit.patch",
 	"hop/probe/windows-arm64.patch"].map(name => src + name));
 const windowsLauncher = src + "launcher/windows_process_identity.integration.test.mjs";
+const updaterBindings = "package/scripts/test-updater-bindings.mjs";
+const wgpuTemplates = "package/scripts/test-wgpu-templates.mjs";
+const wgpuTemplateTest = "package/scripts/test-wgpu-templates.test.mjs";
+// These inputs are copied into scratch projects. In particular, a main.zig
+// in an unrelated template must not select the native SDK tests.
+const wgpuInputs = [
+	...["go.mod", "src/go/main.go", "src/go/renderer_test.go", "src/go/internal/wgpuprobe/probe.go"]
+		.map(name => "templates/go-maze-wgpu/" + name),
+	...["Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs"].map(name => "templates/rust-flock-wgpu/" + name),
+	"templates/zig-wgpu/src/zig/main.zig",
+	src + "sdks/go/go.mod", src + "sdks/rust/Cargo.toml", src + "sdks/rust/electrobun.rs",
+	src + "sdks/zig/electrobun.zig", resourceRoutes,
+];
 const updaterLifecycle = "package/scripts/test-updater-lifecycle.mjs";
 const updaterFixture = "package/scripts/updater-lifecycle-fixture.test.mjs";
 const sdkArchitecture = "package/scripts/test-native-sdk-architecture.mjs";
@@ -124,6 +137,7 @@ const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
+	...[wgpuTemplates, wgpuTemplateTest].map(runner => [runner, wgpuInputs.map(file => path.basename(file))]),
 	[linuxAutomation, ["main.zig", "automation.zig", "nativeWrapper.cpp", "view_asset_test.cpp"]],
 	[linuxRpc, ["rpc.js"]],
 	[browserHop + "test-window.mjs", ["surface.js"]],
@@ -304,6 +318,7 @@ for (const [language, ext, fullscreen] of [
 // The deployment tests launch helpers and stage outputs that have no
 // import edge. Only connect them in revisions containing the actual runner.
 featureEdges.push(
+	...wgpuInputs.map(input => [input, wgpuTemplates]),
 	// The producer imports the native harness's flags and links the same
 	// Core and adapter sources. Native execution stays on Windows ARM.
 	[src + "core/main.zig", syncRunner],
@@ -518,7 +533,7 @@ const taskConsumers = new Map([
 	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
 	["package/scripts/run-bun-test.js", bunHarness],
 	[vmRunner, ["test:vm"]],
-	["package/scripts/test-updater-bindings.mjs", ["test:updater-unit"]],
+	[updaterBindings, ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
 	[syncRunner, ["test:core-synchronization", "test:vm", "architecture-checks"]],
@@ -726,6 +741,8 @@ function reverseGraph(files, inputPaths, includes) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
+		if (files.has(wgpuTemplates) && /^package\/src\/sdks\/go\/[^/]+\.go$/.test(file) &&
+			!file.endsWith("_test.go")) edge(file, wgpuTemplates);
 		// Request the wake/idle diagnostic only in a revision containing
 		// that fixture. It exercises the contract with a synthetic guest.
 		if (file === sceneSource && body.includes("THUNDER_SCENE_WAIT")) {
@@ -1156,6 +1173,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
 								(file === sparkSidecars && next === sparkSidecarContract) ||
 								(file === updaterLifecycle && next === updaterFixture) ||
+								(file === wgpuTemplates && (next === updaterBindings || next === wgpuTemplateTest)) ||
 								(file === sparkRays && next === sparkKitchen) ||
 								((file === sparkSockets || file === linuxRpc) && next === linuxSpark)) && !parents.has(next)) {
 								parents.set(next, file);

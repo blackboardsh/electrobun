@@ -1764,6 +1764,45 @@ test("template source dependencies trigger local contracts as well as published 
 	assert.deepEqual(targets(analyze(tree, tree, [fixture]), "test:templates"), ["linux", "macos", "win"]);
 });
 
+test("WebGPU template ownership checks follow staged inputs only where the bindings runner launches them", () => {
+	const runner = "package/scripts/test-wgpu-templates.mjs";
+	const contract = "package/scripts/test-wgpu-templates.test.mjs";
+	const bindings = "package/scripts/test-updater-bindings.mjs";
+	const sources = [
+		"templates/go-maze-wgpu/src/go/main.go", "templates/go-maze-wgpu/src/go/renderer_test.go",
+		"templates/go-maze-wgpu/src/go/internal/wgpuprobe/probe.go", "templates/rust-flock-wgpu/build.rs",
+		"templates/rust-flock-wgpu/src/main.rs", "templates/zig-wgpu/src/zig/main.zig",
+	];
+	const manifests = ["templates/go-maze-wgpu/go.mod", "templates/rust-flock-wgpu/Cargo.toml",
+		"templates/rust-flock-wgpu/Cargo.lock"];
+	const unrelated = ["templates/go-maze-wgpu/src/mainview/index.ts", "templates/zig-ui/src/zig/main.zig",
+		"templates/other/src/main.rs", "templates/other/src/go/main.go", "templates/other/build.rs"];
+	const current = trackedFiles(runner, contract, bindings, ...sources);
+	current.inputPaths = new Set(manifests);
+	for (const file of unrelated) current.files.set(file, "");
+	const goSource = src + "sdks/go/window_state.go";
+	current.files.set(goSource, "");
+	assert.ok(analyze(current, current, [goSource]).testFiles.includes(runner));
+	assert.deepEqual(targets(analyze(current, current, [runner]), "test:updater-unit"), ["linux", "macos", "win"]);
+	const before = { ...current, revision: "before", files: new Map(current.files).set(bindings, "") };
+	for (const input of [...sources, ...manifests]) {
+		for (const [base, head] of [[before, current], [current, before]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "test:updater-unit"), ["linux", "macos", "win"], input);
+			const hit = result.recommendations.find(item => item.suite === "test:updater-unit");
+			assert.equal(hit.revision, current.revision);
+			assert.deepEqual(hit.chain, [input, runner, bindings]);
+			assert.ok(result.testFiles.includes(contract));
+			assert.deepEqual(targets(result, "test:templates"), ["linux", "macos", "win"]);
+		}
+	}
+	for (const input of unrelated) {
+		const result = analyze(current, current, [input]);
+		assert.deepEqual(targets(result, "test:updater-unit"), [], input);
+		assert.ok(!result.testFiles.includes(contract));
+	}
+});
+
 test("a release over 500 paths keeps full fallback and both revisions' evidence beyond the cutoff", () => {
 	const common = Array.from({ length: 500 }, (_, i) => "templates/fixture/module-" + i + ".ts");
 	const files = new Map(common.map(file => [file, ""]));
