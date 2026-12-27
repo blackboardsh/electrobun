@@ -779,6 +779,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 	}
 	// Older Cores still load. Optional desktop operations report ErrUnsupported.
 	for _, name := range []string{
+		"electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs",
 		"electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved",
 		"electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent", "electrobunClaimInstance", "electrobunReleaseInstance",
 		"electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
@@ -1334,7 +1335,8 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 		cbool(options.Centered),
 		C.double(options.TrafficLightOffset.X),
 		C.double(options.TrafficLightOffset.Y),
-		cbool(options.Callbacks.Close != nil),
+		// Save As ownership ends on close, even without an application callback.
+		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil),
 		cbool(options.Callbacks.Move != nil),
 		cbool(options.Callbacks.Resize != nil),
 		cbool(options.Callbacks.Focus != nil),
@@ -2636,7 +2638,11 @@ func (c *Core) StopEventLoop() error {
 	}
 	defer pinCoreCall()()
 	C.eb_call_void(c.symbol("stopEventLoop"))
-	return c.ensureLastCallSucceeded()
+	if err := c.ensureLastCallSucceeded(); err != nil {
+		return err
+	}
+	invalidateSaveAs(0)
+	return nil
 }
 
 func (c *Core) WaitForShutdownComplete(timeoutMS int) error {
@@ -2721,6 +2727,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer freeChannel()
 	defer pinCoreCall()()
 	defer c.detachLaunchWake()
+	defer invalidateSaveAs(0)
 	defer c.SetDisplayChangeHandler(nil)
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
 	if status != 0 {

@@ -38,12 +38,6 @@ func registerWindowCallbacks(windowID uint32, callbacks WindowCallbacks) {
 	callbackMu.Unlock()
 }
 
-func forgetWindowCallbacks(windowID uint32) {
-	callbackMu.Lock()
-	delete(windowCallbackRegistry, windowID)
-	callbackMu.Unlock()
-}
-
 func registerWebviewCallbacks(webviewID uint32, callbacks WebviewCallbacks) {
 	if callbacks.DecideNavigation == nil &&
 		callbacks.Event == nil &&
@@ -96,9 +90,11 @@ func setQuitRequestedHandler(handler func()) {
 //export electrobunWindowCloseHandler
 func electrobunWindowCloseHandler(windowID C.uint32_t) {
 	id := uint32(windowID)
-	callbackMu.RLock()
+	invalidateSaveAs(id)
+	callbackMu.Lock()
 	handler := windowCallbackRegistry[id].Close
-	callbackMu.RUnlock()
+	delete(windowCallbackRegistry, id)
+	callbackMu.Unlock()
 	if handler != nil {
 		handler(id)
 	}
