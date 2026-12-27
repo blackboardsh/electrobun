@@ -47,6 +47,17 @@ class TestStudio(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.input_report(sequence)
 
+    def test_input_rejects_excessive_output_before_replies(self):
+        reader, writer = os.pipe()
+        os.close(writer)  # EOF keeps the descriptor selectable during mocked reads.
+        replies = b"".join(f"Studio input {i} 1000\n".encode() for i in range(1, 22))
+        chunks = [b"Child process spawned with PID 99\nHop ready\n"]
+        chunks.extend([b"x" * 65536] * 16)
+        chunks.append(b"\n" + replies)
+        with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
+            with self.assertRaisesRegex(RuntimeError, "output exceeded"):
+                studio.await_mount(stream, time.monotonic(), False, input_ms=[])
+
     def test_software_must_submit(self):
         reader, writer = os.pipe()
         with os.fdopen(writer, "wb") as feed:

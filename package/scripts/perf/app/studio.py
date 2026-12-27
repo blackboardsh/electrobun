@@ -121,6 +121,8 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None):
             stamp = (time.monotonic() - start) * 1000
             if not data:
                 break
+            if len(log) + len(data) > 1024 * 1024:
+                raise RuntimeError("Spark launch output exceeded 1 MiB before all markers arrived")
             log.extend(data)
             pid = re.search(rb"Child process spawned with PID (\d+)\r?\n", log)
             if pid:
@@ -144,8 +146,6 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None):
                 times["input_p95_ms"] = sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1]
             if pid and "mount_ms" in times and (not cpu or "bitmap_submit_ms" in times):
                 return int(pid[1]), times
-            if len(log) > 1024 * 1024:
-                break
     raise RuntimeError(f"Missing Spark launch markers. Last output {log[-1024:]!r}")
 
 
