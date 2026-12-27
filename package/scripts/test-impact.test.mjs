@@ -53,6 +53,70 @@ test("Kitchen callback tasks follow their own fixtures, compiler pins and lockfi
 	}
 });
 
+test("native Kitchen inputs reach both VM lanes without treating language unit tests as application inputs", () => {
+	const vm = "package/scripts/test-vm.ts";
+	const sdk = "package/scripts/test-native-sdk-architecture.mjs";
+	const inputs = ["kitchen/build.zig", "kitchen/go.mod", "kitchen/Cargo.lock", "kitchen/Cargo.toml",
+		"kitchen/electrobun.config.ts"];
+	const current = { revision: "both", files: new Map([[vm, ""], [sdk, ""]]), inputPaths: new Set(inputs) };
+	const sources = [
+		["zig/main.zig", "zig/webview_observations.zig"],
+		["go/main.go", "go/fullscreen_restoration.go"],
+		["rust/main.rs", "rust/window_size_observation.rs"],
+		["odin/main.odin", "odin/window_size_observation/observation.odin"],
+	];
+	for (const [main, module] of sources) {
+		current.files.set("kitchen/src/" + main, main.endsWith(".zig") ? '@import("webview_observations.zig")' : "");
+		current.files.set("kitchen/src/" + module, "");
+	}
+	const unit = "kitchen/src/go/fullscreen_restoration_test.go";
+	current.files.set(unit, "");
+	const old = { ...current, revision: "primary", files: new Map(current.files) };
+	old.files.delete(sdk);
+	for (const input of [...inputs, ...sources.flat().map(path => "kitchen/src/" + path)]) {
+		for (const [base, head] of [[current, old], [old, current]]) {
+			const result = analyze(base, head, [input]);
+			for (const suite of ["test:vm", "architecture-checks", "sdk-architecture"]) {
+				assert.deepEqual(targets(result, suite), ["linux", "macos", "win"], input);
+			}
+			const hit = result.recommendations.find(r => r.suite === "sdk-architecture");
+			assert.equal(hit.revision, current.revision);
+			assert.equal(hit.chain.at(-1), sdk);
+		}
+	}
+	assert.deepEqual(targets(analyze(old, current, [unit]), "sdk-architecture"), []);
+});
+
+test("native compiler settings and staged pins reach the corresponding host checks", () => {
+	const flags = src + "shared/native-compile-flags.ts";
+	const pin = src + "shared/build-dependencies.ts";
+	const cef = src + "shared/cef-version.ts";
+	const parent = src + "native/linux/tests/run_cef_parent_lifetime.sh";
+	const metal = src + "hop/native/test-macos-presenters.sh";
+	const current = trackedFiles(parent, metal);
+	for (const path of [flags, pin, cef, src + "native/linux/nativeWrapper.cpp", src + "native/win/nativeWrapper.cpp",
+		src + "native/macos/nativeWrapper.mm", src + "native/linux/tests/verify_cef_isolated.sh",
+		"package/scripts/test-wgpu-cube.mjs"]) current.files.set(path, "");
+	current.files.set("package/build.ts", 'import "./src/shared/native-compile-flags";');
+	const old = { revision: "older", files: new Map([...current.files, [parent, ""], [metal, ""], ["package/build.ts", ""]]) };
+	assert.deepEqual(targets(analyze(old, old, [flags]), "wgpu-cube"), []);
+	for (const [base, head] of [[old, current], [current, old]]) {
+		const result = analyze(base, head, [flags]);
+		assert.deepEqual(targets(result, "wgpu-cube"), ["linux", "macos", "win"]);
+		assert.deepEqual(targets(result, "linux-cef-parent"), ["linux"]);
+		assert.deepEqual(targets(result, "cef-isolated"), ["linux"]);
+		assert.ok(result.fallback.length);
+		const dawn = analyze(base, head, [pin]);
+		for (const [suite, platform] of [["linux-cef-parent", "linux"], ["spark-metal-presenters", "macos"]]) {
+			assert.deepEqual(targets(dawn, suite), [platform]);
+			assert.equal(dawn.recommendations.find(r => r.suite === suite).revision, current.revision);
+		}
+		const browser = analyze(base, head, [cef]);
+		assert.deepEqual(targets(browser, "linux-cef-parent"), ["linux"]);
+		assert.deepEqual(targets(browser, "spark-metal-presenters"), []);
+	}
+});
+
 test("SDK projection, shader generators and their consuming native checks stay linked", () => {
 	const stage = "package/scripts/stage-zig-sdk.mjs";
 	const sdkTest = "package/scripts/stage-zig-sdk.test.mjs";

@@ -56,6 +56,7 @@ const nativeBuildTest = src + "hop/native/test-build-target.py";
 const releaseScript = "package/scripts/package-release.js";
 const releaseWorkflow = ".github/workflows/release.yml";
 const wrapperManifest = "package/scripts/native-wrapper-build.mjs";
+const wrapperFlags = src + "shared/native-compile-flags.ts";
 const cubeRunner = "package/scripts/test-wgpu-cube.mjs";
 const textBitmap = src + "sdks/main/__tests__/native-text-bitmap.test.ts";
 const macTextTest = native + "macos/ui_text_test.cpp";
@@ -258,6 +259,13 @@ const desktopFeatures = {
 const coreFeatures = new Set([src + "core/system_observer.zig"]);
 const bindings = new Set([src + "sdks/main/proc/systemObserver.ts"]);
 const featureEdges = [];
+// Both VM lanes build Kitchen from source. The architecture harness invokes
+// Hutch with a variant environment, so its imports don't identify the mains.
+for (const input of ["kitchen/electrobun.config.ts", "kitchen/build.zig", "kitchen/Cargo.toml", "kitchen/Cargo.lock",
+	"kitchen/go.mod", "kitchen/src/zig/main.zig", "kitchen/src/odin/main.odin", "kitchen/src/go/main.go",
+	"kitchen/src/rust/main.rs"]) {
+	featureEdges.push([input, vmRunner], [input, sdkArchitecture]);
+}
 // Published-kit measurements consume staged binaries from the selected
 // release. A runtime change recommends measuring a kit built from that change.
 featureEdges.push(
@@ -388,8 +396,7 @@ featureEdges.push(
 		native + "shared/wgpu_status.cpp", native + "shared/wgpu_status_test.cpp",
 		native + "shared/wgpu_status_ffi.cpp", src + "sdks/main/__tests__/webgpuStatus.ffi.ts",
 		"package/hutch.config.ts"].map(input => [input, cubeRunner]),
-	...[native + "macos/ui_text.cpp", "package/build.ts", wrapperManifest,
-		src + "shared/native-compile-flags.ts"].map(input => [input, macTextTest]),
+	...[native + "macos/ui_text.cpp", "package/build.ts", wrapperManifest, wrapperFlags].map(input => [input, macTextTest]),
 	// The isolated verifier links both vendor CEF and the staged wrapper.
 	// It does not run the Kitchen app or depend on its VM launcher.
 	...cefProbes.map(input => [input, cefBuild]),
@@ -397,7 +404,7 @@ featureEdges.push(
 		...linuxWrapperInputs, native + "linux/cef_loader.cpp", native + "linux/cef_process_helper_linux.cpp",
 		"package/scripts/verify-linux-elf-abi.js", src + "shared/build-dependencies.ts"]
 		.map(input => [input, cefIsolated]),
-	...[macResources, winCef, linuxCefLifecycle, cefIsolated].map(runner => [src + "shared/cef-version.ts", runner]),
+	...[macResources, winCef, linuxCefLifecycle, cefIsolated, linuxCefParent].map(runner => [src + "shared/cef-version.ts", runner]),
 	...[linuxKitchenCef, native + "linux/nativeWrapper.cpp", native + "linux/cef_process_helper_linux.cpp",
 		"kitchen/scripts/kitchen-matrix.ts", src + "launcher/main.zig", src + "core/main.zig",
 		src + "sdks/main/core/BrowserView.ts", src + "sdks/main/core/BrowserWindow.ts"]
@@ -672,9 +679,12 @@ function workflowProbeEdges(files, edge) {
 // source lists. Never evaluate it or borrow another revision's target list.
 function wrapperEdges(files, edge) {
 	const body = files.get(wrapperManifest);
+	const roots = { linux: native + "linux/nativeWrapper.cpp", macos: native + "macos/nativeWrapper.mm", win: winDll };
+	if (files.get("package/build.ts")?.includes("shared/native-compile-flags")) {
+		for (const root of Object.values(roots)) if (files.has(root)) edge(wrapperFlags, root);
+	}
 	if (body === undefined && !files.has(native + "shared/wgpu_cube.cpp") &&
 		!files.get("package/build.ts")?.includes("native-wrapper-build")) return true;
-	const roots = { linux: native + "linux/nativeWrapper.cpp", macos: native + "macos/nativeWrapper.mm", win: winDll };
 	const link = (source, root) => {
 		if (source !== root && files.has(root)) edge(source, root);
 	};
@@ -746,6 +756,19 @@ function reverseGraph(files, inputPaths, includes) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
+		// Zig imports are parsed below. Go compiles sibling files, and the other
+		// Kitchen mains import native observation modules by package name.
+		const kitchen = /^kitchen\/src\/(go|rust|odin)\/(.+)\.(go|rs|odin)$/.exec(file);
+		if (kitchen && !kitchen[2].endsWith("_test") && kitchen[2] !== "main") {
+			const main = "kitchen/src/" + kitchen[1] + "/main." + kitchen[3];
+			if (files.has(main)) edge(file, main);
+		}
+		// Only the newer Linux parent check compiles a fake against Dawn headers.
+		// The Metal hook loads the library staged from the same dependency pin.
+		if ((file === linuxCefParent && body.includes("vendors/wgpu/")) ||
+			(file === metalPresenters && body.includes("ELECTROBUN_UI_TEST_DAWN"))) {
+			edge(src + "shared/build-dependencies.ts", file);
+		}
 		if (files.has(wgpuTemplates) && /^package\/src\/sdks\/go\/[^/]+\.go$/.test(file) &&
 			!file.endsWith("_test.go")) edge(file, wgpuTemplates);
 		// Request the wake/idle diagnostic only in a revision containing
@@ -1298,7 +1321,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 	}
 	for (const file of changed) {
 		if (dataFixtures.has(file) || desktopBridge(file) ||
-			[textBitmap, macWrapperScript, native + "macos/ui_text.cpp"].includes(file) ||
+			[textBitmap, macWrapperScript, native + "macos/ui_text.cpp", wrapperFlags].includes(file) ||
 			file.startsWith(native + "shared/wgpu_") || linuxHarness.test(file) ||
 			cefFixtures.has(file) || file === native + "shared/cef_viewport_png.h" ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
