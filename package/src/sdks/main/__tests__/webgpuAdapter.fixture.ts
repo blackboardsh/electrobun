@@ -464,19 +464,26 @@ test("reentrant readback destruction defers native free until delivery returns",
 	if (legacy) return;
 	const buffer = new GPUBuffer(33, 16, 1n, device());
 	let freedDuringCopy: number | undefined;
+	const destroy = spyOn(symbols, "wgpuBufferDestroy");
+	const release = spyOn(symbols, "wgpuBufferRelease");
 	const status = spyOn(bridge, "bufferReadbackStatus").mockReturnValueOnce(1);
 	const copy = spyOn(readback, "wgpuBufferReadbackCopyShim").mockImplementationOnce(() => {
 		buffer.destroy();
-		freedDuringCopy = jobs.at(-1)!.frees;
+		buffer.destroy();
+		freedDuringCopy = jobs.at(-1)!.frees + destroy.mock.calls.length + release.mock.calls.length;
 		return 1;
 	});
 	try {
 		expect(await buffer.readbackAsync(new Uint8Array(4))).toBe(2);
 		expect(freedDuringCopy).toBe(0);
 		expect(jobs.at(-1)!.frees).toBe(1);
+		expect(destroy).toHaveBeenCalledTimes(1);
+		expect(release).toHaveBeenCalledTimes(1);
 	} finally {
 		status.mockRestore();
 		copy.mockRestore();
+		destroy.mockRestore();
+		release.mockRestore();
 	}
 });
 

@@ -1728,7 +1728,7 @@ class GPUBuffer {
 	private _mapMode = Number(WGPUMapMode_Write);
 	private _cancelMap?: () => void;
 	private _lastMapId = 0;
-	private _cancelReadback?: () => void;
+	private _cancelReadback?: (destroyPtr?: number) => void;
 	constructor(ptr: number, size: number, usage: bigint, device: GPUDevice, mapped = false) {
 		this.ptr = ptr;
 		this.size = size;
@@ -1924,6 +1924,7 @@ class GPUBuffer {
 		return new Promise<number>((resolve) => {
 			const deadline = performance.now() + timeoutMs;
 			let done = false;
+			let destroyAfterCopy = 0;
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const finish = (status: number) => {
 				if (done) return;
@@ -1933,14 +1934,20 @@ class GPUBuffer {
 				this._mapState = "unmapped";
 				try { WGPUBridge.bufferReadbackFree(job); }
 				catch { status = 2; }
+				if (destroyAfterCopy) {
+					try { this._destroyNativeBuffer(destroyAfterCopy); }
+					catch { status = 2; }
+				}
 				resolve(status === 1 || status === 3 ? status : 2);
 			};
 			// The native job must survive until a synchronous delivery returns,
 			// including when the driver reenters the host during unmap.
 			let copying = false;
 			let canceled = false;
-			this._cancelReadback = () => {
+			this._cancelReadback = (destroyPtr = 0) => {
 				canceled = true;
+				// Destroying the source would invalidate the borrowed mapping too.
+				destroyAfterCopy = destroyPtr;
 				if (!copying) finish(2);
 			};
 			const poll = (pump: boolean) => {
@@ -1997,9 +2004,12 @@ class GPUBuffer {
 		if (!this.ptr) return;
 		const bufferPtr = this.ptr;
 		this.ptr = 0;
-		this._cancelReadback?.();
+		if (this._cancelReadback) return this._cancelReadback(bufferPtr);
 		this._cancelMap?.();
 		this._mapState = "unmapped";
+		this._destroyNativeBuffer(bufferPtr);
+	}
+	private _destroyNativeBuffer(bufferPtr: number) {
 		try {
 			WGPUNative.symbols.wgpuBufferDestroy(bufferPtr);
 		} finally {
