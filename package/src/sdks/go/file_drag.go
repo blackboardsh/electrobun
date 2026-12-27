@@ -296,22 +296,12 @@ func (c *Core) DragFiles(viewID uint32, paths []string, actions FileAction) (*Fi
 	if fn == nil || c.symbol("electrobunReadDragFiles") == nil || c.symbol("electrobunReleaseDragFiles") == nil {
 		return nil, DesktopUnavailable
 	}
-	if actions == 0 || actions & ^(FileCopy|FileLink) != 0 || len(paths) == 0 || len(paths) > 64 {
+	if actions == 0 || actions & ^(FileCopy|FileLink) != 0 {
 		return nil, DesktopInvalidArgument
 	}
-	total := 0
-	for _, path := range paths {
-		if !validDesktopPath(path) || len(path) > 1<<20-total {
-			return nil, DesktopInvalidArgument
-		}
-		total += len(path)
-	}
-	// One borrowed buffer for all NUL-terminated paths. The pointer array
-	// lives on the C stack only for the duration of the start call.
-	buf := make([]byte, 0, total+len(paths))
-	for _, path := range paths {
-		buf = append(buf, path...)
-		buf = append(buf, 0)
+	buf := packDesktopPaths(paths)
+	if buf == nil {
+		return nil, DesktopInvalidArgument
 	}
 
 	fileViews.Lock()

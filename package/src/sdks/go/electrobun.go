@@ -791,6 +791,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
+		"electrobunWriteClipboard", "electrobunReadClipboard",
 		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
 	} {
 		nameCString := C.CString(name)
