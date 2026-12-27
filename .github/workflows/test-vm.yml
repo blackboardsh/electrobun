@@ -312,9 +312,11 @@ jobs:
             gdbus wait --session --timeout 10 org.freedesktop.Notifications
             vulkaninfo --summary
             if [[ "$UPDATER_ONLY" == true ]]; then
-              hutch test:updater-lifecycle
+              hutch build:release
+              node scripts/verify-architecture-devkit.mjs
+              HUTCH_ELECTROBUN_DEVKIT_ROOT="$PWD/dist" node scripts/test-updater-lifecycle.mjs --backend=bun
               hutch test:updater-unit
-              hutch test:updater-lifecycle:zig
+              HUTCH_ELECTROBUN_DEVKIT_ROOT="$PWD/dist" node scripts/test-updater-lifecycle.mjs --backend=zig
               cd src/extractor
               ../../vendors/zig/zig build test
             else

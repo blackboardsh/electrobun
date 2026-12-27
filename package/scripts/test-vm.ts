@@ -369,6 +369,11 @@ export function createVmTestCommands({
 		}),
 	];
 	if (macosIntelGraphicsOnly || windowsGpuOnly) return kitchenCommands;
+	// build:release replaces the Kitchen devkit in dist. All subsequent dist
+	// consumers depend on the verified replacement, even if Kitchen failed.
+	const releaseBuildLabel = "Build shared release devkit";
+	const releaseVerifyLabel = "Verify shared release devkit identity and native binaries";
+	const lifecycleEnv = { ...kitchenEnv, HUTCH_BINARY: hutchBinary };
 	return [
 		...kitchenCommands,
 		{
@@ -393,23 +398,40 @@ export function createVmTestCommands({
 			cwd: packageDir,
 		},
 		{
-			label: "Full install/update/uninstall lifecycle",
+			label: releaseBuildLabel,
 			command: hutchBinary,
-			args: ["test:updater-lifecycle"],
+			args: ["build:release"],
 			cwd: packageDir,
+		},
+		{
+			label: releaseVerifyLabel,
+			command: "node",
+			args: ["scripts/verify-architecture-devkit.mjs"],
+			cwd: packageDir,
+			requires: releaseBuildLabel,
+		},
+		{
+			label: "Full install/update/uninstall lifecycle",
+			command: "node",
+			args: ["scripts/test-updater-lifecycle.mjs", "--backend=bun"],
+			cwd: packageDir,
+			requires: releaseVerifyLabel,
 			env: {
+				...lifecycleEnv,
 				ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
 				ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: "0",
 			},
 		},
 		{
 			label: "Zig install/update/uninstall lifecycle",
-			command: hutchBinary,
-			args: ["test:updater-lifecycle:zig"],
+			command: "node",
+			args: ["scripts/test-updater-lifecycle.mjs", "--backend=zig"],
 			cwd: packageDir,
+			requires: releaseVerifyLabel,
 			// Reuse the Zig lifecycle for signed headless install coverage. Bun
 			// retains the ordinary Setup path without another set of builds.
 			env: {
+				...lifecycleEnv,
 				ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
 				ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: platform === "win32" && windowsSigning ? "1" : "0",
 			},
@@ -441,7 +463,7 @@ export function createVmTestCommands({
 			args: ["test:native-rpc"],
 			cwd: packageDir,
 			env: { ...kitchenEnv, ...(excludeCottontail ? { ELECTROBUN_NATIVE_RPC_MAINS: "bun" } : {}) },
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		},
 		...javascriptRuntimes.map((mainProcess) => ({
 			label: `Hosted web app template navigation and persistence (${mainProcess})`,
@@ -449,7 +471,7 @@ export function createVmTestCommands({
 			args: ["test:remote-web-app-template"],
 			cwd: packageDir,
 			env: { ...kitchenEnv, ELECTROBUN_REMOTE_TEMPLATE_MAIN: mainProcess },
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		})),
 		...(platform === "linux" ? [{
 			label: "Linux hidden-progress installer",
@@ -463,28 +485,28 @@ export function createVmTestCommands({
 			args: excludeCottontail ? ["scripts/test-macos-window-input-os.mjs", "--runtime=bun"] : ["test:macos-window-input-os"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, {
 			label: "macOS packaged mixed-scale display transitions",
 			command: excludeCottontail ? "node" : hutchBinary,
 			args: excludeCottontail ? ["scripts/test-macos-window-display.mjs", "--runtime=bun"] : ["test:macos-window-display"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, {
 			label: "macOS CEF partition persistence across process restarts",
 			command: hutchBinary,
 			args: ["test:macos-cef-persistence"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, ...(!excludeCottontail ? [{
 			label: "macOS runtime startup and watch memory regressions",
 			command: hutchBinary,
 			args: ["test:macos-runtime-regressions"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}] : []), {
 			label: "macOS expanded bundle and uninstaller regressions",
 			command: hutchBinary,
@@ -496,14 +518,14 @@ export function createVmTestCommands({
 			args: ["test:macos-expanded-lifecycle"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, ...(!excludeCottontail ? [{
 			label: "macOS signed expanded Cottontail full and delta update lifecycle",
 			command: hutchBinary,
 			args: ["test:macos-expanded-cottontail-lifecycle"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}] : [])] : []),
 	];
 }

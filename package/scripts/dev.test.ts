@@ -386,7 +386,7 @@ for (const arch of ["x64", "arm64"]) {
 	assertArray(failures.map(failure => failure.command.label), [gpuCommands[3]!.label], `${arch} must identify the exact failed GPU test`);
 }
 const armVmCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch: "arm64" });
-assert(armVmCommands.length === 22, "Windows ARM64 should test ten supported Kitchen variants, eleven common stages, and Windows uninstaller diagnostics");
+assert(armVmCommands.length === 24, "Windows ARM64 should test ten supported Kitchen variants, thirteen common stages, and Windows uninstaller diagnostics");
 assert(armVmCommands[0]!.args.includes("--jobs=1"), "Windows ARM64 builds run serially");
 assert(!armVmCommands[0]!.args.some((arg) => arg.includes("odin:")), "Windows ARM64 must not schedule unsupported Odin variants");
 const mainProcesses = [...VM_MAIN_PROCESSES];
@@ -400,7 +400,7 @@ const vmVariants = VM_WEBVIEWS.flatMap((webview) =>
 	mainProcesses.map((main) => `${main}:${webview}`),
 );
 assert(
-	vmTestCommands.length === 12 + vmVariants.length,
+	vmTestCommands.length === 14 + vmVariants.length,
 	"VM test plan should include updater lifecycles and both hosted-template JavaScript runtimes",
 );
 const kitchenBuild = vmTestCommands[0];
@@ -445,24 +445,44 @@ assert(
 const unitStage = vmTestCommands[1 + vmVariants.length];
 const kitchenToolingStage = vmTestCommands[2 + vmVariants.length];
 const sharedUpdaterStage = vmTestCommands[3 + vmVariants.length];
-const updaterStage = vmTestCommands[4 + vmVariants.length];
-const zigUpdaterStage = vmTestCommands[5 + vmVariants.length];
-const nativeUpdaterStage = vmTestCommands[6 + vmVariants.length];
-const releaseStage = vmTestCommands[7 + vmVariants.length];
+const releaseBuild = vmTestCommands[4 + vmVariants.length]!;
+const releaseVerify = vmTestCommands[5 + vmVariants.length]!;
+const updaterStage = vmTestCommands[6 + vmVariants.length]!;
+const zigUpdaterStage = vmTestCommands[7 + vmVariants.length]!;
+const nativeUpdaterStage = vmTestCommands[8 + vmVariants.length];
+const releaseStage = vmTestCommands[9 + vmVariants.length];
 assertArray(unitStage?.args ?? [], ["test:unit"], "Unit and native test argv");
 assert(unitStage?.cwd === packageDir, "Unit tests should run from package");
 assertArray(kitchenToolingStage?.args ?? [], ["test:tooling"], "Kitchen tooling test argv");
 assert(kitchenToolingStage?.cwd === kitchenDir, "Kitchen tooling tests should run from Kitchen");
 assertArray(sharedUpdaterStage?.args ?? [], ["test:updater-unit"], "Shared updater and all native SDK tests run in CI");
-assertArray(updaterStage?.args ?? [], ["test:updater-lifecycle"], "Updater lifecycle argv");
-assertArray(zigUpdaterStage?.args ?? [], ["test:updater-lifecycle:zig"], "Native Zig updater lifecycle runs alongside Bun in CI");
+assertArray(releaseBuild.args, ["build:release"], "Build a release devkit independently of Kitchen");
+assertArray(releaseVerify.args, ["scripts/verify-architecture-devkit.mjs"], "Check release version and architecture before reuse");
+assert(releaseVerify.requires === releaseBuild.label, "A failed build must block devkit verification");
+assertArray(updaterStage.args, ["scripts/test-updater-lifecycle.mjs", "--backend=bun"], "Updater lifecycle argv");
+assertArray(zigUpdaterStage.args, ["scripts/test-updater-lifecycle.mjs", "--backend=zig"], "Native Zig updater lifecycle runs alongside Bun in CI");
+for (const failed of [releaseBuild, releaseVerify, updaterStage]) {
+	const attempted: string[] = [];
+	const failures = await runVmTestCommands(vmTestCommands, async command => {
+		attempted.push(command.label);
+		if (command === failed) throw new Error("simulated failure");
+	}, () => {});
+	assert(failures[0]?.command === failed, "Record the root failure before dependent skips");
+	assert(attempted.includes("Native updater tests"), "Independent native tests should always run");
+	if (failed === updaterStage) {
+		assert(failures.length === 1 && attempted.includes(zigUpdaterStage.label), "Bun failure must not suppress Zig");
+	} else {
+		assert(!attempted.includes(updaterStage.label) && !attempted.includes(zigUpdaterStage.label) &&
+			!attempted.includes("Native-only WebView RPC integration"), "Never launch a partial or unverified release devkit");
+	}
+}
 assert(updaterStage?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0", "Bun lifecycle retains ordinary Setup coverage");
 assert(zigUpdaterStage?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0", "Non-Windows lifecycle must not enable Windows headless coverage");
 for (const arch of ["x64", "arm64"]) {
 	for (const windowsSigning of [false, true]) {
 		const commands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch, windowsSigning });
-		const bun = commands.find(command => command.args[0] === "test:updater-lifecycle");
-		const zig = commands.find(command => command.args[0] === "test:updater-lifecycle:zig");
+		const bun = commands.find(command => command.args.includes("--backend=bun"));
+		const zig = commands.find(command => command.args.includes("--backend=zig"));
 		assert(bun?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0", `${arch} Bun retains ordinary Setup whether signed or unsigned`);
 		assert(zig?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === (windowsSigning ? "1" : "0"), `${arch} signed Zig opts into headless install before the full updater lifecycle`);
 		assert(bun?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === (windowsSigning ? "1" : "0") &&
@@ -478,7 +498,7 @@ assertArray(releaseStage?.args ?? [], ["check:release"], "Release check argv");
 const hostedTemplateStages = vmTestCommands.filter(command => command.args[0] === "test:remote-web-app-template");
 assertArray(hostedTemplateStages.map(command => command.env?.ELECTROBUN_REMOTE_TEMPLATE_MAIN ?? ""),
 	["bun", "cottontail"], "Hosted template acceptance covers both JavaScript runtimes");
-assert(hostedTemplateStages.every(command => command.requires === kitchenBuild?.label),
+assert(hostedTemplateStages.every(command => command.requires === releaseVerify.label),
 	"Hosted template acceptance must use the freshly built devkit");
 
 for (const arch of ["x64", "arm64"]) {
@@ -507,7 +527,7 @@ const vmFailures = await runVmTestCommands(
 assertArray(
 	attemptedVmStages,
 	vmTestCommands
-		.filter((command) => command.requires !== kitchenBuild?.label)
+		.filter((command) => !command.requires)
 		.map((command) => command.label),
 	"VM runner should attempt every independent stage after failures and skip dependents",
 );
@@ -575,8 +595,10 @@ for (const arch of ["x64", "arm64"]) {
 		attemptedAfterFailedBuild.push(command.label);
 		if (command === macCommands[0]) throw new Error("build failed");
 	}, () => {});
-	assertArray(attemptedAfterFailedBuild, macCommands.filter(command => !command.requires).map(command => command.label),
-		`${arch} a failed build must not verify or launch stale app bundles`);
+	assertArray(attemptedAfterFailedBuild, macCommands
+		.filter(command => !command.requires || command.requires === releaseBuild.label || command.requires === releaseVerify.label)
+		.map(command => command.label),
+		`${arch} only Kitchen verification and launches depend on the Kitchen build`);
 }
 
 console.log("Electrobun dev command plan passed");
@@ -605,9 +627,15 @@ for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32",
 	const commands = createVmTestCommands({ hutchBinary, packageDir, platform, arch,
 		releaseValidation: true, excludeCottontail: true, windowsSigning: true });
 	assert(!JSON.stringify(commands).toLowerCase().includes("cottontail"), `${target} excludes Cottontail CI execution`);
-	for (const task of ["test:unit", "test:tooling", "test:updater-unit", "test:updater-lifecycle", "test:updater-lifecycle:zig"]) {
+	for (const task of ["test:unit", "test:tooling", "test:updater-unit", "build:release", "scripts/verify-architecture-devkit.mjs"]) {
 		assert(commands.filter(command => command.args[0] === task).length === 1, `${target} retains full ${task}`);
 	}
+	const lifecycles = commands.filter(command => command.args[0] === "scripts/test-updater-lifecycle.mjs");
+	assertArray(lifecycles.map(command => command.args.slice(1).join(" ")), ["--backend=bun", "--backend=zig"],
+		`${target} runs both full lifecycles against the shared build`);
+	assert(lifecycles.every(command => command.command === "node" && command.cwd === packageDir &&
+		command.requires === releaseVerify.label && command.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist") &&
+		command.env.HUTCH_BINARY === hutchBinary), `${target} pins the verified release and launcher for each backend`);
 	const launches = commands.filter(command => command.args.includes("--launch-only"));
 	assert(launches.length === 10, `${target} retains all five supported SDKs on both renderers`);
 	for (const launch of launches) {
@@ -724,6 +752,9 @@ for (const file of [
 	"src/browser/hostSocketLimits.test.ts",
 ]) assert(nativeUnitFiles.includes(file), `Architecture units retain native execution and security boundary ${file}`);
 assert(new Set(nativeUnitFiles).size === nativeUnitFiles.length, "Native unit selection must not execute a fixture twice");
+assert(packageConfig.scripts["test:updater-lifecycle"] === "hutch build:release && node scripts/test-updater-lifecycle.mjs" &&
+	packageConfig.scripts["test:updater-lifecycle:zig"] === "hutch build:release && node scripts/test-updater-lifecycle.mjs --backend=zig",
+	"Standalone lifecycles each build their own fresh devkit outside the VM plan");
 assert(packageConfig.scripts["test:updater-lifecycle:zig-install-uninstall"] ===
 	"hutch build:release && node scripts/test-updater-lifecycle.mjs --backend=zig --focus=install-uninstall",
 	"Secondary Windows Zig smoke builds a fresh native devkit before install/start/uninstall");
