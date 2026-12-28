@@ -130,6 +130,10 @@ steps. They do not imply that a job already runs in release CI.
   frame recovery after a lost submission. Its manual Linux job runs the
   compiled AOT bridge with pinned WABT, independently of the offline compiler
   checks. The planner follows the guest, bridge, compiler and workflow inputs.
+- `packaged-parents` and `packaged-helpers` are separate manual checks for
+  an exact release tag. Their fixtures, build inputs and SDK dependencies
+  map to the [sidecar matrix](packaged-sidecars/README.md). Their results
+  do not count as saved release time.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
   fixture and its ray checks, which translate a query shader on macOS.

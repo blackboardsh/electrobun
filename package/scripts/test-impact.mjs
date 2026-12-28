@@ -119,6 +119,11 @@ const rayBatchTest = src + "hop/native/ray/test_batch.cpp";
 const linuxApplications = src + "hop/native/test-applications.sh";
 const linuxRpc = src + "hop/native/test-rpc.mjs";
 const sparkHostWorkflow = ".github/workflows/spark-host.yml";
+const packagedWorkflow = ".github/workflows/packaged-sidecars.yml";
+const packagedDirectory = "package/scripts/packaged-sidecars/";
+const packagedParents = packagedDirectory + "parents.mjs";
+const packagedHelpers = packagedDirectory + "helpers.mjs";
+const packagedSidecars = new Map([[packagedParents, "packaged-parents"], [packagedHelpers, "packaged-helpers"]]);
 const webkitPartitions = "package/scripts/test-linux-webkit-partitions.mjs";
 const webkitLifecycle = "package/scripts/test-webkit-lifecycle.mjs";
 const webkitFocus = native + "linux/tests/run_webkit_focus.sh";
@@ -283,6 +288,27 @@ const desktopFeatures = {
 const coreFeatures = new Set([src + "core/system_observer.zig"]);
 const bindings = new Set([src + "sdks/main/proc/systemObserver.ts"]);
 const featureEdges = [];
+// Synthetic projects compile the SDK sources through Hutch. They have no
+// package.json import graph pointing back at the runtime or staged devkit.
+for (const runner of packagedSidecars.keys()) {
+	for (const input of ["package/hutch.config.ts", "package/package.json", "package/build.ts",
+		".github/actions/install-hutch/action.yml", "scripts/ci-desktop-shell.mjs", sdkArchitecture,
+		...["launcher/main.zig", "core/sidecar_abi.zig", "core/sidecar_fixture.zig",
+			"sdks/main/core/Sidecar.ts", "sdks/hop/starter/icon.png", "sdks/hop/starter/icon.ico",
+			"shared/cottontail-version.ts", "shared/build-dependencies.ts"].map(p => src + p), sparkSidecars]) {
+		featureEdges.push([input, runner]);
+	}
+}
+for (const input of ["guest.ts", "main.go", "main.rs", "main.zig"]) featureEdges.push([packagedDirectory + input, packagedParents]);
+for (const input of ["sdks/main/__tests__/sidecar.app.ts", "sdks/odin/sidecar_smoke/main.odin", "sdks/odin/electrobun.odin",
+	"sdks/rust/electrobun.rs", "sdks/zig/electrobun.zig", "sdks/hop/index.ts", "hop/native/sidecars.zig"]) {
+	featureEdges.push([src + input, packagedParents]);
+}
+featureEdges.push(["templates/rust-flock-wgpu/Cargo.lock", packagedParents],
+	["package/test-apps/updater-lifecycle-native/build.zig", packagedParents],
+	[packagedDirectory + "host.ts", packagedHelpers],
+	[src + "hop/native/fixture/sidecar/echo.ts", packagedHelpers],
+	[src + "hop/native/worker.zig", packagedHelpers]);
 // Both VM lanes build Kitchen from source. The architecture harness invokes
 // Hutch with a variant environment, so its imports don't identify the mains.
 for (const input of ["kitchen/electrobun.config.ts", "kitchen/build.zig", "kitchen/Cargo.toml", "kitchen/Cargo.lock",
@@ -652,7 +678,8 @@ function snapshot(cwd, commit) {
 			file.startsWith(uiData)) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
-		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === uiWorkflow) && mode.startsWith("100"));
+		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
+		file === uiWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -805,6 +832,15 @@ function reverseGraph(files, inputPaths, includes) {
 	// AssemblyScript fixture. Track its path without parsing the Wasm blob.
 	if (inputPaths?.has(vmGuest)) edge(src + "hop/native/fixture/component-vm/fixture.ts", vmGuest);
 	workflowProbeEdges(files, edge);
+	for (const line of files.get(packagedWorkflow)?.split("\n") ?? []) {
+		const runner = /\bnode\s+(package\/scripts\/packaged-sidecars\/\w+\.mjs)\b/.exec(line.split("#", 1)[0])?.[1];
+		if (packagedSidecars.has(runner) && files.has(runner)) edge(packagedWorkflow, runner);
+	}
+	if (files.has(packagedParents)) {
+		for (const input of files.keys()) {
+			if (/^package\/src\/sdks\/go\/[^/]+\.go$/.test(input) && !input.endsWith("_test.go")) edge(input, packagedParents);
+		}
+	}
 	for (const [runner, slugs] of sceneTemplates) {
 		const body = files.get(runner);
 		if (body === undefined) continue;
@@ -1161,6 +1197,10 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (packagedSidecars.has(file) && graph.consumers.get(packagedWorkflow)?.has(file)) {
+					tests.add(file);
+					probe(packagedSidecars.get(file), platforms);
+				}
 				if (file === aotBridge && tree.files.has(file)) {
 					tests.add(file);
 					if (graph.consumers.get(sparkHostWorkflow)?.has(file)) probe("spark-host", ["linux"]);
@@ -1329,6 +1369,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 						// Follow explicit aggregate test commands, never production code.
 						for (const next of consumers ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === sparkComponentTests || next === macRunner ||
+								packagedSidecars.has(next) ||
 								(file === linuxKitchenCef && next === linuxCefLifecycle) ||
 								(file === linuxCefLifecycle && next === linuxCefUnit) ||
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||

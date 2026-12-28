@@ -1311,6 +1311,34 @@ test("lifecycle and Save As changes reach SDKs and native platform checks", () =
 	assert.ok(native.fallback.length);
 });
 
+test("manual packaged hosts and helpers follow separate input sets on either revision", () => {
+	const workflow = ".github/workflows/packaged-sidecars.yml";
+	const dir = "package/scripts/packaged-sidecars/";
+	const parents = dir + "parents.mjs";
+	const helpers = dir + "helpers.mjs";
+	const onlyParents = [dir + "main.go", dir + "guest.ts", src + "sdks/go/library_windows.go",
+		src + "sdks/odin/sidecar_smoke/main.odin", "templates/rust-flock-wgpu/Cargo.lock"];
+	const onlyHelpers = [dir + "host.ts", src + "hop/native/fixture/sidecar/echo.ts"];
+	const shared = [workflow, src + "core/sidecar_abi.zig", src + "core/sidecar_windows.zig", src + "core/sidecar_fixture.zig"];
+	const now = trackedFiles(parents, helpers, ...shared, ...onlyParents, ...onlyHelpers, dir + "common.mjs",
+		src + "core/sidecar_manifest.zig", src + "core/sidecar.zig");
+	now.files.set("unrelated/main.go", "");
+	const old = { ...now, revision: "not-dispatched", files: new Map(now.files).set(workflow, "# run: node " + parents) };
+	for (const input of [...onlyParents, ...onlyHelpers, ...shared, "unrelated/main.go"]) {
+		for (const [suite, paths, runner] of [
+			["packaged-parents", onlyParents, parents], ["packaged-helpers", onlyHelpers, helpers],
+		]) {
+			assert.deepEqual(targets(analyze(old, old, [input]), suite), [], input);
+			const required = paths.includes(input) || shared.includes(input);
+			for (const [before, after] of [[old, now], [now, old]]) {
+				const result = analyze(before, after, [input]);
+				assert.deepEqual(targets(result, suite), required ? ["linux", "macos", "win"] : [], suite + " " + input);
+				if (required) assert.ok(result.testFiles.includes(runner));
+			}
+		}
+	}
+});
+
 test("packaged sidecars follow the portable workers, compiler, Zig SDK and RPC app only in their revision", () => {
 	const runner = src + "hop/native/test-sidecars.mjs";
 	const verifier = src + "hop/native/test-sidecars.test.mjs";

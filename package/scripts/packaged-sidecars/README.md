@@ -1,0 +1,40 @@
+# Packaged sidecar checks
+
+Run the **Packaged sidecar compatibility** workflow on a release tag. Set
+`release_run` to the numeric ID from that tag’s **Build and Release** run.
+The workflow checks the tag, commit, devkit version, native architecture and
+Hutch pin before building any apps. It reuses release artifacts while they
+are available. It does not publish an application.
+
+`target=all` uses six native desktops. Select `primary` for Apple silicon,
+Linux x64 and Windows x64, or choose one desktop. Leave `suite=both` for the
+complete matrix. Each app is built once and launched twice.
+
+- `parents` compiles the SDK hosts, including both Spark optimization modes.
+  Each runs a declared reader and checks the result and process exit.
+- `helpers` runs a Bun app with every supported worker adapter. It checks
+  the packaged files, runtime sharing, exact output, exit status and
+  cleanup. These two axes cover all supported roles independently. They do
+  not exercise every possible pair of languages.
+
+Windows ARM64 omits Odin. The pinned Cottontail runtime needs an ASCII
+executable path on Windows. Its two packages use an ASCII path under
+`RUNNER_TEMP`. The other SDK hosts exercise a Unicode path.
+
+## Local runs
+
+Use the matching checkout, unpack its native kit into `package/dist`, and
+use the pinned Node, Zig and Hutch toolchain on an interactive desktop.
+From the repository root, run either command. On Linux, start a D-Bus
+session and Xvfb as in the workflow if there is no display.
+
+```sh
+node package/scripts/packaged-sidecars/parents.mjs
+node package/scripts/packaged-sidecars/helpers.mjs
+```
+
+To investigate one host, append `--only go` to the first command. The
+report marks a filtered run as partial. Each command prints its diagnostics
+directory. The workflow keeps the JSON summaries and per-phase logs even
+when a test fails. A run covers app launch and restart. Installer replacement
+and rollback have separate lifecycle tests.
