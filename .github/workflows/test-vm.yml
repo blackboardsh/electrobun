@@ -294,6 +294,7 @@ jobs:
         working-directory: package
         shell: bash
         env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
           # Match the release template acceptance environment on virtual displays.
           UPDATER_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_updater_only }}
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -418,6 +419,8 @@ jobs:
         timeout-minutes: 300
         if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only) && !(github.event_name == 'workflow_dispatch' && inputs.macos_window_only) && !(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only) && !(runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only)
         working-directory: package
+        env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
         run: hutch test:vm ${{ inputs.release_validation && '--release-validation' || '' }}
 
       - name: Collect actual macOS runtime evidence
