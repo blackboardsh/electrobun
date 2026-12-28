@@ -44,6 +44,7 @@
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
 #include "ui_menu_input.h"
+#include "ui_shift_input.h"
 #include "ui_frame.h"
 #include "x11_event_source.h"
 #include "x11_parent_connection.h"
@@ -3983,6 +3984,7 @@ struct UIViewHost {
     XIC xic = nullptr;
     std::u32string preedit;
     std::set<unsigned int> keysDown;
+    electrobun::UIShiftInput shift;
     // the UI view takes keyboard focus whenever its toplevel is focused (it
     // is the window's first responder, as on macOS) until the user clicks
     // into another view of the window
@@ -9028,8 +9030,16 @@ static bool uiHostHandleXEvent(XEvent* event) {
         // Consumed by the input method, except Xlib's fabricated commit event
         // (keycode 0): Xlib recognizes it by a one-shot flag that an
         // intervening forwarded key event can clear, so never drop it.
-        if (XFilterEvent(event, None) && event->xkey.keycode != 0) return true;
+        const bool filtered = XFilterEvent(event, None);
         if (view->isRemoved) return true;
+        // Shift is a scene control, never an inserted character. Release
+        // an owned press even if a shortcut or composition has since begun.
+        if (view->ui.shift.route(event->xkey, modifiersFromX11State(event->xkey.state),
+                                 marked || filtered, [view](unsigned mods, bool down) {
+            const auto h = uiHandlersOf(view);
+            if (h.key) h.key(h.ctx, 0, mods, down, 0, "", "Shift");
+        })) return true;
+        if (filtered && event->xkey.keycode != 0) return true;
         uiHandleKey(view, &event->xkey, marked);
         return true;
     }
@@ -9041,6 +9051,7 @@ static bool uiHostHandleXEvent(XEvent* event) {
         if (view->isRemoved) return true;
         if (view->ui.xic) XUnsetICFocus(view->ui.xic);
         view->ui.keysDown.clear();
+        view->ui.shift = {};
         if (event->xfocus.mode == NotifyNormal && view->ui.wantsFocus)
             g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, uiReclaimFocus, new std::weak_ptr(owner),
                 [](gpointer data) { delete static_cast<std::weak_ptr<WGPUViewImpl>*>(data); });
@@ -9105,6 +9116,7 @@ static void uiUninstallInput(WGPUViewImpl* view) {
     }
     view->ui.preedit.clear();
     view->ui.keysDown.clear();
+    view->ui.shift = {};
     view->ui.wantsFocus = true;
 }
 

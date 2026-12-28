@@ -2,6 +2,7 @@
 #include "../window_management.h"
 #include "../pointer_passthrough.h"
 #include "../ui_menu_input.h"
+#include "../ui_shift_input.h"
 #include <gdk/gdkx.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/shape.h>
@@ -417,6 +418,43 @@ static void verifyDisplayChanges() {
     workOffset = 0;
 }
 
+static void verifyShiftInput() {
+    electrobun::UIShiftInput shift;
+    XKeyEvent key{};
+    key.display = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+    int edges = 0;
+    unsigned lastMods = 0;
+    bool held = false;
+    auto route = [&](KeySym symbol, int type, unsigned mods = 0, bool composing = false) {
+        key.type = type;
+        key.keycode = XKeysymToKeycode(key.display, symbol);
+        require(key.keycode != 0, "Missing input test key");
+        return shift.route(key, mods, composing, [&](unsigned current, bool down) {
+            ++edges;
+            lastMods = current;
+            held = down;
+        });
+    };
+    require(!route(XK_w, KeyPress) && !route(XK_F10, KeyPress), "Shift intercepted a regular key");
+    require(route(XK_Shift_L, KeyPress) && held && lastMods == 1, "Left Shift press missing");
+    route(XK_Shift_L, KeyPress, 1);
+    route(XK_Shift_R, KeyPress, 1);
+    route(XK_Shift_L, KeyRelease, 1);
+    require(edges == 1 && held, "Shift released while the other side was held");
+    route(XK_Shift_R, KeyRelease, 3, true);
+    require(edges == 2 && !held && lastMods == 2, "A shortcut or composition swallowed the release");
+    for (unsigned mod : {2u, 4u, 8u}) {
+        route(XK_Shift_L, KeyPress, mod);
+        route(XK_Shift_L, KeyRelease, 1);
+    }
+    route(XK_Shift_R, KeyPress, 0, true);
+    route(XK_Shift_R, KeyRelease, 1);
+    require(edges == 2, "A shortcut or composition pressed Shift for the scene");
+    route(XK_Shift_R, KeyPress);
+    route(XK_Shift_R, KeyRelease, 1);
+    require(edges == 4 && !held && !lastMods, "Right Shift did not deliver one tap");
+}
+
 static void verifyMenuKeyboard() {
     Display* x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
     Window input = XCreateWindow(x, DefaultRootWindow(x), 0, 0, 80, 80, 0, 0, InputOnly, CopyFromParent, 0, nullptr);
@@ -503,6 +541,7 @@ int main(int argc, char** argv) {
     GtkWidget* content = gtk_drawing_area_new();
     gtk_container_add(GTK_CONTAINER(window), content);
     try {
+        verifyShiftInput();
         verifyMenuKeyboard();
         verifyPointerPassthrough();
         verifyDisplayChanges();

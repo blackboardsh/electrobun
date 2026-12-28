@@ -97,7 +97,13 @@ fn Callbacks(comptime slot: u32) type {
         }
         fn key(engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:0]const u8) bool {
             if (@import("builtin").os.tag == .linux and slot == 0 and linux_update_menu) {
-                if (hopLinuxUpdateKey(mods, down, raw)) return true;
+                if (hopLinuxUpdateKey(mods, down, raw)) {
+                    // The GTK popup can own the key releases on another X11
+                    // connection. Clear held controls before it takes focus.
+                    if (down != 0 and slots[slot].overlay_scene and thunderSceneBlur(slot))
+                        _ = requestSceneFrame(slots[slot].owner);
+                    return true;
+                }
                 if (!slots[slot].overlay_scene) return false;
             }
             return sceneKey(slot, engine, code, mods, down, raw);
