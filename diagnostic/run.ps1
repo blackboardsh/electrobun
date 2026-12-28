@@ -17,7 +17,7 @@ try {
     Get-ChildItem -Path $kitRoot -File | Where-Object {
         $_.Name -match '^(lib)?(NativeWrapper|ElectrobunCore|ElectrobunUI|asar|WebView2Loader)\.dll$|^lib(stdc\+\+\.|gcc_s_|winpthread-)'
     } | Copy-Item -Destination $bin
-    foreach ($dll in @("libElectrobunCore.dll","libNativeWrapper.dll")) {
+    foreach ($dll in @("ElectrobunCore.dll","libNativeWrapper.dll")) {
         if (!(Test-Path (Join-Path $bin $dll))) { throw "Missing $dll in $kitRoot" }
     }
     $exe = Join-Path $bin "observe.exe"

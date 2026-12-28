@@ -160,9 +160,16 @@ int main(int argc,char **argv) {
     const char *id="dev.electrobun.hello-spark", *title="Hello Spark", *channel="dev";
     if(has("core")||has("native")) {
         note("loading DLL");
-        module=LoadLibraryW(has("core")?L"libElectrobunCore.dll":L"libNativeWrapper.dll");
+        module=LoadLibraryW(has("core")?L"ElectrobunCore.dll":L"libNativeWrapper.dll");
         if(!module) fail("LoadLibrary",GetLastError());
         stopLoop=sym<Stop>("stopEventLoop");
+        // The Zig SDK registers these before posting the initial timer.
+        // The quit handler also resolves and loads libNativeWrapper.dll.
+        if(has("core")) {
+            sym<void(*)(bool)>("setExitOnLastWindowClosed")(true);
+            sym<void(*)(Stop)>("setQuitRequestedHandler")(stopLoop);
+            note("Core early event handlers installed");
+        }
     }
     note("scheduling bootstrap");
     if(!spark_dispatch::schedule(0,nullptr,begin)) fail("schedule",GetLastError());
