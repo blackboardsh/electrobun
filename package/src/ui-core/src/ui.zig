@@ -306,6 +306,15 @@ pub const Ui = struct {
         ui.dark = dark;
     }
 
+    /// Wake an idle presenter once. The next layout publishes the media
+    /// environment and recomputes the cascade before applying animations.
+    pub fn setReducedMotion(ui: *Ui, reduced: bool) bool {
+        if (ui.reduced_motion == reduced) return false;
+        ui.reduced_motion = reduced;
+        ui.doc.needs_paint = true;
+        return true;
+    }
+
     /// See `transparent`.
     pub fn setTransparent(ui: *Ui, on: bool) void {
         if (ui.transparent == on) return;
@@ -882,6 +891,104 @@ test "css transitions and keyframes" {
     ui.tick(2.0);
     _ = try ui.update();
     try std.testing.expectApproxEqAbs(@as(f32, 100), layout.boxOfNode(ui.doc.node(b)).?.w, 0.5);
+}
+
+test "reduced motion wakes an idle UI once and updates CSS media queries" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>#b { height: 10px }
+        \\ @media (prefers-reduced-motion: no-preference) { #b { width: 40px } }
+        \\ @media (prefers-reduced-motion: reduce) { #b { width: 80px } }</style>
+        \\<div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try t.expectEqual(@as(f32, 40), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expect(!ui.wantsFrames() and !ui.doc.needs_paint);
+    try t.expect(!ui.setReducedMotion(false));
+    try t.expect(!ui.doc.needs_paint);
+    try t.expect(ui.setReducedMotion(true));
+    try t.expect(ui.doc.needs_paint);
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 80), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expect(!ui.wantsFrames());
+    const version = ui.doc.version;
+    try t.expect(!ui.setReducedMotion(true));
+    try t.expect(!ui.doc.needs_paint);
+    try t.expect(!try ui.update());
+    try t.expectEqual(version, ui.doc.version);
+    try t.expect(ui.setReducedMotion(false));
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 40), layout.boxOfNode(ui.doc.node(b)).?.w);
+}
+
+test "reduced motion settles in-flight CSS transitions and suppresses new ones until restored" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>.b { width: 100px; height: 10px; opacity: 1; transition: width 10s linear, opacity 10s linear }
+        \\ .b.off { width: 200px; opacity: 0 }</style>
+        \\<div id="b" class="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try ui.doc.setAttribute(b, "class", "b off");
+    _ = try ui.update();
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 110), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 0.9), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expect(ui.wantsFrames());
+    try t.expect(ui.setReducedMotion(true));
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expectEqual(@as(f32, 0), style_mod.of(ui.doc, b).opacity);
+    try t.expect(!ui.wantsFrames());
+    try t.expect(!try ui.update());
+    try ui.doc.setAttribute(b, "class", "b");
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 100), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, b).opacity);
+    try t.expect(!ui.wantsFrames());
+    try t.expect(ui.setReducedMotion(false));
+    try ui.doc.setAttribute(b, "class", "b off");
+    _ = try ui.update();
+    ui.tick(6);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expect(ui.wantsFrames());
+}
+
+test "reduced motion preserves authored keyframes, springs and caret deadlines" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ #fade { animation: fade 2s linear infinite }
+        \\ @media (prefers-reduced-motion: no-preference) { #optional { animation: fade 2s linear infinite } }</style>
+        \\<div id="fade"></div><div id="optional"></div><div id="spring"></div><input id="text">
+    );
+    defer ui.destroy();
+    ui.host_ticks_caret = true;
+    ui.ix.focus(ui.doc.elementById("text"), true);
+    ui.ix.textInput("a");
+    const spring = ui.doc.elementById("spring");
+    try ui.animator.springTo(spring, .opacity, .{ .num = 0 }, .{});
+    ui.tick(0.2);
+    _ = try ui.update();
+    ui.tick(0.25);
+    _ = try ui.update();
+    const optional = ui.doc.elementById("optional");
+    try t.expect(style_mod.of(ui.doc, optional).opacity < 1);
+    const delay = ui.caretBlinkDelay();
+    try t.expect(delay != null);
+    try t.expect(ui.setReducedMotion(true));
+    _ = try ui.update();
+    try t.expectEqual(delay, ui.caretBlinkDelay());
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, optional).opacity);
+    try t.expect(style_mod.of(ui.doc, spring).opacity < 1);
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, ui.doc.elementById("fade")).opacity, 0.01);
+    try t.expect(ui.wantsFrames());
 }
 
 test "finished animations restore cascaded values without a restyle trigger" {

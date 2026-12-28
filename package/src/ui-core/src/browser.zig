@@ -1166,7 +1166,7 @@ export fn patchKey(p: [*]u8, len: usize, mods: u32, down: bool) u32 {
 // scheduling separate from the much slower insertion caret clock.
 export fn setFrameTime(seconds: f64, reduced: bool) void {
     if (std.math.isFinite(seconds)) ui.tick(@max(seconds, ui.now));
-    ui.reduced_motion = reduced;
+    _ = ui.setReducedMotion(reduced);
 }
 
 export fn nextFrameDelay() i32 {
