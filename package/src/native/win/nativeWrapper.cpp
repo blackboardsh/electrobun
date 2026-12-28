@@ -374,6 +374,7 @@ struct NativeMenuResources {
     HMENU menu = nullptr;
     std::vector<HMENU> handles;
     electrobun::MenuCommands commands;
+    bool notifyByPosition = false;
     bool valid = true;
     ZigStatusItemHandler handler = nullptr;
     uint32_t ownerId = 0;
@@ -389,6 +390,8 @@ static void registerNativeMenu(HMENU menu, const std::shared_ptr<NativeMenuResou
     if (!resources->menu) resources->menu = menu;
     resources->handles.push_back(menu);
     g_menuResourcesByHandle[menu] = resources;
+    // TrackPopupMenu with TPM_RETURNCMD needs the command ID as its return value.
+    if (!resources->notifyByPosition) return;
     // Menubar commands identify the originating HMENU and position, so a
     // reentrant replacement cannot reinterpret an old ID as a new action.
     MENUINFO info = { sizeof(MENUINFO) };
@@ -7094,6 +7097,7 @@ HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, const s
         ::log("ERROR: Failed to create menu bar");
         return NULL;
     }
+    resources->notifyByPosition = true;
     registerNativeMenu(menuBar, resources);
     
     if (menuConfig.type != SimpleJsonValue::ARRAY) {
