@@ -1,39 +1,74 @@
-name: Runtime smoke checks
-
+name: Test Linux x64 with early Spark compatibility validation
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
+    inputs:
+      tag:
+        type: choice
+        options: [v2.0.9-beta.60]
+        default: v2.0.9-beta.60
+      prerelease:
+        type: boolean
+        default: true
+permissions:
+  actions: read
+  contents: read
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
-
-permissions:
-  contents: read
-
 jobs:
-  native:
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
+          - os: ubuntu-24.04
+            platform: linux
             arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+            platform_name: linux
+            artifact_platform: linux
+
+    # Matrix labels describe the target; profiles select its execution host.
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm;overrides.cache-tag=electrobun-macos-arm64-native-v2' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-native-v2' || matrix.os }}
+
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
+      ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
+      EXPECTED_HUTCH_VERSION: '0.32.0-canary.11'
+      # Track the compiled pair explicitly; the published template catalog must match it.
+      EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
+      EXPECTED_COTTONTAIL_VERSION: '0.7.3'
+      EXPECTED_APP_COTTONTAIL_VERSION: '0.7.9-canary.1'
+
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: 2accbdb22b09b5d671a899d68209424aaf381a3e
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Keep Namespace macOS desktop awake
+        if: matrix.os == 'macos-26' && runner.os == 'macOS' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/namespace-macos-keep-awake
+
+      - name: Log disk space (job start)
+        shell: bash
+        run: |
+          echo "Runner OS: $RUNNER_OS"
+          df -h /
+
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: package/package-lock.json
+
+      - name: Set up native Windows archive tooling
+        if: matrix.os == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
+
       - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
+        if: matrix.platform == 'darwin'
         shell: bash
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
@@ -43,23 +78,708 @@ jobs:
           test "$(uname -m)" = "$expected_machine"
           test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
           node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+
+      - name: Verify release tag and version
+        id: release-type
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          RELEASE_PACKAGE_JSON: package/package.json
+          EXPLICIT_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+        run: node package/scripts/verify-release-version.mjs
+
+      - name: Verify Windows desktop bridge
+        if: matrix.os == 'windows-2022'
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./scripts/namespace-windows/verify-bridge.ps1 -OutputDirectory "$env:RUNNER_TEMP/namespace-windows-bridge"
+
+      - name: Log disk space (job start - Windows)
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+
+      - name: Install Hutch
+        uses: ./.github/actions/install-hutch
         with:
-          channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+          channel: ${{ contains(env.EXPECTED_HUTCH_VERSION, '-') && 'canary' || 'production' }}
+
+      - uses: ./.github/actions/managed-compiler
+      - name: Verify template toolchain compatibility
+        run: node package/scripts/verify-release-toolchain.mjs --template-pairing --bun-only
+
+      - name: Install dependencies
+        run: hutch run install
+        working-directory: package
+
+      - name: Test cold Windows toolchain ZIP extraction
+        if: matrix.platform == 'win32'
+        run: node --test --test-name-pattern=ZIP scripts/windows-release-validation.test.mjs
+        working-directory: package
+
+      - name: Test npm bootstrap and release tooling
+        run: hutch test:npm-bootstrap
+        working-directory: package
+
+      # Pure script contracts run once per OS; native and artifact checks below
+      # remain on both architectures.
+      - name: Test Kitchen artifact contracts
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
+        run: hutch test:kitchen-artifacts
+        working-directory: package
+
+      - name: Test complete-platform CEF version selection
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
+        run: node --test package/scripts/cef-release-index.test.mjs package/scripts/audit-cef-certificate-revocation.test.mjs
+
+      - name: Test macOS docked Web Inspector layout
+        if: matrix.platform == 'darwin'
+        run: hutch test:macos-inspector-layout
+        working-directory: package
+
+      - name: Test spell-check ownership contract
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
+        run: hutch test:spell-check
+        working-directory: package
+
+      - name: Exercise macOS WKWebView spell checking
+        if: matrix.platform == 'darwin'
+        run: hutch test:macos-spell-check
+        working-directory: package
+
+      - name: Exercise macOS iframe navigation and native bridge isolation
+        if: matrix.platform == 'darwin'
+        run: hutch test:macos-frame-policy
+        working-directory: package
+
+      - name: Setup MSVC Developer Command Prompt
+        if: matrix.platform == 'win32'
+        uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
+
+      - name: Free disk space (Linux)
+        if: matrix.platform == 'linux' && runner.environment == 'github-hosted'
+        run: |
+          echo "Disk space before cleanup:"
+          df -h /
+          # Remove large preinstalled software we don't need
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          echo "Disk space after cleanup:"
+          df -h /
+
+      - name: Free disk space (macOS)
+        if: matrix.platform == 'darwin' && runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          echo "Disk space before cleanup:"
+          df -h /
+          # Removing several Xcode bundles costs minutes on Intel runners.
+          # Preserve the existing low-space path for large Kitchen disk images.
+          free_kib="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $4 }')"
+          if [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= 80 * 1024 * 1024 )); then
+            echo "At least 80 GiB available. Keeping all installed SDKs."
+            exit 0
+          fi
+          # Keep the selected Xcode, but remove the other full Xcode installs
+          # preloaded on GitHub's macOS image. Kitchen only needs the selected
+          # macOS SDK and its multiple signed bundles otherwise exhaust the
+          # runner disk while hdiutil creates the final image.
+          selected_xcode_root="$(cd "$(xcode-select -p)/../.." && pwd -P)"
+          case "$selected_xcode_root" in
+            /Applications/Xcode*.app) ;;
+            *)
+              echo "Refusing to remove Xcode installs: unexpected selected Xcode root: $selected_xcode_root" >&2
+              exit 1
+              ;;
+          esac
+          echo "Preserving selected Xcode: $selected_xcode_root"
+          for xcode_root in /Applications/Xcode_*.app; do
+            [[ -d "$xcode_root" && ! -L "$xcode_root" ]] || continue
+            resolved_xcode_root="$(cd "$xcode_root" && pwd -P)"
+            case "$resolved_xcode_root" in
+              /Applications/Xcode_*.app) ;;
+              *)
+                echo "Refusing to remove unexpected Xcode root: $resolved_xcode_root" >&2
+                exit 1
+                ;;
+            esac
+            if [[ "$resolved_xcode_root" != "$selected_xcode_root" ]]; then
+              echo "Removing unused Xcode: $resolved_xcode_root"
+              sudo rm -rf "$resolved_xcode_root"
+            fi
+          done
+          # Remove Xcode build artifacts, but preserve system simulator caches.
+          # Deleting those caches leaves mounted runtimes rebuilding them in the
+          # background, consuming CPU and memory during desktop tests.
+          rm -rf "$HOME/Library/Developer/Xcode/DerivedData" || true
+          rm -rf "$HOME/Library/Developer/Xcode/Archives" || true
+          rm -rf "$HOME/Library/Developer/Xcode/iOS DeviceSupport" || true
+          # Clear common caches.
+          rm -rf "$HOME/Library/Caches" || true
+          rm -rf "$HOME/Library/Logs" || true
+          echo "Disk space after cleanup:"
+          df -h /
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev at-spi2-core \
+            libx11-dev libxext-dev \
+            libayatana-appindicator3-dev \
+            libpipewire-0.3-dev \
+            build-essential \
+            cmake \
+            pkg-config \
+            xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils xdotool x11-xserver-utils desktop-file-utils \
+            mesa-utils mesa-vulkan-drivers vulkan-tools libegl1 libegl-mesa0 libgl1-mesa-dri
+
+      - name: Configure Namespace compiler and dependency cache
+        if: matrix.platform == 'linux' || (runner.environment == 'self-hosted' && (matrix.os == 'macos-26' || matrix.os == 'windows-2022'))
+        uses: ./.github/actions/namespace-build-cache
+        with:
+          job: build
+          ref: 2accbdb22b09b5d671a899d68209424aaf381a3e
+
+      - name: Test portable CEF find behavior
         run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
         working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+
+      - name: Test cross-platform native symbol contracts
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: hutch test:native-symbol-contract
+        working-directory: package
+
+      - name: Get CEF version for cache key
+        id: cef-version
+        shell: bash
+        run: |
+          CEF_VER=$(grep "const CEF_VERSION " package/src/shared/cef-version.ts | head -1 | sed "s/.*\`\(.*\)\`.*/\1/" | tr '+' '-')
+          echo "version=$CEF_VER" >> $GITHUB_OUTPUT
+
+      - name: Restore static CEF wrapper
+        id: cef-wrapper
+        if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
+        uses: ./.github/actions/cef-wrapper
+        with:
+          image: ${{ matrix.os }}
+
+      - name: Cache core build dependencies
+        if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
+        uses: actions/cache@v5
+        with:
+          path: |
+            package/vendors/zig
+            package/vendors/zig-asar
+            package/vendors/zig-bsdiff
+            package/vendors/zig-zstd
+            package/vendors/wgpu
+          key: core-build-dependencies-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ hashFiles('package/src/shared/build-dependencies.ts') }}
+
+      - name: Cache process_helper binary
+        if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
+        uses: actions/cache@v5
+        with:
+          path: |
+            package/src/native/build/process_helper
+            package/src/native/build/process_helper.exe
+          key: process-helper-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}-${{ hashFiles('package/src/native/**/cef_process_helper_*', 'package/scripts/macos-release.js') }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
+
+      - uses: ./.github/actions/vendor-compiler
+
+      - name: Install the Spark compiler dependencies
+        run: npm ci --prefix package/src/browser/hop
+
+      - name: Check the Spark API inventory
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: node package/src/browser/hop/test-surface.mjs
+
+      - name: Fetch GPU UI SDK shaders
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52201763605'
+          name: spark-sdk-shaders
+          path: ${{ runner.temp }}/spark-sdk-shaders
+
+      # Manual releases can target older tags that still translate locally.
+      # Current tags require the same-run artifact and verify it before use.
+      - name: Install the Thunder shader translator
+        if: runner.os != 'Windows'
+        run: |
+          fixture="$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts"
+          if [[ "$RUNNER_OS" == macOS && -s "$fixture" ]]; then
+            echo "ELECTROBUN_SPARK_RAY_FIXTURE=$fixture" >> "$GITHUB_ENV"
+          elif [[ "$RUNNER_OS" == Linux && ( "$GITHUB_EVENT_NAME" != workflow_dispatch || -f package/src/hop/native/test-spirv.py ) ]]; then
+            echo "ELECTROBUN_SPARK_SPIRV=$RUNNER_TEMP/spark-sdk-shaders" >> "$GITHUB_ENV"
+          else
+            cargo install naga-cli --version 30.0.2 --locked
+          fi
+
+      - name: Test Linux runtime symbol staging
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/linux-release-symbols.mjs') != '')
+        run: node --test package/scripts/linux-release-symbols.test.mjs
+
+      - name: Prepare native compiler evidence
+        id: native-trace
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-impact-native.mjs') != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ runner.temp }}/native-deps
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" --init
+          printf 'directory=%s\n' "$TRACE" >> "$GITHUB_OUTPUT"
+
+      - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
+        env:
+          ELECTROBUN_NATIVE_TRACE_DIR: ${{ steps.native-trace.outputs.directory }}
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
+          ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
+          ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
+          ELECTROBUN_LINUX_SYMBOLS_DIR: ${{ runner.temp }}/linux-runtime-symbols
+        run: node scripts/package-release.js
+        working-directory: package
+
+      - name: Audit native test impact against compiler dependencies
+        if: steps.native-trace.outputs.directory != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ steps.native-trace.outputs.directory }}
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" > native-impact.json
+          node -e 'const r = require("./native-impact.json"); console.log(r.status, r.units.length, "units,", r.inputCount, "inputs,", r.missingEdges.length, "missing edges,", r.missingSuites.length, "missing suites"); if (r.status !== "matched") console.log("::warning::Check native-impact.json before using test selection")'
+      - uses: actions/upload-artifact@v7
+        if: steps.native-trace.outputs.directory != ''
+        with:
+          name: native-impact-${{ matrix.artifact_platform }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: native-impact.json
+          if-no-files-found: error
+
+      - name: Verify shared WebGPU resource ownership
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-wgpu-cube.mjs') != ''
+        timeout-minutes: 4
+        run: node package/scripts/test-wgpu-cube.mjs
+
+      - name: Verify macOS text measurement and rasterization
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/macos/ui_text_test.cpp') != '')
+        working-directory: package/src/native/macos
+        run: |
+          clang++ -std=c++20 -UNDEBUG ui_text_test.cpp build/ui_text.o -framework CoreText \
+            -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/test-ui-text"
+          "$RUNNER_TEMP/test-ui-text"
+
+      - name: Verify Spark bitmap and Metal presenter pixels
+        if: runner.os == 'macOS'
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          dawn="$(node -p "require('./package/dist/native-devkit.json').layout.runtime.wgpuLibrary")"
+          ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-macos-presenters.sh \
+            "$PWD/package/dist/$sdk/spark-native/shaders" "$PWD/package/dist/$dawn"
+
+      - name: Exercise installed Spark update choices, relaunch and saved state
+        if: runner.os == 'macOS' && matrix.arch == 'arm64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-spark-updates-macos.mjs') != '')
+        timeout-minutes: 10
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          ZIG="$PWD/package/vendors/zig/zig" node package/scripts/test-spark-updates-macos.mjs \
+            "$PWD/package/dist" "$PWD/package/dist/$sdk/spark-native/shaders"
+
+      - name: Verify macOS CEF resource ownership
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        timeout-minutes: 6
+        env:
+          ELECTROBUN_CEF_OUTPUT_TEST: both
+        run: bash package/scripts/test-macos-webview-resources.sh
+
+      - name: Verify Linux UI frame scheduling
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_ui_frame.sh') != '')
+        run: bash package/src/native/linux/tests/run_ui_frame.sh
+
+      - name: Verify Linux X11 event source
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_x11_event_source.sh') != '')
+        run: bash package/src/native/linux/tests/run_x11_event_source.sh
+
+      - name: Verify Linux X11 window resize handles
+        if: matrix.platform == 'linux' && matrix.arch == 'x64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-linux-window-resize-native.js') != '')
+        # GTK treats warnings as fatal in this fixture. Give the accessibility
+        # bridge a real bus and keep this session private to the test.
+        run: dbus-run-session -- xvfb-run -a node package/scripts/test-linux-window-resize-native.js
+
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_cef_parent_lifetime.sh') != '')
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
+
+      - name: Verify isolated Linux CEF resources and viewport output
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/verify_cef_isolated.sh') != '')
+        timeout-minutes: 10
+        run: bash package/src/native/linux/tests/verify_cef_isolated.sh package/dist
+
+      # A manual dispatch may build an old tag without the shared presenter.
+      - name: Verify Spark native UI presenters
+        if: runner.os != 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-presenters.mjs') != '')
+        shell: bash
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          # Exercise the real staged GLSL on an offscreen Mesa context.
+          # Keep driver selection unchanged for desktop and scene checks.
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export HOP_TEST_GL=1 LIBGL_ALWAYS_SOFTWARE=1
+          fi
+          node package/src/hop/native/test-presenters.mjs "package/dist/$sdk/spark-native/shaders"
+
+      - name: Verify Spark X11 exposure recovery
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/fixture/exposure/check.sh') != '')
+        run: bash package/src/hop/native/fixture/exposure/check.sh package/dist
+
+      - name: Verify Linux Spark scene idle and input
+        if: matrix.platform == 'linux' && matrix.arch == 'x64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/fixture/scene/check.sh') != '')
+        timeout-minutes: 6
+        run: ZIG="$PWD/package/vendors/zig/zig" bash package/src/hop/native/fixture/scene/check.sh package/dist
+
+      # Keep the matching original Mach-O files for atos and crash reports.
+      # Separate from the electrobun-* release publication pattern.
+      - name: Archive original macOS runtime symbols
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-runtime-symbols-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-runtime-symbols
+          if-no-files-found: error
+
+      - name: Archive original Linux runtime symbols
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/linux-release-symbols.mjs') != '')
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-runtime-symbols-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux-runtime-symbols
+          if-no-files-found: error
+
+      # A manually selected older tag may predate this workflow helper.
+      # Keep the tag checkout untouched and use only the pinned helper.
+      - uses: actions/checkout@v6
+        id: legacyDesktop
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64' && github.event_name == 'workflow_dispatch' && hashFiles('scripts/prepare-windows-desktop.ps1') == ''
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: .ci-windows-desktop
+          sparse-checkout: /scripts/prepare-windows-desktop.ps1
+          sparse-checkout-cone-mode: false
+
+      - name: Prepare secondary Windows desktop shell
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.os == 'windows-11-arm' && 'github' || 'unsupported' }}
+        run: |
+          if ('${{ steps.legacyDesktop.outcome }}' -eq 'success') {
+            & ./.ci-windows-desktop/scripts/prepare-windows-desktop.ps1
+          } else {
+            & ./scripts/prepare-windows-desktop.ps1
+          }
+
+      - name: Verify Spark socket delivery on Windows and macOS
+        if: runner.os != 'Linux'
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node package/src/hop/native/test-sockets.mjs
+
+      - name: Test POSIX sidecar ownership with the release devkit
+        if: runner.os != 'Windows' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/core/test-sidecar-owner.py') != '')
+        timeout-minutes: 4
+        run: |
+          python3 -u package/src/core/test-sidecar-owner.py package/dist/launcher \
+            package/dist/libElectrobunSidecars.${{ runner.os == 'macOS' && 'dylib' || 'so' }}
+
+      # build-target.py tests the worker itself on each native host. Exercise
+      # the packaged supervisor, guest handles, signing and app teardown here.
+      - name: Test packaged Spark sidecars in both optimization modes
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-sidecars.test.mjs') != ''
+        timeout-minutes: 15
+        shell: node scripts/ci-desktop-shell.mjs {0} 850
+        env:
+          HUTCH_NO_UPDATE_CHECK: '1'
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/src/hop/native/test-sidecars.mjs package/dist --pinned
+
+      # Older tagged runners accept an absolute engine path and run on Mac.
+      - name: Test packaged Spark sidecars on legacy macOS tags
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS' && hashFiles('package/src/hop/native/test-sidecars.test.mjs') == ''
+        timeout-minutes: 10
+        env:
+          HUTCH_NO_UPDATE_CHECK: '1'
+        run: |
+          engine="$(hutch self path "$EXPECTED_HUTCH_VERSION")"
+          test "$("$engine" --version)" = "$EXPECTED_HUTCH_VERSION"
+          node package/src/hop/native/test-sidecars.mjs package/dist "$engine"
+
+      # Kitchen's releaseFast relaunch fixture compiles its own guest in a
+      # separate process. The vendored compiler is not on the runner's PATH.
+      - name: Test Spark Kitchen with the release devkit
+        if: runner.os != 'Linux'
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        shell: node scripts/ci-desktop-shell.mjs {0} 780
+        timeout-minutes: 14
+        run: node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check --relaunch-check
+
+      - name: Test Spark Kitchen with the Linux release devkit
+        if: runner.os == 'Linux'
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig
+        timeout-minutes: 14
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
+            openbox > "$RUNNER_TEMP/spark-openbox.log" 2>&1 &
+            trap "kill $! 2>/dev/null || true" EXIT
+            node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check --relaunch-check
+          '
+
+      - name: Build portable Spark browser kit
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: |
+          package/src/ui-core/build-browser.sh
+          node package/src/browser/hop/test-compiler.mjs
+          node package/src/browser/hop/test-bindings.mjs
+          ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-linux.sh
+          node package/src/browser/hop/test-network.mjs
+          node package/src/browser/hop/test-insights.mjs
+          node package/src/browser/hop/test-updates.mjs
+          node package/src/browser/hop/test-indexed.mjs
+          node package/src/browser/hop/test-thumper.mjs
+          node package/src/browser/hop/test.mjs
+          node templates/test-hop.mjs
+          node templates/test-hop-3d.mjs
+          node templates/test-tab-browser.mjs
+          node templates/test-drift-belt.mjs
+          node templates/test-moonfall.mjs
+          node templates/test-prism-break.mjs
+          node templates/test-rally-club.mjs
+          node templates/test-radiance.mjs
+          node templates/test-light-garden.mjs
+          SPARK_BROWSER_OUT="$RUNNER_TEMP/spark-browser/api/hop" node package/src/browser/hop/build.mjs
+          tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 -czf electrobun-spark-browser.tar.gz -C "$RUNNER_TEMP/spark-browser" api
+
+      - name: Verify portable Spark SDK and projected Zig host
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: |
+          # Consume the archive and the same pinned zwasm used by build-target.py.
+          sdk="$(mktemp -d)"
+          tar -xzf electrobun-spark-browser.tar.gz -C "$sdk"
+          export SPARK_BROWSER_OUT="$sdk/api/hop"
+          export ZIG="$PWD/package/vendors/zig/zig"
+          export ZWASM_SRC="$PWD/package/src/hop/native/build/targets/x86_64-linux-gnu/zwasm"
+          # Older tags still run the Naga-dependent SDK tests here.
+          if [[ -z "${ELECTROBUN_SPARK_SPIRV:-}" ]]; then
+            NAGA="$(command -v naga)"
+            export NAGA
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f package/src/hop/native/test-build-target.py ]]; then
+            python3 -B package/src/hop/native/test-build-target.py
+          fi
+          node --test package/scripts/stage-spark-sdk.test.mjs package/scripts/stage-zig-sdk.test.mjs package/scripts/verify-spark-devkit.test.mjs package/scripts/spark-bundle.test.mjs
+          node --test package/src/browser/gpu-ui/components/*.test.mjs
+          node templates/test-cursor-bunny.mjs
+          node scripts/spark-template-fuel/test.mjs
+
+      - name: Upload Spark browser kit
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        uses: actions/upload-artifact@v6
+        with:
+          name: electrobun-spark-browser
+          path: electrobun-spark-browser.tar.gz
+          if-no-files-found: error
+
+      - name: Test normal installer lifecycle on Linux
+        if: matrix.platform == 'linux'
+        timeout-minutes: 10
+        working-directory: package
+        shell: bash
+        env:
+          ELECTROBUN_REQUIRE_NORMAL_INSTALLER: '1'
+          ELECTROBUN_TEST_EXTRACTOR: dist/extractor
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
+            openbox > "$RUNNER_TEMP/installer-openbox.log" 2>&1 &
+            openbox_pid=$!
+            trap "kill $openbox_pid 2>/dev/null || true" EXIT
+            node --test src/extractor/normal-installer.integration.test.mjs
+          '
+
+      - name: Test normal installer lifecycle on Windows
+        if: matrix.platform == 'win32'
+        timeout-minutes: 10
+        working-directory: package
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        env:
+          ELECTROBUN_REQUIRE_NORMAL_INSTALLER: '1'
+          ELECTROBUN_TEST_EXTRACTOR: dist/extractor.exe
+          # The fixture installs and removes its unique known-folder/HKCU entry.
+          ELECTROBUN_TEST_DISPOSABLE_WINDOWS_USER: '1'
+        run: |
+          node --test src/extractor/normal-installer.integration.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Normal installer lifecycle failed" }
+
+      - name: Upload normal installer diagnostics
+        if: always() && (matrix.platform == 'linux' || matrix.platform == 'win32')
+        uses: actions/upload-artifact@v6
+        with:
+          name: normal-installer-diagnostics-${{ matrix.platform_name }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/normal-installer-diagnostics-*/report.json
+            ${{ runner.temp }}/namespace-windows-bridge/**
+          if-no-files-found: ignore
+
+      - name: Test unattended installation with native release artifacts
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        timeout-minutes: 10
+        working-directory: package
+        env:
+          ELECTROBUN_REQUIRE_HEADLESS_INSTALLER: '1'
+          ELECTROBUN_TEST_HEADLESS_INSTALLER: dist/headless-installer${{ matrix.platform == 'win32' && '.exe' || '' }}
+          ELECTROBUN_TEST_EXTRACTOR: dist/extractor${{ matrix.platform == 'win32' && '.exe' || '' }}
+          # This matrix uses disposable hosted users. The Windows fixture
+          # explicitly cleans its unique known-folder/HKCU registration.
+          ELECTROBUN_TEST_DISPOSABLE_WINDOWS_USER: '1'
+        run: node --test src/extractor/headless-installer.integration.test.mjs
+
+      - name: Test launcher application argument forwarding
+        timeout-minutes: 5
+        working-directory: package
+        env:
+          ELECTROBUN_TEST_LAUNCHER: dist/launcher${{ matrix.platform == 'win32' && '.exe' || '' }}
+        run: node --test src/launcher/arguments.integration.test.mjs scripts/desktop-relaunch.test.mjs
+
+      - name: Test host WebView delivery and RPC backpressure
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
+        run: node scripts/run-bun-test.js src/shared/rpc.test.ts src/shared/windows-unicode-ui.test.ts src/sdks/main/core/BrowserViewHostMessageQueue.test.ts
+        working-directory: package
+
+      - name: Prepare pinned compilers for callback isolation tests
+        run: hutch build.ts --vendor-rust-only --vendor-go-only
+        working-directory: package
+
+      - name: Test Rust Kitchen callback isolation
+        run: node scripts/test-rust-webview-observations.mjs
+        working-directory: kitchen
+
+      - name: Test Go Kitchen callback isolation
+        run: node scripts/test-go-webview-observations.mjs
+        working-directory: kitchen
+
+      - name: Test Zig Kitchen callback isolation
+        run: node scripts/test-zig-webview-observations.mjs
+        working-directory: kitchen
+
+      - name: Test Windows release validation contract
+        if: matrix.platform == 'win32'
+        run: hutch test:windows-release-contract
+        working-directory: package
+
+      # Exercise the extra certificate isolation/cleanup contract once. The
+      # signed updater E2E and batch tests still run on both architectures.
+      - name: Test Windows signing certificate lifecycle
+        if: matrix.platform == 'win32' && matrix.arch == 'x64' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        run: node --test scripts/windows-signing-test.test.mjs
+        working-directory: package
+
+      - name: Test Windows profile paths and WebView2 teardown
+        if: matrix.platform == 'win32'
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 1200
+        working-directory: package
+        run: |
+          node scripts/test-windows-profile-paths.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows profile path tests failed" }
+          node scripts/run-bun-test.js src/shared/windows-webview2-lifecycle.test.ts src/shared/windows-webview2-initialization.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 lifecycle tests failed" }
+          node scripts/test-windows-webview2-window.mjs --install-missing-runtime
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 controller ownership tests failed" }
+          node scripts/run-bun-test.js ../kitchen/src/tests/webview2-initialization-state.test.ts ../kitchen/src/tests/webview2-stacking-state.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 presentation assertion tests failed" }
+
+      - name: Verify Windows sessions and UI reattachment
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-sessions.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
+
+      - name: Verify Windows menu command routing
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-menus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows menu command routing tests failed" }
+
+      - name: Verify Windows browser behavior
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-browser-behavior.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows browser behavior tests failed" }
+
+      - name: Verify Windows WebView focus
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-webview-focus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView focus tests failed" }
+
+      - name: Verify Windows CEF teardown and resources
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          $env:ELECTROBUN_CEF_DIR = (Resolve-Path .\dist\cef).Path
+          $env:ELECTROBUN_CEF_HELPER = (Resolve-Path .\dist\process_helper.exe).Path
+          # The fixture hardlinks hundreds of MB of CEF files, so its private
+          # temporary directory must be on the release devkit's volume.
+          $env:TEMP = (Resolve-Path .\src\native\win\build).Path
+          $env:TMP = $env:TEMP
+          node scripts/test-windows-cef-lifecycle.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows CEF teardown and resources tests failed" }
+
+      - name: Test Windows release launcher identity and full exit status
+        if: matrix.platform == 'win32'
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        env:
+          ELECTROBUN_REQUIRE_TEST_LAUNCHER: '1'
+        run: |
+          $env:ELECTROBUN_TEST_LAUNCHER = (Resolve-Path .\dist\launcher.exe).Path
+          node --test src/launcher/windows_process_identity.integration.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows release launcher identity tests failed" }
+
+      - name: Test CEF remote debugging policy
+        run: hutch test:cef-debug
+        working-directory: package
+
+      - name: Test Linux native file dialog
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: hutch test:linux-native-dialog
+        working-directory: package
+
+      - name: Upload core artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: electrobun-core-${{ matrix.platform_name }}-${{ matrix.arch }}
+          path: package/electrobun-core-${{ matrix.platform_name }}-${{ matrix.arch }}.tar.gz
