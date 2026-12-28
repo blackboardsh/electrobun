@@ -2274,6 +2274,9 @@ test "native motion preference wakes an idle presenter and ignores retired attac
     const Harness = struct {
         var notify: ?MotionCb = null;
         var token: ?*anyopaque = null;
+        fn dispatch(callback: capi.ThreadCallback, ctx: ?*anyopaque) callconv(.c) void {
+            callback(ctx);
+        }
         fn handlers(_: ?*anyopaque, ctx: ?*anyopaque, _: ?PointerCb, _: ?KeyCb, _: ?TextCb, _: ?FrameCb) callconv(.c) void {
             token = ctx;
             notify = null;
@@ -2295,6 +2298,7 @@ test "native motion preference wakes an idle presenter and ignores retired attac
     const saved = native;
     defer native = saved;
     var n = TestCaretHost.callbacks();
+    n.runOnMainThread = Harness.dispatch;
     n.setUIHandlers = Harness.handlers;
     n.setUIDestroyHandler = Harness.destroy;
     n.fileDrop = null;
