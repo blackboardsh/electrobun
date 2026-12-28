@@ -1,6 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compare } from "./run.mjs";
+import { compare, singleKey } from "./run.mjs";
+test("single Windows runs isolate measured view readiness while preserving old and forced CPU keys", () => {
+  const machine = {platform:"win32", arch:"arm64", kernel:"10", cpu:"arm", runner:"test"};
+  const report = {platform:"win", requestedRenderer:"auto", samples:[{}, {}]};
+  const flags = ["--input"];
+  const legacy = singleKey("app", machine, report, flags);
+  assert.equal(legacy, JSON.stringify([1,"app","win32","arm64","10","arm","test",null,null,null,flags]));
+  assert.equal(singleKey("app", machine, {...report, requestedRenderer:"cpu"}, ["--cpu"]),
+    JSON.stringify([1,"app","win32","arm64","10","arm","test",null,null,null,["--cpu"]]));
+  report.samples[0].evidence = {mountMethod:"visible-hwnd-v1"};
+  assert.throws(() => singleKey("app", machine, report, flags), /Mixed Windows mount/);
+  report.samples[1].evidence = {mountMethod:"visible-hwnd-v1"};
+  assert.notEqual(singleKey("app", machine, report, flags), legacy);
+});
+
 test("alerts require matched history and account for noise and direction", () => {
   const current = {key:"mac", metrics:{time_ms:15,requests_per_second:70,noisy:15,better:1}};
   const samples = [5,8,10,12,15].map(noisy => ({key:"mac",metrics:{time_ms:10,requests_per_second:100,noisy,better:10}}));

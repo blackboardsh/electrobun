@@ -54,6 +54,25 @@ for (const [platform, target, ext, core, exe] of [
     assert.equal(record.profile.machine.osVersion, "1.2");
     assert.notEqual(record.key, pairedRecord({...data, osVersion: "1.3"}, machine).key);
     assert.throws(() => pairedRecord(data, host), /platform/);
+    if (platform === "win32") for (const suite of ["spark-studio", "spark-input", "spark-editor"]) {
+      const tagged = structuredClone({...data, suite});
+      const all = [...tagged.samples, ...tagged.baseline.samples];
+      for (const sample of all) sample.evidence = suite === "spark-studio" ? {} : {ackMethod: "wm-gettext-v1"};
+      const legacy = pairedRecord(tagged, machine);
+      assert.ok(!("mountMethod" in legacy.profile));
+      for (const sample of tagged.samples) sample.evidence.mountMethod = "visible-hwnd-v1";
+      assert.throws(() => pairedRecord(tagged, machine), /Mixed Windows mount/);
+      for (const sample of tagged.baseline.samples) sample.evidence.mountMethod = "visible-hwnd-v1";
+      const current = pairedRecord(tagged, machine);
+      assert.equal(current.profile.mountMethod, "visible-hwnd-v1");
+      assert.notEqual(current.key, legacy.key);
+      assert.equal(comparePaired(current, [legacy]).priorControls, 0);
+      assert.throws(() => pairedRecord({...tagged, requestedRenderer: "cpu"}, machine), /forced CPU/);
+      delete all.at(-1).evidence.mountMethod;
+      assert.throws(() => pairedRecord(tagged, machine), /Mixed Windows mount/);
+      for (const sample of all) sample.evidence.mountMethod = "unknown";
+      assert.throws(() => pairedRecord(tagged, machine), /Unknown Windows mount/);
+    }
     if (platform === "win32") for (const suite of ["spark-input", "spark-editor"]) {
       const tagged = structuredClone({ ...data, suite });
       const legacy = pairedRecord(tagged, machine);

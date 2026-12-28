@@ -30,10 +30,11 @@ gh workflow run performance.yml --ref main \
   Each kit runs both releaseSmall and releaseFast with a warmup. Two kits
   share the baseline compiler's guest and alternate in ABBA order.
 - `studio_cpu=true` forces software. Automatic rendering can fall back.
-  The Linux probe uses its own Xvfb software display. Older [Windows](windows.md)
-  kits can lack renderer markers and wait for evidence in automatic mode.
-  Prefer software for their interactive comparisons. A driver API alone
-  cannot identify physical hardware.
+  The Linux probe uses its own Xvfb software display. The [Windows](windows.md)
+  automatic probe checks the same visible view for both kits even when
+  renderer logs are unavailable. History separates these measurements
+  from earlier probes that waited for renderer evidence. A driver API
+  alone cannot identify physical hardware.
 
 ## Calibrate a comparison on one host
 

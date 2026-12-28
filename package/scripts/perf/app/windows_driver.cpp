@@ -279,7 +279,6 @@ static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle
     CloseHandle(launcher.hThread);
     Surface target;
     HANDLE child = nullptr;
-    double readyAt = -1;
     while (true) {
         check(ms(start) < 20000, "Timeout awaiting Spark PID, mount, window or CPU submission");
         check(WaitForSingleObject(launcher.hProcess, 0) == WAIT_TIMEOUT, "Early launcher exit");
@@ -295,15 +294,16 @@ static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle
             trial.spark = child;
             target.pid = log.pid;
         }
-        // Older auto-mode devkits may lack the positive D3D12 diagnostic.
-        if (log.ready && readyAt < 0) readyAt = ms(start);
-        if (child && log.ready && (log.bitmap || (!forceCpu && (log.d3d || ms(start) - readyAt >= 500)))) {
+        // Automatic mode must reach the same boundary on kits with and
+        // without renderer diagnostics. Forced CPU also verifies submission.
+        if (child && log.ready && (!forceCpu || log.bitmap)) {
             EnumDesktopWindows(desktop, Surface::top, reinterpret_cast<LPARAM>(&target));
             if (target.view) break;
         }
         pauseProbe(timer);
     }
     std::printf("mounted_view_ms %.6f\n", ms(start));
+    if (!forceCpu) std::puts("mount_method visible-hwnd-v1");
     if (fixture != L"studio") input(target, fixture == L"editor", timer, start);
     if (settle) Sleep(settle);
     if (idle) {

@@ -4,11 +4,18 @@ import { cpus, release } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { compare, pairedRecord, comparePaired, openHistory } from "./history.mjs";
+import { compare, pairedRecord, comparePaired, openHistory, windowsMountMethod } from "./history.mjs";
 
 export { compare };
 
 const dir = fileURLToPath(new URL("../../", import.meta.url));
+export function singleKey(suite, machine, report, flags) {
+  const fields = [1,suite,machine.platform,machine.arch,machine.kernel,machine.cpu,machine.runner,report.workloadSha256 ?? null,report.textBackend,report.zig,flags];
+  const mountMethod = suite === "app" ? windowsMountMethod(report) : undefined;
+  if (mountMethod !== undefined) fields.push(mountMethod);
+  return JSON.stringify(fields);
+}
+
 function run() {
   const {values: v} = parseArgs({options:{
     "scene-source":{type:"string"}, suite:{type:"string",default:"ui"}, history:{type:"string"}, "paired-history":{type:"string"}, runner:{type:"string"},
@@ -59,8 +66,7 @@ function run() {
       history.append(row);
     }
   } else {
-    // Retain the existing single-build key and history format.
-    const key = JSON.stringify([1,v.suite,machine.platform,machine.arch,machine.kernel,machine.cpu,machine.runner,report.workloadSha256 ?? null,report.textBackend,report.zig,flags]);
+    const key = singleKey(v.suite, machine, report, flags);
     report.key = key;
     if (history) {
       const row = {date,revision,key,binarySha256:report.binarySha256,metrics:report.metrics};

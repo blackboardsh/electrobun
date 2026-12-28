@@ -11,6 +11,7 @@ import windows
 
 
 START = "spawn_ms 5\r\nmount_ms 20\r\nmounted_view_ms 32\r\n"
+AUTO = "mount_method visible-hwnd-v1\n"
 CPU = "bitmap_submit_ms 30\nrenderer cpu\n"
 IDLE = "idle_ms 1000.25\ncpu_percent 0.8\nrss_bytes 1048576\nprivate_commit_bytes 900000\n"
 ACKS = "ack_method wm-gettext-v1\n" + "".join(f"ack {i} {99 if i == 1 else i - 1} {i * 200}\n" for i in range(1, 22))
@@ -47,11 +48,40 @@ class WindowsTest(unittest.TestCase):
                                  ("d3d12_submit_ms 29\nrenderer d3d12", "d3d12"),
                                  ("d3d12_submit_ms 29\nrenderer mixed", "mixed")]:
             evidence = {}
-            values = windows.parse(START + records, "studio", False, False, None, evidence)
+            values = windows.parse(START + AUTO + records, "studio", False, False, None, evidence)
             self.assertEqual(set(values), {"spawn_ms", "mount_ms", "mounted_view_ms"})
             self.assertEqual(evidence["renderer"], backend)
             if backend in ("d3d12", "mixed"):
                 self.assertEqual(evidence["startupMarkers"], {"d3d12_submit_ms": 29})
+
+    def test_automatic_readiness_is_independent_of_renderer_evidence(self):
+        for records, early, late in [
+            ("renderer unknown", {}, []),
+            ("renderer cpu", {}, ["cpu"]),
+            ("renderer d3d12", {}, ["d3d12"]),
+            ("renderer mixed", {}, ["cpu", "d3d12"]),
+            ("d3d12_submit_ms 29\nrenderer mixed", {"d3d12_submit_ms": 29}, ["cpu"]),
+            (CPU, {"bitmap_submit_ms": 30}, []),
+        ]:
+            with self.subTest(records=records):
+                evidence = {}
+                values = windows.parse(START + AUTO + records.rstrip() + "\n" + ACKS, "input", False, False, [], evidence)
+                self.assertEqual(values["mounted_view_ms"], 32)
+                self.assertEqual(values["first_interactive_ms"], 200)
+                self.assertEqual(evidence["mountMethod"], "visible-hwnd-v1")
+                self.assertEqual(evidence["ackMethod"], "wm-gettext-v1")
+                self.assertEqual(evidence["startupMarkers"], early)
+                self.assertEqual(evidence["lateRenderers"], late)
+
+    def test_reject_mixed_protocols_and_inconsistent_markers(self):
+        for method in ("", "mount_method backend-v0\n", AUTO * 2):
+            with self.subTest(method=method), self.assertRaises(ValueError):
+                windows.parse(START + method + CPU, "studio", False, False, None, {})
+        with self.assertRaises(ValueError):
+            windows.parse(START + AUTO + CPU, "studio", True, False, None, {})
+        for records in ["d3d12_submit_ms 35\nrenderer d3d12", "bitmap_submit_ms 30\nrenderer unknown"]:
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                windows.parse(START + AUTO + records, "studio", False, False, None, {})
 
     def test_warmup_ack_excluded_from_distribution(self):
         for fixture, setup in [("input", ""), ("editor", "caret_ready_ms 100\n")]:
