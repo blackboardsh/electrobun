@@ -118,11 +118,11 @@ async function main() {
     assert.equal(info.channel, 'canary')
     assert.equal(info.identifier, id + '.canary')
     assert.ok(info.hash && info.version)
-    for (const metadata of [build, info]) {
-      assert.equal(metadata.updateAuthority ?? 'direct', 'direct')
-      assert.equal(metadata.managed.appId, managed.appId)
-      assert.equal(metadata.managed.apiUrl, managed.apiUrl)
-    }
+    // The build enables the control. Version metadata owns the update route.
+    assert.equal(build.updateAuthority, 'direct')
+    assert.equal(info.updateAuthority, 'direct')
+    assert.equal(info.managed.appId, managed.appId)
+    assert.equal(info.managed.apiUrl, managed.apiUrl)
     assert.ok(!existsSync(join(bundle, 'bin', 'spark-guest.dll')))
     const wasm = new WebAssembly.Module(readFileSync(join(resources, 'main.wasm')))
     const imports = WebAssembly.Module.imports(wasm).filter(i => i.module === 'hop').map(i => i.name)
