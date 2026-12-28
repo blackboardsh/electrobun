@@ -211,13 +211,13 @@ def parse_input_frames(log, pacing=None):
     # Exclude a partial line at the drain deadline.
     lines = log.rpartition(b"\n")[0].decode("utf-8", "replace").splitlines()
     if pacing is not None and b"Studio editor " in log:
-        intervals = re.findall(rb"Studio editor (\d+) (\d+) (\d+) (\d+) (\d+)\n", log)
+        intervals = re.findall(rb"Studio editor (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\n", log)
         if [int(row[0]) for row in intervals] != INPUT_SEQUENCE:
             raise RuntimeError("Missing per-input editor timings")
         pacing["editorDelayMs"] = int(os.environ.get("STUDIO_EDITOR_DELAY","0"))
         pacing["editorSteps"] = [
-            dict(index=int(i), insertMs=int(a)/1e6, firstPollMs=int(b)/1e6, polls=int(c), replyMs=int(d)/1e6)
-            for i,a,b,c,d in intervals]
+            dict(index=int(i), insertMs=int(a)/1e6, firstPollMs=int(b)/1e6, polls=int(c), replyMs=int(d)/1e6, titleStartMs=int(e)/1e6, setTitleMs=int(f)/1e6, spinUs=int(g)/1e3)
+            for i,a,b,c,d,e,f,g in intervals]
     return list(metal.input_frames(lines, [float(stamp) for _, stamp in events], pacing=pacing))
 
 

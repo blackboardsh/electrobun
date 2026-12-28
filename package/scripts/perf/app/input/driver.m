@@ -12,6 +12,32 @@ static int completed, attempts;
 static uint64_t insertNs, firstPollNs;
 static unsigned polls;
 static BOOL settled;
+#import <objc/runtime.h>
+typedef void (*SetTitleFn)(id, SEL, NSString *);
+static SetTitleFn originalTitle;
+static uint64_t titleStartNs, titleEndNs;
+static void measureTitle(id win, SEL command, NSString *title) {
+    uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    originalTitle(win, command, title);
+    titleStartNs = t;
+    titleEndNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+static void instrumentTitle(NSWindow *window) {
+    if (originalTitle) return;
+    Class cls = window.class;
+    SEL key = @selector(setTitle:);
+    Method m = class_getInstanceMethod(cls, key);
+    originalTitle = (SetTitleFn)method_getImplementation(m);
+    class_replaceMethod(cls, key, (IMP)measureTitle, method_getTypeEncoding(m));
+}
+// A dependent integer loop directly after the reported acknowledgment.
+// Measure scheduling and effective CPU speed. Does not query hardware counters.
+static uint64_t afterReply(void) {
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t cycles = 49152;
+    __asm__ volatile("1: subs %0, %0, #1\n b.ne 1b" : "+r"(cycles) : : "cc");
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+}
 #endif
 
 #ifndef EDITOR_CARET
@@ -77,7 +103,9 @@ static void observeReply(NSWindow *window, NSString *expected, NSString *reply,
         // Only accepted dispatches count. Close the last observation
         // window on the same schedule as the other input intervals.
 #ifdef EDITOR_CARET
-        fprintf(stderr, "Studio editor %d %llu %llu %u %llu\n", completed, (unsigned long long)insertNs, (unsigned long long)firstPollNs, polls, (unsigned long long)elapsed);
+        fprintf(stderr, "Studio editor %d %llu %llu %u %llu %llu %llu %llu\n", completed, (unsigned long long)insertNs, (unsigned long long)firstPollNs, polls, (unsigned long long)elapsed,
+                (unsigned long long)(titleStartNs > start ? titleStartNs - start : 0),
+                (unsigned long long)(titleEndNs - titleStartNs), (unsigned long long)afterReply());
 #endif
         fprintf(stderr, "Studio dispatch %d %.9f\n", completed, dispatched);
         if (completed > samples) {
@@ -141,6 +169,10 @@ static void press(void) {
 #endif
     // The document is ASCII. Set the initial insertion point with a single
     // zero-length replacement. Timed edits use the editor's own moving caret.
+#ifdef INPUT_METAL_TIMING
+    instrumentTitle(window);
+    titleStartNs = titleEndNs = 0;
+#endif
     NSRange target = NSMakeRange(completed ? NSNotFound : EDITOR_CARET, 0);
 #else
     NSView *view = window.contentView;
