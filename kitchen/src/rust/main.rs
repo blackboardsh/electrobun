@@ -3416,6 +3416,40 @@ fn run_utils_clipboard_round_trip_test() -> Result<(), String> {
     if read != text {
         return Err(format!("clipboard round trip mismatch: {read}"));
     }
+    // Re-encoding can change everything after the signature, IHDR length,
+    // type and 2x1 dimensions. The driver checks the red and blue pixels.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0xf4,
+        0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00, 0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    state.core.clipboard_write_png(PNG)?;
+    let image = state
+        .core
+        .clipboard_read_png()?
+        .ok_or_else(|| "clipboard returned no PNG".to_string())?;
+    // Restore the text before inspecting the SDK-owned bytes.
+    state.core.clipboard_write_text(text)?;
+    if image.len() < 33 || !image.starts_with(&PNG[..24]) {
+        return Err(format!("expected a 2x1 PNG, got {} bytes", image.len()));
+    }
+    let hex: String = image.iter().map(|byte| format!("{byte:02x}")).collect();
+    println!("EB_PNG rust {hex}");
+
+    // The runner is created first. This test does not create another window.
+    let ids = state.core.list_window_ids()?;
+    let id = ids
+        .first()
+        .ok_or_else(|| "Kitchen window missing".to_string())?;
+    let bounds = state.core.get_window_content_bounds(*id)?;
+    if !(bounds.width > 0.0 && bounds.height > 0.0) {
+        return Err(format!(
+            "invalid Kitchen window content bounds: {}x{}",
+            bounds.width, bounds.height
+        ));
+    }
     Ok(())
 }
 
