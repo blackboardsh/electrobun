@@ -717,20 +717,24 @@ fn onFileDrop(ctx: ?*anyopaque, x: f64, y: f64, name: ?[*:0]const u8) callconv(.
     return accepted;
 }
 
-// The native window can accept input before its first paced frame. Hit
-// regions and autofocus both come from Ui.update. Build the initial display
-// list on demand, leaving surface configuration and submission to onFrame.
+// publish() requests a frame before Spark mounts its template. An empty
+// scene can already handle controls, but its layout cannot hit mounted UI.
+fn hasInputContent(ui: *const ui_mod.Ui) bool {
+    const root = ui.doc.documentElement();
+    if (root == 0) return false;
+    const body = ui.doc.node(root).last_child;
+    return body != 0 and (ui.doc.node(body).tag != ui.doc.atoms.body or
+        ui.doc.node(body).first_child != 0 or ui.pending_autofocus != 0);
+}
+
+// Input can arrive before the first paced frame with content. Hit regions
+// and autofocus both come from Ui.update. Build the initial display list
+// on demand, leaving surface configuration and submission to onFrame.
 fn prepareFirstInput(hv: *View, ui: *ui_mod.Ui) bool {
     if (hv.input_layout_ready) return true;
     if (hv.in_frame) return false;
     const n = native orelse return true;
-    // An empty host can already accept scene controls. Keep preparation
-    // pending for the first input after the application mounts its content.
-    const root = ui.doc.documentElement();
-    if (root == 0) return true;
-    const body = ui.doc.node(root).last_child;
-    if (body != 0 and ui.doc.node(body).tag == ui.doc.atoms.body and
-        ui.doc.node(body).first_child == 0 and ui.pending_autofocus == 0) return true;
+    if (!hasInputContent(ui)) return true;
     const ctx = callbackContext(hv);
     hv.preparing_input = true;
     defer if (liveView(ctx)) |current| {
@@ -747,7 +751,7 @@ fn prepareFirstInput(hv: *View, ui: *ui_mod.Ui) bool {
     _ = ui.update() catch return false;
     // Autofocus can call application code and retire the attachment.
     if (liveView(ctx) != hv or uiOf(hv) != ui) return false;
-    hv.input_layout_ready = true;
+    hv.input_layout_ready = hasInputContent(ui);
     return true;
 }
 
@@ -955,6 +959,14 @@ fn textEvent(ctx: ?*anyopaque, kind: u32, text: []const u8, selection: ime.Selec
     if (liveView(ctx)) |view| if (native) |n| view.request(n);
 }
 
+// register and retireView install and clear this attachment's unique callback
+// ID. Recheck it in constant time after callbacks without touching a retired
+// View or scanning the other windows.
+fn frameInstance(ui_id: u32, ctx: ?*anyopaque) ?*capi.Instance {
+    const inst = capi.instance(ui_id) orelse return null;
+    return if (inst.request_frame_ctx == ctx) inst else null;
+}
+
 fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     _ = t;
     capi.lock();
@@ -962,16 +974,20 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     const hv = liveView(ctx) orelse return;
     const queue = hv.queue();
     if (queue) |q| q.received();
-    if (hv.preparing_input) return;
+    if (hv.preparing_input or hv.in_frame) return;
     const profile = if (queue) |q| q.counters else null;
+    const ui_id = hv.ui_id;
     const ui = uiOf(hv) orelse return;
     const n = native orelse return;
     hv.in_frame = true;
-    defer hv.in_frame = false;
+    defer if (frameInstance(ui_id, ctx) != null) {
+        hv.in_frame = false;
+    };
     var w: f64 = 0;
     var h: f64 = 0;
     var scale: f64 = 2;
     n.getMetrics(hv.view, &w, &h, &scale);
+    if (frameInstance(ui_id, ctx) == null) return;
     hv.zero_sized = w < 1 or h < 1;
     if (hv.zero_sized) {
         hv.force = true;
@@ -991,25 +1007,34 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     }
     if (!hv.configured) {
         if (hv.presenter == null) configurePresent(hv, ui, n);
+        if (frameInstance(ui_id, ctx) == null) return;
         hv.configured = true;
-        hv.input_layout_ready = true;
     }
     const update_start = now();
     ui.tick(update_start - hv.start);
-    const changed = ui.update() catch false;
+    const updated: ?bool = ui.update() catch null;
+    // Autofocus may retire or replace the attachment inside update().
+    const inst = frameInstance(ui_id, ctx) orelse return;
+    if (!hv.input_layout_ready and updated != null) hv.input_layout_ready = hasInputContent(ui);
+    const changed = updated orelse false;
     if (profile) |p| {
         p.callbacks += 1;
         p.changed += @intFromBool(changed);
         p.update_ms += (now() - update_start) * 1000;
     }
-    if (capi.instance(hv.ui_id)) |inst| capi.reportWatchedRects(inst);
+    if (inst.watches.count() != 0) {
+        capi.reportWatchedRects(inst);
+        if (frameInstance(ui_id, ctx) == null) return;
+    }
     var retry = false;
     if (changed or hv.force or hv.capture_requested) {
         hv.force = false;
         const presented = render(hv, ui) catch |e| failed: {
+            if (frameInstance(ui_id, ctx) == null) return;
             if (!hv.render_failed) std.log.warn("ebui render failed ({}), retrying once", .{e});
             break :failed false;
         };
+        if (frameInstance(ui_id, ctx) == null) return;
         // update() may have consumed all dirty flags. Retry once, then
         // keep the frame and capture pending for the next natural wake.
         if (presented) {
@@ -1027,10 +1052,14 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
             hv.capture_h = hv.px_h;
         }
     }
-    if (hv.a11y_active and ui.doc.version != hv.a11y_version and now() - hv.a11y_time > 0.1) pushA11y(hv, ui, false);
+    if (hv.a11y_active and ui.doc.version != hv.a11y_version and now() - hv.a11y_time > 0.1) {
+        pushA11y(hv, ui, false);
+        if (frameInstance(ui_id, ctx) == null) return;
+    }
     var animate = false;
     if (hv.presenter) |p| if (p.scene_frame) |frame| {
         animate = frame(now(), w, h, scale);
+        if (frameInstance(ui_id, ctx) == null) return;
     };
     hv.scheduleNext(ui, n, animate or retry);
 }
@@ -1038,7 +1067,10 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
 fn pushA11y(hv: *View, ui: *ui_mod.Ui, requested: bool) void {
     const n = native orelse return;
     const f = n.setA11yTree orelse return;
+    const ui_id = hv.ui_id;
+    const ctx = callbackContext(hv);
     _ = ui.update() catch return;
+    if (frameInstance(ui_id, ctx) == null) return;
     const changed = hv.semantic.update(gpa, ui) catch return;
     hv.a11y_version = ui.doc.version;
     hv.a11y_time = now();
@@ -1289,7 +1321,7 @@ const TestCaretHost = struct {
         defer hv.in_frame = false;
         ui.tick(time);
         _ = try ui.update();
-        hv.input_layout_ready = true;
+        if (!hv.input_layout_ready) hv.input_layout_ready = hasInputContent(ui);
         hv.scheduleNext(ui, native.?, false);
     }
 };
@@ -1336,6 +1368,82 @@ test "a press before the first frame hits the mounted button without presenting"
     onPointer(ctx, 2, 20, 20, 0, 0, 0);
     try t.expectEqual(2, clicks);
     try t.expectEqual(3, h.metric_reads);
+}
+
+test "an empty first frame leaves button hits and editor autofocus pending until mount" {
+    const t = std.testing;
+    const Probe = struct {
+        fn click(ctx: ?*anyopaque, _: *events.Event) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+        fn draw(_: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {}
+    };
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    const First = enum { press, text, frame };
+    for ([_]First{ .press, .text, .frame }) |first| {
+        const id = capi.ebui_create();
+        try t.expect(id != 0);
+        defer capi.ebui_destroy(id);
+        const ui = capi.engine(id).?;
+        var h = TestCaretHost{ .extent = 320 };
+        var hv = h.view(id);
+        hv.start = now();
+        hv.presenter = .{ .draw = Probe.draw, .release = undefined };
+        _ = try register(&hv, ui, native.?);
+        defer _ = retireView(id);
+        const ctx = callbackContext(&hv);
+        onFrame(ctx, 0);
+        try t.expect(hv.configured and hv.frames == 1 and !hv.input_layout_ready);
+
+        try ui.setHtml("<body style='margin:0'><button id='go' style='width:120px;height:60px'>Go</button><input id='field' autofocus></body>");
+        const field = ui.doc.elementById("field");
+        var clicks: usize = 0;
+        _ = try ui.ix.addListener(ui.doc.elementById("go"), .click, Probe.click, &clicks);
+        if (first == .frame) onFrame(ctx, 0);
+        if (first != .press) {
+            onText(ctx, 0, "x", 1);
+            try t.expectEqualStrings("x", ui.ix.value(field));
+        }
+        onPointer(ctx, 1, 20, 20, 0, 0, 0);
+        onPointer(ctx, 2, 20, 20, 0, 0, 0);
+        try t.expectEqual(1, clicks);
+        try t.expect(hv.input_layout_ready and h.metric_reads == 2);
+        try t.expectEqual(@as(u64, if (first == .frame) 2 else 1), hv.frames);
+    }
+}
+
+test "retirement from autofocus during the first mounted frame cancels presentation" {
+    const t = std.testing;
+    const Probe = struct {
+        fn focus(ctx: ?*anyopaque, _: *events.Event) void {
+            const hv: *View = @ptrCast(@alignCast(ctx.?));
+            _ = retireView(hv.ui_id);
+        }
+        fn draw(_: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {}
+    };
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    var h = TestCaretHost{ .extent = 320 };
+    var hv = h.view(id);
+    hv.start = now();
+    hv.presenter = .{ .draw = Probe.draw, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    onFrame(ctx, 0);
+    try ui.setHtml("<input id='field' autofocus>");
+    _ = try ui.ix.addListener(ui.doc.elementById("field"), .focus, Probe.focus, &hv);
+    h.immediate = 0;
+    onFrame(ctx, 0);
+    try t.expect(liveView(ctx) == null and hv.frames == 1 and h.immediate == 0);
 }
 
 test "first press uses attachment metrics despite a detached layout at a different size" {
