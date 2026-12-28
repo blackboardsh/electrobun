@@ -65,10 +65,6 @@ jobs:
             assert.equal(run.head_branch, process.env.GITHUB_REF_NAME);
             assert.equal(run.repository.full_name, process.env.GITHUB_REPOSITORY);
           '
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-          use-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
@@ -76,6 +72,10 @@ jobs:
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
+      # The Spark compiler and the SDK fixtures must share this exact installation.
+      - uses: ./.github/actions/managed-compiler
+        with:
+          add-to-path: 'true'
       - uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
