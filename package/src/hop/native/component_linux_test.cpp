@@ -29,6 +29,7 @@ static int handles[16];
 static Display *host = (Display *)&handles[0], *connection = (Display *)&handles[1];
 static const char *renderer = "hardware";
 static bool eglAvailable, failWait, failLink;
+static unsigned eglLoads;
 static Window nextPixmap = 10, background;
 static unsigned pixmaps, presented, uploadedImages, uploadedRows, nextName, offset, drawn, restores, blits;
 static int liveConnections;
@@ -50,7 +51,10 @@ static void (*disposeTimer)(void *);
 
 static void *load(const char *name, int) {
     if (!strcmp(name, "libNativeWrapper.so")) return nullptr; // exercise CEF lookup
-    if (!strcmp(name, "libEGL.so.1") && !eglAvailable) return nullptr;
+    if (!strcmp(name, "libEGL.so.1")) {
+        ++eglLoads;
+        if (!eglAvailable) return nullptr;
+    }
     return handles;
 }
 
@@ -352,6 +356,29 @@ int main() {
         assert(componentNativeRender(ui, 1, 1, 1, &pixel, 4, true, nullptr, 0, nullptr, 0));
     };
     assert(!componentNativeCreate(33, handles) && !componentNativeCreate(0, nullptr));
+    // Keep the software driver requested by the offscreen pixel fixture
+    // separate from the fake accelerated host below.
+    const char *env = getenv("LIBGL_ALWAYS_SOFTWARE");
+    char *savedDriver = env ? strdup(env) : nullptr;
+    assert(!env || savedDriver);
+    setenv("HOP_FORCE_CPU", "0", 1);
+    eglAvailable = true;
+    const char *software[] = {"1", "true"};
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        setenv("LIBGL_ALWAYS_SOFTWARE", software[slot], 1);
+        auto *ui = (LinuxUI *)componentNativeCreate(slot, handles);
+        assert(ui && componentNativeSoftware(ui) && !eglLoads);
+        cpu(ui);
+        componentNativeDestroy(ui);
+        assert(!liveConnections && !pixmaps);
+    }
+    assert(presented == 2);
+    presented = 0;
+#ifdef HOP_SPARK_RUNNER
+    assert(webkitFallbacks == (vs_main_glsl && fs_main_glsl ? 1 : 0));
+    webkitFallbacks = 0;
+#endif
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
     for (unsigned i = 0; i < 2; ++i) {
         eglAvailable = i == 0;
         setenv("HOP_FORCE_CPU", i == 0 ? "1" : "0", 1);
@@ -389,11 +416,16 @@ int main() {
     const char *glTest = getenv("HOP_TEST_GL");
     const bool pixels = glTest && !strcmp(glTest, "1");
     if (pixels) assert(vs_main_glsl && fs_main_glsl && "Generate GLSL with Naga for the OpenGL test");
-    if (!vs_main_glsl) return 0;
+    if (!vs_main_glsl) {
+        free(savedDriver);
+        return 0;
+    }
 
     eglAvailable = true;
+    setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
     auto *ui = (LinuxUI *)componentNativeCreate(32, handles);
     assert(ui && !componentNativeSoftware(ui) && restores == 1);
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
     unsigned char glyph[] = {41, 82};
     componentNativeAtlas(ui, 0, 1, 3, 2, 1, glyph);
     memset(glyph, 0, sizeof(glyph));
@@ -447,5 +479,9 @@ int main() {
     failWait = false;
     renderer = "hardware";
     pictureBudget();
+    if (savedDriver) {
+        setenv("LIBGL_ALWAYS_SOFTWARE", savedDriver, 1);
+        free(savedDriver);
+    }
     if (pixels) opacityPixels();
 }
