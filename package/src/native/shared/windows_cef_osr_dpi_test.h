@@ -7,6 +7,23 @@
 namespace osrDpiTest {
 constexpr int origin = 40;
 constexpr COLORREF matteColor = RGB(32, 64, 96);
+constexpr char url[] = "views://resource/osr-dpi.html";
+static std::atomic<int> navigationPhase[2]{};
+
+static void navigation(uint32_t id, uint32_t phase, const char* page, int32_t status, const char* reason) {
+    if (id != 81 && id != 82) return;
+    if (phase != 7 && (!page || std::strcmp(page, url))) return;
+    auto& current = navigationPhase[id - 81];
+    const int previous = current.load();
+    std::fprintf(stderr, "OSR navigation view=%u phase=%u status=%d reason=%s\n",
+                 id, phase, status, reason ? reason : "");
+    // Require start, commit and successful main-document finish for this view.
+    if ((previous == 0 && phase == 1) || (previous == 1 && phase == 3) ||
+        (previous == 3 && phase == 4 && (status == 0 || (status >= 200 && status < 300))))
+        current = static_cast<int>(phase);
+    else
+        current = -1;
+}
 
 struct Screen {
     COLORREF control = CLR_INVALID, clear = CLR_INVALID, opaque = CLR_INVALID, half = CLR_INVALID;
@@ -57,7 +74,8 @@ static void check(HMODULE module, Init init, State state, Drained drained) {
         WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler);
     auto create = symbol<Create>(module, "createWindowWithFrameAndStyleFromWorker");
     auto probe = symbol<bool(*)(uint32_t, UINT, OSRDpiProbe*)>(module, "cefTestOSRDpi");
-    auto navigate = symbol<void(*)(void*, const char*)>(module, "loadURLInWebView");
+    auto subscribe = symbol<void(*)(navigationTest::Handler)>(module, "setWebviewLifecycleHandler");
+    auto evaluate = symbol<void(*)(void*, const char*)>(module, "evaluateJavaScriptWithNoCompletion");
     WNDCLASSW background{};
     background.lpfnWndProc = DefWindowProcW;
     background.hInstance = GetModuleHandleW(nullptr);
@@ -81,10 +99,17 @@ static void check(HMODULE module, Init init, State state, Drained drained) {
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         require(owner && SetWindowPos(owner, HWND_TOP, origin, origin, 320, 192,
             SWP_SHOWWINDOW | SWP_NOACTIVATE), "Show borderless transparent Electrobun owner");
-        void* view = init(id, owner, "cef", "about:blank", 0, 0, 320, 192, full, "",
+        // CEF already bootstraps about:blank. Request the fixture once through
+        // the normal initial URL path and await its own navigation events.
+        subscribe(navigation);
+        void* view = init(id, owner, "cef", url, 0, 0, 320, 192, full, "",
             nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", true, true);
         require(view != nullptr, "Create transparent test view");
         until([&] { return state(id).GetNamedBoolean(L"ready"); }, "OSR test browser never became ready");
+        const auto& phase = navigationPhase[id - 81];
+        until([&] { const auto p = phase.load(); return p == 4 || p < 0; }, "OSR fixture navigation timed out");
+        subscribe(nullptr);
+        require(phase == 4, "OSR fixture navigation failed before DPI measurement");
         bool first = true;
         for (UINT dpi : {96u, 120u, 144u, 192u, 144u, 120u, 96u}) {
             const int width = MulDiv(320, dpi, 96), height = MulDiv(192, dpi, 96);
@@ -96,7 +121,9 @@ static void check(HMODULE module, Init init, State state, Drained drained) {
                 if (ok) SendMessageW(owner, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
             });
             require(ok, "Arm private OSR DPI observation");
-            if (first) navigate(view, "views://resource/osr-dpi.html");
+            // Only the loaded document can acknowledge the baseline by
+            // revealing both CSS markers. Later paints come from DPI alone.
+            if (first) evaluate(view, "document.getElementById('osr-fixture').hidden = false");
             const auto deadline = GetTickCount64() + (first ? 8000 : 2500);
             first = false;
             Screen screen{};

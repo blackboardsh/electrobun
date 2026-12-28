@@ -55,7 +55,7 @@ if (process.platform !== "win32") {
         @media (width:320px) and (height:192px) {
           #half { left:65%; background:rgba(255,255,255,0.5) }
         }
-      </style><div id="center"></div><div id="half"></div>`);
+      </style><main id="osr-fixture" hidden><div id="center"></div><div id="half"></div></main>`);
     // Keep a tall, solid viewport on screen. The print layout exposes both
     // page links checked by cef_output_pdf_fixture.h.
     writeFileSync(join(views, "output.html"), `<!doctype html><style>
