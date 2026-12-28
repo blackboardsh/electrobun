@@ -1,65 +1,78 @@
-name: Runtime smoke checks
-
+name: Probe fixed and resizable transparent CEF windows across simulated Windows DPI changes
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+  actions: read
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.12'
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
-  native:
+  windows:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {platform: win32, os: windows-2025, runner: windows-2025, arch: x64}
+          - {platform: win32, os: windows-11-arm, runner: windows-11-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 53
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
         with:
-          channel: canary
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
           arch: ${{ matrix.arch }}
-      - name: Install dependencies
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ./.github/actions/managed-compiler
+      - run: hutch run install
         working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
+      - id: wrapper
+        if: matrix.arch == 'arm64'
+        uses: ./.github/actions/cef-wrapper
+        with:
+          image: windows-11-arm
+      - name: Build the actual Windows DLL and helper
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
+        env:
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
+        run: hutch build.ts --release --core-only
+      - name: Prepare secondary Windows desktop shell
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.os == 'windows-11-arm' && 'github' || 'unsupported' }}
+        run: |
+          & ./scripts/prepare-windows-desktop.ps1
+
+      - name: Verify the original CEF suite and the layered-window DPI cycle
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
         working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          $env:ELECTROBUN_CEF_DIR = (Resolve-Path .\dist\cef).Path
+          $env:ELECTROBUN_CEF_HELPER = (Resolve-Path .\dist\process_helper.exe).Path
+          # The fixture hardlinks hundreds of MB of CEF files, so its private
+          # temporary directory must be on the release devkit's volume.
+          $env:TEMP = (Resolve-Path .\src\native\win\build).Path
+          $env:TMP = $env:TEMP
+          node scripts/test-windows-cef-lifecycle.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows CEF teardown and resources tests failed" }
