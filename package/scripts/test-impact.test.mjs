@@ -3343,6 +3343,59 @@ test("whole-file platform guards constrain unit VMs while portable assertions st
 	}
 });
 
+test("managed checks follow their own chained Bun command independently from the full VM and updater lists", () => {
+	const config = "package/hutch.config.ts";
+	const core = src + "sdks/main/core/";
+	const pairs = [
+		[src + "shared/naming.ts", src + "shared/naming.test.ts"],
+		[core + "InstallationConfig.ts", core + "InstallationConfig.test.ts"],
+		[core + "InsightsConfig.ts", core + "InsightsConfig.test.ts"],
+		[core + "UpdaterClient.ts", core + "UpdaterFacade.test.ts"],
+	];
+	const exportsTest = src + "shared/devkit-sdk-exports.test.ts";
+	const updaterOnly = core + "UtilsInstalledRoot.test.ts";
+	const all = ["linux", "macos", "win"];
+	const tree = trackedFiles(config, "package/scripts/test-vm.ts", ...pairs.flat(), exportsTest, updaterOnly);
+	const removed = { revision: "removed", files: new Map(tree.files).set(config,
+		tree.files.get(config).replace(/("test:managed-services":\s*"[^"]*?)node scripts\/run-bun-test\.js/, "$1echo")) };
+	for (const input of [...pairs.flat(), exportsTest]) {
+		assert.deepEqual(targets(analyze(removed, removed, [input]), "test:managed-services"), [], input);
+		for (const [base, head] of [[removed, tree], [tree, removed]]) {
+			const report = analyze(base, head, [input]);
+			assert.deepEqual(targets(report, "test:managed-services"), all, input);
+			const hit = report.recommendations.find(r => r.suite === "test:managed-services");
+			assert.equal(hit.revision, tree.revision);
+			assert.deepEqual(hit.chain, pairs.find(([source]) => source === input) ?? [input]);
+			assert.equal(report.requiredCoverage, "full");
+		}
+	}
+	const report = analyze(tree, tree, [updaterOnly]);
+	assert.deepEqual(targets(report, "test:vm"), all);
+	assert.deepEqual(targets(report, "test:managed-services"), []);
+});
+
+test("managed devkit exports resolve focused entries against the manifest of each revision", () => {
+	const manifest = "package/package.json";
+	const fixture = src + "shared/devkit-sdk-exports.test.ts";
+	const tray = src + "sdks/main/entries/tray.ts";
+	const other = src + "sdks/main/entries/insights.ts";
+	const tree = trackedFiles("package/hutch.config.ts", "package/scripts/test-vm.ts", manifest, fixture, tray, other);
+	const metadata = JSON.parse(tree.files.get(manifest));
+	metadata.exports["./main/tray"] = metadata.exports["./main/insights"];
+	const moved = { revision: "moved", files: new Map(tree.files).set(manifest, JSON.stringify(metadata)) };
+	for (const [current, active, unused] of [[tree, tray, other], [moved, other, tray]]) {
+		assert.deepEqual(targets(analyze(current, current, [unused]), "test:managed-services"), []);
+		for (const input of [manifest, active]) {
+			const report = analyze(current, current, [input]);
+			assert.deepEqual(report.recommendations.find(r => r.suite === "test:managed-services").chain, [input, fixture]);
+			if (input === manifest) {
+				assert.deepEqual(report.recommendations.find(r => r.suite === "test:vm").chain, [manifest, fixture]);
+				assert.ok(report.fallback.some(reason => reason.includes(manifest)));
+			}
+		}
+	}
+});
+
 test("the shared WebView mock reaches every subprocess and the live desktop preflight", () => {
 	const root = src + "sdks/main/";
 	const shared = root + "__tests__/webviewLifecycle.fixture.ts";

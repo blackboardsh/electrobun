@@ -10,6 +10,7 @@ const platforms = ["linux", "macos", "win"];
 const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|py|sh)$/;
 // Load only known shared fixtures, without exempting them from policy fallback.
 const resourceRoutes = src + "sdks/zig/resource-routes.txt";
+const packageManifest = "package/package.json";
 const dataFixtures = new Set([src + "sdks/zig/sidecar-protocol-v1.json", src + "config/fixtures/sidecars.json", resourceRoutes]);
 const fixture = /(?:[._]test\.|\/test[-.])/;
 const unitFixture = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
@@ -324,7 +325,7 @@ const featureEdges = [];
 // Synthetic projects compile the SDK sources through Hutch. They have no
 // package.json import graph pointing back at the runtime or staged devkit.
 for (const runner of packagedSidecars.keys()) {
-	for (const input of ["package/hutch.config.ts", "package/package.json", "package/build.ts",
+	for (const input of ["package/hutch.config.ts", packageManifest, "package/build.ts",
 		".github/actions/install-hutch/action.yml", "scripts/ci-desktop-shell.mjs", sdkArchitecture,
 		...["launcher/main.zig", "core/sidecar_abi.zig", "core/sidecar_fixture.zig",
 			"sdks/main/core/Sidecar.ts", "sdks/hop/starter/icon.png", "sdks/hop/starter/icon.ico",
@@ -713,7 +714,7 @@ function snapshot(cwd, commit) {
 		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/") ||
 			file.startsWith(uiData)) inputPaths.add(file);
 		return { file, mode, oid };
-	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
+	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
 		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction ||
 		file === namespaceAction || file === managedAction || file === warmWorkflow) && mode.startsWith("100"));
@@ -1114,20 +1115,26 @@ function scriptContracts(files, consumers) {
 	}
 	// Mirror run-bun-test.js and resolveTestArgs in run-cottontail-test.js.
 	// Directory expansion excludes node:test. Explicit paths pass through.
+	function bunFiles(command, visit) {
+		const roots = command.split("&&")
+			.flatMap(step => step.trim().match(/^node scripts\/run-bun-test\.js\s+(.+)$/)?.[1].split(/\s+/) ?? [])
+			.filter(root => /^[\w./-]+$/.test(root)).map(root => path.join("package", root).replace(/\/$/, ""));
+		if (!roots.length) return;
+		for (const [file, body] of files) {
+			if (!unitFixture.test(file) || !roots.some(root => root === file ||
+				(file.startsWith(root + "/") && !/\bfrom\s+["']node:test["']/.test(body)))) continue;
+			visit(file, file === textBitmap ? ["macos"] : unitHosts(body));
+		}
+	}
 	const unit = config.match(unitTask)?.[2] ?? "";
-	const roots = unit.match(/^node scripts\/run-bun-test\.js ([^&]+)/)?.[1].trim().split(/\s+/)
-		.filter(root => /^[\w./-]+$/.test(root)).map(root => path.join("package", root).replace(/\/$/, "")) ?? [];
 	const activeVm = vm.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
 	const runsUnit = /\bcommand:\s*hutchBinary,\s*args:\s*\[\s*["']test:unit["']\s*\]/.test(activeVm);
 	function unitFile(file, hosts = platforms) {
 		register(file, "test:unit", hosts);
 		if (runsUnit) register(file, "test:vm", hosts);
 	}
-	for (const [file, body] of files) {
-		if (!unitFixture.test(file) || !roots.some(root => root === file ||
-			(file.startsWith(root + "/") && !/\bfrom\s+["']node:test["']/.test(body)))) continue;
-		unitFile(file, file === textBitmap ? ["macos"] : unitHosts(body));
-	}
+	bunFiles(unit, unitFile);
+	bunFiles(commandFor("test:managed-services"), (file, hosts) => register(file, "test:managed-services", hosts));
 	// Some Node fixtures excluded by directory expansion are explicitly
 	// invoked by the chained native tasks, before any platform-specific code.
 	if (/&&\s*\$\{nativeUnitFixtureCommands\}/.test(unit)) {
@@ -1346,6 +1353,23 @@ function reverseGraph(files, inputPaths, includes) {
 					contractImports.get(candidate).add(file);
 				}
 				return candidate;
+			}
+		}
+		// The managed export fixture bundles a temporary consumer. Resolve
+		// only the public specifiers used by the fixture, through this tree's
+		// export map, back to the sources it stages under dist/api.
+		if (file === src + "shared/devkit-sdk-exports.test.ts" && files.has(packageManifest) &&
+			body.includes('join(packageRoot, "package.json")') && body.includes("manifest.exports")) {
+			local("../../package.json");
+			let exports;
+			try { exports = JSON.parse(files.get(packageManifest))?.exports; } catch {
+				// The manifest itself still reaches this fixture and policy fallback.
+			}
+			for (const [, subpath = ""] of body.matchAll(/["']electrobun(\/[\w/-]+)?["']/g)) {
+				const target = exports?.["." + subpath];
+				if (typeof target === "string" && /^\.\/dist\/api\/sdks\/main\/[\w/-]+\.ts$/.test(target)) {
+					local(target.replace("./dist/api/", "../"));
+				}
 			}
 		}
 		// The portable compiler is installed by npm ci before the Linux kit.
@@ -1747,13 +1771,13 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
 				const contracts = graph.contracts.get(file);
 				for (const [suite, targets] of contracts ?? []) {
+					const imported = input === file || graph.contractImports.get(parents.get(file))?.has(file);
+					if (suite === "test:managed-services" && !imported) continue;
 					if (suite === "test:vm" && contracts.has("test:unit")) {
 						// A basename in a source-reading fixture is only unit evidence.
 						// Follow real imports into primary VMs without inferring a
 						// secondary architecture run of the same file.
-						if (input === file || file === textBitmap || graph.contractImports.get(parents.get(file))?.has(file)) {
-							record(suite, targets, true);
-						}
+						if (imported || file === textBitmap) record(suite, targets, true);
 					} else probe(suite, targets);
 				}
 				if (file === syncBuilder || (syncContracts.includes(file) && tree.files.has(syncBuilder))) {
