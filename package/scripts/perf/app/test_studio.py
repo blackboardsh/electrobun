@@ -202,16 +202,20 @@ class TestStudio(unittest.TestCase):
             chunks.append(f"Studio dispatch {i} {i}.0\nStudio input {i} 1000000\n".encode())
         chunks.extend([b"Studio dispatch en", b"d 22.0\n",
                        b"[hop-metal] stream=1 frame=5 presented_s=21.02\n",
+                       b"[hop-metal] stream=1 frame=4 presented_s=20.98\n",
                        b"[hop-metal] stream=1 frame=5 acquire_s=21.001 acquired_s=21.002 "
                        b"submit_s=21.005 completed=1\n[hop-metal] strea", b""])
-        nearby, acks = [], []
+        nearby, acks, pacing = [], [], {}
         with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
-            pid, values = studio.await_mount(stream, time.monotonic(), False, input_ms=acks, input_frames=nearby)
+            pid, values = studio.await_mount(stream, time.monotonic(), False, input_ms=acks, input_frames=nearby,
+                                             pacing=pacing)
         self.assertEqual(pid, 98)
         self.assertEqual(acks, [1] * 20)
         self.assertEqual(values["input_p50_ms"], 1)
         self.assertEqual(len(nearby), 21)
         self.assertEqual(nearby[-1]["dispatch_to_present_ms"], 20)
+        self.assertEqual(pacing["present_interval_ms"], dict(samples=1, p50=40, p95=40, max=40))
+        self.assertNotIn("present_interval_ms", values)
 
     def test_metal_timing_rejects_fallback_and_incomplete_driver_output(self):
         with self.assertRaisesRegex(RuntimeError, "software fallback"):

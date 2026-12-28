@@ -4,6 +4,45 @@ from metal import frames, input_frames, summarize_inputs
 
 
 class MetalTraceTest(unittest.TestCase):
+    def test_pacing_retains_visible_intervals_even_when_no_input_can_be_attributed(self):
+        pacing = {}
+        rows = list(input_frames([
+            "[hop-metal] stream=1 frame=3 presented_s=1.050",
+            "[hop-metal] stream=1 frame=1 presented_s=1.016",
+            "[hop-metal] stream=1 frame=2 presented_s=0",
+            "[hop-metal] stream=1 frame=2 completed=0",
+            "[hop-metal] stream=1 frame=4 presented_s=1.066",
+            "[hop-metal] stream=1 frame=5 completed=1",
+            "[hop-metal] stream=1 frame=6 presented_s=1.123",
+            "[hop-metal] stream=1 frame=9 presented_s=1.222",
+        ], [1, 2], pacing=pacing))
+        self.assertEqual(rows[0]["status"], "missing")
+        self.assertEqual(pacing["presentation"], dict(shown=5, skipped=1, invalid=0, missing=1))
+        self.assertEqual(pacing["present_interval_ms"], dict(samples=2, p50=25, p95=34, max=34))
+        self.assertEqual(pacing["missingFrameIds"], 2)
+        self.assertEqual(pacing["missingCompletions"], 5)
+        self.assertEqual(pacing["failedCompletions"], 1)
+
+    def test_invalid_presentation_breaks_interval_and_never_inserts_zero(self):
+        for stamp in ("-1", "nan", "inf", "0.95", "1.00", "1.02"):
+            with self.subTest(stamp=stamp):
+                pacing = {}
+                list(input_frames([
+                    "[hop-metal] stream=1 frame=1 presented_s=1",
+                    "[hop-metal] stream=1 frame=2 submit_s=1.01 completed=1 gpu_start_s=1.012 gpu_end_s=1.025",
+                    f"[hop-metal] stream=1 frame=2 presented_s={stamp}",
+                    "[hop-metal] stream=1 frame=3 presented_s=1.05",
+                ], [1, 2], pacing=pacing))
+                self.assertEqual(pacing["presentation"]["invalid"], 1)
+                self.assertEqual(pacing["present_interval_ms"], {"samples": 0})
+
+    def test_pacing_percentile_uses_nearest_rank(self):
+        pacing = {}
+        stamps = [1000 + i * 16 for i in range(20)] + [1500]
+        list(input_frames([f"[hop-metal] stream=1 frame={i} presented_s={value / 1000}"
+                           for i, value in enumerate(stamps, 1)], [1, 2], pacing=pacing))
+        self.assertEqual(pacing["present_interval_ms"], dict(samples=20, p50=16, p95=16, max=196))
+
     def test_interleaved_streams_skips_and_missing_callbacks(self):
         rows = list(frames([
             "App ready",

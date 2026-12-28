@@ -180,7 +180,7 @@ def ack_metrics(first_ms, input_ms):
     }
 
 
-def parse_input_frames(log):
+def parse_input_frames(log, pacing=None):
     if b"Thunder CPU UI" in log:
         raise RuntimeError("Metal timing unavailable after a software fallback")
     events = re.findall(rb"Studio dispatch (\d+|end) (\S+)\n", log)
@@ -188,10 +188,10 @@ def parse_input_frames(log):
         raise RuntimeError("Unexpected Metal dispatch sequence")
     # Exclude a partial line at the drain deadline.
     lines = log.rpartition(b"\n")[0].decode("utf-8", "replace").splitlines()
-    return list(metal.input_frames(lines, [float(stamp) for _, stamp in events]))
+    return list(metal.input_frames(lines, [float(stamp) for _, stamp in events], pacing=pacing))
 
 
-def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None):
+def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None, pacing=None):
     # Pipe reads can split the PID or combine multiple markers in a single read.
     log = bytearray()
     times = {}
@@ -240,7 +240,7 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None
                     draining = True
                     deadline = min(deadline, time.monotonic() + 0.25)
     if draining:
-        input_frames.extend(parse_input_frames(log))
+        input_frames.extend(parse_input_frames(log, pacing))
         return int(pid[1]), times
     raise RuntimeError(f"Missing Spark launch markers. Last output {log[-1024:]!r}")
 
@@ -259,7 +259,7 @@ def stop_group(process):
         raise RuntimeError("Spark failed to stop on SIGTERM")
 
 
-def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None):
+def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None, pacing=None):
     env = dict(os.environ, HOP_FORCE_CPU="1" if cpu else "0")
     if input_frames is not None:
         env["HOP_UI_METAL_TIMING"] = "1"
@@ -268,7 +268,8 @@ def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None):
     process = subprocess.Popen([binary], cwd=binary.parent, start_new_session=True,
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms, input_frames=input_frames)
+        pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms, input_frames=input_frames,
+                                  pacing=pacing)
         if pid <= 0 or os.getpgid(pid) != process.pid or pid == process.pid:
             raise RuntimeError("Unexpected Spark child process")
         if input_ms is None:
@@ -462,6 +463,9 @@ def main():
         def launch(app, seconds, durations, nearby, evidence):
             if runner is not None:
                 return runner.run(app, args.cpu, seconds, durations, evidence)
+            if nearby is not None:
+                evidence["metalPacing"] = {}
+                return run(app, sampler, args.cpu, seconds, durations, nearby, pacing=evidence["metalPacing"])
             return run(app, sampler, args.cpu, seconds, durations, nearby)
 
         for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
