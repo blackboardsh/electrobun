@@ -41,8 +41,15 @@ async function run(name,program,args,cwd,extra={}) {
 if (stage==="ts") {
   const output=await run("bun",selectHutchBinary(env),["scripts/kitchen-matrix.ts","--with","bun:native","--timeout","120"],"kitchen",
     {AUTO_RUN_TEST_NAME:"clipboardWriteText and clipboardReadText", ELECTROBUN_KITCHEN_COVERAGE:"full"})
-  check("ts","bun/native",output)
-  assert.match(output,/EB_BOUNDS ts/)
+  // The webview can mirror the host log asynchronously. Verify that any
+  // mirrored bytes agree, without mistaking the echo for a second read.
+  const lines=output.split(/\r?\n/)
+  const primary=lines.filter(line=>!line.includes("[webview:")).join("\n")
+  const copies=lines.filter(line=>line.includes("[webview:")).join("\n")
+  check("ts","bun/native",primary)
+  assert.match(primary,/EB_BOUNDS ts /)
+  const value = primary.match(/EB_PNG ts ([a-fA-F0-9]+)/)[1]
+  for(const hit of copies.matchAll(/EB_PNG ts ([a-fA-F0-9]+)/g)) assert.equal(hit[1],value)
 } else if (stage==="native") {
   const receipt=await runNativeSdkArchitecture({devkit:kit,diagnosticsRoot:work})
   assert.equal(receipt.status,"passed")
