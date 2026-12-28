@@ -188,6 +188,7 @@ class TestStudio(unittest.TestCase):
     def test_input_excludes_first_response(self):
         values, durations = self.input_report(range(1, 22))
         self.assertIn("first_interactive_ms", values)
+        self.assertFalse(any(k.startswith("edit_") for k in values))
         self.assertEqual(durations, list(range(2, 22)))
         self.assertEqual(values["input_p50_ms"], 11.5)
         self.assertEqual(values["input_p95_ms"], 20)
@@ -196,6 +197,47 @@ class TestStudio(unittest.TestCase):
         for sequence in (range(1, 21), [1] * 21):
             with self.assertRaises(RuntimeError):
                 self.input_report(sequence)
+
+    def test_appkit_edit_phases_preserve_end_to_end_acks_on_cpu_and_metal(self):
+        for cpu in (True, False):
+            with self.subTest(cpu=cpu):
+                chunks = [b"Child process spawned with PID 98\nHop ready\n"]
+                if cpu:
+                    chunks.append(b"Thunder CPU UI\n")
+                for i in range(1, 22):
+                    if not cpu:
+                        chunks.append(f"Studio dispatch {i} {i}.0\n".encode())
+                    insert_ms, total_ms = (700, 1000) if i == 1 else (i - 1, 21)
+                    chunks.extend([b"Studio ins", f"ert {i} {insert_ms}000000\nStudio input ".encode(),
+                                   f"{i} {total_ms}000000\n".encode()])
+                if not cpu:
+                    chunks.extend([b"Studio dispatch end 22.0\n",
+                                   b"[hop-metal] stream=1 frame=1 acquire_s=21.01 acquired_s=21.02 "
+                                   b"submit_s=21.03 completed=1\n", b""])
+                reader, writer = os.pipe()
+                os.close(writer)
+                edits, acks, nearby = {}, [], None if cpu else []
+                with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
+                    _, values = studio.await_mount(stream, time.monotonic(), cpu, input_ms=acks,
+                                                   input_frames=nearby, appkit_edits=edits)
+                self.assertEqual(acks, [21] * 20)
+                self.assertEqual(values["input_p95_ms"], 21)
+                self.assertEqual(edits["firstInsertTextMs"], 700)
+                self.assertEqual(edits["firstPostInsertAckMs"], 300)
+                self.assertEqual(edits["insertTextMs"], list(range(1, 21)))
+                self.assertEqual(edits["postInsertAckMs"], list(range(20, 0, -1)))
+                for name in ("edit_insert_text", "edit_post_insert_ack"):
+                    self.assertEqual(values[name + "_p50_ms"], 10.5)
+                    self.assertEqual(values[name + "_p95_ms"], 19)
+                if not cpu:
+                    self.assertEqual(nearby[-1]["dispatch_to_submit_ms"], 30)
+
+    def test_appkit_edits_reject_missing_duplicate_out_of_order_and_impossible_splits(self):
+        replies = [(i, 100) for i in studio.INPUT_SEQUENCE]
+        markers = [f"Studio insert {i} 70\n".encode() for i in studio.INPUT_SEQUENCE]
+        for replacement in ([], [markers[0]] * 2, [markers[1]], [b"Studio insert 1 101\n"]):
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(RuntimeError, "AppKit"):
+                studio.appkit_edit_metrics(b"".join(replacement + markers[1:]), replies, {})
 
     def test_metal_timing_collects_late_callbacks_after_final_input(self):
         reader, writer = os.pipe()
@@ -323,6 +365,48 @@ class TestStudio(unittest.TestCase):
         trial[1]["launchIndex"], control[1]["launchIndex"] = 3, 2
         with self.assertRaisesRegex(ValueError, "reversed"):
             studio.paired_deltas(trial, control, "auto", balanced={})
+
+    def test_metal_phase_deltas_separate_first_command_and_complete_steady_intervals(self):
+        def launch(i, delay, incomplete=False, legacy=False):
+            log = ["[hop-metal] stream=1 frame=1 acquire_s=0.5 acquired_s=0.53 submit_s=0.54 "
+                   f"gpu_start_s=0.55 gpu_end_s=0.5{5 + delay} completed=1"]
+            for j in range(1, 22):
+                gpu = "" if incomplete and j == 5 else f"gpu_start_s={j}.004 gpu_end_s={j}.00{4 + delay}"
+                log.extend([f"Studio dispatch {j} {j}.0",
+                            f"[hop-metal] stream=1 frame={j+1} acquire_s={j}.0 acquired_s={j}.001 "
+                            f"submit_s={j}.003 {gpu} completed=1"])
+            pacing = {}
+            frames = studio.parse_input_frames(("\n".join(log) + "\nStudio dispatch end 22.0\n").encode(), pacing)
+            if legacy:
+                del pacing["firstCommand"]
+                for frame in frames:
+                    for key in ("drawable_wait_ms", "encode_ms", "submit_to_gpu_start_ms", "dispatch_to_gpu_end_ms"):
+                        del frame[key]
+            return {"mode": "releaseFast", "launchIndex": i, "values": {"mount_ms": 10},
+                    "inputFrames": frames, "evidence": {"metalPacing": pacing}}
+
+        control = [launch(i, 1) for i in (0, 3, 4, 7)]
+        candidate = [launch(i, 2, incomplete=i == 1) for i in (1, 2, 5, 6)]
+        prefix = "releaseFast.auto.metal_"
+        blocks = {}
+        studio.paired_deltas(candidate, control, "auto", balanced=blocks)
+        self.assertEqual(blocks[prefix + "first_command_gpu_ms"]["median"], 10)
+        self.assertEqual(blocks[prefix + "first_command_acquire_to_gpu_end_ms"]["blocks"], 2)
+        for metric in ("gpu", "dispatch_to_gpu_end", "submit_to_gpu_start"):
+            self.assertEqual(blocks[prefix + metric + "_p50_ms"]["blocks"], 1)
+            self.assertEqual(blocks[prefix + metric + "_p95_ms"]["missingPairs"], 1)
+        self.assertEqual(blocks[prefix + "dispatch_to_gpu_end_p50_ms"]["median"], 1)
+        self.assertEqual(blocks[prefix + "encode_p95_ms"]["blocks"], 2)
+        self.assertEqual(blocks[prefix + "drawable_wait_p50_ms"]["reference"], 1)
+
+        control[2] = launch(4, 1, legacy=True)
+        blocks = {}
+        studio.paired_deltas(candidate, control, "auto", balanced=blocks)
+        self.assertEqual(blocks[prefix + "first_command_gpu_ms"]["blocks"], 1)
+        self.assertEqual(blocks[prefix + "gpu_p50_ms"]["blocks"], 1)
+        self.assertEqual(blocks[prefix + "dispatch_to_gpu_end_p50_ms"]["blocks"], 0)
+        self.assertEqual(blocks[prefix + "dispatch_to_submit_p50_ms"]["blocks"], 2)
+        self.assertEqual(blocks["releaseFast.auto.mount_ms"]["blocks"], 2)
 
     def test_metrics_are_independent(self):
         rows = [{"mode": mode, "values": {"mount_ms": value}} for mode, value in

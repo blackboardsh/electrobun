@@ -254,6 +254,28 @@ the run. The driver never posts global input or uses the clipboard.
   costs. Even with `--cpu`, the initial bitmap marker only confirms startup
   submission and cannot identify a frame containing a particular edit.
 
+### AppKit editor timing
+
+On macOS, use the guest-verified `edit_ack_*` timings for the total.
+The CPU and automatic renderer runs also split each verified edit at
+the return from `insertText:replacementRange:`. The driver reads the same
+clock once at that point and writes both measurements after it observes
+the expected title.
+
+- `edit_insert_text_p50_ms` and `edit_insert_text_p95_ms` cover the
+  synchronous AppKit call, including work performed before it returns.
+- `edit_post_insert_ack_p50_ms` and `edit_post_insert_ack_p95_ms` cover
+  the remaining time through acknowledgement. This includes main queue
+  scheduling, the guest's response, the NSWindow title change and
+  observation of the updated title. It provides no screen timestamp.
+
+For each launch, `evidence.appKitEdits.insertTextMs` and
+`evidence.appKitEdits.postInsertAckMs` line up with the 20 entries in
+`editAckMs`. Add the two durations for the same edit to recover its total.
+Percentiles summarize each series independently. The initial caret insertion
+has separate `firstInsertTextMs` and `firstPostInsertAckMs` entries.
+Those begin at text dispatch, while `first_edit_ack_ms` begins at launch.
+
 ## Metal timing during input
 
 ```sh
@@ -285,7 +307,16 @@ alongside the median of per-launch p50 and p95 values.
 
 - `dispatch_to_submit_ms` ends at the presenter's CPU marker just before it
   registers callbacks and commits the Metal command buffer.
+- `drawable_wait_ms` measures acquisition of the drawable and `encode_ms`
+  runs from acquisition to that CPU marker. Both are contained within
+  `dispatch_to_submit_ms`. Work before acquisition is also part of that total.
+- `submit_to_gpu_start_ms` measures the gap between the CPU marker and
+  reported GPU execution. This includes callback setup and commit overhead
+  as well as any wait for the GPU.
 - `gpu_ms` measures the command buffer's reported GPU start to end.
+- `dispatch_to_gpu_end_ms` measures dispatch through reported GPU completion.
+  GPU metrics require a finite start at or after the CPU marker and a later
+  finite end. GPU completion can follow the next input dispatch.
 - `dispatch_to_present_ms` uses the drawable's reported presentation time
   in `presented_s`. A reported zero is a skip. Missing, skipped or inconsistent
   timestamps contribute no latency. Some virtual displays report none.
@@ -295,7 +326,13 @@ deltas. Single-build history excludes frame diagnostics. Paired runs add
 `metal_*` deltas for per-launch p50 and p95 values only when both launches
 have all 20 steady intervals for that metric. For example, a missing GPU
 timestamp can exclude a GPU block while leaving CPU submission intact.
-Missing presentation evidence never becomes a zero latency.
+Missing presentation evidence never becomes a zero latency. Compare
+`dispatch_to_gpu_end_ms` directly. Adding phase percentiles can combine
+values from different frames and produce a misleading total.
+
+The [first command buffer](macos.md) is recorded separately for each
+process. Its `metal_first_command_*_ms` deltas use one observation per
+launch, independent of the 20 steady input intervals.
 
 For pacing across the full launch, read the [Metal presentation
 intervals](macos.md) under each sample's `evidence.metalPacing`. These

@@ -191,14 +191,36 @@ def build(kit, work, modes, resources, workload, env, instrument, metal_timing=F
     return apps
 
 
+def percentiles(name, samples):
+    return {
+        f"{name}_p50_ms": statistics.median(samples),
+        f"{name}_p95_ms": sorted(samples)[math.ceil(0.95 * len(samples)) - 1],
+    }
+
+
 def ack_metrics(first_ms, input_ms):
     if len(input_ms) != len(INPUT_SEQUENCE) - 1:
         raise RuntimeError("Unexpected input sample count")
-    return {
-        "first_interactive_ms": first_ms,
-        "input_p50_ms": statistics.median(input_ms),
-        "input_p95_ms": sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1],
-    }
+    return {"first_interactive_ms": first_ms, **percentiles("input", input_ms)}
+
+
+def appkit_edit_metrics(log, replies, evidence):
+    """Split the verified dispatch-to-ack times using the same nanosecond clock."""
+    inserts = re.findall(rb"Studio insert (\d+) (\d+)\n", log)
+    if [int(n) for n, _ in inserts] != INPUT_SEQUENCE:
+        raise RuntimeError("Unexpected AppKit insertion sequence")
+    before, after = [], []
+    for (_, elapsed), (_, synchronous) in zip(replies, inserts):
+        remaining = int(elapsed) - int(synchronous)
+        if remaining < 0:
+            raise RuntimeError("AppKit insertion exceeds its acknowledgement time")
+        before.append(int(synchronous) / 1e6)
+        after.append(remaining / 1e6)
+    # The initial insertion also sets the caret. Only steady edits contribute
+    # to the percentiles and follow the same indexing as editAckMs.
+    evidence.update(firstInsertTextMs=before[0], firstPostInsertAckMs=after[0],
+                    insertTextMs=before[1:], postInsertAckMs=after[1:])
+    return {**percentiles("edit_insert_text", before[1:]), **percentiles("edit_post_insert_ack", after[1:])}
 
 
 def parse_input_frames(log, pacing=None):
@@ -212,7 +234,7 @@ def parse_input_frames(log, pacing=None):
     return list(metal.input_frames(lines, [float(stamp) for _, stamp in events], pacing=pacing))
 
 
-def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None, pacing=None):
+def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None, pacing=None, appkit_edits=None):
     # Pipe reads can split the PID or combine multiple markers in a single read.
     log = bytearray()
     times = {}
@@ -252,6 +274,8 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None
                     raise RuntimeError("Unexpected input response sequence")
                 input_ms[:] = [int(ns) / 1e6 for n, ns in replies[1:]]
                 times.update(ack_metrics(times["first_interactive_ms"], input_ms))
+                if appkit_edits is not None:
+                    times.update(appkit_edit_metrics(log, replies, appkit_edits))
             if pid and "mount_ms" in times and (not cpu or "bitmap_submit_ms" in times):
                 if input_frames is None:
                     return int(pid[1]), times
@@ -280,7 +304,7 @@ def stop_group(process):
         raise RuntimeError("Spark failed to stop on SIGTERM")
 
 
-def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None, pacing=None):
+def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None, pacing=None, appkit_edits=None):
     env = dict(os.environ, HOP_FORCE_CPU="1" if cpu else "0")
     if input_frames is not None:
         env["HOP_UI_METAL_TIMING"] = "1"
@@ -290,7 +314,7 @@ def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None, pacing=Non
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms, input_frames=input_frames,
-                                  pacing=pacing)
+                                  pacing=pacing, appkit_edits=appkit_edits)
         if pid <= 0 or os.getpgid(pid) != process.pid or pid == process.pid:
             raise RuntimeError("Unexpected Spark child process")
         if input_ms is None:
@@ -319,11 +343,16 @@ def launch_metrics(row):
         return row["values"]
     values = dict(row["values"])
     timing = metal.summarize_inputs([row["inputFrames"]])
-    for key in ("dispatch_to_submit_ms", "gpu_ms", "dispatch_to_present_ms"):
+    for key in metal.INPUT_METRICS:
         complete = timing[key]["samples"] == len(INPUT_SEQUENCE) - 1
         for percentile in ("p50", "p95"):
             name = f"metal_{key[:-3]}_{percentile}_ms"
             values[name] = timing[key][percentile] if complete else None
+    # One first command per launch, independent of the input windows. Older
+    # reports have no phase evidence and cannot contribute to these deltas.
+    first = row.get("evidence", {}).get("metalPacing", {}).get("firstCommand", {})
+    for key in metal.FIRST_COMMAND_METRICS:
+        values["metal_first_command_" + key] = first.get(key) if first.get("status") == "observed" else None
     return values
 
 
@@ -485,10 +514,12 @@ def main():
         def launch(app, seconds, durations, nearby, evidence):
             if runner is not None:
                 return runner.run(app, args.cpu, seconds, durations, evidence)
+            diagnostics = {}
+            if args.editor:
+                diagnostics["appkit_edits"] = evidence["appKitEdits"] = {}
             if nearby is not None:
-                evidence["metalPacing"] = {}
-                return run(app, sampler, args.cpu, seconds, durations, nearby, pacing=evidence["metalPacing"])
-            return run(app, sampler, args.cpu, seconds, durations, nearby)
+                diagnostics["pacing"] = evidence["metalPacing"] = {}
+            return run(app, sampler, args.cpu, seconds, durations, nearby, **diagnostics)
 
         for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
             launch(apps[role][mode], 0, [] if instrument else None, [] if args.metal_timing else None, {})

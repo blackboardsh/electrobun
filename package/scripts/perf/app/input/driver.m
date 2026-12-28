@@ -9,7 +9,10 @@
 static const int samples = 20;
 static int completed, attempts;
 
-#ifndef EDITOR_CARET
+#ifdef EDITOR_CARET
+// The main queue has only one attempt in flight, including reply polls.
+static uint64_t insertNs;
+#else
 // Same wrapper entry point used by the native Spark mask hit-test probe.
 // A resize can park the native input view offscreen while its layer stays
 // visible. Synthetic clicks have no preceding physical pointer movement.
@@ -76,7 +79,14 @@ static void observeReply(NSWindow *window, NSString *expected, NSString *reply,
             });
         }
 #endif
+#ifdef EDITOR_CARET
+        // Write both measurements after the guest acknowledges the edit.
+        // Keep the ordinary reply last so it still closes each sample.
+        fprintf(stderr, "Studio insert %d %llu\nStudio input %d %llu\n",
+                completed, (unsigned long long)insertNs, completed, (unsigned long long)elapsed);
+#else
         fprintf(stderr, "Studio input %d %llu\n", completed, (unsigned long long)elapsed);
+#endif
         if (completed <= samples) again(33);
     } else if ([window.title isEqualToString:expected] && completed == 0) {
         again(10);
@@ -151,6 +161,7 @@ static void press(void) {
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #ifdef EDITOR_CARET
     [editor insertText:@"x" replacementRange:target];
+    insertNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
 #else
     [window sendEvent:pair[0]];
     [window sendEvent:pair[1]];
