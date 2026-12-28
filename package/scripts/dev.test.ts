@@ -903,6 +903,16 @@ for (const options of [
 }
 
 const fullUnitCommands = packageConfig.scripts["test:unit"].split(" && ");
+const desktopContracts = packageConfig.scripts["test:desktop-contracts"].split(" ").slice(2);
+const unitRoots = fullUnitCommands[0]!.split(" ").slice(2);
+for (const file of desktopContracts) {
+	assert(file.endsWith(".test.ts") && existsSync(new URL(`../${file}`, import.meta.url)), `Missing desktop contract: ${file}`);
+	assert(unitRoots.some(root => file === root || file.startsWith(root + "/")), `test:unit must cover preflight contract: ${file}`);
+}
+for (const required of ["src/shared/linux-x11-geometry.test.ts", "src/sdks/main/__tests__/uiLifecycle.test.ts",
+	"src/sdks/main/core/desktop.test.ts", "src/sdks/main/core/WebviewPolicy.test.ts"]) {
+	assert(desktopContracts.includes(required), `Missing preflight contract: ${required}`);
+}
 const nativeUnitCommands = packageConfig.scripts["test:unit-native"].split(" && ");
 assertArray(nativeUnitCommands.slice(1), fullUnitCommands.slice(1), "Architecture unit validation preserves the entire platform-native fixture tail");
 const nativeUnitFiles = nativeUnitCommands[0]!.split(" ").slice(2);

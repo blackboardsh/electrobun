@@ -121,16 +121,17 @@ describe("Linux X11 geometry integration", () => {
 			/if\s*\(\s*!\s*g_xlibThreadsInitialized\.load\s*\(\s*\)\s*\)/,
 		);
 		expect(ensureXlibThreads).toContain("abort()");
-		expect(source.indexOf("XInitThreads()")).toBeLessThan(
-			source.indexOf("XOpenDisplay("),
-		);
-
-		let xOpenDisplay = source.indexOf("XOpenDisplay(");
-		while (xOpenDisplay >= 0) {
-			expect(
-				source.slice(Math.max(0, xOpenDisplay - 400), xOpenDisplay),
-			).toContain("ensureXlibThreadSupport()");
-			xOpenDisplay = source.indexOf("XOpenDisplay(", xOpenDisplay + 1);
+		const opens = [...source.matchAll(/\bXOpenDisplay\s*\(/g)];
+		expect(opens.length).toBeGreaterThan(0);
+		for (const open of opens) {
+			expect(source.indexOf("XInitThreads()")).toBeLessThan(open.index);
+			// Resolving the presentation display can put arbitrary distance
+			// between the thread guard and the private connection it protects.
+			const scope = enclosingBraceBlock(source, open.index);
+			expect(scope).toBeDefined();
+			expect(source.slice(scope![0], open.index)).toMatch(
+				/^\s*ensureXlibThreadSupport\s*\(\s*\)\s*;/m,
+			);
 		}
 
 		// Keep the threading policy next to initialization so future Xlib calls do
@@ -239,7 +240,11 @@ describe("Linux X11 geometry integration", () => {
 		// Geometry borrows the same display that the asynchronous CEF client
 		// retains beyond the lifetime of the parent window.
 		const createParent = balancedBlock(source, "void* createX11Window(");
-		expect(createParent).toContain("std::make_shared<X11Connection>(display)");
+		// The first argument owns CEF's private event connection. The second
+		// borrows GDK's presentation display for deferred GPU work.
+		expect(createParent).toMatch(
+			/std::make_shared<X11Connection>\(\s*display\s*,\s*presentation\s*\)/,
+		);
 		expect(createParent).toContain("x11win->connection = std::move(connection)");
 		expect(createParent).toContain("x11win->display = display;");
 		expect(cefClass).toMatch(/Display\s*\*\s*parentXDisplay/);

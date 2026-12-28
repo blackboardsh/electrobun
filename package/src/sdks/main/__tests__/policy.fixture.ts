@@ -1,4 +1,5 @@
 import { mock } from "bun:test";
+import { noWebviewLifecycle } from "./webviewLifecycle.fixture";
 import assert from "node:assert/strict";
 import { createDownloads } from "../proc/webviewDownloads";
 import { createWebviewResources } from "../proc/webviewResources";
@@ -48,7 +49,7 @@ const webviewResources = createWebviewResources(() => remote ? undefined : ({
 }), () => () => {}, () => ({ ptr: 1 as Pointer }));
 
 mock.module("../proc/native", () => ({
-	onWebviewLifecycle: () => null,
+	...noWebviewLifecycle,
 	ffi: {
 		webviewPolicy,
 		webviewResources,
@@ -128,6 +129,7 @@ const view = win.webview;
 assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "load"]);
 assert.equal(view.rpc, undefined);
 assert.equal(view.rpcHandler, undefined);
+assert.equal(view.getLifecycleState(), null);
 assert.throws(() => view.initializeRpcTransport(), /denied/);
 assert.throws(() => view.createTransport(), /denied/);
 assert.throws(() => view.sendHostMessageToWebviewViaExecute({}), /denied/);

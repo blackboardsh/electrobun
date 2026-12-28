@@ -50,6 +50,7 @@ assert(
 
 const expectedReleaseTasks = [
 	"clean:templates",
+	"test:desktop-contracts",
 	"typecheck",
 	"typecheck:kitchen",
 	"test:kitchen-artifacts",
@@ -98,8 +99,8 @@ assertArray(
 const vmCommands = createCheckCommands(parseSuite("release-vm"), options);
 assertArray(
 	vmCommands.map((command) => command.args[0] ?? ""),
-	expectedReleaseTasks.filter((task) => task !== "test:updater-unit"),
-	"The full VM release checks must omit only the updater stage already run by test:vm",
+	expectedReleaseTasks.filter((task) => task !== "test:updater-unit" && task !== "test:desktop-contracts"),
+	"VM release checks omit only the tasks already covered by test:unit and test:updater-unit",
 );
 const architectureCommands = createCheckCommands(parseSuite("architecture"), options);
 assertArray(
@@ -132,6 +133,11 @@ for (const value of ["", "release_vm", "architecture-extra", "--architecture"]) 
 }
 
 const devCommands = createDevTestCommands(options);
+assert(
+	devCommands.some(({ args }) => args.includes("--test") && args.includes("scripts/verify-architecture-devkit.test.mjs") &&
+		args.includes("src/browser/hop/test-core-surface.mjs")),
+	"The release preflight must exercise both the devkit and public Core inventories",
+);
 assert(devCommands.length === 5, "dev:test should expose five independent checks");
 assertArray(
 	devCommands.map((command) => command.args.at(-1) ?? ""),
@@ -139,7 +145,7 @@ assertArray(
 		"scripts/dev.test.ts",
 		"scripts/dev-template.test.ts",
 		"scripts/clean-template-artifacts.test.mjs",
-		"scripts/verify-architecture-devkit.test.mjs",
+		"src/browser/hop/test-core-surface.mjs",
 		"scripts/check-release.test.ts",
 	],
 	"Development test command order",

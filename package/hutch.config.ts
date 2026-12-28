@@ -43,6 +43,22 @@ const nativeUnitTestFiles = [
 	"src/preload/encryption.test.ts",
 ];
 
+// Fast, headless checks for native SDK entry points. These run in a clean
+// checkout before any devkit, preload or native binary has been built.
+const desktopContractTests = [
+	"src/shared/linux-x11-geometry.test.ts",
+	"src/sdks/main/__tests__/ffi-contract.test.ts",
+	"src/sdks/main/__tests__/uiLifecycle.test.ts",
+	"src/sdks/main/core/Dock.test.ts",
+	"src/sdks/main/core/Lifecycle.test.ts",
+	"src/sdks/main/core/NativeImage.test.ts",
+	"src/sdks/main/core/Sidecar.test.ts",
+	"src/sdks/main/core/WebviewPolicy.test.ts",
+	"src/sdks/main/core/desktop.test.ts",
+	"src/sdks/main/core/menuOwners.test.ts",
+	"src/sdks/main/core/windowActivation.test.ts",
+];
+
 // Share the entire native-fixture tail so adding a platform regression to the
 // normal unit task also adds it to architecture validation.
 const nativeUnitFixtureCommands = [
@@ -119,6 +135,7 @@ export default {
 			"hutch scripts/test-windows-ui-native.js --require-native-wrapper",
 		"test:installer-ui":
 			"node scripts/run-bun-test.js src/shared/windows-installer-progress.test.ts",
+		"test:desktop-contracts": `node scripts/run-bun-test.js ${desktopContractTests.join(" ")}`,
 		"test:unit": `node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && ${nativeUnitFixtureCommands}`,
 		"test:unit-native": `node scripts/run-bun-test.js ${nativeUnitTestFiles.join(" ")} && ${nativeUnitFixtureCommands}`,
 		"test:warren": "node scripts/run-bun-test.js src/shared/warren/reactive.test.ts src/shared/warren/reactive-containment.test.ts src/shared/warren/reactive-scheduling.test.ts src/browser/ui/__tests__/dom.test.ts",
@@ -161,7 +178,7 @@ export default {
 		"test:windows-uninstaller":
 			"node scripts/test-windows-uninstaller.mjs",
 		"test:updater-unit":
-			"node scripts/run-bun-test.js src/sdks/main/core/InstallationConfig.test.ts src/sdks/main/core/InsightsConfig.test.ts src/sdks/main/core/UpdaterFacade.test.ts src/sdks/main/core/UtilsInstalledRoot.test.ts src/sdks/main/core/UtilsQuitApproval.test.ts && node --test scripts/updater-lifecycle-host.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/updater-lifecycle-fixture.test.mjs scripts/updater-lifecycle-windows-blocker.test.mjs && node scripts/test-updater-core.mjs && node scripts/test-updater-bindings.mjs",
+			"node scripts/run-bun-test.js src/sdks/main/core/InstallationConfig.test.ts src/sdks/main/core/InsightsConfig.test.ts src/sdks/main/core/UpdaterFacade.test.ts src/sdks/main/core/UtilsInstalledRoot.test.ts src/sdks/main/core/UtilsQuitApproval.test.ts && node --test scripts/updater-lifecycle-host.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/updater-lifecycle-fixture.test.mjs scripts/updater-lifecycle-windows-blocker.test.mjs scripts/test-wgpu-templates.test.mjs && node scripts/test-updater-core.mjs && node scripts/test-updater-bindings.mjs",
 		"test:managed-services":
 			"hutch src/preload/build.ts && node scripts/run-bun-test.js src/sdks/main/core/InstallationConfig.test.ts src/sdks/main/core/InsightsConfig.test.ts src/sdks/main/core/UpdaterFacade.test.ts src/shared/naming.test.ts src/shared/devkit-sdk-exports.test.ts && node --test scripts/updater-lifecycle-host.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/updater-lifecycle-fixture.test.mjs && node scripts/test-managed-core.mjs && node scripts/test-updater-core.mjs",
 		"test:managed-core": "node scripts/test-managed-core.mjs",

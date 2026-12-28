@@ -108,7 +108,8 @@ export function summarize(rows) {
       history.set(row.key, controls);
     }
     const {date, revision, id, key, profile, control} = row;
-    return {date, revision, id, key, runner: profile.machine.runner, suite: profile.suite, ackMethod: profile.ackMethod,
+    return {date, revision, id, key, runner: profile.machine.runner, suite: profile.suite,
+      ackMethod: profile.ackMethod, mountMethod: profile.mountMethod,
       renderer: profile.requestedRenderer, metalTiming: profile.metalTiming, idleSeconds: profile.idleSeconds,
       rounds: profile.rounds, baseline: row.baseline.devkitVersion, candidate: row.candidate.devkitVersion,
       control, priorControls, alerts,

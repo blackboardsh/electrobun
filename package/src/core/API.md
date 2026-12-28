@@ -759,7 +759,8 @@ only accepted events and handle backpressure. AppKit has no retry channel.
 
 On macOS the pre-registration AppKit backlog has its own 128 URL, 2 MiB
 limit with up to 256 KiB per URL. Overflow cannot evict earlier pending opens.
-To exercise cold and warm delivery on an interactive Mac, run
+Release CI verifies cold and warm delivery on both Mac architectures.
+To repeat the check on an interactive Mac, run
 `bash package/scripts/test-macos-launch-events.sh <devkit>` from the repo root
 with a staged launcher, Core, native wrapper and libasar. The smoke app is
 ad hoc signed, targeted explicitly and never registers a default handler.

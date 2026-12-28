@@ -69,6 +69,21 @@ function kit(result, {exe, ext, core}) {
   return {devkitVersion: result.devkitVersion.trim(), binarySha256};
 }
 
+// Older automatic probes waited up to 500 ms for renderer evidence.
+// Keep the original history keys when every launch used that probe.
+export function windowsMountMethod(report) {
+  if (report.platform !== "win") return;
+  const launches = [...report.samples, ...(report.baseline?.samples ?? [])];
+  const methods = new Set(launches.map(s => s.evidence?.mountMethod));
+  assert.equal(methods.size, 1, "Mixed Windows mount methods");
+  const [method] = methods;
+  if (method !== undefined) {
+    assert.equal(report.requestedRenderer, "auto", "Unexpected Windows mount method for forced CPU");
+    assert.equal(method, "visible-hwnd-v1", "Unknown Windows mount method");
+  }
+  return method;
+}
+
 export function pairedRecord(report, {date, revision, platform, arch, kernel, cpu, runner}) {
   const target = targets[platform];
   assert.ok(target && target.os === (report.platform ?? "macos"), "Unexpected benchmark platform");
@@ -96,6 +111,8 @@ export function pairedRecord(report, {date, revision, platform, arch, kernel, cp
     idleSeconds: report.idleSeconds, settleSeconds: report.settleSeconds,
     requestedRenderer: report.requestedRenderer, metalTiming: !!report.metalTiming, workloadSha256,
   };
+  const mountMethod = windowsMountMethod(report);
+  if (mountMethod !== undefined) profile.mountMethod = mountMethod;
   // Cached cross-process captions and UI-thread replies have different costs.
   // Keep old reports readable, and never compare or pair different probes.
   if (platform === "win32" && ["spark-input", "spark-editor"].includes(report.suite)) {

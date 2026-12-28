@@ -23,13 +23,28 @@ sampling. App shutdown performance is outside this trial.
 
 - Launch timings start before CreateProcessW and include job assignment. The
   probe observes spawn, mount and renderer logs via the inherited pipe with
-  a nominal 0.5 ms poll interval. `mounted_view_ms` includes finding the child
-  HWND after launch markers. Forced CPU requires a successful bitmap submission.
-  Auto records `evidence.renderer` as CPU, D3D12 (possibly WARP), mixed if both
-  appeared, or unknown. Positive startup markers are in `evidence.startupMarkers`
-  for auto. Older auto kits without diagnostics can wait up to 500 ms after
-  mount for evidence. Exclude those launches from interactive and view startup
-  comparisons. Prefer `--cpu` when comparing older kits.
+  a nominal 0.5 ms poll interval. In automatic mode, `mounted_view_ms` ends
+  when the probe has verified the Spark process, observed `Hop ready` and
+  found its visible child HWND. This measures window readiness. Forced CPU
+  additionally requires a successful bitmap submission.
+- Automatic runs record `evidence.mountMethod = "visible-hwnd-v1"`. Older
+  probes waited up to 500 ms for a renderer marker that some kits never
+  emitted. History keeps these older runs separate. Use the same current
+  probe for both kits to compare view readiness or first interaction.
+  `evidence.renderer` reports CPU, D3D12 (possibly WARP), mixed if both
+  appeared, or unknown. `evidence.startupMarkers` holds timestamps observed
+  by the readiness check. `evidence.lateRenderers` lists backends first
+  observed when draining the log after the workload. Late markers have
+  no reliable submission timestamp.
+- A visible window can precede the first layout. In automatic input and
+  editor runs, the driver sends pointer moves over the real button or text
+  area at nominal 4 ms intervals until the guest confirms a hit via its
+  title. `hit_ready_ms` measures launch to that reply, including polling
+  and title dispatch. The same guest runs on both kits. It responds to
+  the pointer once and never changes the click or edit sequence. The
+  driver fails after 3 s without a hit. It sends each click or edit once.
+  The software probe retains its existing bitmap readiness check and
+  uses the original guest. Compare results within one mode and workload.
 - Studio samples kernel plus user time of the child after settling. 100% is one
   busy core. Extend idle intervals for the coarse Windows process-time counters.
   `rss_bytes` is the working set, `private_commit_bytes` includes private pages
