@@ -113,7 +113,15 @@ pub fn resolve(comptime check_only: bool, allocator: std.mem.Allocator, io: Io, 
     var map = std.process.Environ.Map.init(a);
     for (env) |pair| try map.put(pair.name, pair.value);
     const cwd = try std.fs.path.join(a, &.{ root, name });
-    if (builtin.os.tag == .windows) return @import("sidecar_windows.zig").spawn(a, argv, &map, cwd);
+    if (builtin.os.tag == .windows) {
+        const windows = @import("sidecar_windows.zig");
+        // The Cottontail runtime needs SystemRoot during startup. Read it
+        // from Windows without copying the host process environment.
+        if (entry.runtime == .cottontail and !map.contains("SystemRoot")) {
+            try map.put("SystemRoot", try windows.systemRoot(a));
+        }
+        return windows.spawn(a, argv, &map, cwd);
+    }
     return @import("sidecar_posix.zig").spawn(a, argv, &map, cwd);
 }
 

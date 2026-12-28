@@ -49,6 +49,11 @@ By default the caller cannot pass arguments or environment overrides.
 Enable only what you need with `launch.allowArgs` and `launch.env`, an
 array of permitted environment variable names.
 
+On Windows, Electrobun sets `SystemRoot` to the Windows directory for
+Cottontail helpers so their runtime can start. An explicit value allowed by
+`launch.env` takes precedence. Other helpers receive only the requested
+variables.
+
 Hutch can build Bun, Cottontail, Spark, Zig, Rust, Go and Odin helpers.
 The default entrypoints are `src/bun/index.ts` for Bun, `src/main.ts` for
 Cottontail and `main.ts` for Spark. JavaScript helpers must bundle to one

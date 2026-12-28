@@ -11,6 +11,10 @@ pub fn main(init: std.process.Init) !u8 {
         ExitProcess(try std.fmt.parseInt(u32, args[1][5..], 0));
     }
     const io = init.io;
+    if (args.len == 2 and std.mem.eql(u8, std.fs.path.basename(args[1]), "report-system-root.js")) {
+        try File.stdout().writeStreamingAll(io, init.environ_map.get("SystemRoot") orelse "<absent>");
+        return 0;
+    }
     if (args.len == 2 and std.mem.eql(u8, args[1], "nested")) {
         // Descendant inherits stderr. EOF is possible only after both exit.
         _ = try std.process.spawn(io, .{ .argv = &.{ args[0], "linger" }, .create_no_window = true });
