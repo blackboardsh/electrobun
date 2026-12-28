@@ -186,6 +186,7 @@ const View = struct {
     force: bool = true,
     render_failed: bool = false,
     in_frame: bool = false,
+    preparing_input: bool = false,
     zero_sized: bool = false,
     /// Set only while this Dawn attachment owns the caret deadline.
     previous_caret: ?bool = null,
@@ -713,15 +714,42 @@ fn onFileDrop(ctx: ?*anyopaque, x: f64, y: f64, name: ?[*:0]const u8) callconv(.
     return accepted;
 }
 
+// The native window can accept input before its first paced frame. Hit
+// regions and autofocus both come from Ui.update. Build the initial display
+// list on demand, leaving surface configuration and submission to onFrame.
+fn prepareFirstInput(hv: *View, ui: *ui_mod.Ui) bool {
+    if (ui.dl.generation != 0) return true;
+    if (hv.in_frame) return false;
+    const n = native orelse return true;
+    const ctx = callbackContext(hv);
+    hv.preparing_input = true;
+    defer if (liveView(ctx)) |current| {
+        current.preparing_input = false;
+    };
+    var w: f64 = 0;
+    var h: f64 = 0;
+    var scale: f64 = 1;
+    n.getMetrics(hv.view, &w, &h, &scale);
+    if (w < 1 or h < 1 or liveView(ctx) != hv or uiOf(hv) != ui) return false;
+    hv.force = true;
+    ui.resize(@floatCast(w), @floatCast(h), @floatCast(scale));
+    ui.tick(now() - hv.start);
+    _ = ui.update() catch return false;
+    // Autofocus can call application code and retire the attachment.
+    return liveView(ctx) == hv and uiOf(hv) == ui;
+}
+
 fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_raw: u32) callconv(.c) void {
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return;
+    if (hv.preparing_input) return;
     // Only system callbacks own a transferred gesture. A stray mouse-up
     // from the original press must not turn into a second local drop.
     if (hv.text_session != 0 and (kind == 0 or kind == 2 or kind == 5)) return;
     hv.input();
     const ui = uiOf(hv) orelse return;
+    if ((kind == 1 or kind == 3) and !prepareFirstInput(hv, ui)) return;
     const m = mods(mods_raw);
     const fx: f32 = @floatCast(x);
     const fy: f32 = @floatCast(y);
@@ -796,6 +824,7 @@ fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, cha
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return 0;
+    if (hv.preparing_input) return 0;
     const ui = uiOf(hv) orelse return 0;
     // Standalone Shift belongs only to a scene. Preserve the modifier on
     // ordinary keys, and let a held scene key release even during composition.
@@ -807,6 +836,7 @@ fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, cha
         return 1;
     }
     hv.input();
+    if (down != 0 and !prepareFirstInput(hv, ui)) return 0;
     const m = mods(mods_raw);
     defer if (liveView(ctx)) |view| {
         if (native) |n| view.request(n);
@@ -894,8 +924,10 @@ fn textEvent(ctx: ?*anyopaque, kind: u32, text: []const u8, selection: ime.Selec
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return;
+    if (hv.preparing_input) return;
     hv.input();
     const ui = uiOf(hv) orelse return;
+    if (kind <= 1 and text.len != 0 and !prepareFirstInput(hv, ui)) return;
     hv.composition_input.deliver(&ui.ix, inputFor(hv), kind, text, selection, replacement);
     if (liveView(ctx)) |view| if (native) |n| view.request(n);
 }
@@ -907,6 +939,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     const hv = liveView(ctx) orelse return;
     const queue = hv.queue();
     if (queue) |q| q.received();
+    if (hv.preparing_input) return;
     const profile = if (queue) |q| q.counters else null;
     const ui = uiOf(hv) orelse return;
     const n = native orelse return;
@@ -1182,6 +1215,7 @@ fn beginDrag(ctx: ?*anyopaque) bool {
 
 const TestCaretHost = struct {
     immediate: usize = 0,
+    metric_reads: usize = 0,
     delay: ?u32 = null,
     reject: bool = false,
     extent: f64 = 0,
@@ -1198,6 +1232,7 @@ const TestCaretHost = struct {
     }
     fn metrics(ptr: ?*anyopaque, w: *f64, h: *f64, scale: *f64) callconv(.c) void {
         const host: *@This() = @ptrCast(@alignCast(ptr.?));
+        host.metric_reads += 1;
         w.* = host.extent;
         h.* = host.extent;
         scale.* = 1;
@@ -1233,6 +1268,129 @@ const TestCaretHost = struct {
         hv.scheduleNext(ui, native.?, false);
     }
 };
+
+test "a press before the first frame hits the mounted button without presenting" {
+    const t = std.testing;
+    const Probe = struct {
+        fn click(ctx: ?*anyopaque, _: *events.Event) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+        fn draw(_: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {}
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<body style='margin:0'><button id='go' style='width:120px;height:60px'>Go</button></body>");
+    var clicks: usize = 0;
+    _ = try ui.ix.addListener(ui.doc.elementById("go"), .click, Probe.click, &clicks);
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h: TestCaretHost = .{};
+    var hv = h.view(id);
+    hv.start = now();
+    hv.presenter = .{ .draw = Probe.draw, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+
+    onPointer(ctx, 0, 20, 20, 0, 0, 0);
+    try t.expectEqual(0, h.metric_reads);
+    onPointer(ctx, 1, 20, 20, 0, 0, 0);
+    try t.expect(ui.dl.generation == 0 and hv.frames == 0);
+    h.extent = 320;
+    onPointer(ctx, 1, 20, 20, 0, 0, 0);
+    onPointer(ctx, 2, 20, 20, 0, 0, 0);
+    try t.expectEqual(1, clicks);
+    try t.expect(h.metric_reads == 2 and hv.force and !hv.configured and hv.frames == 0);
+    onFrame(ctx, 0);
+    try t.expect(hv.frames == 1 and hv.configured and hv.px_w == 320);
+    onPointer(ctx, 1, 20, 20, 0, 0, 0);
+    onPointer(ctx, 2, 20, 20, 0, 0, 0);
+    try t.expectEqual(2, clicks);
+    try t.expectEqual(3, h.metric_reads);
+}
+
+test "autofocus accepts the first key, text or composition before presentation" {
+    const t = std.testing;
+    const Probe = struct {
+        fn key(ctx: ?*anyopaque, _: *events.Event) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+    };
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    for (0..3) |which| {
+        const id = capi.ebui_create();
+        try t.expect(id != 0);
+        defer capi.ebui_destroy(id);
+        const ui = capi.engine(id).?;
+        try ui.setHtml("<input id='field' autofocus>");
+        const field = ui.doc.elementById("field");
+        var keys: usize = 0;
+        _ = try ui.ix.addListener(field, .keydown, Probe.key, &keys);
+        var h = TestCaretHost{ .extent = 320 };
+        var hv = h.view(id);
+        hv.start = now();
+        _ = try register(&hv, ui, native.?);
+        defer _ = retireView(id);
+        const ctx = callbackContext(&hv);
+        switch (which) {
+            0 => {
+                try t.expectEqual(1, onKey(ctx, 123, 0, 1, 0, "", "ArrowLeft"));
+                try t.expectEqual(1, keys);
+            },
+            1 => {
+                onText(ctx, 0, "x", 1);
+                try t.expectEqualStrings("x", ui.ix.value(field));
+            },
+            else => {
+                onText(ctx, 1, "か", 3);
+                try t.expect(hv.composition_input.active(&ui.ix));
+                onText(ctx, 1, "", 0);
+                try t.expect(!hv.composition_input.active(&ui.ix));
+                try t.expectEqualStrings("", ui.ix.value(field));
+            },
+        }
+        try t.expectEqual(field, ui.doc.focused);
+        try t.expect(h.metric_reads == 1 and hv.frames == 0);
+    }
+}
+
+test "retirement from autofocus cancels the triggering input and reentrant frame" {
+    const t = std.testing;
+    const Probe = struct {
+        fn focus(raw: ?*anyopaque, _: *events.Event) void {
+            const hv: *View = @ptrCast(@alignCast(raw.?));
+            onFrame(callbackContext(hv), 0);
+            _ = retireView(hv.ui_id);
+        }
+        fn draw(_: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {}
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<input id='field' autofocus>");
+    const field = ui.doc.elementById("field");
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 320 };
+    var hv = h.view(id);
+    hv.presenter = .{ .draw = Probe.draw, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    _ = try ui.ix.addListener(field, .focus, Probe.focus, &hv);
+    const ctx = callbackContext(&hv);
+    onText(ctx, 0, "x", 1);
+    try t.expect(liveView(ctx) == null and hv.frames == 0);
+    try t.expectEqualStrings("", ui.ix.value(field));
+}
 
 test "Dawn attachments release their own resources on failure, retry and detach" {
     const Probe = @import("../render/gpu_test_device.zig");
