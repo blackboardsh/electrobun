@@ -324,6 +324,48 @@ class TestStudio(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reversed"):
             studio.paired_deltas(trial, control, "auto", balanced={})
 
+    def test_metal_phase_deltas_separate_first_command_and_complete_steady_intervals(self):
+        def launch(i, delay, incomplete=False, legacy=False):
+            log = ["[hop-metal] stream=1 frame=1 acquire_s=0.5 acquired_s=0.53 submit_s=0.54 "
+                   f"gpu_start_s=0.55 gpu_end_s=0.5{5 + delay} completed=1"]
+            for j in range(1, 22):
+                gpu = "" if incomplete and j == 5 else f"gpu_start_s={j}.004 gpu_end_s={j}.00{4 + delay}"
+                log.extend([f"Studio dispatch {j} {j}.0",
+                            f"[hop-metal] stream=1 frame={j+1} acquire_s={j}.0 acquired_s={j}.001 "
+                            f"submit_s={j}.003 {gpu} completed=1"])
+            pacing = {}
+            frames = studio.parse_input_frames(("\n".join(log) + "\nStudio dispatch end 22.0\n").encode(), pacing)
+            if legacy:
+                del pacing["firstCommand"]
+                for frame in frames:
+                    for key in ("drawable_wait_ms", "encode_ms", "submit_to_gpu_start_ms", "dispatch_to_gpu_end_ms"):
+                        del frame[key]
+            return {"mode": "releaseFast", "launchIndex": i, "values": {"mount_ms": 10},
+                    "inputFrames": frames, "evidence": {"metalPacing": pacing}}
+
+        control = [launch(i, 1) for i in (0, 3, 4, 7)]
+        candidate = [launch(i, 2, incomplete=i == 1) for i in (1, 2, 5, 6)]
+        prefix = "releaseFast.auto.metal_"
+        blocks = {}
+        studio.paired_deltas(candidate, control, "auto", balanced=blocks)
+        self.assertEqual(blocks[prefix + "first_command_gpu_ms"]["median"], 10)
+        self.assertEqual(blocks[prefix + "first_command_acquire_to_gpu_end_ms"]["blocks"], 2)
+        for metric in ("gpu", "dispatch_to_gpu_end", "submit_to_gpu_start"):
+            self.assertEqual(blocks[prefix + metric + "_p50_ms"]["blocks"], 1)
+            self.assertEqual(blocks[prefix + metric + "_p95_ms"]["missingPairs"], 1)
+        self.assertEqual(blocks[prefix + "dispatch_to_gpu_end_p50_ms"]["median"], 1)
+        self.assertEqual(blocks[prefix + "encode_p95_ms"]["blocks"], 2)
+        self.assertEqual(blocks[prefix + "drawable_wait_p50_ms"]["reference"], 1)
+
+        control[2] = launch(4, 1, legacy=True)
+        blocks = {}
+        studio.paired_deltas(candidate, control, "auto", balanced=blocks)
+        self.assertEqual(blocks[prefix + "first_command_gpu_ms"]["blocks"], 1)
+        self.assertEqual(blocks[prefix + "gpu_p50_ms"]["blocks"], 1)
+        self.assertEqual(blocks[prefix + "dispatch_to_gpu_end_p50_ms"]["blocks"], 0)
+        self.assertEqual(blocks[prefix + "dispatch_to_submit_p50_ms"]["blocks"], 2)
+        self.assertEqual(blocks["releaseFast.auto.mount_ms"]["blocks"], 2)
+
     def test_metrics_are_independent(self):
         rows = [{"mode": mode, "values": {"mount_ms": value}} for mode, value in
                 [("releaseSmall", 4), ("releaseFast", 12), ("releaseSmall", 10), ("releaseSmall", 100)]]
