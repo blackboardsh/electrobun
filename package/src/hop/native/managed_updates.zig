@@ -15,6 +15,28 @@ pub fn conflicts(module: []const u8, name: []const u8) bool {
 
 pub const tray_action = "@spark-managed-update";
 
+// Borderless Win32 windows have no Alt+Space menu. Only supply a tray
+// when the app opted into host controls and hasn't created its own.
+pub fn trayLabel(os: std.Target.Os.Tag, managed: bool, borderless: bool, guest_label: []const u8, custom_tray: bool) []const u8 {
+    if (os == .windows and managed and borderless and guest_label.len == 0 and !custom_tray) return "Show Window";
+    return guest_label;
+}
+
+// The native Windows tray falls back to a generic icon. Give it a tooltip
+// so two apps without icons can be distinguished. A macOS status item
+// with neither an image nor a title has no visible click target.
+pub fn trayTitle(os: std.Target.Os.Tag, managed: bool, icon_present: bool, name: []const u8) []const u8 {
+    if (!managed) return "";
+    switch (os) {
+        .windows => {},
+        .macos => if (icon_present) return "",
+        else => return "",
+    }
+    // NOTIFYICONDATAW.szTip has room for 127 UTF-16 units and a terminator.
+    if (name.len == 0 or name.len > 127 or std.mem.findScalar(u8, name, 0) != null) return "Updates…";
+    return name;
+}
+
 // Called only while serializing the host's built-in tray. Avoid storing host
 // strings in guest-owned slots, which can be updated and freed at runtime.
 pub fn insertTrayCommand(allocator: std.mem.Allocator, items: anytype, label: []const u8) !?usize {

@@ -272,6 +272,27 @@ test "a changed selection before approval cannot silently replace the requested 
     try expect(!f.restarted and !f.posted and !f.launched);
 }
 
+test "only a managed borderless Windows app without another tray needs a host tray" {
+    try expect(same(u8, updates.trayLabel(.windows, true, true, "", false), "Show Window"));
+    try expect(same(u8, updates.trayLabel(.windows, true, true, "Open Pet", true), "Open Pet"));
+    try expect(updates.trayLabel(.windows, false, true, "", false).len == 0);
+    try expect(updates.trayLabel(.windows, true, false, "", false).len == 0);
+    try expect(updates.trayLabel(.windows, true, true, "", true).len == 0);
+    try expect(updates.trayLabel(.linux, true, true, "", false).len == 0);
+    try expect(updates.trayLabel(.macos, true, true, "", false).len == 0);
+}
+
+test "managed trays remain identifiable without a packaged icon" {
+    try expect(same(u8, updates.trayTitle(.macos, true, false, "Pet"), "Pet"));
+    try expect(same(u8, updates.trayTitle(.windows, true, false, "Pet"), "Pet"));
+    const long_name: [128]u8 = @splat('x');
+    try expect(same(u8, updates.trayTitle(.windows, true, true, &long_name), "Updates…"));
+    try expect(same(u8, updates.trayTitle(.macos, true, false, ""), "Updates…"));
+    try expect(updates.trayTitle(.macos, true, true, "Pet").len == 0);
+    try expect(updates.trayTitle(.linux, true, false, "Pet").len == 0);
+    try expect(updates.trayTitle(.windows, false, false, "Pet").len == 0);
+}
+
 test "tray command precedes Quit, preserves guest items, and yields to collisions" {
     const Item = struct { action: []const u8, label: []const u8, checked: bool = false };
     const a = std.testing.allocator;
