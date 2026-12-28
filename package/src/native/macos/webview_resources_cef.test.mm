@@ -860,9 +860,9 @@ int main(int argc, char **argv) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       if (completed) return;
       fprintf(stderr, "CEF resource timeout: responses=%u commits=%u opens=%u closes=%u "
-                      "root=%d html=%d cube=%d closed=%d\n",
+                      "root=%d html=%d cube=%d\n",
               responses, commits, opens.load(), closes.load(), checkedRoot.load(),
-              checkedHTML.load(), cubeLifecycle::finished, probe->closed);
+              checkedHTML.load(), cubeLifecycle::finished);
       abort();
     });
     dispatch_group_notify(resourceProbes, dispatch_get_main_queue(), ^{
