@@ -2150,6 +2150,130 @@ test("the portable binding benchmark and Linux guest string check track their ow
 	assert.ok(rpc.testFiles.includes(perf + "rpc/bench.test.mjs"));
 });
 
+test("the Apple Silicon update fixture uses the staged kit, two drivers and a scratch host and installer", () => {
+	const runner = "package/scripts/test-spark-updates-macos.mjs";
+	const workflow = ".github/workflows/release.yml";
+	const host = src + "hop/native/";
+	const inputs = [workflow, runner, "package/scripts/spark-updates-test.zig", "package/scripts/spark-updates-test.mm",
+		"package/scripts/stage-spark-shaders.mjs", host + "managed_updates_macos.h", host + "managed_updates.zig",
+		host + "main.zig", host + "aot/bridge.c", host + "spark-bundle.mjs", src + "core/updater.zig",
+		src + "native/macos/nativeWrapper.mm", src + "launcher/main.zig", src + "extractor/main.zig",
+		src + "extractor/macos_uninstall_prompt.m", src + "extractor/update_snapshot_space.c",
+		src + "sdks/hop/thunder.ts", src + "sdks/zig/thunder.zig", src + "ui-core/src/render/ui.wgsl"];
+	const current = trackedFiles(...inputs, host + "thunder.mm", src + "browser/hop/build-compiler.mjs",
+		src + "browser/hop/sdk-files.js");
+	const unrelated = ["other/main.zig", "other/main.ts", "other/thunder.mm", src + "native/win/nativeWrapper.cpp"];
+	for (const file of unrelated) current.files.set(file, "");
+	const earlier = { revision: "old", files: new Map(current.files) };
+	earlier.files.delete(runner);
+	for (const input of inputs) {
+		assert.deepEqual(targets(analyze(earlier, earlier, [input]), "spark-managed-updates"), []);
+		const result = analyze(current, earlier, [input]);
+		assert.deepEqual(targets(result, "spark-managed-updates"), ["macos"], input);
+		const proof = result.recommendations.find(r => r.suite === "spark-managed-updates");
+		assert.equal(proof.revision, current.revision);
+		assert.equal(proof.chain.at(-1), runner);
+		assert.ok(result.testFiles.includes(runner));
+		assert.equal(result.requiredCoverage, "full");
+	}
+	for (const file of unrelated) assert.deepEqual(targets(analyze(current, current, [file]), "spark-managed-updates"), [], file);
+	const unregistered = { ...current, files: new Map(current.files).set(workflow, "# node " + runner) };
+	assert.deepEqual(targets(analyze(unregistered, unregistered, [workflow]), "spark-managed-updates"), []);
+});
+
+test("AppKit and GTK menu and overlay checks follow the revision's native runner commands", () => {
+	const dir = src + "hop/native/";
+	const linux = dir + "test-linux.sh";
+	const gtk = dir + "test-managed-updates-linux.sh";
+	const mac = dir + "test-macos-presenters.sh";
+	const parser = src + "native/shared/json_menu_parser.h";
+	const popup = dir + "managed_updates_linux_test.cpp";
+	const checks = [
+		["spark-metal-presenters", "macos", dir + "managed_updates_macos.h", dir + "managed_updates_macos_test.mm", mac],
+		["spark-metal-presenters", "macos", dir + "pointer_passthrough.h", dir + "pointer_passthrough_macos_test.mm", mac],
+		["spark-host", "linux", dir + "managed_updates_linux.h", popup, gtk, linux],
+		["spark-host", "linux", parser, popup, gtk, linux],
+		["spark-host", "linux", dir + "managed_updates.zig", dir + "managed_updates_test.zig", linux],
+	];
+	const workflow = ".github/workflows/release.yml";
+	const current = trackedFiles(workflow, ...new Set(checks.flatMap(check => check.slice(2))));
+	const release = analyze(current, current, [workflow]);
+	for (const runner of [mac, linux]) assert.ok(release.testFiles.includes(runner), runner);
+	const old = { revision: "old", files: new Map(current.files)
+		.set(linux, "# sh test-managed-updates-linux.sh").set(mac, "# managed_updates_macos_test") };
+	for (const [suite, target, ...chain] of checks) {
+		assert.deepEqual(targets(analyze(old, old, [chain[0]]), suite), []);
+		const report = analyze(old, current, [chain[0]]);
+		assert.deepEqual(targets(report, suite), [target]);
+		assert.deepEqual(report.recommendations.find(r => r.suite === suite).chain, chain);
+	}
+});
+
+test("Spark scene tests follow source and recompiled Remix inputs without matching arbitrary main or artwork files", () => {
+	const tab = "templates/test-tab-browser.mjs";
+	const kitchen = "scripts/test-spark-kitchen.mjs";
+	const cursor = "templates/test-cursor-bunny.mjs";
+	const radiance = "templates/test-radiance.mjs";
+	const build = src + "browser/hop/build.mjs";
+	const sdk = src + "sdks/hop/thunder.ts";
+	const workflow = ".github/workflows/release.yml";
+	const cases = [
+		["multitab-browser", tab], ["wgpu-babylon", "templates/test-hop-3d.mjs"], ["wgpu-threejs", "templates/test-hop-3d.mjs"],
+		...["drift-belt", "moonfall", "rally-club", "prism-break", "light-garden", "cursor-bunny"]
+			.map(name => [name, "templates/test-" + name + ".mjs"]),
+	];
+	const runners = [...new Set(cases.map(([, runner]) => runner)), radiance];
+	const tree = trackedFiles(workflow, kitchen, build, sdk, ...runners);
+	for (const [slug] of cases) for (const name of ["main.ts", "artwork.ts"]) tree.files.set("templates/spark-" + slug + "/" + name, "");
+	for (const [slug, runner] of cases) {
+		for (const name of ["main.ts", "artwork.ts"]) {
+			const file = "templates/spark-" + slug + "/" + name;
+			const report = analyze(tree, tree, [file]);
+			const expected = slug === "light-garden" && name === "artwork.ts" ? [runner, radiance] : [runner];
+			assert.deepEqual(report.testFiles.filter(path => runners.includes(path)), expected, file);
+			assert.deepEqual(targets(report, runner === cursor ? "spark-sdk" : "spark-bindings"), ["linux"]);
+			assert.equal(report.testFiles.includes(kitchen), runner === tab);
+		}
+	}
+	assert.ok(analyze(tree, tree, [build]).testFiles.includes(cursor));
+	for (const input of [sdk, workflow]) {
+		const changes = analyze(tree, tree, [input]).testFiles;
+		for (const runner of runners) assert.equal(changes.includes(runner), runner !== radiance || input === workflow, runner);
+	}
+});
+
+test("native fuel follows the revision's selected template sources, staged compiler and copied Zig project", () => {
+	const dir = "scripts/spark-template-fuel/";
+	const runner = dir + "test.mjs";
+	const artwork = "templates/spark-multitab-browser/artwork.ts";
+	const controls = "templates/spark-moonfall/controls.ts";
+	const unused = "templates/spark-wgpu-threejs/main.ts";
+	const resources = [dir + "build.zig", dir + "meter.zig", src + "hop/native/build-target.py",
+		src + "sdks/zig/thunder.zig", src + "sdks/hop/index.ts", src + "browser/hop/compiler.js", ".github/workflows/release.yml"];
+	const tree = trackedFiles(runner, ...resources);
+	const manifest = src + "hop/native/build.zig.zon";
+	tree.inputPaths = new Set([manifest]);
+	const excluded = [unused, "other/build.zig", "other/artwork.ts", "templates/spark-moonfall/test/helpers.ts",
+		"templates/spark-moonfall/main.test.ts", "templates/spark-moonfall/electrobun.config.ts"];
+	for (const file of [artwork, controls, ...excluded]) tree.files.set(file, "");
+	for (const file of [artwork, controls, manifest, runner, ...resources]) {
+		const result = analyze(tree, tree, [file]);
+		assert.ok(result.testFiles.includes(runner), file);
+		assert.deepEqual(targets(result, "spark-sdk"), ["linux"]);
+	}
+	for (const file of excluded) assert.ok(!analyze(tree, tree, [file]).testFiles.includes(runner), file);
+	const older = { revision: "old", files: new Map(tree.files).set(runner, 'const slugs = ["wgpu-threejs"];') };
+	for (const [base, head] of [[tree, older], [older, tree]]) {
+		const reason = analyze(base, head, [unused]).recommendations.find(r => r.suite === "spark-sdk");
+		assert.equal(reason.revision, "old");
+	}
+	const unknown = { revision: "dynamic", files: new Map(tree.files).set(runner, "const slugs = discover();") };
+	const report = analyze(unknown, unknown, [unused]);
+	assert.ok(report.testFiles.includes(runner));
+	assert.ok(report.fallback.some(s => s.includes("Unresolved Spark fuel")));
+	assert.equal(report.requiredCoverage, "full");
+});
+
 test("scene input ownership follows the native index test, wakeup fixture, SDK and Clouds guest", () => {
 	const native = src + "hop/native/";
 	const host = native + "test-linux.sh";
