@@ -85,7 +85,7 @@ def install_input_driver(app, editor=False, metal_timing=False):
     folder = app / "Contents/MacOS"
     wrapper = folder / "libNativeWrapper.dylib"
     original = wrapper.rename(folder / "PerfOriginal.dylib")
-    flags = []
+    flags = [f"-DEDITOR_GAP_MS={int(os.environ.get('STUDIO_EDITOR_GAP', '33'))}"]
     if metal_timing:
         flags.extend(["-DINPUT_METAL_TIMING", "-framework", "QuartzCore"])
     if editor:
@@ -215,6 +215,7 @@ def parse_input_frames(log, pacing=None):
         if [int(row[0]) for row in intervals] != INPUT_SEQUENCE:
             raise RuntimeError("Missing per-input editor timings")
         pacing["editorDelayMs"] = int(os.environ.get("STUDIO_EDITOR_DELAY","0"))
+        pacing["editorGapMs"] = int(os.environ.get("STUDIO_EDITOR_GAP", "33"))
         pacing["editorSteps"] = [
             dict(index=int(i), insertMs=int(a)/1e6, firstPollMs=int(b)/1e6, polls=int(c), replyMs=int(d)/1e6, titleStartMs=int(e)/1e6, setTitleMs=int(f)/1e6, spinUs=int(g)/1e3)
             for i,a,b,c,d,e,f,g in intervals]

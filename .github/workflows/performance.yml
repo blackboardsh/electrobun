@@ -177,10 +177,10 @@ jobs:
           STUDIO_SAMPLES: ${{ inputs.studio_samples }}
         run: |
           set -e
-          for delay in 0 700
+          for gap in 16 100
           do
-            STUDIO_EDITOR_DELAY=$delay node package/scripts/perf/app/published.mjs
-            mv studio-results "editor-$delay"
+            STUDIO_EDITOR_DELAY=700 STUDIO_EDITOR_GAP=$gap node package/scripts/perf/app/published.mjs
+            mv studio-results "editor-$gap"
           done
       - uses: actions/upload-artifact@v6
         if: always()

@@ -109,14 +109,14 @@ static void observeReply(NSWindow *window, NSString *expected, NSString *reply,
 #endif
         fprintf(stderr, "Studio dispatch %d %.9f\n", completed, dispatched);
         if (completed > samples) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, EDITOR_GAP_MS * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
                 fprintf(stderr, "Studio dispatch end %.9f\n", CACurrentMediaTime());
             });
         }
 #endif
         fprintf(stderr, "Studio input %d %llu\n", completed, (unsigned long long)elapsed);
-        if (completed <= samples) again(33);
+        if (completed <= samples) again(EDITOR_GAP_MS);
     } else if ([window.title isEqualToString:expected] && completed == 0) {
         again(10);
     } else if ([window.title isEqualToString:expected] &&
