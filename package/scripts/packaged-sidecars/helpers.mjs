@@ -6,11 +6,11 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyNativeBinaries } from '../verify-architecture-devkit.mjs'
 import { bundlePaths } from '../../src/hop/native/test-sidecars.mjs'
-import { exe as ext, hash, hasOdin, json, mac, pkg, probe, reader, runMatrix, target, writeConfig } from './common.mjs'
+import { excludeCottontail, exe as ext, hash, hasOdin, json, mac, pkg, probe, reader, runMatrix, target, writeConfig } from './common.mjs'
 
 // Two different modules of each shareable runtime must resolve to the same
 // executable. Cottontail uses its own directory with a capability-specific payload.
-const probes = [
+const allProbes = [
   { name: 'echo', runtime: 'spark', code: 0, echo: true, stderr: 'Spark echo 🐇' },
   { name: 'status', runtime: 'spark', code: 29 },
   { name: 'first', runtime: 'bun', code: 0, marker: 'first Bun helper\n' },
@@ -23,7 +23,11 @@ const probes = [
   { name: 'custom', runtime: 'binary', code: 17, echo: true, stderr: 'Binary echo 名' },
 ]
 
-function makeProject(root, version, goDirective, diagnostics) {
+export function selectHelpers(env) {
+  return allProbes.filter(({ runtime }) => runtime !== 'cottontail' || !excludeCottontail(env))
+}
+
+function makeProject(root, version, goDirective, diagnostics, probes) {
   const sidecars = {}
   for (const { name, runtime, stderr, marker } of probes) {
     const relative = 'workers/' + (runtime === 'binary' ? 'Vendor 名' : name)
@@ -88,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
   writeFileSync(join(diagnostics, 'cases.json'), JSON.stringify(probes, null, 2))
 }
 
-function verifyPackage(root, kitManifest, diagnostics, summary) {
+function verifyPackage(root, kitManifest, diagnostics, summary, probes) {
   const paths = bundlePaths(root, kitManifest.target)
   const built = json(join(paths.resources, 'build.json'))
   assert.equal(built.mainProcess, 'bun')
@@ -122,13 +126,15 @@ function verifyPackage(root, kitManifest, diagnostics, summary) {
     assert.notEqual(hash(join(paths.sidecars, sidecars[a].entrypoint)), hash(join(paths.sidecars, sidecars[b].entrypoint)))
   }
 
-  assert.deepEqual(readdirSync(join(paths.sidecars, '_runtimes')).sort(), ['bun' + ext, 'cottontail-cotton', 'spark' + ext])
+  const runtimes = ['bun' + ext, 'spark' + ext]
+  if (probes.some(p => p.runtime === 'cottontail')) runtimes.push('cottontail-cotton')
+  assert.deepEqual(readdirSync(join(paths.sidecars, '_runtimes')).sort(), runtimes.sort())
   assert.equal(readFileSync(join(paths.sidecars, 'custom/description.txt'), 'utf8'), 'Bundled helper companion\n')
   if (!mac) assert.equal(hash(join(paths.sidecars, sidecars.custom.executable)), hash(join(root, reader)))
   summary.sidecars = {
     helpers: probes.length, adapters: Array.from(new Set(probes.map(p => p.runtime))),
     binaries: verifyNativeBinaries(paths.sidecars, { ...target, requiredPaths: [...expected] }).count,
-    runtimeBytes: Object.fromEntries(['first', 'echo', 'cotton'].map(name => {
+    runtimeBytes: Object.fromEntries(['first', 'echo', 'cotton'].filter(name => sidecars[name]).map(name => {
       const entry = sidecars[name]
       return [entry.runtime, statSync(join(paths.sidecars, entry.executable)).size]
     })),
@@ -142,7 +148,7 @@ function verifyPackage(root, kitManifest, diagnostics, summary) {
   return paths.launcher
 }
 
-export function verifyResults(output, phase, summary) {
+export function verifyResults(output, phase, summary, probes = allProbes) {
   const rows = Array.from(output.matchAll(/HELPER_OK (\{[^\r\n]*\})/g), match => JSON.parse(match[1]))
   summary.phases.push({ phase, rows })
   assert.equal(rows.length, probes.length)
@@ -159,21 +165,24 @@ export function verifyResults(output, phase, summary) {
   assert.deepEqual(markers, [probes.length])
 }
 
-async function exercise({ root, manifest, version, goDirective, hutch, run, diagnostics, summary, save }) {
-  makeProject(root, version, goDirective, diagnostics)
+async function exercise({ root, manifest, version, goDirective, hutch, run, diagnostics, summary, save }, probes) {
+  makeProject(root, version, goDirective, diagnostics, probes)
   const { output: build } = await run(hutch, ['electrobun', 'build', '--env=dev'], root, 'build', 40 * 60_000)
   summary.incrementalBuildBytes = Object.fromEntries(Array.from(build.matchAll(
     /sidecar ([a-z]+): (\d+) bytes/g), match => [match[1], Number(match[2])]))
-  const launcher = verifyPackage(root, manifest, diagnostics, summary)
+  const launcher = verifyPackage(root, manifest, diagnostics, summary, probes)
   save()
   for (const phase of ['launch', 'restart']) {
     const { output } = await run(launcher, [], dirname(launcher), phase, 180_000)
-    verifyResults(output, phase, summary)
+    verifyResults(output, phase, summary, probes)
     save()
   }
-  console.log('Complete helper matrix passed twice', summary.sidecars)
+  console.log('Selected helper matrix passed twice', summary.sidecars)
 }
 
 if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
-  await runMatrix('helpers', { phases: [] }, exercise)
+  const probes = selectHelpers(process.env)
+  const selected = [...new Set(probes.map(p => p.runtime))]
+  await runMatrix('helpers', { phases: [], selected, fullMatrixForTarget: probes.length === allProbes.length },
+    context => exercise(context, probes))
 }

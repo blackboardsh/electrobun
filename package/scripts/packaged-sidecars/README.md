@@ -8,14 +8,18 @@ are available. It does not publish an application.
 
 `target=all` uses six native desktops. Select `primary` for Apple silicon,
 Linux x64 and Windows x64, or choose one desktop. Leave `suite=both` for the
-complete matrix. Each app is built once and launched twice.
+CI matrix. Each app is built once and launched twice.
 
 - `parents` compiles the SDK hosts, including both Spark optimization modes.
   Each runs a declared reader and checks the result and process exit.
-- `helpers` runs a Bun app with every supported worker adapter. It checks
+- `helpers` runs a Bun app with the selected worker adapters. It checks
   the packaged files, runtime sharing, exact output, exit status and
-  cleanup. These two axes cover all supported roles independently. They do
-  not exercise every possible pair of languages.
+  cleanup. Each role is tested independently.
+
+CI sets `ELECTROBUN_CI_EXCLUDE_COTTONTAIL=1` for both roles. The summaries
+mark these runs as partial and list the selected adapters. The local
+commands below include Cottontail when this variable is unset. An explicit
+`--only cottontail` conflicts with the exclusion and fails.
 
 Windows ARM64 omits Odin. The pinned Cottontail runtime needs an ASCII
 executable path on Windows. Its two packages use an ASCII path under

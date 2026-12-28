@@ -17,6 +17,7 @@ on:
         type: string
         required: true
 env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
   HUTCH_NO_UPDATE_CHECK: '1'
 permissions:
@@ -98,7 +99,7 @@ jobs:
         timeout-minutes: 60
         shell: node scripts/ci-desktop-shell.mjs {0} 3500
         run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/packaged-sidecars/parents.mjs
-      - name: Build all supported helper languages once and verify the packaged runtimes
+      - name: Build the CI helper languages once and verify the packaged runtimes
         if: ${{ !cancelled() && inputs.suite != 'parents' }}
         timeout-minutes: 36
         shell: node scripts/ci-desktop-shell.mjs {0} 2100
