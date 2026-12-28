@@ -127,6 +127,8 @@ const packagedSidecars = new Map([[packagedParents, "packaged-parents"], [packag
 const webkitPartitions = "package/scripts/test-linux-webkit-partitions.mjs";
 const webkitLifecycle = "package/scripts/test-webkit-lifecycle.mjs";
 const webkitFocus = native + "linux/tests/run_webkit_focus.sh";
+const webkitOutput = native + "linux/tests/run_webkit_output.sh";
+const webkitDownloadTest = native + "linux/tests/webkit_download_session_test.cpp";
 const uiWorkflow = ".github/workflows/ui-core.yml";
 const uiData = src + "ui-core/testdata/";
 const uiDataModule = uiData + "testdata.zig";
@@ -210,11 +212,12 @@ const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
 const cefTests = native + "linux/tests/";
 const cefIsolated = cefTests + "verify_cef_isolated.sh";
 const cefBuild = cefTests + "build_cef_output.sh";
+const cefResources = cefTests + "run_cef_resources.sh";
 const retentionTest = cefTests + "test_cef_output_retention.py";
 const retentionProbe = cefTests + "cef_output_retention.py";
 const cefProbes = [native + "shared/cef_viewport_png_test.cpp", cefTests + "cef_output_test.cpp",
 	cefTests + "cef_output_wrapper_test.cpp", cefTests + "cef_resources_test.cpp"];
-const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated, retentionProbe, retentionTest,
+const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated, cefResources, retentionProbe, retentionTest,
 	cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile"]);
 const linuxCefLifecycle = "package/scripts/test-linux-cef-lifecycle.mjs";
 const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
@@ -959,7 +962,12 @@ function reverseGraph(files, inputPaths, includes) {
 			if (body.includes("ui.wasm") || body.includes("SPARK_BROWSER_OUT")) edge("@ui.wasm", file);
 			if (body.includes("JetBrainsMono-Regular.ttf")) edge(uiComponents + "JetBrainsMono-Regular.ttf", file);
 		}
-		if (file === browserHop + "test-window.mjs") local("../gpu-ui/components/surface.js");
+		if (file === browserHop + "test-window.mjs") {
+			local("../gpu-ui/components/surface.js");
+			// build-browser.sh copies the font next to ui.wasm. The window probe
+			// reads it through kit(), independently of the published browser SDK.
+			if (/\bkit\(\s*["']Roboto-Subset\.ttf["']\s*\)/.test(body)) local("../../ui-core/testdata/fonts/Roboto-Subset.ttf");
+		}
 		if (file === browserHop + "test-accessibility.mjs") local("runtime.js");
 		// Follow local sources and nested shell/Node commands only when
 		// registered by that revision's host runner.
@@ -984,6 +992,19 @@ function reverseGraph(files, inputPaths, includes) {
 		if (file === retentionTest && /^import cef_output_retention\b/m.test(body)) local("cef_output_retention.py");
 		if (file === cefIsolated && /\bpython3 -B -m unittest -q test_cef_output_retention\b/.test(body.replace(/#.*/g, ""))) {
 			local("test_cef_output_retention.py");
+		}
+		// The standalone runner predates the isolated release step. Record the
+		// local command as evidence without attributing it to the later suite.
+		if (file === cefResources && body.replace(/#.*/g, "").includes("cef_resources_test.cpp")) local("cef_resources_test.cpp");
+		if (file === webkitOutput) {
+			// Only this compilation resolves <webkit2/webkit2.h> against the fake.
+			// Do not connect it to the production header shared by the real wrapper.
+			const stub = native + "linux/tests/fake-download/webkit2/webkit2.h";
+			const commands = body.replace(/#.*/g, "").replace(/\\\r?\n/g, " ").split("\n");
+			if (files.has(webkitDownloadTest) && files.has(stub) && commands.some(line =>
+				/(?:^|\s)-I\s*fake-download(?:\s|$)/.test(line) && /\bwebkit_download_session_test\.cpp\b/.test(line))) {
+				edge(stub, webkitDownloadTest);
+			}
 		}
 		if (file === linuxRpc) local("rpc.js");
 		if (file === webkitPartitions) {
@@ -1411,9 +1432,9 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					suggest("spark-kitchen");
 					suggest("test:native-symbol-contract");
 				}
-				// CEF probe names also begin with webview_resources, cef_output or cef_resources.
-				// These are consumers of the bridge, never SDK entry points.
-				if ((desktopBridge(file) && !cefFixtures.has(file) && file !== native + "macos/webview_resources_cef.test.mm") || coreFeatures.has(file)) {
+				// The CEF and WebKit fixtures share prefixes with the bridge they consume.
+				if ((desktopBridge(file) && !cefFixtures.has(file) && file !== webkitDownloadTest &&
+					file !== native + "macos/webview_resources_cef.test.mm") || coreFeatures.has(file)) {
 					suggest("sdk-architecture");
 					suggest("test:updater-unit");
 				}

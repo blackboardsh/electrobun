@@ -595,6 +595,57 @@ test("CEF retention analysis reaches the isolated check only through its synthet
 	}
 });
 
+test("the private WebKit download include selects only its Linux fixture and keeps fixture-only fallback", () => {
+	const linux = src + "native/linux/";
+	const stub = linux + "tests/fake-download/webkit2/webkit2.h";
+	const probe = linux + "tests/webkit_download_session_test.cpp";
+	const header = linux + "webkit_download_session.h";
+	const shell = linux + "tests/run_webkit_output.sh";
+	const workflow = ".github/workflows/spark-host.yml";
+	const current = trackedFiles(stub, header, probe, shell, workflow);
+	current.files.set(linux + "nativeWrapper.cpp", '#include "webkit_download_session.h"');
+	assert.ok(analyze(current, current, [workflow]).testFiles.includes(shell));
+	assert.match(current.files.get(header), /#include <webkit2\/webkit2.h>/);
+	const old = { revision: "different-command", files: new Map(current.files).set(shell,
+		"# c++ -Ifake-download webkit_download_session_test.cpp\nc++ -Ifake-download webkit_output_test.cpp\nc++ webkit_download_session_test.cpp") };
+	assert.deepEqual(analyze(old, old, [stub]).recommendations, []);
+	for (const [base, head] of [[old, current], [current, old], [current, current]]) {
+		const result = analyze(base, head, [stub]);
+		assert.deepEqual(result.recommendations.map(r => r.suite), ["spark-host"]);
+		const [hit] = result.recommendations;
+		assert.equal(hit.platform, "linux");
+		assert.equal(hit.revision, current.revision);
+		assert.deepEqual(hit.chain, [stub, probe, shell]);
+		assert.ok(result.testFiles.includes(probe) && result.testFiles.includes(shell));
+		assert.ok(result.fallback.includes("Fixture-only coverage: " + stub));
+		assert.equal(result.requiredCoverage, "full");
+	}
+	const production = analyze(current, current, [header]);
+	assert.deepEqual(targets(production, "spark-host"), ["linux"]);
+	assert.deepEqual(targets(production, "test:vm"), ["linux"]);
+});
+
+test("the CEF partition program reaches test:unit only once the source contract compiles it", () => {
+	const program = src + "native/shared/partition_context_test.cpp";
+	const header = src + "native/shared/partition_context.h";
+	const unit = src + "shared/partition-context.test.ts";
+	const compiler = "package/scripts/native-cpp-harness.mjs";
+	const active = trackedFiles(program, header, unit, compiler);
+	const old = { revision: "source-only", files: new Map(active.files).set(unit, 'readFileSync(join(nativeRoot, "shared/partition_context.h"))') };
+	assert.deepEqual(analyze(old, old, [program]).recommendations, []);
+	assert.ok(analyze(old, old, [header]).testFiles.includes(unit));
+	for (const [base, head] of [[old, active], [active, old]]) {
+		for (const input of [program, compiler]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "test:unit"), ["linux", "macos", "win"]);
+			const hit = result.recommendations.find(r => r.suite === "test:unit");
+			assert.equal(hit.revision, active.revision);
+			assert.deepEqual(hit.chain, [input, unit]);
+			assert.ok(result.fallback.includes("No mapped suite: " + input));
+		}
+	}
+});
+
 test("WebKit partition checks follow generated mask filenames and focus follows its workflow registration", () => {
 	const linux = src + "native/linux/";
 	const script = "package/scripts/test-linux-webkit-partitions.mjs";
@@ -724,6 +775,26 @@ test("UI workflow links the browser Wasm output, surface entry point and individ
 	assert.ok(analyze(old, current, [hop + "accessibility.js"]).testFiles.includes(stream));
 	assert.deepEqual(targets(analyze(old, current, [window]), "ui-core"), ["linux"]);
 	assert.deepEqual(targets(analyze(old, old, [workflow]), "ui-core"), ["linux", "macos", "win"]);
+});
+
+test("the staged Roboto font reaches the window probe, with Linux coverage only after workflow registration", () => {
+	const workflow = ".github/workflows/ui-core.yml";
+	const window = src + "browser/hop/test-window.mjs";
+	const font = src + "ui-core/testdata/fonts/Roboto-Subset.ttf";
+	const current = trackedFiles(window, workflow);
+	current.inputPaths = new Set([font]);
+	const old = { ...current, revision: "standalone", files: new Map(current.files).set(workflow, "# node test-window.mjs") };
+	for (const input of [window, font]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "ui-core"), []);
+		for (const [base, head] of [[current, old], [old, current]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "ui-core"), ["linux"]);
+			const hit = result.recommendations.find(r => r.suite === "ui-core");
+			assert.equal(hit.revision, current.revision);
+			assert.deepEqual(hit.chain, input === font ? [font, window] : [window]);
+			assert.ok(result.fallback.includes("No mapped suite: " + input));
+		}
+	}
 });
 
 test("browser WGSL feeds the Linux Vulkan include and packaged scene only where the generator runs", () => {
@@ -1909,6 +1980,20 @@ test("Linux Spark idle checks follow the packaged guest and both host modes only
 		assert.equal(report.requiredCoverage, "full");
 	}
 	assert.deepEqual(targets(analyze(current, old, [hop + "thunder.mm", src + "native/win/nativeWrapper.cpp"]), "spark-scene-idle"), []);
+});
+
+test("standalone Linux CEF resources retain the local script without claiming isolated release coverage", () => {
+	const tests = src + "native/linux/tests/";
+	const fixture = tests + "cef_resources_test.cpp";
+	const script = tests + "run_cef_resources.sh";
+	const bridge = src + "native/shared/webview_resources_cef.h";
+	const tree = trackedFiles(fixture, script, bridge);
+	for (const input of [fixture, bridge]) {
+		const result = analyze(tree, tree, [input]);
+		assert.ok(result.testFiles.includes(fixture) && result.testFiles.includes(script));
+		assert.deepEqual(targets(result, "cef-isolated"), []);
+		if (input === fixture) assert.ok(result.fallback.includes("No mapped suite: " + input));
+	}
 });
 
 test("isolated CEF probes follow both Linux release trees without selecting unrelated hosts", () => {
