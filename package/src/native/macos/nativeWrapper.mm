@@ -47,6 +47,7 @@ static bool wgpuDebugEnabled() {
 #include "secret.h"
 #include "screen_api.h"
 #include "system_appearance.h"
+#include "ui_motion.h"
 #include "power.h"
 #include "clipboard.h"
 #include "native_image.h"
@@ -3737,6 +3738,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) BOOL uiSceneShiftDown;
 @property(nonatomic, assign) UIViewTextCallback uiText;
 @property(nonatomic, assign) UIViewFrameCallback uiFrame;
+@property(nonatomic, strong) EBUIMotionObserver *uiMotion;
 @property(nonatomic, strong) id uiDisplayLink;
 @property(nonatomic, strong) NSTimer *uiFrameTimer;
 @property(nonatomic, assign) BOOL uiFrameDeferred;
@@ -4077,6 +4079,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 
 // Closure may race a queued frame request from the app thread.
 - (void)uiRetireFrames {
+  self.uiMotion = nil;
   stopCubeForView(self);
   WGPUViewImpl *owner = globalWGPUViews[@(self.wgpuViewId)];
   if (owner.cubeTarget == self) owner.cubeTarget = nil;
@@ -8184,6 +8187,7 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     if (!view)
       return;
     const bool replaceFrames = !frame || view.uiCtx != ctx || view.uiFrame != frame;
+    view.uiMotion = nil;
     if (replaceFrames)
       [view uiResetFrames];
     if (view.uiCtx != ctx || view.uiKey != key) view.uiSceneShiftDown = NO;
@@ -8205,6 +8209,33 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     if (replaceFrames)
       abstractView.uiFrameGeneration += 1;
   });
+}
+
+// The UI owner installs this on the event thread after its frame handler.
+extern "C" void wgpuViewSetUIMotionHandler(AbstractView *__unsafe_unretained abstractView,
+                                           void *ctx, void (*callback)(void *, bool)) {
+  if (!abstractView || !NSThread.isMainThread) return;
+  WGPUViewImpl *owner = registeredWGPUView((__bridge void *)abstractView, g_wgpuRegistration.load());
+  WGPUInputView *view = uiInputViewOf(owner);
+  if (!view || view.uiCtx != ctx || !view.uiFrame) return;
+  view.uiMotion = nil;
+  if (!callback || g_eventLoopStopping.load()) return;
+  NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+  if (!workspace) return;
+  __weak WGPUInputView *weakView = view;
+  const uint32_t viewId = owner.webviewId;
+  const uint64_t registration = owner.registration;
+  view.uiMotion = [EBUIMotionObserver new];
+  [view.uiMotion observe:workspace.notificationCenter snapshot:^bool {
+    return workspace.accessibilityDisplayShouldReduceMotion;
+  } change:^(EBUIMotionObserver *observation, bool reduced) {
+    WGPUInputView *current = weakView;
+    WGPUViewImpl *live = globalWGPUViews[@(viewId)];
+    if (!current || live.registration != registration || live.isRemoved || live.nsView != current ||
+        current.uiMotion != observation || current.uiCtx != ctx || !current.uiFrame ||
+        g_eventLoopStopping.load()) return;
+    callback(ctx, reduced);
+  }];
 }
 
 extern "C" void wgpuViewSetUIFileDropHandler(AbstractView *abstractView, void *ctx,
@@ -8434,6 +8465,7 @@ extern "C" void wgpuViewSetAccessibilityHandlers(AbstractView *abstractView, voi
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
+    if (view.uiCtx != ctx) view.uiMotion = nil;
     view.uiCtx = ctx;
     view.uiA11yRequest = request;
     view.uiA11yAction = action;

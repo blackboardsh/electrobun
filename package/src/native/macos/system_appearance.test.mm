@@ -1,4 +1,5 @@
 #include "system_appearance.h"
+#include "ui_motion.h"
 #include <cassert>
 #include <cstdio>
 
@@ -23,8 +24,58 @@ static void unsubscribeOnDark(uint32_t a, uint32_t f, uint32_t c) {
   if (f == MacAppearance::dark) assert(changes.set(nullptr) == 0);
 }
 
+static void testUIMotion() {
+  // A private center lets us change just the sampled value, never user settings.
+  NSNotificationCenter *center = [NSNotificationCenter new];
+  __block bool reduced = false;
+  __block unsigned delivered = 0;
+  auto snapshot = ^bool { return reduced; };
+  auto notify = ^{
+    [center postNotificationName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+  };
+  auto receiveMotion = ^(EBUIMotionObserver *sender, bool value) {
+    assert(sender && NSThread.isMainThread && value == reduced);
+    ++delivered;
+  };
+  __weak EBUIMotionObserver *retired = nil;
+  @autoreleasepool {
+    EBUIMotionObserver *observer = [EBUIMotionObserver new];
+    retired = observer;
+    [observer observe:nil snapshot:snapshot change:receiveMotion];
+    assert(delivered == 0);
+    [observer observe:center snapshot:snapshot change:receiveMotion];
+    assert(delivered == 1);
+    notify();
+    reduced = true;
+    [center postNotificationName:NSSystemColorsDidChangeNotification object:nil];
+    assert(delivered == 1);
+    notify();
+    notify();
+    assert(delivered == 2 && observer == retired);
+  }
+  assert(!retired);
+  reduced = false;
+  notify();
+  assert(delivered == 2);
+
+  // Initial delivery can retire the attachment synchronously.
+  @autoreleasepool {
+    __block EBUIMotionObserver *observer = [EBUIMotionObserver new];
+    retired = observer;
+    [observer observe:center snapshot:snapshot change:^(EBUIMotionObserver *sender, bool value) {
+      receiveMotion(sender, value);
+      observer = nil;
+    }];
+    assert(!observer && delivered == 3);
+  }
+  reduced = true;
+  notify();
+  assert(!retired && delivered == 3);
+}
+
 int main() {
   @autoreleasepool {
+    testUIMotion();
     MacAppearance light, dark, unknown;
     light.readScheme(@{});
     dark.readScheme(@{@"AppleInterfaceStyle": @"Dark"});
