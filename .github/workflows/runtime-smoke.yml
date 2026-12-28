@@ -1,65 +1,90 @@
-name: Runtime smoke checks
-
+name: Check Go native library paths and packaged Windows helper launches
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
-
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
 permissions:
+  actions: read
   contents: read
-
 jobs:
-  native:
+  probe:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        target: [linux, macos, windows, windows-arm64]
+    runs-on: >-
+      ${{ fromJSON('{"macos":"namespace-profile-macos-arm","macos-x64":"macos-15-intel","linux":"namespace-profile-linux-x64","linux-arm64":"namespace-profile-linux-arm","windows":"namespace-profile-win-x64","windows-arm64":"windows-11-arm"}')[matrix.target] }}
+    timeout-minutes: 34
+    env:
+      HOST: ${{ startsWith(matrix.target,'macos') && 'darwin' || startsWith(matrix.target,'windows') && 'win' || 'linux' }}
+      ARCH: ${{ (matrix.target == 'macos' || endsWith(matrix.target,'arm64')) && 'arm64' || 'x64' }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          architecture: ${{ env.ARCH }}
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@v2
         with:
-          channel: canary
+          version: 0.17.0
+          use-cache: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Test the actual ABI on both system layouts
+        working-directory: package/src/sdks/go
+        shell: bash
+        run: |
+          export CGO_ENABLED=1 GOENV=off GOWORK=off GOTOOLCHAIN=local
+          export ELECTROBUN_TEST_ZIG="$(command -v zig)"
+          if [[ $RUNNER_OS == Windows ]]; then
+            export ELECTROBUN_TEST_ZIG="$(cygpath -w "$(command -v zig.exe)")"
+            target=x86_64-windows-gnu
+            if [[ $ARCH == arm64 ]]; then target=aarch64-windows-gnu; fi
+            export CC="\"$ELECTROBUN_TEST_ZIG\" cc -target $target"
+            export CXX="\"$ELECTROBUN_TEST_ZIG\" c++ -target $target"
+          fi
+          go version
+          go test -v -count=1 ./...
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          arch: ${{ env.ARCH }}
+      - uses: ./.github/actions/install-hutch
+        if: runner.os == 'Windows'
+        with:
+          channel: canary
+      - uses: actions/download-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52154198817
+          name: electrobun-core-${{ env.HOST }}-${{ env.ARCH }}
+          path: kit
+      - name: Stage updated Go SDK over the original beta.59 devkit
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p package/dist
+          tar -xzf kit/electrobun-core-${HOST}-${ARCH}.tar.gz -C package/dist
+          node --input-type=module -e 'import {verifyArchitectureDevkit} from "./package/scripts/verify-architecture-devkit.mjs"; verifyArchitectureDevkit("package/dist")'
+          node --test package/src/hop/native/test-sidecars.test.mjs
+          cp package/src/sdks/go/*.go package/dist/go-sdk/
+      - name: Launch the Go parent twice under a Unicode path
+        if: runner.os == 'Windows'
+        shell: node scripts/ci-desktop-shell.mjs {0} 1150
+        run: node package/scripts/packaged-parents/run.mjs --only go
+      - name: Preserve logs
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-wide-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/packaged-parents-*/**
