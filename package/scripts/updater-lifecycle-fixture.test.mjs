@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
@@ -18,6 +19,7 @@ import {
 } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
+import { checkLiveHelper } from "../test-apps/updater-lifecycle/src/live-helper.ts";
 
 // Exercise the real runner's orchestration with fake expensive build/desktop
 // operations. Importing the executable directly would start a native lifecycle.
@@ -28,6 +30,80 @@ function lifecycleFunction(start, end) {
 	assert.ok(from >= 0 && to > from, `missing lifecycle function boundary: ${start}`);
 	return lifecycleSource.slice(from, to);
 }
+
+test("live updater helper checks the same handle before and after veto and remains owned until quit", async () => {
+	for (const fault of [null, "old release", "missing veto", "lost stage", "replacement", "stale reply", "exited"]) {
+		const events = new EventEmitter();
+		const actions = [];
+		let reply;
+		const child = {
+			write([tag]) {
+				actions.push(tag);
+				reply = Buffer.alloc(10);
+				reply.write(fault === "old release" ? "1.0.0" : "3.0.0");
+				reply[5] = fault === "stale reply" ? 1 : tag;
+				reply.writeUInt32LE(fault === "replacement" && tag === 2 ? 82 : 81, 6);
+				return 1;
+			},
+			read(stream, dest) {
+				assert.equal(stream, "stdout");
+				const count = reply.copy(dest, 0, 0, 3);
+				reply = reply.subarray(count);
+				return count;
+			},
+			wait: () => fault === "exited" ? { kind: "exited", code: 1 } : null,
+			release: () => actions.push("release"),
+		};
+		const sdk = {
+			events,
+			Sidecar: { start(name) { actions.push(name); return child; } },
+			Updater: {
+				async applyUpdate() {
+					actions.push("apply");
+					if (fault === "missing veto") return;
+					const event = {};
+					events.emit("before-quit", event);
+					assert.deepEqual(event.response, { allow: false });
+				},
+				updateInfo: () => ({ updateReady: fault !== "lost stage", hash: "next" }),
+			},
+		};
+		const probe = checkLiveHelper(sdk, "3.0.0", "next");
+		if (!fault) {
+			assert.deepEqual(await probe, { version: "3.0.0", pid: 81, vetoedHash: "next" });
+			assert.deepEqual(actions, ["witness", 1, "apply", 2]);
+			actions.length = 0;
+			assert.deepEqual(await checkLiveHelper(sdk, "3.0.0"), { version: "3.0.0", pid: 81 });
+			assert.deepEqual(actions, ["witness", 1], "target must not start another update");
+		} else {
+			await assert.rejects(probe, /Unexpected installed helper|Veto did not retain|replaced the running helper/, fault);
+			assert.equal(actions.at(-1), "release");
+		}
+		assert.equal(events.listenerCount("before-quit"), 0, "real retry must be free to exit");
+	}
+});
+
+test("live updater helper cleanup checks the current process and child independently", async () => {
+	const probes = [];
+	const alive = new Set([83]);
+	const verify = runInNewContext(`${lifecycleFunction("async function verifyHelperShutdown(", "\nfunction createFixtureProject(")}\nverifyHelperShutdown`, {
+		assert, relaunchTimeoutMs: 100,
+		recordedEvents: () => [81, 83].map(pid => ({
+			event: "source-helper-survived-veto", version: "3.0.0", pid: pid - 1,
+			details: { version: "3.0.0", pid, vetoedHash: "next" },
+		})),
+		waitFor(label, check) { const result = check(); if (!result) throw new Error(label); return result; },
+		process: { kill(pid, signal) {
+			assert.equal(signal, 0);
+			probes.push(pid);
+			if (!alive.has(pid)) throw Object.assign(new Error(), { code: "ESRCH" });
+		} },
+	});
+	await assert.rejects(verify(1, "3.0.0", "next"), /sidecar 83 cleanup/);
+	alive.clear();
+	await verify(1, "3.0.0", "next");
+	assert.deepEqual(probes, [82, 83, 82, 83]);
+});
 
 test("install-uninstall focus rejects JavaScript fixtures without a direct-host probe", () => {
 	for (const backend of ["bun", "cottontail", "zig"]) {
@@ -448,6 +524,7 @@ test("all lifecycle backends opt into signed expanded output and postWrap only f
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
 		ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: undefined,
 		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
+		ELECTROBUN_UPDATER_E2E_WITNESS: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
 	const apply = record => {
@@ -459,12 +536,15 @@ test("all lifecycle backends opt into signed expanded output and postWrap only f
 	t.after(() => apply(previous));
 	for (const backend of ["bun", "cottontail", "zig"]) {
 		for (const expanded of [false, true]) {
-			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0", ELECTROBUN_UPDATER_E2E_BACKEND: backend });
+			const witness = backend === "bun" ? "witness" : undefined;
+			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0",
+				ELECTROBUN_UPDATER_E2E_BACKEND: backend, ELECTROBUN_UPDATER_E2E_WITNESS: witness });
 			const fixture = updaterLifecycleFixturePath(fileURLToPath(new URL("../", import.meta.url)), backend);
 			const url = pathToFileURL(join(fixture, "electrobun.config.ts"));
 			url.search = `?expanded-contract-${backend}-${expanded}`;
 			const config = (await import(url.href)).default;
 			assert.equal(config.build.mainProcess, backend);
+			assert.deepEqual(config.build.sidecars, witness ? { witness: { root: "src", binary: witness } } : undefined);
 			if (backend !== "zig") {
 				assert.equal(config.build[backend].entrypoint, "src/bun/index.ts", "both JS runtimes must execute the same lifecycle assertions");
 				assert.equal(config.build.cottontail.version, undefined, "Hutch must select the devkit's app pin instead of a config-engine override");

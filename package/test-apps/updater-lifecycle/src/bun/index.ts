@@ -8,10 +8,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { app, Insights, Updater, Utils, type UpdateStatusEntry } from "electrobun/bun";
+import Electrobun, { app, Insights, Updater, Utils, type UpdateStatusEntry } from "electrobun/bun";
 import { control } from "../control";
 import { assertLifecycleRuntime } from "../runtime";
 import { holdRequestedInstance } from "../held-instance";
+import { checkLiveHelper } from "../live-helper";
 
 type FixtureEvent = {
 	time: string;
@@ -310,6 +311,9 @@ const run = async () => {
 		});
 		const reconciledStatus = await waitForReconciledComplete();
 		appendEvent("update-result-reconciled", localInfo.version, reconciledStatus);
+		if (control.liveHelper) {
+			appendEvent("target-helper-ready", localInfo.version, await checkLiveHelper(Electrobun, localInfo.version));
+		}
 		const relaunchSentinelPath =
 			localInfo.version === control.patchTargetVersion
 				? control.patchRelaunchSentinelPath
@@ -450,6 +454,10 @@ const run = async () => {
 		}
 	}
 
+	if (control.liveHelper) {
+		const witness = await checkLiveHelper(Electrobun, localInfo.version, prepared.hash);
+		appendEvent("source-helper-survived-veto", localInfo.version, witness);
+	}
 	await Updater.applyUpdate();
 	appendEvent("apply-returned", localInfo.version);
 };

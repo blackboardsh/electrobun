@@ -26,6 +26,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 
 import { systemTarBinary } from "./windows-tar.mjs";
+import { macosZigTarget } from "./macos-release.js";
 import { updaterLifecycleBuildTarget, updaterLifecycleHutchBinary } from "./updater-lifecycle-target.mjs";
 import { assertRecipeMatchesInstalled, readCompressedTarIdentity } from "./archive-recipe-test-utils.mjs";
 import { assertLifecycleInstallation, assertLifecycleProfile, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
@@ -89,8 +90,9 @@ const bootstrapVerificationPath = join(signalDirectory, "verify-v2-bootstrap");
 const identityProbePath = join(signalDirectory, "probe-installation");
 const managedExitPath = join(signalDirectory, "finish-managed-launch");
 const windowsRetryPath = join(signalDirectory, "retry-blocked-update.json");
-const windowsBlockerCoverage = process.platform === "win32" && backend === "bun" &&
-	!process.env.ELECTROBUN_UPDATER_E2E_HOST_ADAPTER;
+const directBun = backend === "bun" && !process.env.ELECTROBUN_UPDATER_E2E_HOST_ADAPTER;
+const windowsBlockerCoverage = process.platform === "win32" && directBun;
+const liveHelper = directBun && ["full", "update", "build"].includes(focus);
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
 let hutchLauncher = updaterLifecycleHutchBinary();
 let hutchEngine = process.env.HUTCH_ENGINE_BINARY;
@@ -441,6 +443,26 @@ function eventWasRecorded(event, version) {
 	);
 }
 
+// The witness stays alive for two minutes after EOF. Observe its death as
+// soon as the app exits, independently of slow installation or relaunch.
+async function verifyHelperShutdown(eventStart, version, vetoedHash) {
+	const event = vetoedHash === undefined ? "target-helper-ready" : "source-helper-survived-veto";
+	const witness = await waitFor(`${event} in ${version}`, () =>
+		recordedEvents().slice(eventStart).find(entry => entry.event === event), relaunchTimeoutMs);
+	assert.equal(witness.version, version);
+	assert.equal(witness.details.version, version, "installed helper must report its own release");
+	assert.equal(witness.details.vetoedHash, vetoedHash);
+	const pid = witness.details.pid;
+	assert.ok(Number.isSafeInteger(witness.pid) && witness.pid > 0, "expected a fixture app PID");
+	assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== witness.pid, "expected an independent helper PID");
+	function exited(id) {
+		try { process.kill(id, 0); return false; }
+		catch (error) { if (error?.code === "ESRCH") return true; throw error; }
+	}
+	await waitFor(`${version} app exit after ${event}`, () => exited(witness.pid), relaunchTimeoutMs);
+	await waitFor(`${version} sidecar ${pid} cleanup after ${event}`, () => exited(pid), 5_000);
+}
+
 function createFixtureProject(projectRoot, builtVersion) {
 	assertWithin(temporaryRoot, projectRoot, "fixture project");
 	cpSync(fixtureTemplate, projectRoot, { recursive: true });
@@ -465,6 +487,7 @@ function createFixtureProject(projectRoot, builtVersion) {
 		identifier,
 		builtVersion,
 		...runtimeControl,
+		...(backend === "zig" ? {} : { liveHelper }),
 		initialVersion: INITIAL_VERSION,
 		intermediateVersion: INTERMEDIATE_VERSION,
 		patchTargetVersion: PATCH_TARGET_VERSION,
@@ -496,6 +519,7 @@ function buildEnvironment(version, baseUrl) {
 		HUTCH_ELECTROBUN_DEVKIT_ROOT: devkitRoot,
 		ELECTROBUN_UPDATER_E2E_SDK_VERSION: packageJson.version,
 		ELECTROBUN_UPDATER_E2E_BACKEND: backend,
+		ELECTROBUN_UPDATER_E2E_WITNESS: liveHelper ? `witness${executableSuffix}` : "",
 		ELECTROBUN_UPDATER_E2E_VERSION: version,
 		ELECTROBUN_UPDATER_E2E_NAME: appName,
 		ELECTROBUN_UPDATER_E2E_IDENTIFIER: identifier,
@@ -517,6 +541,19 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 	// main-process compiler can reuse an earlier entrypoint.
 	const projectRoot = join(temporaryRoot, `project-${label}`);
 	createFixtureProject(projectRoot, version);
+	if (liveHelper) {
+		// Compile for the kit even when Windows ARM runs an x64 Node host.
+		const vendored = join(packageRoot, "vendors", "zig", `zig${executableSuffix}`);
+		const compiler = process.env.ZIG_BINARY || process.env.ZIG || (existsSync(vendored) ? vendored : "zig");
+		const zig = /[\\/]/.test(compiler) ? resolve(compiler) : compiler;
+		const { arch, os } = fixtureTarget;
+		const cpu = arch === "arm64" ? "aarch64" : "x86_64";
+		const target = os === "macos" ? macosZigTarget(arch) : `${cpu}-${os === "win" ? "windows" : "linux"}-gnu`;
+		await run(zig, ["cc", "-Os", "-target", target, `-DWITNESS_VERSION="${version}"`,
+			"witness.c", "-o", `witness${executableSuffix}`], {
+			cwd: join(projectRoot, "src"), label: `build installed ${target} sidecar for ${version}`,
+		});
+	}
 	const releaseMarker = `Updater lifecycle fixture ${version}\n`;
 	assert.equal(
 		Buffer.byteLength(releaseMarker),
@@ -1084,6 +1121,7 @@ async function verifyWindowsExtraInstance(source, target) {
 		},
 	});
 	try {
+		const eventStart = recordedEvents().length;
 		const launcher = launchInstalledApp(target.metadata.version);
 		let expectedFailure;
 		const handoff = await waitForWindowsApplyHandoff(launcher, target, plan => {
@@ -1092,6 +1130,7 @@ async function verifyWindowsExtraInstance(source, target) {
 			writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
 				blockedRecovery: expectedFailure });
 		});
+		await verifyHelperShutdown(eventStart, source.metadata.version, target.metadata.hash);
 		const { transaction_id: transactionId } = handoff.plan;
 		const recoveryEventStart = recordedEvents().length;
 		const resultPath = join(channelRoot, `.electrobun-update-${transactionId}.result.json`);
@@ -1129,6 +1168,7 @@ async function verifyPersistentWindowsBlocker(source, target, previousFailure) {
 			writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
 				blockedRecovery: { transactionId: plan.transaction_id, sourceHash: source.metadata.hash, targetHash: target.metadata.hash } });
 		});
+		await verifyHelperShutdown(eventStart, source.metadata.version, target.metadata.hash);
 		const { transaction_id: transactionId } = handoff.plan;
 		const resultPath = join(channelRoot, `.electrobun-update-${transactionId}.result.json`);
 		const elapsedBeforeWait = Date.now() - handoff.exitedAt;
@@ -1231,6 +1271,7 @@ async function verifySuccessfulUpdate({
 	assert.equal(sentinel.channel, CHANNEL);
 	assert.equal(sentinel.version, toRelease.metadata.version);
 	assert.equal(sentinel.hash, toRelease.metadata.hash);
+	if (liveHelper) await verifyHelperShutdown(eventStart, toRelease.metadata.version);
 
 	const resultPath = exactlyOne(
 		resultFiles().filter((path) => !previousResultPaths.has(path)),
@@ -1417,9 +1458,11 @@ async function verifySuccessfulUpdate({
 				verify: (entry) => entry.details?.details?.latestHash === toRelease.metadata.hash,
 			},
 			{ event: "download-completed", version: sourceVersion },
+			...(liveHelper ? [{ event: "source-helper-survived-veto", version: sourceVersion }] : []),
 			{ event: "launched", version: targetVersion },
 			{ event: "user-data-preserved", version: targetVersion },
 			{ event: "update-result-reconciled", version: targetVersion },
+			...(liveHelper ? [{ event: "target-helper-ready", version: targetVersion, verify: e => e.pid === sentinel.pid }] : []),
 			{ event: "target-relaunched", version: targetVersion },
 		],
 		`${sourceVersion} -> ${targetVersion}`,
@@ -2102,6 +2145,7 @@ async function main() {
 	const transientBlocker = windowsBlockerCoverage ? await createWindowsBlocker("transient-directory") : null;
 	const firstLauncher = launchInstalledApp(PATCH_TARGET_VERSION);
 	if (transientBlocker) await verifyTransientWindowsBlocker(transientBlocker, firstLauncher, v1, v3, firstPriorResults);
+	if (liveHelper) await verifyHelperShutdown(firstEventStart, INITIAL_VERSION, v3.metadata.hash);
 	await waitFor("v3 relaunch sentinel", () => pathExists(patchRelaunchSentinelPath), relaunchTimeoutMs);
 	await waitFor("first durable updater result", () =>
 		resultFiles().some((path) => !firstPriorResults.has(path)),
@@ -2158,6 +2202,7 @@ async function main() {
 		secondEventStart = recovered.eventStart;
 		secondPriorResults = recovered.previousResultPaths;
 	} else launchInstalledApp(FALLBACK_TARGET_VERSION);
+	if (liveHelper) await verifyHelperShutdown(secondEventStart, PATCH_TARGET_VERSION, v4.metadata.hash);
 	await waitFor("v4 relaunch sentinel", () => pathExists(fallbackRelaunchSentinelPath), relaunchTimeoutMs);
 	await waitFor("second durable updater result", () =>
 		resultFiles().some((path) => !secondPriorResults.has(path)),
