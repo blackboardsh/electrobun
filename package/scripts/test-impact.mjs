@@ -948,13 +948,27 @@ function scriptContracts(files, consumers) {
 			if (consumers.get(packagedWorkflow)?.has(runner)) register(matrix, suite);
 		}
 	}
-	// These contracts run in the VM's cache preparation, outside Hutch.
-	const workflow = files.get(".github/workflows/test-vm.yml") ?? "";
-	if (/^\s*(?:- )?uses: \.\/\.github\/actions\/namespace-build-cache\s*$/m.test(workflow)) {
-		const cache = nodeTests(files.get(namespaceAction) ?? "");
-		for (const file of ["package/scripts/namespace-build-cache.test.mjs", "package/scripts/namespace-build-cache-desktop.test.mjs"]) {
-			if (cache.has(file)) register(file, "test:vm");
+	// Build and VM jobs run these contracts in a separate cache setup step.
+	// Keep their evidence out of both the Hutch VM task and secondary checks.
+	const steps = name => (files.get(name) ?? "").split(/^[ \t]*- name:/m);
+	const callers = [releaseWorkflow, ".github/workflows/test-vm.yml"].flatMap(steps)
+		.filter(step => /^\s*(?:- )?uses: \.\/\.github\/actions\/namespace-build-cache\s*$/m.test(step));
+	if (callers.length) {
+		// The original action was Linux-only. Desktop support added separate
+		// Windows and POSIX commands with some shared test files.
+		const hosts = callers.every(step => /^\s*if: (?:runner\.os == 'Linux'|matrix\.platform == 'linux')\s*$/m.test(step))
+			? ["linux"] : platforms;
+		const cache = new Map();
+		for (const step of steps(namespaceAction)) {
+			const windows = /^\s*if: runner\.os (==|!=) 'Windows'\s*$/m.exec(step)?.[1];
+			const targets = windows ? hosts.filter(os => windows === "==" ? os === "win" : os !== "win") : hosts;
+			for (const file of nodeTests(step)) {
+				if (!targets.length || !file.endsWith(".test.mjs")) continue;
+				if (!cache.has(file)) cache.set(file, new Set());
+				for (const os of targets) cache.get(file).add(os);
+			}
 		}
+		for (const [file, targets] of cache) register(file, "namespace-cache-contracts", [...targets]);
 	}
 
 	const config = files.get("package/hutch.config.ts") ?? "";

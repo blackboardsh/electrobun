@@ -1441,26 +1441,23 @@ test("a WebGPU helper launch alone does not execute the separate Node contract",
 	}
 });
 
-test("impact, Namespace and sidecar contracts require the actual Node step in a matching workflow", () => {
+test("impact and sidecar contracts require the actual Node step in a matching workflow", () => {
 	const report = ".github/workflows/performance.yml";
-	const cache = ".github/actions/namespace-build-cache/action.yml";
-	const vm = ".github/workflows/test-vm.yml";
 	const manual = ".github/workflows/packaged-sidecars.yml";
 	const dir = "package/scripts/packaged-sidecars/";
 	const cases = [
 		...["", "-forecast", "-history", "-native", "-replay"].map(suffix => [
 			[report], "package/scripts/test-impact" + suffix, ["performance-contracts"], ["linux"]]),
-		[[vm, cache], "package/scripts/namespace-build-cache-desktop", ["test:vm"], ["linux", "macos", "win"]],
 		[[manual, dir + "parents.mjs", dir + "helpers.mjs"], dir + "matrix",
 			["packaged-parents", "packaged-helpers"], ["linux", "macos", "win"]],
 	];
 	for (const [commands, stem, suites, platforms] of cases) {
 		const fixture = stem + ".test.mjs";
-		const input = stem.replace(/-desktop$/, "") + ".mjs";
+		const input = stem + ".mjs";
 		const paths = stem === dir + "matrix" ? [fixture] : [fixture, input];
 		const tree = trackedFiles(...commands, ...paths);
 		const old = { revision: "absent", files: new Map(tree.files) };
-		const workflow = commands.includes(cache) ? cache : commands[0];
+		const workflow = commands[0];
 		old.files.set(workflow, tree.files.get(workflow).replaceAll("node --test ", "# node --test "));
 		for (const path of paths) for (const suite of suites) {
 			assert.deepEqual(targets(analyze(old, old, [path]), suite), [], path);
@@ -1473,6 +1470,48 @@ test("impact, Namespace and sidecar contracts require the actual Node step in a 
 				assert.ok(result.fallback.length);
 			}
 		}
+	}
+});
+
+test("Namespace contracts follow cache preparation separately from VM and architecture checks", () => {
+	const action = ".github/actions/namespace-build-cache/action.yml";
+	const shared = "package/scripts/namespace-build-cache.test.mjs";
+	const desktop = "package/scripts/namespace-build-cache-desktop.test.mjs";
+	const helper = "package/scripts/namespace-build-cache.mjs";
+	const windows = ".github/actions/namespace-build-cache/windows-cache-identity.test.mjs";
+	const suite = "namespace-cache-contracts";
+	for (const workflow of [".github/workflows/test-vm.yml", ".github/workflows/release.yml"]) {
+		const current = trackedFiles(workflow, action, shared, desktop, helper, windows);
+		const inactive = { revision: "unused", files: new Map(current.files)
+			.set(workflow, "# uses: ./.github/actions/namespace-build-cache") };
+		const disabled = { revision: "disabled", files: new Map(current.files)
+			.set(action, current.files.get(action).replaceAll("node --test ", "# node --test ")) };
+		for (const input of [shared, desktop, helper, windows]) {
+			assert.deepEqual(targets(analyze(inactive, disabled, [input]), suite), [], input);
+			for (const [base, head] of [[current, inactive], [disabled, current]]) {
+				const result = analyze(base, head, [input]);
+				assert.deepEqual(targets(result, suite), input === windows ? ["win"] : ["linux", "macos", "win"], input);
+				assert.deepEqual(targets(result, "test:vm"), [], input);
+				assert.deepEqual(targets(result, "architecture-checks"), [], input);
+				const hit = result.recommendations.find(item => item.suite === suite);
+				assert.equal(hit.revision, current.revision);
+				if (input === helper) {
+					assert.equal(hit.chain[0], helper);
+					assert.ok(result.testFiles.includes(shared) && result.testFiles.includes(desktop));
+				} else {
+					assert.deepEqual(hit.chain, [input]);
+					assert.ok(result.testFiles.includes(input));
+				}
+				assert.ok(result.fallback.includes("Unknown, build or policy input: " + input));
+				assert.equal(result.requiredCoverage, "full");
+			}
+		}
+		const guard = workflow.endsWith("release.yml") ? "matrix.platform == 'linux'" : "runner.os == 'Linux'";
+		const legacy = { revision: "linux", files: new Map(current.files)
+			.set(workflow, "- name: Cache\n  if: " + guard + "\n  uses: ./.github/actions/namespace-build-cache")
+			.set(action, "run: node --test " + shared) };
+		assert.deepEqual(targets(analyze(legacy, legacy, [helper]), suite), ["linux"]);
+		assert.deepEqual(targets(analyze(legacy, legacy, [desktop]), suite), []);
 	}
 });
 
