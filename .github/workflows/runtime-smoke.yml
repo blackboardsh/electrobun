@@ -1,4 +1,4 @@
-name: Compare packaged Bun and WebKitGTK launches and real button receipts
+name: Check Bun native button timing across three input intervals
 on:
   workflow_dispatch:
     inputs:
@@ -68,8 +68,8 @@ jobs:
             console.log("RECEIPT",kit.receipt);
           }
           JS
-          dbus-run-session -- python3 -B package/scripts/perf/webview/paired.py --baseline-devkit "$ROOT/$BASELINE/kit" --devkit "$ROOT/$CANDIDATE/kit" --version "$CANDIDATE" --hutch "$cli" --output "$RUNNER_TEMP/bun-webview.json"
-          jq -e '.status=="passed" and (.samples|length)==16' "$RUNNER_TEMP/bun-webview.json"
+          dbus-run-session -- python3 -B package/scripts/perf/webview/paired.py --baseline-devkit "$ROOT/$BASELINE/kit" --devkit "$ROOT/$CANDIDATE/kit" --version "$CANDIDATE" --hutch "$cli" --multigap --output "$RUNNER_TEMP/bun-webview.json"
+          jq -e '.status=="passed" and (.samples|length)==16 and (.byGapMs|keys)==["42","50","58"]' "$RUNNER_TEMP/bun-webview.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
