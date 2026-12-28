@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { machine, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,13 +39,22 @@ export function synchronizationTargets({ platform = process.platform, processArc
 }
 
 // A mutex deadlock cannot reliably run its own timeout. Keep the watchdog in
-// this separate process and terminate only the executable we just spawned.
-export function runSynchronizationProcess(command, args, directory, timeoutMs) {
+// this separate process. Native Zig builds spawn their own compiler children,
+// so put only those builds in a private process group for the deadline.
+export function runSynchronizationProcess(command, args, directory, timeoutMs, { nativeBuild = false } = {}) {
   return new Promise((resolveResult, reject) => {
     const started = performance.now();
-    const child = spawn(command, args, { cwd: directory, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, {
+      cwd: directory, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      detached: nativeBuild, env: nativeBuild ? { ...process.env, DESTDIR: undefined } : process.env,
+    });
     let stdout = "", stderr = "", timedOut = false;
-    const timeout = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      if (!nativeBuild || !child.pid) return child.kill("SIGKILL");
+      try { process.kill(-child.pid, "SIGKILL"); }
+      catch (error) { if (error.code !== "ESRCH") reject(error); }
+    }, timeoutMs);
     child.stdout.on("data", bytes => { stdout += bytes; });
     child.stderr.on("data", bytes => { stderr += bytes; });
     child.once("error", error => { clearTimeout(timeout); reject(error); });
@@ -104,6 +113,27 @@ export function synchronizationBuildArgs({ target, optimize, fixture }, director
       "--cache-dir", join(directory, "cache"), ...moduleOptions, ...coreFilters];
 }
 
+async function compileFixture(zig, item, directory, executable, coreFilters, implementation, options) {
+  if (item.target !== "native" || options.architecture || options.negativeControl) {
+    const args = synchronizationBuildArgs(item, directory, executable, coreFilters, implementation);
+    return runSynchronizationProcess(zig, args, directory, options.compileTimeoutMs);
+  }
+
+  // Let Zig track inputs in Core's normal build cache. Install into an empty
+  // prefix even when --output-dir points at an earlier run's evidence.
+  const prefix = await mkdtemp(join(directory, ".sync-build-"));
+  try {
+    const args = ["build", `sync-${item.fixture}`, `-Doptimize=${item.optimize}`, "--prefix", prefix, "--summary", "all"];
+    const compiler = zig.includes("/") ? resolve(directory, zig) : zig;
+    const build = await runSynchronizationProcess(compiler, args, join(packageRoot, "src", "core"),
+      options.compileTimeoutMs, { nativeBuild: true });
+    if (!build.timedOut && build.code === 0) await rename(join(prefix, item.fixture), executable);
+    return build;
+  } finally {
+    await rm(prefix, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const options = parseSynchronizationOptions(process.argv.slice(2));
   const coreFilters = options.architecture
@@ -148,9 +178,8 @@ async function main() {
       const label = `${target} ${optimize} ${fixture}`;
       const executable = join(directory, name);
       if (!prepared) {
-        const args = synchronizationBuildArgs(item, directory, executable, coreFilters, implementation);
         console.log(`Building Core synchronization: ${label}`);
-        const build = await runSynchronizationProcess(zig, args, directory, options.compileTimeoutMs);
+        const build = await compileFixture(zig, item, directory, executable, coreFilters, implementation, options);
         report.builds.push({ target, optimize, fixture, ...build });
         assert.ok(!build.timedOut && build.code === 0, `Compile ${label} failed: ${build.stderr || JSON.stringify(build)}`);
       }
