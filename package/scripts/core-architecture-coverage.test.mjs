@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertCoreArchitectureResults, coreArchitectureFilterArgs, CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
-import { coreTestsCompleted, parseSynchronizationOptions, synchronizationTargets } from "./core-synchronization-stress.mjs";
+import { coreTestsCompleted, parseSynchronizationOptions, runSynchronizationProcess, synchronizationTargets } from "./core-synchronization-stress.mjs";
 
 const coreSource = readFileSync(new URL("../src/core/main.zig", import.meta.url), "utf8");
 const passingLines = CORE_ARCHITECTURE_TESTS.map((name, index) => `${index + 1}/10 main.test.${name}...OK`);
@@ -195,4 +195,67 @@ chmod +x "$5/$fixture"
   assert.ok(!(await readdir(directory)).some(name => name.startsWith(".sync-build-")));
   assert.match(invoke(["--architecture"]).builds[0].stderr, /^build-exe .*\/src\/core\/synchronization\.zig/);
   assert.match(invoke(["--negative-control"]).builds[0].stderr, /^build-exe .*original-synchronization\.zig/);
+});
+
+const terminationSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+test("interrupting native stress builds reaches the compiler group and preserves the runner's signal", {
+  skip: process.platform === "win32",
+}, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "core-interrupt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const zig = join(directory, "mock-zig.cjs");
+  // Only the runner receives the initial signal. The compiler and its worker
+  // both need the forwarded signal. Simulate an unresponsive worker on HUP.
+  await writeFile(zig, `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const { fork } = require("node:child_process");
+const { TEST_SIGNAL, RECEIPTS } = process.env;
+const role = process.argv[2];
+if (role === "version") { console.log("${ZIG_VERSION}"); process.exit(0); }
+setTimeout(() => { appendFileSync(RECEIPTS, "overdue\\n"); process.exit(2); }, 5_000);
+const interrupted = new Promise(resolve => process.on(TEST_SIGNAL, () => {
+  appendFileSync(RECEIPTS, role + "\\n");
+  resolve();
+}));
+if (role === "worker") {
+  if (TEST_SIGNAL !== "SIGHUP") interrupted.then(() => process.exit(0));
+  process.send("ready");
+} else {
+  const runner = process.ppid;
+  const worker = fork(__filename, ["worker"]);
+  worker.once("message", () => {
+    if (runner > 1 && process.ppid === runner) process.kill(runner, TEST_SIGNAL);
+  });
+  worker.once("exit", () => interrupted.then(() => process.exit(0)));
+}
+`, { mode: 0o755 });
+  const runner = fileURLToPath(new URL("./core-synchronization-stress.mjs", import.meta.url));
+  for (const signal of terminationSignals) {
+    const receipts = join(directory, signal);
+    const result = spawnSync(process.execPath, [runner, "--zig", zig, "--output-dir", directory], {
+      encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+      env: { ...process.env, TEST_SIGNAL: signal, RECEIPTS: receipts },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, signal, result.stderr);
+    assert.deepEqual(readFileSync(receipts, "utf8").trim().split("\n").sort(), ["build", "worker"]);
+    const report = JSON.parse(readFileSync(join(directory, "results.json"), "utf8"));
+    assert.equal(report.status, "failed");
+    assert.equal(report.error, `Native build interrupted by ${signal}`);
+    assert.equal(report.runs.length, 0);
+    assert.ok(!(await readdir(directory)).some(name => name.startsWith(".sync-build-")));
+  }
+});
+
+test("native build signal listeners are removed on close and spawn errors", {
+  skip: process.platform === "win32",
+}, async () => {
+  const listeners = () => terminationSignals.map(signal => process.listeners(signal));
+  const before = listeners();
+  const run = command => runSynchronizationProcess(command, ["-e", ""], tmpdir(), 10_000, { nativeBuild: true });
+  assert.equal((await run(process.execPath)).code, 0);
+  assert.deepEqual(listeners(), before);
+  await assert.rejects(run(join(tmpdir(), "missing-zig", "zig")), { code: "ENOENT" });
+  assert.deepEqual(listeners(), before);
 });

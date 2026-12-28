@@ -38,6 +38,13 @@ export function synchronizationTargets({ platform = process.platform, processArc
   return selected;
 }
 
+class BuildInterrupted extends Error {
+  constructor(signal) {
+    super(`Native build interrupted by ${signal}`);
+    this.signal = signal;
+  }
+}
+
 // A mutex deadlock cannot reliably run its own timeout. Keep the watchdog in
 // this separate process. Native Zig builds spawn their own compiler children,
 // so put only those builds in a private process group for the deadline.
@@ -49,17 +56,39 @@ export function runSynchronizationProcess(command, args, directory, timeoutMs, {
       detached: nativeBuild, env: nativeBuild ? { ...process.env, DESTDIR: undefined } : process.env,
     });
     let stdout = "", stderr = "", timedOut = false;
+    const signals = nativeBuild && child.pid ? ["SIGINT", "SIGTERM", "SIGHUP"] : [];
+    let interrupted, escalation;
+    const signalGroup = signal => {
+      try { process.kill(-child.pid, signal); }
+      catch (error) { if (error.code !== "ESRCH") reject(error); }
+    };
+    const interrupt = signal => {
+      if (interrupted) return signalGroup("SIGKILL");
+      interrupted = new BuildInterrupted(signal);
+      signalGroup(signal);
+      // Bound shutdown even when a compiler ignores the signal and holds
+      // the build's stdout or stderr pipe open.
+      escalation = setTimeout(() => signalGroup("SIGKILL"), 1_000);
+    };
+    for (const signal of signals) process.on(signal, interrupt);
     const timeout = setTimeout(() => {
       timedOut = true;
       if (!nativeBuild || !child.pid) return child.kill("SIGKILL");
-      try { process.kill(-child.pid, "SIGKILL"); }
-      catch (error) { if (error.code !== "ESRCH") reject(error); }
+      signalGroup("SIGKILL");
     }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timeout);
+      clearTimeout(escalation);
+      for (const signal of signals) process.off(signal, interrupt);
+      // Descendants without inherited pipes can outlive a closed build.
+      if (interrupted) signalGroup("SIGKILL");
+    };
     child.stdout.on("data", bytes => { stdout += bytes; });
     child.stderr.on("data", bytes => { stderr += bytes; });
-    child.once("error", error => { clearTimeout(timeout); reject(error); });
+    child.once("error", error => { cleanup(); reject(interrupted ?? error); });
     child.once("close", (code, signal) => {
-      clearTimeout(timeout);
+      cleanup();
+      if (interrupted) return reject(interrupted);
       resolveResult({ code, signal, timedOut, elapsedMs: Math.round(performance.now() - started), stdout, stderr });
     });
   });
@@ -227,4 +256,11 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await main(); }
+  catch (error) {
+    if (!(error instanceof BuildInterrupted)) throw error;
+    // Restore the CLI's normal signal exit after cleanup and report writing.
+    process.kill(process.pid, error.signal);
+  }
+}
