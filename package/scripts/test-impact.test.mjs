@@ -1904,6 +1904,119 @@ test("Windows desktop setup reaches only workflows and native probes that use it
 	assert.deepEqual(targets(analyze(before, current, [flow("test-vm")]), "test:vm"), ["win"]);
 });
 
+test("desktop workflow and Python driver edits reach both full smoke matrices before and after Windows setup", () => {
+	const dir = "scripts/desktop-smoke/";
+	const driver = dir + "desktop.py";
+	const testFile = dir + "test_desktop.py";
+	const published = ".github/workflows/desktop-smoke.yml";
+	const source = ".github/workflows/source-desktop-smoke.yml";
+	const vm = ".github/workflows/test-vm.yml";
+	const tree = trackedFiles(published, source, vm, "package/hutch.config.ts", "package/scripts/test-vm.ts",
+		driver, testFile, dir + "run.mjs", dir + "source-run.mjs", "package/scripts/perf/run.test.mjs");
+	const all = ["linux", "macos", "win"];
+	for (const input of [driver, testFile, published, source, vm]) {
+		const report = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(report, "desktop-smoke"), input === source || input === vm ? [] : all, input);
+		assert.deepEqual(targets(report, "source-desktop-smoke"), input === published || input === vm ? [] : all, input);
+		assert.deepEqual(targets(report, "test:vm"), input === vm ? all : [], input);
+		assert.deepEqual(targets(report, "performance-contracts"), []);
+		assert.ok(report.fallback.includes("Unknown, build or policy input: " + input));
+		if (input !== vm) assert.ok(report.testFiles.includes(testFile));
+	}
+	const onlyPython = { revision: "python", files: new Map(tree.files)
+		.set(published, "run: python " + testFile).set(source, "# python " + testFile) };
+	const onlyNode = { revision: "node", files: new Map(tree.files)
+		.set(published, "").set(source, "run: node scripts/desktop-smoke/source-run.mjs") };
+	assert.deepEqual(targets(analyze(onlyNode, onlyNode, [testFile]), "source-desktop-smoke"), []);
+	for (const [base, head] of [[onlyPython, onlyNode], [onlyNode, onlyPython]]) {
+		const report = analyze(base, head, [driver]);
+		const script = report.recommendations.find(r => r.suite === "desktop-smoke");
+		assert.equal(script.revision, "python");
+		assert.deepEqual(script.chain, [driver, testFile, published]);
+		assert.equal(report.recommendations.find(r => r.suite === "source-desktop-smoke").revision, "node");
+	}
+});
+
+test("launcher and performance dispatches follow commands in each tree, including pre-POSIX and report-only revisions", () => {
+	const launcher = ".github/workflows/launcher-stdio.yml";
+	const performance = ".github/workflows/performance.yml";
+	const perf = "package/scripts/perf/";
+	const owner = src + "core/test-sidecar-owner.py";
+	const tree = trackedFiles(launcher, performance, owner, src + "launcher/arguments.integration.test.mjs",
+		src + "launcher/windows_process_identity.integration.test.mjs", src + "extractor/headless-installer.integration.test.mjs",
+		"package/scripts/test-updater-lifecycle.mjs", perf + "rpc/bench.mjs", perf + "windows/zig_build.py",
+		perf + "windows/zig-build.test.mjs", perf + "app/published.mjs", perf + "app/studio.py");
+	const old = { revision: "original", files: new Map(tree.files)
+		.set(launcher, "run: node --test arguments.integration.test.mjs windows_process_identity.integration.test.mjs\n" +
+			"# python3 -u " + owner)
+		.set(performance, "run: python3 -B -m unittest discover -s package/scripts/perf/app\n" +
+			"if: hashFiles('package/scripts/perf/rpc/bench.mjs')") };
+	const initial = analyze(old, old, [launcher]);
+	assert.deepEqual(targets(initial, "launcher-arguments"), ["win"]);
+	assert.deepEqual(targets(initial, "test:windows-launcher-identity"), ["win"]);
+	assert.deepEqual(targets(initial, "posix-sidecar-owner"), []);
+	const launch = analyze(old, tree, [launcher]);
+	for (const suite of ["posix-sidecar-owner", "core-sidecars"]) assert.deepEqual(targets(launch, suite), ["linux", "macos"]);
+	for (const suite of ["test:updater-lifecycle", "headless-installer"]) assert.deepEqual(targets(launch, suite), ["win"]);
+	assert.ok(launch.testFiles.includes(owner));
+	assert.deepEqual(targets(launch, "spark-kitchen"), []);
+	const reportOnly = analyze(old, old, [performance]);
+	assert.deepEqual(reportOnly.recommendations.map(r => r.platform + "/" + r.suite), ["linux/performance-contracts"]);
+	const report = analyze(old, tree, [performance]);
+	assert.deepEqual(targets(report, "performance-contracts"), ["linux", "win"]);
+	assert.deepEqual(targets(report, "spark-rpc"), ["macos"]);
+	assert.deepEqual(targets(report, "windows-zig"), ["win"]);
+	assert.deepEqual(targets(report, "spark-studio"), ["macos"]);
+	assert.equal(report.requiredCoverage, "full");
+});
+
+test("CEF wrapper key recipes and cache contracts follow only the release jobs consuming the restored build", () => {
+	const dir = ".github/actions/cef-wrapper/";
+	const key = dir + "key.mjs";
+	const action = dir + "action.yml";
+	const contract = dir + "cache.test.mjs";
+	const recipe = "package/scripts/cef-wrapper-recipe.ts";
+	const release = ".github/workflows/release.yml";
+	const tree = trackedFiles(key, action, contract, recipe, release, "package/scripts/test-macos-webview-resources.sh",
+		"package/scripts/test-windows-cef-lifecycle.mjs");
+	const inactive = { revision: "old", files: new Map(tree.files).set(release, "# uses: ./.github/actions/cef-wrapper") };
+	for (const input of [key, contract, recipe]) {
+		assert.deepEqual(targets(analyze(inactive, inactive, [input]), "architecture-checks"), []);
+		const result = analyze(tree, inactive, [input]);
+		assert.deepEqual(targets(result, "architecture-checks"), ["macos", "win"]);
+		assert.deepEqual(targets(result, "macos-cef-resources"), ["macos"]);
+		assert.deepEqual(targets(result, "test:windows-cef-lifecycle"), ["win"]);
+		assert.ok(result.testFiles.includes(contract));
+		assert.ok(result.fallback.length);
+	}
+	const legacy = { revision: "legacy", files: new Map(tree.files)
+		.set(key, 'const hosts = ["macOS-X64", "Windows-ARM64"];')
+		.set(action, 'CEF_RECIPE: hashFiles("package/build.ts")\nrun: node "$GITHUB_ACTION_PATH/key.mjs"')
+		.set("package/build.ts", "") };
+	const proof = analyze(legacy, legacy, ["package/build.ts"]).recommendations.find(r => r.suite === "architecture-checks");
+	assert.deepEqual(proof.chain, ["package/build.ts", key, action]);
+	assert.deepEqual(targets(analyze(legacy, legacy, [contract]), "architecture-checks"), []);
+});
+
+test("manual Windows ASAR comparison suggests the matching native reader fixture without claiming benchmark coverage", () => {
+	const bench = "package/scripts/perf/windows/asar.py";
+	const suite = "package/scripts/test-windows-ui-native.js";
+	const fixture = src + "native/shared/windows_asar_test.cpp";
+	const header = src + "native/shared/windows_asar.h";
+	const tree = trackedFiles(bench, suite, fixture, header);
+	const report = analyze(tree, tree, [bench]);
+	assert.deepEqual(targets(report, "test:windows-ui-native"), ["win"]);
+	assert.deepEqual(targets(report, "performance-contracts"), []);
+	assert.ok(report.fallback.includes("Fixture-only coverage: " + bench));
+	assert.deepEqual(report.testFiles, [bench, fixture].sort());
+	for (const input of [fixture, header]) assert.ok(analyze(tree, tree, [input]).testFiles.includes(bench));
+	for (const missing of [fixture, suite]) {
+		const old = { revision: "old", files: new Map(tree.files) };
+		old.files.delete(missing);
+		assert.deepEqual(targets(analyze(old, old, [bench]), "test:windows-ui-native"), []);
+	}
+});
+
 test("packaged resource checks use the platform helper and actual release registration", () => {
 	const native = src + "native/";
 	const workflow = ".github/workflows/release.yml";

@@ -239,6 +239,11 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
+const smokeDriver = "scripts/desktop-smoke/desktop.py";
+const launcherWorkflow = ".github/workflows/launcher-stdio.yml";
+const cefAction = ".github/actions/cef-wrapper/action.yml";
+const cefKey = ".github/actions/cef-wrapper/key.mjs";
+const cefCacheTest = ".github/actions/cef-wrapper/cache.test.mjs";
 const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
 	macSparkUpdates, linuxSpark, metalPresenters, sparkFuel, sparkTemplates, ...sceneTemplates.keys(), ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
@@ -251,6 +256,8 @@ const sparkRunner = src + "browser/hop/test-bindings.mjs";
 const sparkComponentTests = src + "browser/hop/test-component-sdk.mjs";
 const perf = "package/scripts/perf/";
 const perfWorkflow = ".github/workflows/performance.yml";
+const asarBench = perf + "windows/asar.py";
+const asarFixture = native + "shared/windows_asar_test.cpp";
 const perfRunner = perf + "run.mjs";
 const appBench = perf + "app/";
 const studio = appBench + "studio.py";
@@ -324,9 +331,8 @@ for (const input of ["kitchen/electrobun.config.ts", "kitchen/build.zig", "kitch
 featureEdges.push(
 	// The Windows comparison launches the package build with a temporary
 	// install prefix. Each project still uses its actual release inputs.
-	[perfWorkflow, zigBench], ["package/build.ts", zigBench],
+	["package/build.ts", zigBench],
 	[zigBench, perf + "windows/test_zig_build.py"],
-	[perfWorkflow, perf + "windows/zig-build.test.mjs"],
 	["package/build.ts", perf + "windows/zig-build.test.mjs"],
 	[".github/actions/vendor-compiler/action.yml", zigBench],
 	[".github/actions/vendor-compiler/checksums.json", ".github/actions/vendor-compiler/archive.mjs"],
@@ -335,7 +341,7 @@ featureEdges.push(
 		"ui-core/build.zig", "ui-core/src/lib.zig", "extractor/build.zig", "extractor/main.zig",
 		"extractor/headless_installer.zig", "extractor/windows_update_http.c", "extractor/windows_uninstall_prompt.c"]
 		.map(name => [src + name, zigBench]),
-	[perfWorkflow, appBench + "published.mjs"], [appBench + "published.mjs", studio],
+	[appBench + "published.mjs", studio],
 	[perfRunner, studio], [appBench + "metal.py", studio],
 	[appBench + "windows_driver.cpp", appBench + "windows.py"],
 	...[...studioPlatforms.keys()].map(input => [input, studio]),
@@ -351,7 +357,7 @@ featureEdges.push(
 	[appBench + "windows.py", appBench + "windows_test.py"],
 	// The native RPC harness instruments views.zig, appends the bridge and
 	// links the result with a CoreFoundation driver outside Zig's import graph.
-	...[perfWorkflow, src + "hop/native/views.zig", perf + "rpc/benchmark.c", perf + "rpc/bridge.zig.part"]
+	...[src + "hop/native/views.zig", perf + "rpc/benchmark.c", perf + "rpc/bridge.zig.part"]
 		.map(name => [name, rpcBench]),
 	// The standalone ten-call Studio fixture receives its two Zig modules
 	// from the Node compiler command. It has no release workflow step.
@@ -396,7 +402,6 @@ featureEdges.push(
 	[".github/workflows/windows-native-harness.yml", winRunner],
 	[syncBuilder, syncComparison],
 	[src + "core/sidecar_owner.c", src + "core/sidecar_abi.zig"],
-	[".github/workflows/launcher-stdio.yml", ownerProbe],
 	[releaseWorkflow, ownerProbe],
 	[releaseWorkflow, src + "shared/linux-abi-release-contract.test.ts"],
 	["package/build.ts", ownerProbe],
@@ -682,7 +687,7 @@ function snapshot(cwd, commit) {
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
-		file === uiWorkflow) && mode.startsWith("100"));
+		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -699,6 +704,100 @@ function snapshot(cwd, commit) {
 		if (data[start++] !== 10) throw Error("Truncated Git blob");
 	}
 	return { revision, files, inputPaths };
+}
+
+// Keep workflow changes separate from the narrower inputs to individual
+// jobs. For example the desktop driver affects the entire smoke matrix,
+// whereas the script that prepares a Windows session only affects Windows.
+function workflowChecks(files, consumers, edge) {
+	const checks = new Map();
+	function register(input, suite, targets, fixture) {
+		if (!checks.has(input)) checks.set(input, []);
+		checks.get(input).push({ suite, targets, fixture });
+	}
+	function commands(file) {
+		return (files.get(file) ?? "").replace(/#.*/g, "").split("\n")
+			.map(line => line.trim().replace(/^(?:-\s+)?run:\s*/, ""));
+	}
+	function linkCommands(workflow, lines, runners) {
+		const argumentsUsed = new Set(lines.filter(line => /^(?:python3?|node)\s/.test(line)).flatMap(line => line.split(/\s+/)));
+		for (const runner of runners) {
+			// A path-only snapshot cannot exclude a command. A full snapshot
+			// must actually launch it, including from the package directory.
+			if (files.has(runner) && (!files.has(workflow) || argumentsUsed.has(runner) ||
+				argumentsUsed.has(runner.replace(/^package\//, "")))) edge(workflow, runner);
+		}
+	}
+	for (const [workflow, suite] of desktopWorkflows) {
+		if (workflow === releaseWorkflow) continue;
+		const lines = commands(workflow);
+		if (suite === "test:vm") {
+			const config = files.get("package/hutch.config.ts") ?? "";
+			if (files.has(vmRunner) && /["']test:vm["']\s*:\s*\[\s*["']hutch["'],\s*["']scripts\/test-vm\.ts["']/.test(config) &&
+				lines.some(line => /^hutch test:vm(?:\s|$)/.test(line))) register(workflow, suite, platforms, vmRunner);
+			continue;
+		}
+		// Both workflows run the Python contracts and launch the driver via
+		// a separate Node harness. Retain each route on its own revision.
+		const names = lines.map(line => /^(?:python3?|(?:\/usr\/bin\/caffeinate -diu )?node) scripts\/desktop-smoke\/([\w.-]+)(?:\s|$)/.exec(line)?.[1]);
+		for (const name of new Set(names)) {
+			if (!["run.mjs", "source-run.mjs", "test_desktop.py", "test_bunny_response.py"].includes(name)) continue;
+			const runner = "scripts/desktop-smoke/" + name;
+			const body = files.get(runner);
+			if (body === undefined) continue;
+			const python = name.endsWith(".py");
+			if (python && /^(?:import desktop\b|from desktop import )/m.test(body)) edge(smokeDriver, runner);
+			// The child driver only participates in this workflow. Walking
+			// through run.mjs would reach unrelated fixtures by basename.
+			if (!python && /["'](?:scripts\/desktop-smoke\/)?desktop\.py["']/.test(body)) edge(smokeDriver, workflow);
+			edge(runner, workflow);
+			register(workflow, suite, platforms, python ? runner : undefined);
+		}
+	}
+
+	// The original launcher workflow exercised Windows before adding a
+	// separate POSIX target. Do not expand its Windows checks to every OS.
+	const launcher = commands(launcherWorkflow);
+	linkCommands(launcherWorkflow, launcher, [ownerProbe]);
+	for (const [fixture, suite] of [[src + "launcher/arguments.integration.test.mjs", "launcher-arguments"],
+		[windowsLauncher, "test:windows-launcher-identity"], [deltaTest, "headless-installer"]]) {
+		if (files.has(fixture) && launcher.some(line => line.startsWith("node --test ") && line.split(/\s+/).includes(path.basename(fixture))))
+			register(launcherWorkflow, suite, ["win"], fixture);
+	}
+	if (files.has(updaterLifecycle) && launcher.some(line => /^node scripts\/test-updater-lifecycle\.mjs\b/.test(line)))
+		register(launcherWorkflow, "test:updater-lifecycle", ["win"], updaterLifecycle);
+	if (launcher.some(line => /^\(cd package\/src\/core && zig build test-sidecars\b/.test(line)))
+		register(launcherWorkflow, "core-sidecars", ["linux", "macos"]);
+
+	const perfCommands = commands(perfWorkflow);
+	linkCommands(perfWorkflow, perfCommands, [zigBench, perf + "windows/zig-build.test.mjs", appBench + "published.mjs", rpcBench]);
+	if (perfCommands.some(line => /^python3? -B -m unittest discover -s package\/scripts\/perf\/app$/.test(line) ||
+		(line.startsWith("node --test ") && line.includes("package/scripts/perf/*.test.mjs"))))
+		register(perfWorkflow, "performance-contracts", ["linux"]);
+	if (perfCommands.some(line => /^python -B -m unittest (?:windows_test|discover -s package\/scripts\/perf\/windows)$/.test(line)))
+		register(perfWorkflow, "performance-contracts", ["win"]);
+
+	// The composite CEF action runs its own contract before computing the
+	// key. Only the hosted secondary builds can consume its restored library.
+	const action = commands(cefAction);
+	const release = commands(releaseWorkflow);
+	const key = files.get(cefKey) ?? "";
+	if (action.includes('node "$GITHUB_ACTION_PATH/key.mjs"') && key &&
+		release.includes("uses: ./.github/actions/cef-wrapper") &&
+		release.some(line => line.startsWith("ELECTROBUN_CEF_WRAPPER_KEY:") && line.includes("steps.cef-wrapper.outputs.key"))) {
+		edge(cefKey, cefAction);
+		if (action.includes('node --test "$GITHUB_ACTION_PATH/cache.test.mjs"') && files.has(cefCacheTest)) edge(cefCacheTest, cefAction);
+		// The recipe moved from a hashFiles expression to key.mjs.
+		const recipe = action.find(line => line.startsWith("CEF_RECIPE:")) ?? key;
+		for (const [, file] of recipe.matchAll(/["'](package\/[\w./-]+\.(?:ts|js|mjs))["']/g)) if (files.has(file)) edge(file, cefKey);
+		for (const [label, platform, runner] of [["Windows-ARM64", "win", winCef], ["macOS-X64", "macos", macResources]]) {
+			if (!key.includes(label)) continue;
+			if (release.includes("hutch scripts/test-vm.ts --architecture-only --reuse-devkit"))
+				register(cefAction, "architecture-checks", [platform]);
+			if (consumers.get(releaseWorkflow)?.has(runner)) edge(cefAction, runner);
+		}
+	}
+	return checks;
 }
 
 // Local probes can predate release registration. Check command lines,
@@ -835,6 +934,7 @@ function reverseGraph(files, inputPaths, includes) {
 	// AssemblyScript fixture. Track its path without parsing the Wasm blob.
 	if (inputPaths?.has(vmGuest)) edge(src + "hop/native/fixture/component-vm/fixture.ts", vmGuest);
 	workflowProbeEdges(files, edge);
+	const checks = workflowChecks(files, consumers, edge);
 	for (const line of files.get(packagedWorkflow)?.split("\n") ?? []) {
 		const runner = /\bnode\s+(package\/scripts\/packaged-sidecars\/\w+\.mjs)\b/.exec(line.split("#", 1)[0])?.[1];
 		if (packagedSidecars.has(runner) && files.has(runner)) edge(packagedWorkflow, runner);
@@ -1007,6 +1107,11 @@ function reverseGraph(files, inputPaths, includes) {
 			}
 		}
 		if (file === linuxRpc) local("rpc.js");
+		if (file === asarBench) {
+			for (const f of [asarFixture, native + "shared/windows_asar.h"]) {
+				if (files.has(f) && body.includes('"' + path.basename(f) + '"')) edge(f, file);
+			}
+		}
 		if (file === webkitPartitions) {
 			// The mask loop constructs two compiler arguments from fixture stems.
 			for (const [, name] of body.matchAll(/["'](webkit_mask(?:_region)?)["']/g)) {
@@ -1101,7 +1206,7 @@ function reverseGraph(files, inputPaths, includes) {
 		for (const binary of binaries) edge(binary, module);
 		for (const check of checks) if (files.has(check)) edge(module, check);
 	}
-	return { consumers, stages, knownWrappers, fuel };
+	return { consumers, stages, knownWrappers, fuel, checks };
 }
 
 function report() {
@@ -1218,6 +1323,20 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				for (const { suite, targets, fixture } of graph.checks.get(file) ?? []) {
+					probe(suite, targets);
+					if (fixture && (input === file || parents.has(fixture))) tests.add(fixture);
+				}
+				if (file === asarBench) {
+					// The manual comparison and the Windows suite both execute the
+					// archive reader fixture. CI does not run the comparison itself.
+					tests.add(asarBench);
+					const drivers = graph.consumers.get(asarFixture);
+					if (drivers?.has(asarBench) && drivers.has(winUi)) {
+						tests.add(asarFixture);
+						suggest("test:windows-ui-native", ["win"], true, asarFixture);
+					}
+				}
 				if (packagedSidecars.has(file) && graph.consumers.get(packagedWorkflow)?.has(file)) {
 					tests.add(file);
 					probe(packagedSidecars.get(file), platforms);
@@ -1371,7 +1490,14 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					file === src + "browser/hop/test-surface.mjs") probe("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", portableSidecars(tree.files) ? platforms : ["macos"]);
 				if (file === sparkSidecarContract) probe("spark-sidecars");
-				if (file === ownerProbe) probe("posix-sidecar-owner", ["linux", "macos"]);
+				if (file === ownerProbe) {
+					probe("posix-sidecar-owner", ["linux", "macos"]);
+					// Launching an isolated ownership check is not a Core source edit.
+					if (input === launcherWorkflow) {
+						tests.add(file);
+						continue;
+					}
+				}
 				if (file === sparkWorker) probe("spark-worker");
 				if (file === deltaTest) suggest("headless-installer");
 				if (file === src + "launcher/relaunch_fixture.zig" || file === src + "launcher/main.zig") suggest("launcher-relaunch");
