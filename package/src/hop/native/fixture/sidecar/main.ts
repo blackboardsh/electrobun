@@ -136,33 +136,59 @@ function readWitness(): void {
   quit()
 }
 
+// Linger never reads stdin. Stop at the first full queue, with at most 64
+// writes of 64 KiB even if the host unexpectedly keeps accepting data.
+function fillStdin(): bool {
+  for (let i = 0; i < 64; i++) {
+    const n = sidecarWrite(linger, input)
+    if (n == Status.WouldBlock) return i > 0
+    if (n <= 0 || n > 65536) return false
+  }
+  return false
+}
+
+let cancelledRead = false
+let cancelledExit = false
+
 // Exercise cancellation independently of closing stdin or approving quit.
 // Require startup evidence first so a missing runtime cannot pass as a kill.
-function cancelling(event: i32, kind: i32, code: i32): void {
-  if (event == Event.Started) return arm(linger, Stream.Stdout)
-  if (event == Event.Ready && kind == Stream.Stdout) {
+function cancelling(event: i32, status: i32, kind: i32, code: i32): void {
+  if (event == Event.Ready && kind == Stream.Stdout && used == reply.length) {
+    if (cancelledRead || status != Status.Cancelled) return fail("cancel readiness")
+    cancelledRead = true
+  } else if (status != Status.Ok) return fail("cancel status " + status.toString())
+  else if (event == Event.Started) return arm(linger, Stream.Stdout)
+  else if (event == Event.Ready && kind == Stream.Stdout) {
     const n = sidecarRead(linger, Stream.Stdout, reply.subarray(used))
     if (n <= 0) return fail("Bun startup")
     used += n
     if (used < reply.length) return arm(linger, Stream.Stdout)
     if (reply[0] != 0x42) return fail("Bun marker")
     writeTextFile("cancelled", load<u32>(reply.dataStart + 1).toString())
+    if (!fillStdin()) return fail("cancel backpressure")
+    // The PID marker is the only stdout. The pending read cannot become
+    // ready just because the OS moved some stdin into the child's pipe.
+    arm(linger, Stream.Stdout)
     if (sidecarWait(linger, 5000) != Status.Ok || sidecarCancel(linger) != Status.Ok)
-      fail("cancel")
+      return fail("cancel")
+    if (sidecarWrite(linger, input) != Status.Cancelled) return fail("write after cancel")
     return
-  }
-  if (event == Event.Waited) {
-    if ((kind != SidecarTermination.Signal && kind != SidecarTermination.Exited) || code == 0)
+  } else if (event == Event.Waited) {
+    if (cancelledExit || (kind != SidecarTermination.Signal && kind != SidecarTermination.Exited) || code == 0)
       return fail("cancel termination")
-    if (sidecarRelease(linger) != Status.Ok) fail("cancel release")
+    cancelledExit = true
+  } else if (event == Event.Released) {
+    if (!cancelledRead || !cancelledExit || sidecarCancel(linger) != Status.InvalidHandle)
+      return fail("cancelled handle")
+    used = 0
+    witness = sidecarStart('{"name":"witness"}', "changed")
+    if (witness <= 0 || witness == linger || sidecarCancel(linger) != Status.InvalidHandle)
+      fail("reused cancelled ID")
     return
-  }
-  if (event != Event.Released || sidecarCancel(linger) != Status.InvalidHandle)
-    return fail("cancelled handle")
-  used = 0
-  witness = sidecarStart('{"name":"witness"}', "changed")
-  if (witness <= 0 || witness == linger || sidecarCancel(linger) != Status.InvalidHandle)
-    fail("reused cancelled ID")
+  } else return fail("unexpected cancel event")
+  // Stream wakeup and child exit can arrive in either order. Keep the
+  // handle live until both arrive so release cannot masquerade as cancel.
+  if (cancelledRead && cancelledExit && sidecarRelease(linger) != Status.Ok) fail("cancel release")
 }
 
 export function changed(id: i32, event: i32, status: i32, kind: i32, code: i32): void {
@@ -179,9 +205,9 @@ export function changed(id: i32, event: i32, status: i32, kind: i32, code: i32):
       fail("reused denied ID")
     return
   }
+  if (id == linger) return cancelling(event, status, kind, code)
   if (status != Status.Ok && !(event == Event.Ready && status == Status.Closed))
     return fail("event " + event.toString() + " status " + status.toString())
-  if (id == linger) return cancelling(event, kind, code)
   if (id == witness) {
     if (event == Event.Started) return arm(witness, Stream.Stdout)
     if (event == Event.Ready && kind == Stream.Stdout) return readWitness()

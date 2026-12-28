@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
 import { selectHutchBinary } from '../hutch-launcher.mjs'
 import { macosZigTarget } from '../macos-release.js'
 import { nativeSdkEnvironment, runNativeSdkCommand } from '../test-native-sdk-architecture.mjs'
@@ -30,6 +31,21 @@ export function hasOdin(host = target) {
   return !(host.platform === 'win32' && host.arch === 'arm64')
 }
 
+export function parseOnly(args = process.argv.slice(2)) {
+  const { values } = parseArgs({ args, options: { only: { type: 'string', multiple: true } } })
+  if (!values.only) return
+  assert.equal(values.only.length, 1, 'Use one --only with comma-separated names')
+  return values.only[0]
+}
+
+export function selectRuntimes(supported, only, env) {
+  const available = supported.filter(name => name !== 'cottontail' || !excludeCottontail(env))
+  const selected = only === undefined ? available : only.split(',')
+  assert.ok(selected.every(name => available.includes(name)) && new Set(selected).size === selected.length,
+    'Expected distinct supported SDKs from ' + available.join(','))
+  return { supported, selected, fullMatrixForTarget: selected.length === supported.length }
+}
+
 // Cottontail's Windows runtime uses narrow paths for startup resources.
 // Keep its two executable directories ASCII and still exercise Unicode
 // paths in the other parents and the custom binary's vendor directory.
@@ -53,7 +69,12 @@ export function probe(command, args) {
   return execFileSync(command, args, { encoding: 'utf8', timeout: 60_000 }).trim()
 }
 
-function tools(summary) {
+export function requiredTools(role, selected) {
+  const reader = role === 'parents' || selected.includes('binary')
+  return { reader, zig: reader || selected.includes('zig'), go: selected.includes('go') }
+}
+
+function tools(summary, required) {
   // This validates the product against package/package.json as well as
   // the host architecture and all declared files in this kit.
   const { manifest, version } = verifyArchitectureDevkit(devkit, target)
@@ -67,8 +88,10 @@ function tools(summary) {
   summary.hutch = pins.hutch
   const zigName = process.env.ZIG || 'zig'
   const zig = /[\\/]/.test(zigName) ? resolve(zigName) : zigName
-  summary.zig = probe(zig, ['version'])
-  assert.equal(summary.zig, manifest.toolchains.zig.defaultVersion)
+  if (required.zig) {
+    summary.zig = probe(zig, ['version'])
+    assert.equal(summary.zig, manifest.toolchains.zig.defaultVersion)
+  }
   const env = nativeSdkEnvironment(process.env, devkit)
   env.HUTCH_BINARY = hutch
   env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
@@ -89,7 +112,8 @@ export async function runMatrix(role, details, exercise) {
   save()
   let root
   try {
-    const { manifest, version, hutch, zig, env } = tools(summary)
+    const required = requiredTools(role, summary.selected)
+    const { manifest, version, hutch, zig, env } = tools(summary, required)
     async function run(command, args, cwd, label, timeoutMs) {
       const log = join(diagnostics, label + '.log')
       const result = await runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
@@ -106,13 +130,18 @@ export async function runMatrix(role, details, exercise) {
     if (win && (role === 'helpers' || summary.selected.includes('cottontail'))) {
       assert.match(root, /^[\x00-\x7f]+$/, 'Choose an ASCII RUNNER_TEMP for Cottontail on Windows')
     }
-    const go = readFileSync(join(devkit, manifest.layout.sdks.go.manifest), 'utf8')
-    const goDirective = go.match(/^[\t ]*go[\t ]+[\d.]+/m)[0].trim()
-    const args = ['build-exe', join(source, 'core/sidecar_fixture.zig'), '-lc', '-OReleaseSmall',
-      ...(mac ? ['-target', macosZigTarget(process.arch)] : []), '-femit-bin=' + reader]
-    const compile = await run(zig, args, root, 'reader', 300_000)
-    summary.readerBuildMs = compile.durationMs
-    summary.readerSha256 = hash(join(root, reader))
+    let goDirective
+    if (required.go) {
+      const go = readFileSync(join(devkit, manifest.layout.sdks.go.manifest), 'utf8')
+      goDirective = go.match(/^[\t ]*go[\t ]+[\d.]+/m)[0].trim()
+    }
+    if (required.reader) {
+      const args = ['build-exe', join(source, 'core/sidecar_fixture.zig'), '-lc', '-OReleaseSmall',
+        ...(mac ? ['-target', macosZigTarget(process.arch)] : []), '-femit-bin=' + reader]
+      const compile = await run(zig, args, root, 'reader', 300_000)
+      summary.readerBuildMs = compile.durationMs
+      summary.readerSha256 = hash(join(root, reader))
+    }
     save()
     await exercise({ root, manifest, version, goDirective, hutch, run, diagnostics, summary, save })
     summary.status = 'passed'

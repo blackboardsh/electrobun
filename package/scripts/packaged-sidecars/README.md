@@ -37,8 +37,22 @@ node package/scripts/packaged-sidecars/parents.mjs
 node package/scripts/packaged-sidecars/helpers.mjs
 ```
 
-To investigate one host, append `--only go` to the first command. The
-report marks a filtered run as partial. Each command prints its diagnostics
-directory. The workflow keeps the JSON summaries and per-phase logs even
+Use one `--only` flag with a comma-separated list to focus either command.
+For example, run a single Cottontail worker in a Bun app with
+
+```sh
+node package/scripts/packaged-sidecars/helpers.mjs --only cottontail
+```
+
+Helper names are `spark`, `bun`, `cottontail`, `zig`, `rust`, `go`, `odin` and
+`binary`. The app always uses Bun. Both `spark` and `bun` select a pair of
+workers to check runtime sharing. Only the `binary` helper and the parent
+suite build the Zig reader. To investigate one host, use
+`parents.mjs --only go`. The Spark host names are `sparkSmall` and `sparkFast`.
+
+The summary lists supported and selected runtimes. A subset is marked
+partial and must be followed by a full run for comprehensive validation.
+Each command prints its diagnostics directory. The workflow keeps the
+JSON summaries and per-phase logs even
 when a test fails. A run covers app launch and restart. Installer replacement
 and rollback have separate lifecycle tests.

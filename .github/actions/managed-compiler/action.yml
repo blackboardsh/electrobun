@@ -1,6 +1,9 @@
 name: Reuse managed Zig
 description: Restore only the native Hutch Zig compiler prepared on main
 inputs:
+  add-to-path:
+    description: Provision on a cache miss and use the same verified Zig for standalone commands and Hutch
+    default: 'false'
   seed:
     description: Populate the default-branch cache on a fresh GitHub runner
     default: 'false'
@@ -21,7 +24,7 @@ runs:
         path: ${{ steps.plan.outputs.path }}
         key: ${{ steps.plan.outputs.key }}
     - name: Provision compiler through Hutch
-      if: inputs.seed == 'true' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && steps.restore.outputs.cache-hit != 'true'
+      if: steps.restore.outputs.cache-hit != 'true' && ((inputs.seed == 'true' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted') || (inputs.add-to-path == 'true' && steps.plan.outputs.present != 'true'))
       shell: bash
       env:
         HUTCH_NO_UPDATE_CHECK: '1'
@@ -36,3 +39,7 @@ runs:
       with:
         path: ${{ steps.plan.outputs.path }}
         key: ${{ steps.plan.outputs.key }}
+    - name: Use the managed Zig for standalone commands
+      if: inputs.add-to-path == 'true'
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/cache.mjs" activate

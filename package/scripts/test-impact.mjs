@@ -262,6 +262,10 @@ const perfWorkflow = ".github/workflows/performance.yml";
 const asarBench = perf + "windows/asar.py";
 const asarFixture = native + "shared/windows_asar_test.cpp";
 const namespaceAction = ".github/actions/namespace-build-cache/action.yml";
+const managedDir = ".github/actions/managed-compiler/";
+const managedAction = managedDir + "action.yml";
+const managedLock = managedDir + ".hutch/dependencies.lock";
+const warmWorkflow = ".github/workflows/zig-cache.yml";
 const perfRunner = perf + "run.mjs";
 const appBench = perf + "app/";
 const studio = appBench + "studio.py";
@@ -678,7 +682,7 @@ const zigModules = {
 // Preserve the path of every explicit runtime input, including workflow
 // definitions, icons and markup. Only source and known text fixtures need
 // their blobs read to construct additional dependency edges.
-const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest]);
+const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest, managedLock]);
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -696,7 +700,7 @@ function snapshot(cwd, commit) {
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
 		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction ||
-		file === namespaceAction) && mode.startsWith("100"));
+		file === namespaceAction || file === managedAction || file === warmWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -713,6 +717,72 @@ function snapshot(cwd, commit) {
 		if (data[start++] !== 10) throw Error("Truncated Git blob");
 	}
 	return { revision, files, inputPaths };
+}
+
+// The same action can restore an existing toolchain or provision it from
+// the action's Hutch project. Only the latter reads its generated lock.
+function managedCompilerChecks(files, consumers, edge, checks, register, commands) {
+	const planner = managedDir + "cache.mjs";
+	const contract = managedDir + "cache.test.mjs";
+	const hutch = managedDir + "hutch.config.ts";
+	const toolchain = "package/scripts/verify-release-toolchain.test.mjs";
+	if (files.get(toolchain)?.includes('".github/actions/managed-compiler"')) edge(hutch, toolchain);
+	const warm = commands(warmWorkflow);
+	// The main-only warming job runs the Node contract even for vendor_only.
+	if (files.has(contract) && warm.some(line => line.startsWith("node --test ") && line.split(/\s+/).includes(contract))) {
+		register(contract, "zig-cache", platforms, contract);
+		register(warmWorkflow, "zig-cache", platforms, contract);
+	}
+	if (!files.has(managedAction)) return;
+	const action = commands(managedAction);
+	const source = files.get(planner) ?? "";
+	if (source && action.includes('node "$GITHUB_ACTION_PATH/cache.mjs" plan')) {
+		edge(planner, managedAction);
+		if (source.includes("electrobun.config.ts")) edge(managedDir + "electrobun.config.ts", planner);
+	}
+	const sync = action.includes("hutch electrobun sync --env=dev") && action.includes("node cache.mjs verify") &&
+		source.includes(".hutch/dependencies.lock");
+	if (sync) {
+		edge(hutch, managedLock);
+		edge(managedDir + "build.zig", managedLock);
+	}
+	function invocation(file) {
+		return (files.get(file) ?? "").replace(/#.*/g, "").split(/^[ \t]*-[ \t]+(?=(?:name|uses|if|id):)/m)
+			.find(step => /^[ \t]*uses:\s*\.\/\.github\/actions\/managed-compiler\s*$/m.test(step));
+	}
+	const seed = invocation(warmWorkflow);
+	if (seed) {
+		register(managedAction, "zig-cache", platforms);
+		if (sync && /\bseed:\s*['"]?true\b/.test(seed)) register(managedLock, "zig-cache", platforms);
+	}
+	const packaged = invocation(packagedWorkflow);
+	if (packaged) {
+		const provision = sync && /\badd-to-path:\s*['"]?true\b/.test(packaged) &&
+			action.some(line => line.startsWith("if:") && line.includes("inputs.add-to-path") && line.includes("cache-hit"));
+		for (const runner of packagedSidecars.keys()) {
+			if (!consumers.get(packagedWorkflow)?.has(runner)) continue;
+			edge(managedAction, runner);
+			if (provision) edge(managedLock, runner);
+		}
+	}
+	// The VM job and published smoke job each have a separate restore.
+	// In the current matrix Linux uses the Namespace cache for smoke.
+	for (const [workflow, suite] of desktopWorkflows) {
+		const step = invocation(workflow);
+		if (!step || !checks.get(workflow)?.some(check => check.suite === suite)) continue;
+		const hosted = suite === "desktop-smoke" && step.includes("runner.environment == 'github-hosted'") &&
+			files.get(workflow).includes("namespace-profile-linux-x64") && files.get(workflow).includes("namespace-profile-linux-arm");
+		register(managedAction, suite, hosted ? ["macos", "win"] : platforms);
+	}
+	if (invocation(releaseWorkflow)) {
+		const release = commands(releaseWorkflow);
+		if (release.includes("hutch scripts/test-vm.ts --architecture-only --reuse-devkit"))
+			register(managedAction, "architecture-checks", platforms);
+		// The packaged sidecar check builds an app through Hutch. Spark
+		// Kitchen instead uses the staged JS compiler and vendored Zig.
+		if (files.has(sparkSidecars) && release.some(line => line.includes("node " + sparkSidecars + " ")))
+			register(managedAction, "spark-sidecars", portableSidecars(files) ? platforms : ["macos"]);
+	}
 }
 
 // Keep workflow changes separate from the narrower inputs to individual
@@ -806,6 +876,7 @@ function workflowChecks(files, consumers, edge) {
 			if (consumers.get(releaseWorkflow)?.has(runner)) edge(cefAction, runner);
 		}
 	}
+	managedCompilerChecks(files, consumers, edge, checks, register, commands);
 	return checks;
 }
 
@@ -1060,11 +1131,11 @@ function reverseGraph(files, inputPaths, includes) {
 	// AssemblyScript fixture. Track its path without parsing the Wasm blob.
 	if (inputPaths?.has(vmGuest)) edge(src + "hop/native/fixture/component-vm/fixture.ts", vmGuest);
 	workflowProbeEdges(files, edge);
-	const checks = workflowChecks(files, consumers, edge);
 	for (const line of files.get(packagedWorkflow)?.split("\n") ?? []) {
 		const runner = /\bnode\s+(package\/scripts\/packaged-sidecars\/\w+\.mjs)\b/.exec(line.split("#", 1)[0])?.[1];
 		if (packagedSidecars.has(runner) && files.has(runner)) edge(packagedWorkflow, runner);
 	}
+	const checks = workflowChecks(files, consumers, edge);
 	const contracts = scriptContracts(files, consumers);
 	const contractImports = new Map();
 	// The version check reads manifests and lockfiles assembled with join().
@@ -1120,6 +1191,10 @@ function reverseGraph(files, inputPaths, includes) {
 	// Use all matching filenames as an overestimate and report these tests as evidence.
 	const byName = new Map();
 	for (const file of files.keys()) {
+		// This action is its own project. Its cache and manifest names are
+		// also used by unrelated workflows and scratch projects. The exact
+		// consumers are registered above, including the release pin check.
+		if (file.startsWith(managedDir)) continue;
 		const name = path.basename(file);
 		if (!byName.has(name)) byName.set(name, []);
 		byName.get(name).push(file);

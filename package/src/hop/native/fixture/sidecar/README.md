@@ -36,11 +36,13 @@ node package/src/hop/native/test-sidecars.mjs package/dist $engine
 The default command builds and launches two Spark apps, one in each optimization
 mode. It checks the staged manifest, module format, native launcher and supervisor,
 plus the strict app and nested Spark worker signatures on macOS. The guest
-exercises denied launches, pipe backpressure, binary round trips, stderr,
-stale handles, a Bun worker cancelled after startup, a quit veto and a live
-native helper with pending operations at approved shutdown. Both helper PIDs must
-be gone when the launcher exits. The app smoke covers approved quit. Abrupt
-launcher termination and installer upgrades need separate lifecycle tests.
+exercises denied launches, pipe backpressure, binary round trips, stderr
+and stale handles. After a Bun worker reports its PID, the guest fills stdin
+until a write would block, then cancels the worker with a read and an exit
+wait pending. Both must finish before release. A native helper must survive
+a quit veto and disappear on approved shutdown with pending operations.
+Both helper PIDs must be gone when the launcher exits. Abrupt launcher
+termination and installer upgrades need separate lifecycle tests.
 
 The same command then builds a Bun app from the SDK's framed RPC fixture and a
 Zig reader using the devkit's `zig-sdk/sidecar_rpc.zig`. It requires the fixture's
