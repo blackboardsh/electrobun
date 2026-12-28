@@ -10100,7 +10100,8 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id
     if (!flags) return 5;
     *flags = 0;
     return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl*, int, int) -> uint32_t {
-        *flags = view ? WebKitOutput::capabilities : CefWebviewOutput::capabilities;
+        if (view) return view->output.queryCapabilities(WEBKIT_WEB_VIEW(view->webview), flags);
+        *flags = CefWebviewOutput::capabilities;
         return 0;
     });
 }

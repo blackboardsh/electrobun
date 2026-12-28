@@ -1,10 +1,17 @@
 # Linux WebKitGTK document output
 
 The WebKitGTK 4.1 backend advertises only bit 4, a PNG of the visible
-WebView viewport. It uses the renderer's snapshot API, so a window covering
-the view does not appear in the image. The view needs a committed, stable
-document and a mapped widget. Core owns the destination and publishes the
-completed bytes according to the [output contract](../../core/API.md#webview-print-dialogs-pdf-and-snapshots).
+WebView viewport. A mapped widget can report this capability while loading.
+The document ticket and capture require a stable, committed document.
+
+Hiding the widget or a parent unmaps the viewport. Capability and ticket
+queries then return `unavailable` with zero outputs, so the host can skip
+Save As. Capture also checks the mapping after the prompt. Remapping without
+navigation preserves the ticket. Reloading the same URL invalidates it.
+
+A covering window leaves the viewport mapped and stays out of the renderer's
+snapshot. Core owns the destination and publishes the completed bytes under
+the [output contract](../../core/API.md#webview-print-dialogs-pdf-and-snapshots).
 
 ## Why print and PDF are unavailable
 
@@ -34,6 +41,7 @@ From the repository root run
 with WebKitGTK 4.1 development headers, Xvfb and xauth installed. The
 in-memory page fixture checks guarded and immediate requests with and
 without page settings. It verifies that rejecting an unsupported operation
-leaves the output slot and any pending PNG intact. It also checks the
-decoded pixels under occlusion, cancellation, navigation, process loss
+leaves the output slot and any pending PNG intact. It hides and remaps the
+widget and its parent separately, then checks the original ticket and decoded
+pixels under occlusion. It also covers cancellation, navigation, process loss
 and view retirement. No printer or destination file is required.

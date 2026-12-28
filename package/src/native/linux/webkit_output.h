@@ -62,13 +62,17 @@ public:
         }
     }
 
+    uint32_t queryCapabilities(WebKitWebView* page, uint32_t* out) const {
+        if (!out) return 5;
+        const auto status = available(page);
+        *out = status ? 0 : capabilities;
+        return status;
+    }
+
     uint32_t document(WebKitWebView* page, uint64_t* out) const {
         if (!out) return 5;
         *out = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (retired_) return 6;
-        }
+        if (auto status = available(page)) return status;
         if (!document_ || !webkit_web_view_get_main_resource(page) ||
             webkit_web_view_is_loading(page)) return 8;
         *out = document_;
@@ -79,12 +83,12 @@ public:
                    uint64_t token, EBWebviewOutputDone done, uint64_t expected = 0) {
         if (!token || !done) return 5;
         if (kind != capabilities || settings) return 1;
+        if (auto status = available(page)) return status;
         auto* resource = webkit_web_view_get_main_resource(page);
         const auto current = document_;
         if (!current || !resource || webkit_web_view_is_loading(page)) return expected ? 3 : 8;
         if (expected && expected != current) return 3;
         auto* widget = GTK_WIDGET(page);
-        if (!gtk_widget_get_mapped(widget)) return 1;
         const auto scale = gtk_widget_get_scale_factor(widget);
         if (!bounded(int64_t(gtk_widget_get_allocated_width(widget)) * scale,
                      int64_t(gtk_widget_get_allocated_height(widget)) * scale)) return 4;
@@ -133,6 +137,16 @@ private:
     uint64_t token_ = 0;
     inline static std::mutex mutex_;
     inline static std::map<uint64_t, std::shared_ptr<Job>> jobs_;
+
+    // Check the surface before offering Save As and again at submission.
+    // Hiding an ancestor unmaps the widget but leaves its document intact.
+    uint32_t available(WebKitWebView* page) const {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (retired_) return 6;
+        }
+        return gtk_widget_get_mapped(GTK_WIDGET(page)) ? 0 : 1;
+    }
 
     // Only one of cancel, worker completion or shutdown may claim a token.
     // Never call Core or WebKit under this lock.

@@ -73,6 +73,28 @@ static void expectUnavailable(Output& output, WebKitWebView* page, uint64_t tick
     assert(deliveries == 0);
 }
 
+static void checkRemap(Output& output, WebKitWebView* page, GtkWidget* target, uint64_t ticket) {
+    auto* widget = GTK_WIDGET(page);
+    gtk_widget_hide(target);
+    until([&]() { return !gtk_widget_get_mapped(widget); });
+    // Hiding the parent leaves the child's own visible flag set.
+    if (target != widget) assert(gtk_widget_get_visible(widget));
+
+    uint32_t flags = Output::capabilities;
+    uint64_t current = ticket;
+    assert(output.queryCapabilities(page, &flags) == 1 && !flags);
+    assert(output.document(page, &current) == 1 && !current);
+    assert(output.start(page, 4, nullptr, 9, done) == 1);
+    assert(output.start(page, 4, nullptr, 9, done, ticket) == 1);
+    Output::cancel(9);
+    assert(deliveries == 0);
+
+    gtk_widget_show(target);
+    until([&]() { return gtk_widget_get_mapped(widget); });
+    assert(output.queryCapabilities(page, &flags) == 0 && flags == 4);
+    assert(output.document(page, &current) == 0 && current == ticket);
+}
+
 int main(int argc, char** argv) {
     gtk_init(&argc, &argv);
     auto* top = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -84,6 +106,10 @@ int main(int argc, char** argv) {
     output.watch(page);
     g_signal_connect(page, "load-changed", G_CALLBACK(loaded), nullptr);
     static_assert(Output::capabilities == 4);
+    // A mapped viewport supports PNG even before its first document is ready.
+    until([&]() { return gtk_widget_get_mapped(GTK_WIDGET(page)); });
+    uint32_t flags = 0;
+    assert(output.queryCapabilities(page, &flags) == 0 && flags == 4);
     EBPageSettings settings{};
     uint64_t first = 42;
     assert(output.document(page, &first) == 8 && first == 0);
@@ -97,12 +123,18 @@ int main(int argc, char** argv) {
     webkit_web_view_load_html(page,
         "<style>html{background:#98231e}body{height:2000px}</style>", "https://local.invalid/");
     until([]() { return loads == 1; });
+    assert(output.document(page, &first) == 0 && first);
+    checkRemap(output, page, GTK_WIDGET(page), first);
+    checkRemap(output, page, top, first);
+
     auto* cover = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(cover), 320, 320);
     gtk_window_move(GTK_WINDOW(cover), 0, 0);
     gtk_widget_show_all(cover);
     gdk_display_sync(gdk_display_get_default());
-    assert(output.document(page, &first) == 0 && first);
+    assert(output.queryCapabilities(page, &flags) == 0 && flags == 4);
+    uint64_t covered = 0;
+    assert(output.document(page, &covered) == 0 && covered == first);
     expectUnavailable(output, page, 0);
     expectUnavailable(output, page, first);
     assert(output.start(page, 4, nullptr, 1, done, first) == 0);
@@ -162,6 +194,7 @@ int main(int argc, char** argv) {
     std::thread retire([&]() { second.retire(); });
     retire.join();
     expect(5, 3);
+    assert(second.queryCapabilities(other, &flags) == 6 && !flags);
     assert(second.start(other, 4, nullptr, 6, done) == 6);
     assert(second.document(other, &restored) == 6 && restored == 0);
     second.detach(other);
