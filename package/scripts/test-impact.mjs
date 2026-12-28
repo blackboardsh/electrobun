@@ -145,6 +145,7 @@ const uiComponents = gpuUi + "components/";
 const uiPanels = uiComponents + "panels.test.mjs";
 const browserHop = src + "browser/hop/";
 const browserBuild = browserHop + "build.mjs";
+const browserPackages = [browserHop + "package.json", browserHop + "package-lock.json"];
 const portableCef = src + "shared/cef-find-session.test.ts";
 const cefFlags = "package/scripts/test-cef-remote-debugging.ts";
 const assetBenchmark = native + "shared/asset_read_bench.cpp";
@@ -155,6 +156,10 @@ const browserProbes = new Set(["accessibility", "accessibility-stream", "window"
 const browserFonts = [uiData + "fonts/Roboto-Subset.ttf", uiData + "fonts/LICENSE-Roboto.txt",
 	uiComponents + "JetBrainsMono-Regular.ttf", uiComponents + "LICENSE-JetBrainsMono.txt"];
 const sparkTemplates = "templates/test-hop.mjs";
+const componentCss = src + "ui-core/src/components/electrobun.css";
+const studioCss = "templates/spark-ui-kitchen-sink/style.css";
+const studioStyles = "templates/studio-styles.mjs";
+const componentStudio = "kitchen/scripts/component-studio.mjs";
 const sparkTemplateSources = ["main.ts", "cube.ts", "artwork.ts", "shaders.ts", "electrobun.config.ts"];
 const sparkFuel = "scripts/spark-template-fuel/test.mjs";
 const cursorBunny = "templates/test-cursor-bunny.mjs";
@@ -690,7 +695,8 @@ const zigModules = {
 // Preserve the path of every explicit runtime input, including workflow
 // definitions, icons and markup. Only source and known text fixtures need
 // their blobs read to construct additional dependency edges.
-const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest, managedLock, blockerScript]);
+const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, ...browserPackages,
+	componentCss, vmGuest, managedLock, blockerScript]);
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -1136,7 +1142,7 @@ function reverseGraph(files, inputPaths, includes) {
 	// inventory used to live in the combined browser check alone.
 	if (files.has(sparkSurface)) {
 		for (const file of ["main/index.ts", "main/core/Utils.ts"]) edge(src + "sdks/" + file, sparkSurface);
-		for (const file of ["package.json", "package-lock.json"]) edge(src + "browser/hop/" + file, sparkSurface);
+		for (const file of browserPackages) edge(file, sparkSurface);
 	}
 	if (files.has(coreSurface) || files.has(sparkSurface)) {
 		edge(src + "sdks/zig/electrobun.zig", files.has(coreSurface) ? coreSurface : sparkSurface);
@@ -1290,7 +1296,7 @@ function reverseGraph(files, inputPaths, includes) {
 		function local(relative) {
 			const candidate = path.join(path.dirname(file), relative);
 			if (files.has(candidate) || candidate === preload ||
-				((candidate === vmGuest || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) {
+				((candidate === vmGuest || candidate === componentCss || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) {
 				edge(candidate, file);
 				// The planner itself names other fixtures in its policy. Do not
 				// propagate those basename guesses as nested contract imports.
@@ -1300,6 +1306,31 @@ function reverseGraph(files, inputPaths, includes) {
 				}
 				return candidate;
 			}
+		}
+		// The portable compiler is installed by npm ci before the Linux kit.
+		if (file === browserHop + "compiler.js" && body.includes("assemblyscript/asc")) {
+			for (const input of browserPackages) edge(input, file);
+		}
+		// The portable test compares both files itself, including in revisions
+		// before the template manifest test acquired an early style check.
+		if (file === sparkTemplates) {
+			if (body.includes("electrobun.css")) edge(componentCss, file);
+			if (body.includes("ui-kitchen-sink") && /\bread\(\s*dir\s*,\s*["']style\.css["']/.test(body)) edge(studioCss, file);
+		}
+		if (file === studioStyles) {
+			if (body.includes("../" + componentCss)) edge(componentCss, file);
+			if (body.includes("./spark-ui-kitchen-sink/style.css")) {
+				edge(studioCss, file);
+				// --write regenerates the checked-in starter read by the portable test.
+				if (/\bwriteFileSync\(\s*target\s*,/.test(body)) edge(file, studioCss);
+			}
+		}
+		if (file === componentStudio) {
+			if (body.includes("ui.wasm")) edge("@ui.wasm", file);
+			if (body.includes("Roboto-Subset.ttf")) edge(uiData + "fonts/Roboto-Subset.ttf", file);
+		}
+		if (file === uiComponents + "layout.test.mjs" && body.includes("electrobun.css")) {
+			local("../../../ui-core/src/components/electrobun.css");
 		}
 		// The updater builds a copy of the selected fixture. Neither its entry
 		// point nor the witness compiled in the staged src directory is imported.
@@ -1650,7 +1681,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					}
 					continue;
 				}
-				if (file.startsWith(uiData) || browserFonts.includes(file)) {
+				if (file === componentCss || file.startsWith(uiData) || browserFonts.includes(file) || browserPackages.includes(file)) {
 					for (const next of consumers ?? []) if (!parents.has(next)) parents.set(next, file);
 					continue;
 				}
@@ -1764,6 +1795,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					file === webkitLifecycle || file === webkitPartitions || file === linuxSpark) {
 					probe("spark-host", ["linux"]);
 				}
+				if (file === sparkTemplates) probe("spark-templates", ["linux"]);
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner || file === sparkTemplates ||
 					(sceneTemplates.has(file) && file !== cursorBunny) ||
 					file === sparkSurface) probe("spark-bindings", ["linux"]);

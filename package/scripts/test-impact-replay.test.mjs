@@ -203,6 +203,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
 		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
 		[linux, "Verify Spark X11 exposure recovery", "linux/spark-x11-exposure"],
+		[linux, "Test portable Spark starter apps", "linux/spark-templates"],
+		["build (linux-x64)", "Test portable Spark starter apps", "linux/spark-templates"],
 		[linux, "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
 		["build (linux-x64)", "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
@@ -249,6 +251,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
 	for (const job of [mac, win, "build (linux-arm64)", "build (ubuntu-24.04-arm, linux, arm64, linux, linux)"]) {
+		assert.equal(groupFor(job, "Test portable Spark starter apps"), null);
 		assert.equal(groupFor(job, "Verify Linux Spark scene idle and input"), null);
 		assert.equal(groupFor(job, "Verify Linux X11 window resize handles"), null);
 	}

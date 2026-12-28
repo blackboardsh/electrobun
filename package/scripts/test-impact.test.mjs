@@ -746,6 +746,74 @@ test("UI fixtures use the named Zig test module while only shipped fonts and pan
 	assert.deepEqual(targets(image, "spark-sdk"), []);
 });
 
+test("Studio styles reach the portable test before and after the template preflight is registered", () => {
+	const runner = "templates/test-hop.mjs";
+	const manifest = "templates/template-manifests.test.ts";
+	const generator = "templates/studio-styles.mjs";
+	const shared = src + "ui-core/src/components/electrobun.css";
+	const starter = "templates/spark-ui-kitchen-sink/";
+	const style = starter + "style.css";
+	const layout = src + "browser/gpu-ui/components/layout.test.mjs";
+	const old = trackedFiles(runner, layout, starter + "main.ts", starter + "electrobun.config.ts", "package/scripts/perf/app/studio.py");
+	old.inputPaths = new Set([shared, style, starter + "view.html", "templates/spark-clouds/style.css"]);
+	const current = { ...old, revision: "preflight", files: new Map([...old.files,
+		[generator, 'const source = new URL("../' + shared + '", import.meta.url);\n' +
+			'const target = new URL("./spark-ui-kitchen-sink/style.css", import.meta.url);\nwriteFileSync(target, next);'],
+		[manifest, 'import { checkStudioStyles } from "./studio-styles.mjs"; checkStudioStyles();'],
+	]) };
+	for (const input of [shared, style, generator, starter + "main.ts", starter + "view.html", starter + "electrobun.config.ts"]) {
+		const result = analyze(current, current, [input]);
+		assert.deepEqual(targets(result, "test:templates"), ["linux", "macos", "win"], input);
+		assert.deepEqual(targets(result, "spark-bindings"), ["linux"], input);
+		const chain = result.recommendations.find(r => r.suite === "spark-bindings").chain;
+		assert.deepEqual(chain, input === generator ? [input, style, runner] : [input, runner]);
+		assert.deepEqual(targets(result, "spark-templates"), ["linux"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === "spark-templates").chain, chain);
+		assert.equal(result.testFiles.includes(layout), input === shared, input);
+		if ([shared, style, generator].includes(input)) assert.ok(result.testFiles.includes(manifest), input);
+	}
+	for (const input of [shared, style]) {
+		const result = analyze(old, old, [input]);
+		assert.ok(result.testFiles.includes(runner));
+		assert.ok(!result.testFiles.includes(manifest));
+		assert.ok(result.fallback.length);
+		assert.equal(result.requiredCoverage, "full");
+	}
+	assert.deepEqual(targets(analyze(old, current, [style]), "spark-studio"), ["macos"]);
+	assert.deepEqual(targets(analyze(old, current, [shared]), "spark-sdk"), ["linux"]);
+	assert.deepEqual(targets(analyze(current, current, ["templates/spark-clouds/style.css"]), "spark-bindings"), []);
+	const checkOnly = { ...current, revision: "checks", files: new Map(current.files) };
+	checkOnly.files.set(generator, 'export function checkStudioStyles() {}');
+	assert.deepEqual(targets(analyze(checkOnly, checkOnly, [generator]), "spark-bindings"), []);
+	const deleted = analyze(current, checkOnly, [generator]);
+	assert.equal(deleted.recommendations.find(r => r.suite === "spark-bindings").revision, current.revision);
+});
+
+test("the Studio kit follows the embedded component stylesheet, staged browser assets and compiler install", () => {
+	const runner = "templates/test-hop.mjs";
+	const studio = "kitchen/scripts/component-studio.mjs";
+	const core = src + "ui-core/";
+	const shared = core + "src/components/electrobun.css";
+	const ui = core + "src/ui.zig";
+	const entry = core + "src/browser.zig";
+	const roboto = core + "testdata/fonts/Roboto-Subset.ttf";
+	const mono = src + "browser/gpu-ui/components/JetBrainsMono-Regular.ttf";
+	const compiler = src + "browser/hop/compiler.js";
+	const pins = ["package.json", "package-lock.json"].map(file => src + "browser/hop/" + file);
+	const tree = trackedFiles(runner, studio, ui, entry, compiler);
+	tree.inputPaths = new Set([roboto, mono, shared, ...pins]);
+	// Isolate the embedded stylesheet path from the independent prefix check.
+	tree.files.set(runner, 'import { compile } from "../package/src/browser/hop/compiler.js";\n' +
+		'const {checkStudio} = await import("../kitchen/scripts/component-studio.mjs");');
+	for (const chain of [[shared, ui, entry, "@ui.wasm", studio, runner], [entry, "@ui.wasm", studio, runner],
+		[roboto, studio, runner], ...pins.map(pin => [pin, compiler, runner])]) {
+		const result = analyze(tree, tree, [chain[0]]);
+		assert.deepEqual(targets(result, "spark-bindings"), ["linux"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === "spark-bindings").chain, chain);
+	}
+	assert.deepEqual(targets(analyze(tree, tree, [mono]), "spark-bindings"), []);
+});
+
 test("UI workflow links the browser Wasm output, surface entry point and individual input probes", () => {
 	const hop = src + "browser/hop/";
 	const components = src + "browser/gpu-ui/components/";
@@ -1345,17 +1413,20 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 		["package/scripts/perf/rpc/bridge.zig.part", "package/scripts/perf/rpc/bench.mjs", "spark-rpc"],
 		["package/scripts/perf/app/editor/view.html", "package/scripts/perf/app/studio.py", "spark-studio"],
 		[".github/actions/spark-scene/action.yml", "package/scripts/perf/scene/bench.mjs", "spark-scene"],
+		[src + "browser/hop/package-lock.json", src + "browser/hop/test-surface.mjs", "spark-bindings"],
+		[src + "ui-core/src/components/electrobun.css", src + "browser/gpu-ui/components/layout.test.mjs", "spark-sdk",
+			'readFileSync(new URL("../../../ui-core/src/components/electrobun.css", import.meta.url));'],
 	];
-	for (const [asset, runner] of namedInputs) {
+	for (const [asset, runner, , body] of namedInputs) {
 		for (const name of [asset, runner]) {
 			mkdirSync(dirname(join(root, name)), { recursive: true });
-			writeFileSync(join(root, name), name === asset ? Buffer.from([0, 255]) : "throw Error('must never run');");
+			writeFileSync(join(root, name), name === asset ? Buffer.from([0, 255]) : body ?? "throw Error('must never run');");
 		}
 	}
-	git("add", "--", ".github", "package/scripts", "package/src/native/linux/tests");
+	git("add", "--", ...namedInputs.flatMap(([asset, runner]) => [asset, runner]));
 	git("commit", "-qm", "stage runtime inputs");
 	for (const [asset] of namedInputs) rmSync(join(root, asset));
-	git("add", "-u", "--", ".github", "package/scripts", "package/src/native/linux/tests");
+	git("add", "-u", "--", ...namedInputs.map(([asset]) => asset));
 	git("commit", "-qm", "remove runtime inputs");
 	const inputs = plan(root, "HEAD^");
 	for (const [asset, runner, suite] of namedInputs) {

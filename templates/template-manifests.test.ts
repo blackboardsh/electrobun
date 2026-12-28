@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { desktopTemplateIds, mobileOnlyTemplateIds } from "./desktop-catalog.mjs";
+import { checkStudioStyles, studioStyles } from "./studio-styles.mjs";
 
 type TemplateManifest = {
 	dependencies?: Record<string, string>;
@@ -123,6 +124,30 @@ function collectTemplateTextFiles(directory: string): string[] {
 	}
 	return files;
 }
+
+describe("Spark Component Studio styles", () => {
+	test("the standalone starter contains the current GPU UI components", () => {
+		checkStudioStyles();
+	});
+
+	test("refreshing the shared prefix preserves the Studio section and is idempotent", () => {
+		const studio = "/* Studio */\n.studio { padding: 1px; }\n";
+		for (const eol of ["\n", "\r\n"]) {
+			const shared = ".eb-spinner { animation: none; }" + eol;
+			const current = studioStyles("old rule\n", studio);
+			const updated = studioStyles(shared, current);
+			expect(updated).toBe(shared + eol + studio);
+			expect(studioStyles(shared, updated)).toBe(updated);
+			expect(studioStyles(shared.trimEnd(), updated)).toBe(shared.trimEnd() + "\n\n" + studio);
+		}
+	});
+
+	test("an ambiguous template cannot overwrite Studio rules", () => {
+		for (const input of ["no section", "prefix /* Studio */", "/* Studio */\n/* Studio */"]) {
+			expect(() => studioStyles("updated", input)).toThrow("Expected one");
+		}
+	});
+});
 
 describe("Electrobun template package boundaries", () => {
 	// Keep the normal per-test deadline even on cold, IO-constrained VMs.
