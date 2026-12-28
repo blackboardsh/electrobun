@@ -2,6 +2,12 @@ name: Runtime smoke checks
 
 on:
   workflow_dispatch:
+    inputs:
+      experiment:
+        description: Run smoke checks or compare a Metal editor build against beta.62
+        type: choice
+        options: [smoke, no-fold, candidate]
+        default: smoke
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -12,7 +18,72 @@ permissions:
   contents: read
 
 jobs:
+  metal-editor:
+    if: inputs.experiment == 'no-fold' || inputs.experiment == 'candidate'
+    runs-on: namespace-profile-macos-arm
+    timeout-minutes: 60
+    env:
+      EXPERIMENT: ${{ inputs.experiment }}
+      BASELINE_SHA: 2f4a96395af59a530a86f173bc5895f80b59bbb6
+      KIT_VERSION: 2.0.9-beta.62
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ env.BASELINE_SHA }}
+          path: baseline
+          sparse-checkout: package/src
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.environment == 'self-hosted'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: arm64
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Verify the public kit once for both builds
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir studio-results
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {writeFileSync} from 'node:fs';
+          import {stage} from './package/scripts/perf/app/published.mjs';
+          assert.equal(process.arch, 'arm64');
+          const {RUNNER_TEMP, KIT_VERSION} = process.env;
+          const {receipt} = await stage(RUNNER_TEMP, KIT_VERSION,
+            {platform: 'darwin', arch: 'arm64', target: 'macos-arm64'});
+          writeFileSync('studio-results/release.json', JSON.stringify(receipt, null, 2));
+          JS
+      - name: Rebuild only the two UI runners per kit and check production Metal pixels
+        run: |
+          cargo install naga-cli --version 30.0.2 --locked --root "$RUNNER_TEMP/naga"
+          export NAGA="$RUNNER_TEMP/naga/bin/naga"
+          python3 -B package/scripts/perf/app/metal_probe.py
+      - name: Interleave eight Metal editor launches per build and mode
+        run: |
+          node package/scripts/perf/run.mjs --suite app --editor --metal-timing \
+            --samples 8 --mode both --order abba --runner "macos-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --baseline-devkit "$RUNNER_TEMP/baseline/kit" --devkit "$RUNNER_TEMP/candidate/kit" \
+            > studio-results/metal-editor.json
+          python3 -B package/scripts/perf/app/metal_probe.py --report
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: metal-editor-${{ inputs.experiment }}-${{ github.run_attempt }}
+          path: studio-results/
+          if-no-files-found: warn
+
   native:
+    if: inputs.experiment == 'smoke'
     strategy:
       fail-fast: false
       matrix:
