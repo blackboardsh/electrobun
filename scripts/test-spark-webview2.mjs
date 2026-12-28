@@ -32,6 +32,14 @@ execFileSync('cl.exe', [
 ], { stdio: 'inherit', cwd: work, env })
 execFileSync(dispatch, [], { stdio: 'inherit', cwd: work, timeout: 10000 })
 
+const updates = join(work, 'managed_updates_windows_test.exe')
+execFileSync('cl.exe', [
+  '/EHsc', '/std:c++17', '/utf-8', '/MT',
+  resolve('package/src/hop/native/managed_updates_windows_test.cpp'),
+  '/Fe' + updates, 'user32.lib',
+], { stdio: 'inherit', cwd: work, env })
+execFileSync(updates, [], { stdio: 'inherit', cwd: work, timeout: 10000 })
+
 // Exercise the WGPU-only drop target with Explorer's real IDataObject without
 // injecting mouse input into a desktop or opening a drag loop on CI.
 const drag = join(work, 'file_drag_test.exe')
