@@ -42,7 +42,7 @@ payload hashes. Build and unpack time are excluded. It runs the extracted
 canary payload directly without installing or publishing it.
 For an A/A control, pass the .59 root to both options and set
 `--version 2.0.9-beta.59`. A separate `--baseline-hutch` changes the
-comparison to one of paired toolchains.
+fixed-gap comparison to one of paired toolchains.
 
 ## Read the results
 
@@ -59,7 +59,7 @@ runner configurations and WebKit versions separate.
   WebView-to-Bun native RPC, validated reply, DOM mutation and the return
   message through Bun stdout. These are software acknowledgements. There is
   no measurement of paint, GPU time, physical input or screen presentation.
-* The next 20 clicks are spaced 50 ms after each receipt. Per-launch p50 and
+* By default the next 20 clicks are paced 50 ms after each receipt. Per-launch p50 and
   p95 cover dispatch to receipt. Event-to-DOM uses the page clock, starts
   inside the click handler and ends after changing the button text. Coarse
   WebView clocks may report zeros. No cross-process clock subtraction is used.
@@ -78,3 +78,44 @@ runner configurations and WebKit versions separate.
 Windows needs a WebView2-aware driver and tree accounting. macOS needs a
 WKWebView driver and separate attribution of WebKit helpers hosted outside
 the app's process tree. Neither platform is covered by this Linux report.
+
+## Check sensitivity to the input gap
+
+Run the same command with `--multigap` and a separate `--output` path. This
+diagnostic requires the same Hutch binary, Bun runtime and fixture source
+hashes for both kits. Try A/A first. The original 50 ms schedule remains
+the default. The added clock fields change the fixture hashes, so keep
+reports from different fixture revisions separate.
+
+After the initial click, each launch uses all six permutations of 42, 50
+and 58 ms in 18 steady clicks. The sequence rotates by one triplet per
+adjacent pair. Both kits in a pair receive the same order. Each gap appears
+six times in a launch. Every ordered transition occurs twice around the
+cycle, with one wraparound transition omitted at the end of a launch.
+
+Read `samples[].clicks[]` in click ID order. Each clock is local to its owner.
+
+* The driver records `dispatchAtMs` and `receiptAtMs` relative to launch.
+  `requestedGapMs` is the sleep target. `actualGapMs` spans the prior
+  receipt through dispatch, including driver and scheduler overhead.
+  `receiptIntervalMs` includes dispatch and the subsequent acknowledgement.
+  For the first click the requested gap is null and the previous receipt
+  is the ready message.
+* WebKit records `eventAtMs` and `domAtMs` on its performance clock.
+* Bun records `bunAdvanceMs` and `bunReportMs` at entry to the matching
+  request and acknowledgement handlers. `bunAdvanceToReportMs` includes
+  returning the RPC reply, WebKit processing and delivering the DOM receipt
+  back to Bun. The timestamps alone cannot isolate time in a queue.
+
+`byGapMs` keeps each requested gap and kit separate. Click distributions give
+the count, median, median absolute deviation and nearest-rank p95. The
+`launchMedians` comparison uses one median per launch and gap to compute
+paired differences and balanced blocks. First clicks and warmups are excluded.
+The multi-gap report omits pooled steady-input percentiles. Check the actual
+gaps before interpreting differences. Clicks within a launch share state.
+
+For example, a 16 ms poll could align receipts to multiples of the interval.
+Changing the gap can move the request across the next poll boundary.
+Compare the receipt intervals and Bun handler intervals across gaps.
+This tests sensitivity to the input schedule. It cannot establish the
+mechanism by itself or predict latency for arbitrary human input.
