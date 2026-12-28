@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertCoreArchitectureResults, coreArchitectureFilterArgs, CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
 import { coreTestsCompleted, parseSynchronizationOptions, synchronizationTargets } from "./core-synchronization-stress.mjs";
 
@@ -121,4 +127,72 @@ test("unknown, incomplete and invalid numeric options fail closed", () => {
   for (const args of [["--unknown"], ["--zig"], ["--repetitions", "0"], ["--repetitions", "NaN"], ["--repetitions", "1.5"]]) {
     assert.throws(() => parseSynchronizationOptions(args));
   }
+});
+
+test("native stress builds use a stable Core directory and run freshly installed fixtures every time", {
+  skip: process.platform === "win32",
+}, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "core stress "));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const zig = join(directory, "mock-zig");
+  await writeFile(zig, `#!/bin/sh
+set -e
+if [ "$1" = version ]; then echo "${ZIG_VERSION}"; exit 0; fi
+if [ "$1" != build ]; then echo "$@" >&2; exit 42; fi
+test "$#" = 7 && test "$4" = --prefix && test "$6 $7" = "--summary all" || exit 43
+test -z "$DESTDIR" && test -d "$5" || exit 44
+echo "$2 $3"
+pwd -P
+if [ "$MOCK_SKIP_INSTALL" = yes ]; then exit 0; fi
+if [ "$MOCK_SLOW_BUILD" = yes ]; then
+  (sleep 2; echo "compiler outlived deadline" >&2) &
+  wait
+  exit 1
+fi
+case "$2" in
+  sync-adapter) fixture=adapter; summary="PASS: contention=8000000 broadcast=4 idle-queue=1000";;
+  sync-core) fixture=core; summary="All 50 tests passed.";;
+  *) exit 45;;
+esac
+printf '#!/bin/sh\\necho "$0" >> executions\\necho "%s" >&2\\n' "$summary" > "$5/$fixture"
+chmod +x "$5/$fixture"
+`, { mode: 0o755 });
+  const runner = fileURLToPath(new URL("./core-synchronization-stress.mjs", import.meta.url));
+  const invoke = (args = [], env = {}) => {
+    const result = spawnSync(process.execPath, [runner, "--zig", zig, "--output-dir", directory, ...args], {
+      encoding: "utf8", timeout: 20_000, env: { ...process.env, DESTDIR: "/unused", ...env },
+    });
+    assert.ifError(result.error);
+    const report = JSON.parse(readFileSync(join(directory, "results.json"), "utf8"));
+    assert.equal(result.status, report.status === "passed" ? 0 : 1, result.stderr);
+    return report;
+  };
+  const executions = [];
+  for (let pass = 0; pass < 2; pass++) {
+    const report = invoke();
+    assert.equal(report.status, "passed", report.error);
+    assert.deepEqual(report.builds.map(({ optimize, fixture }) => [optimize, fixture]), [
+      ["ReleaseFast", "adapter"], ["ReleaseFast", "core"], ["ReleaseSmall", "adapter"], ["ReleaseSmall", "core"],
+    ]);
+    assert.equal(report.runs.length, 30);
+    for (const build of report.builds) {
+      const { fixture, optimize, stdout } = build;
+      const [args, cwd] = stdout.trim().split("\n");
+      assert.equal(args, `sync-${fixture} -Doptimize=${optimize}`);
+      assert.equal(cwd, fileURLToPath(new URL("../src/core", import.meta.url)));
+      const path = join(directory, `core-sync-native-${optimize}-${fixture}`);
+      executions.push(...Array(fixture === "adapter" ? 10 : 5).fill(path));
+    }
+  }
+  const missing = invoke([], { MOCK_SKIP_INSTALL: "yes" });
+  assert.match(missing.error, /ENOENT/);
+  assert.equal(missing.runs.length, 0);
+  const timeout = invoke(["--compile-timeout-ms", "500"], { MOCK_SLOW_BUILD: "yes" });
+  assert.equal(timeout.builds[0].timedOut, true);
+  assert.doesNotMatch(timeout.builds[0].stderr, /compiler outlived deadline/);
+  assert.equal(timeout.runs.length, 0);
+  assert.deepEqual(readFileSync(join(directory, "executions"), "utf8").trim().split("\n"), executions);
+  assert.ok(!(await readdir(directory)).some(name => name.startsWith(".sync-build-")));
+  assert.match(invoke(["--architecture"]).builds[0].stderr, /^build-exe .*\/src\/core\/synchronization\.zig/);
+  assert.match(invoke(["--negative-control"]).builds[0].stderr, /^build-exe .*original-synchronization\.zig/);
 });
