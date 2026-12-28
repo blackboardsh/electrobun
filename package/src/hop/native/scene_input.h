@@ -10,7 +10,7 @@ struct SceneInput {
     double x, y, width, height;
     uint32_t keys;
     float pixelWidth, pixelHeight, wheel;
-    bool secondary, reducedMotion, waiting;
+    bool secondary, waiting;
 
     // An independent scene can receive both edges between display ticks.
     // Keep taps separate from held controls until the next guest frame.
@@ -78,7 +78,7 @@ extern "C" float thunderInput(int32_t channel) {
     if (channel == 2) return float(sceneInput().keys | sceneInput().pressedKeys);
     if (channel == 3) return float(sceneInput().width);
     if (channel == 4) return float(sceneInput().height);
-    if (channel == 5) return sceneInput().reducedMotion;
+    // Channel 5 is served by the shared system appearance observer in gpuInput.
     if (channel == 6) return sceneInput().pixelWidth;
     if (channel == 7) return sceneInput().pixelHeight;
     if (channel == 8) return sceneInput().wheel;

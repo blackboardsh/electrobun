@@ -107,6 +107,7 @@ const thunder = @import("thunder.zig");
 extern fn thunderUpload(data: [*]const thunder.Vertex, count: u32) bool;
 var accepting_frame = false;
 var animated = false;
+var uses_scene_input = false;
 
 extern fn thunderCreate(data: [*]const u8, bytes: u32, indices: [*]const u32, count: u32, width: u32, height: u32) i32;
 extern fn thunderRelease(handle: i32) bool;
@@ -128,6 +129,7 @@ fn encodePass(c: *Caller, op: i32, slot: i32, ptr: i32, len: i32, x: f32, y: f32
 }
 
 fn gpuInput(_: *Caller, channel: i32) i32 {
+    if (channel == 5) return @bitCast(@as(f32, if (appearance.reducedMotion()) 1 else 0));
     const value = thunderInput(channel);
     return if (channel == 2) @intFromFloat(value) else @bitCast(value);
 }
@@ -1354,6 +1356,7 @@ fn installTray() !void {
 
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
+    if (uses_scene_input and animated) appearance.watchMotion();
     surfaces.init(&core);
     windows.init(&core, windowEvent, windowCleanup, if (@import("hop_options").thunder) presenter.blurSceneInput else null);
     views.init(&core, handleDispatch);
@@ -1534,6 +1537,7 @@ pub fn main(init: std.process.Init) !void {
 
     var app_owns_updates = false;
     for (imports.items) |item| {
+        if (eq(item.module, "hop") and eq(item.name, "input")) uses_scene_input = true;
         if (managed_updates.conflicts(item.module, item.name)) app_owns_updates = true;
         if (eq(item.module, "hop") and eq(item.name, "pass")) {
             if (!@import("hop_options").thunder) return error.ProgrammablePassesUnavailable;
@@ -1708,7 +1712,7 @@ pub fn main(init: std.process.Init) !void {
     defer display_changes.listen(null) catch {};
     defer images.shutdown();
     defer power.shutdown();
-    defer appearance.listen(null) catch {};
+    defer appearance.shutdown();
     storage.configure(app_info);
     defer storage.shutdown();
     defer desktop.shutdownPicker();

@@ -256,7 +256,6 @@ static void draw(void *view, double time) {
     }
     sceneInput().width = w;
     sceneInput().height = h;
-    sceneInput().reducedMotion = thunderOverlayEnabled() && NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     const double ratio = fmin(scale,fmin(2.,2048./fmax(w,h)));
     sceneInput().pixelWidth = round(w*ratio);
     sceneInput().pixelHeight = round(h*ratio);

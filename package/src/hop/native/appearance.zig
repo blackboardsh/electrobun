@@ -24,13 +24,51 @@ pub fn Appearance(comptime Host: type) type {
         var handler: ?[]const u8 = null;
         var pending = std.atomic.Value(u64).init(0);
         var current: ?u64 = null;
+        // The UI thread may notify us while a scene is drawing. Share the one
+        // Core observer with the optional guest listener, without polling any
+        // desktop service in the frame loop. 0 unknown, 1 full motion, 2 reduced.
+        var scene_observer = false;
+        var motion = std.atomic.Value(u8).init(0);
+
+        fn motionValue(value: eb.SystemAppearance) u8 {
+            const reduced = value.reduced_motion orelse return 0;
+            return if (reduced) 2 else 1;
+        }
+
+        pub fn watchMotion() void {
+            if (scene_observer) return;
+            motion.store(0, .release);
+            if (handler == null) {
+                Host.backend.setSystemAppearanceChangeHandler(wake) catch {
+                    if (Host.backend.getSystemAppearance()) |value| motion.store(motionValue(value), .release) else |_| {}
+                    return;
+                };
+            }
+            scene_observer = true;
+            const initial = Host.backend.getSystemAppearance() catch return;
+            // A change delivered during the initial read is newer.
+            _ = motion.cmpxchgStrong(0, motionValue(initial), .acq_rel, .acquire);
+        }
+
+        pub fn reducedMotion() bool {
+            return motion.load(.acquire) == 2;
+        }
+
+        pub fn shutdown() void {
+            if (scene_observer or handler != null)
+                Host.backend.setSystemAppearanceChangeHandler(null) catch {};
+            handler = null;
+            scene_observer = false;
+            motion.store(0, .release);
+            _ = pending.swap(0, .acq_rel);
+        }
 
         // On the guest thread. Export names live in the module's table.
         pub fn listen(next: ?[]const u8) !void {
-            if (handler == null and next != null) {
+            if (!scene_observer and handler == null and next != null) {
                 try Host.backend.setSystemAppearanceChangeHandler(wake);
             } else {
-                if (handler != null and next == null)
+                if (!scene_observer and handler != null and next == null)
                     try Host.backend.setSystemAppearanceChangeHandler(null);
                 // An already scheduled job can serve the new listener, but
                 // must never deliver a previous listener's pending sample.
@@ -50,6 +88,7 @@ pub fn Appearance(comptime Host: type) type {
         }
 
         fn wake(value: eb.SystemAppearance) void {
+            motion.store(motionValue(value), .release);
             const previous = pending.swap(encode(value) | changed | posted, .acq_rel);
             if (previous & posted != 0) return;
             if (@import("builtin").is_test) return;
@@ -129,4 +168,73 @@ test "appearance keeps partial snapshots, coalesces changes, detaches and handle
     try t.expectEqual(1, Host.calls);
     try t.expectEqual(1, listener.snapshot(buf[1..]));
     try t.expectEqual(3, Host.queries);
+}
+
+test "a Thunder surface and the guest share one motion observer without frame-time queries" {
+    const Host = struct {
+        var backend = @This(){};
+        var hook: ?eb.SystemAppearanceChangeHandler = null;
+        var installs: usize = 0;
+        var queries: usize = 0;
+        var events: usize = 0;
+        fn sample(reduced: ?bool) eb.SystemAppearance {
+            return .{ .color_scheme = null, .accent_rgba = null, .high_contrast = null, .reduced_motion = reduced };
+        }
+        fn getSystemAppearance(_: @This()) !eb.SystemAppearance {
+            queries += 1;
+            // Report a preference change before the older snapshot returns.
+            if (hook) |callback| callback(sample(true));
+            return sample(false);
+        }
+        fn setSystemAppearanceChangeHandler(_: @This(), next: ?eb.SystemAppearanceChangeHandler) !void {
+            if (next != null) installs += 1;
+            hook = next;
+        }
+        fn dispatch(_: []const u8, _: ?i32) void {
+            events += 1;
+        }
+    };
+    const listener = Appearance(Host);
+    const t = std.testing;
+    listener.watchMotion();
+    listener.watchMotion();
+    for (0..1000) |_| try t.expect(listener.reducedMotion());
+    try t.expectEqual(1, Host.queries);
+    try listener.listen("change");
+    listener.deliver(null);
+    try t.expectEqual(0, Host.events);
+    Host.hook.?(Host.sample(false));
+    try t.expect(!listener.reducedMotion());
+    listener.deliver(null);
+    try t.expectEqual(1, Host.events);
+    try listener.listen(null);
+    try t.expectEqual(1, Host.installs);
+    Host.hook.?(Host.sample(true));
+    try t.expect(listener.reducedMotion());
+    listener.deliver(null);
+    try t.expectEqual(1, Host.events);
+    Host.hook.?(Host.sample(null));
+    try t.expect(!listener.reducedMotion());
+    listener.shutdown();
+    try t.expect(Host.hook == null);
+}
+
+test "retain the initial motion preference when change notifications are unavailable" {
+    const Host = struct {
+        var backend = @This(){};
+        fn getSystemAppearance(_: @This()) !eb.SystemAppearance {
+            return .{ .color_scheme = null, .accent_rgba = null, .high_contrast = null, .reduced_motion = true };
+        }
+        fn setSystemAppearanceChangeHandler(_: @This(), _: ?eb.SystemAppearanceChangeHandler) !void {
+            return error.Unavailable;
+        }
+        fn dispatch(_: []const u8, _: ?i32) void {
+            unreachable;
+        }
+    };
+    const listener = Appearance(Host);
+    listener.watchMotion();
+    try std.testing.expect(listener.reducedMotion());
+    try std.testing.expectError(error.Unavailable, listener.listen("change"));
+    listener.shutdown();
 }

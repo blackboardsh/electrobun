@@ -183,6 +183,15 @@ Use the supervisor's cancellation API to stop a blocked worker. The worker
 does not expose filesystem, network, environment or process creation APIs
 to the guest. The parent controls which arguments reach each named helper.
 
+## Motion preferences in Thunder scenes
+
+Call `prefersReducedMotion()` from `electrobun/thunder` in the frame callback.
+Spark reads the initial desktop preference and shares Core's appearance
+observer with the app, including in scenes without an overlay. If only the
+initial snapshot is available, the scene keeps that value. An unknown
+preference defaults to full motion. An app can still offer its own Pause
+control. The Tab Browser starter pauses its sunset on a reduced-motion change.
+
 ## Optional managed desktop updates
 
 A packager can set `"managedUpdateControls": true` in the installed
