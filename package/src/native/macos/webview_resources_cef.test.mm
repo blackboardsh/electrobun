@@ -19,6 +19,10 @@ static void *fixtureLookup(void *handle, const char *name) {
   return dlsym(handle, name);
 }
 
+// Keep the real browsers alive until each independent probe finishes. Cold
+// renderer startup can consume nearly the entire old six-second delay.
+static dispatch_group_t resourceProbes;
+
 // Each dispatch is a FIFO barrier behind the API commands under test. Drive
 // ticks explicitly so the probe never waits for a display refresh or a GPU.
 namespace cubeLifecycle {
@@ -70,6 +74,7 @@ static void checkClose(NSWindow *window, bool shutdown) {
       if (shutdown) return checkClose(window, false);
       wgpuLibHandle = originalLibrary;
       finished = true;
+      dispatch_group_leave(resourceProbes);
     });
   });
 }
@@ -289,16 +294,20 @@ static void lifecycleEvent(uint32_t id, uint32_t phase, const char *url, int32_t
 
 static void listener(uint32_t id, const char *text) {
   fprintf(stderr, "Resource probe %s\n", text);
+  const unsigned before = responses;
   if (!strcmp(text, "iframe-denied")) responses |= 1;
   else if (!strcmp(text, "range-ok") && commits == 1) responses |= 2;
   else if (!strcmp(text, "reload-denied") && commits == 2) responses |= 4;
   else abort();
+  assert(before != responses);
+  if (responses == 7) dispatch_group_leave(resourceProbes);
 }
 
 static std::atomic<bool> checkedRoot;
 static void rootListener(uint32_t id, const char *text) {
   assert(id == 74 && !strcmp(text, "original/original"));
   checkedRoot.store(true);
+  dispatch_group_leave(resourceProbes);
 }
 
 static MacCEFGrant fixtureAssets;
@@ -557,6 +566,7 @@ public:
     assert(browser->GetIdentifier() == browserId && !assetsForBrowser(browserId));
     ElectrobunClient::OnBeforeClose(browser);
     closed = true;
+    dispatch_group_leave(resourceProbes);
   }
 
   int browserId = 0;
@@ -754,6 +764,8 @@ int main(int argc, char **argv) {
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
     checkMixedContainerIDs();
+    resourceProbes = dispatch_group_create();
+    dispatch_group_enter(resourceProbes); // cubeLifecycle::finished
     cubeLifecycle::run();
     // Use two windows with the same numeric view ID. Exercise the real
     // registries before deferred attachment, without requiring a Metal device.
@@ -782,6 +794,7 @@ int main(int argc, char **argv) {
         nullptr, nullptr, nullptr, "", "", "", false, true);
     assert(closing && !closing.resourceEligible);
     CefRefPtr<RemoveDuringCreation> probe = new RemoveDuringCreation();
+    dispatch_group_enter(resourceProbes); // RemoveDuringCreation::OnBeforeClose
     closing.client = probe;
     webviewSetPageZoom(closing, 1.5);
 
@@ -826,18 +839,34 @@ int main(int argc, char **argv) {
     uint32_t result = electrobunNativeInstallWebviewResources(
         6, "views://fixture", openMock, readMock, closeMock);
     assert(result == 0);
+    dispatch_group_enter(resourceProbes); // complete range, iframe and reload responses
     [view loadURL:"views://fixture/index.html"];
 
     NSWindow *rootWindow = [[NSWindow alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     rootWindow.contentView = [[ContainerView alloc] initWithFrame:bounds];
+    dispatch_group_enter(resourceProbes); // rootListener
     auto rootView = initWebview(74, rootWindow, "cef", "views://fixture/marker.html",
         0, 0, 320, 200, false, "", nullptr, nullptr, rootListener, nullptr, nullptr,
         "", "views://fixture/marker.js", "", true, true);
     NSString *original = NSFileManager.defaultManager.currentDirectoryPath;
     NSString *alternate = [container stringByAppendingPathComponent:@"alternate/MacOS"];
     assert([NSFileManager.defaultManager changeCurrentDirectoryPath:alternate]);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    dispatch_group_async(resourceProbes, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      @autoreleasepool { checkInlineHTML(); }
+      checkedHTML.store(true);
+    });
+    __block bool completed = false;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      if (completed) return;
+      fprintf(stderr, "CEF resource timeout: responses=%u commits=%u opens=%u closes=%u "
+                      "root=%d html=%d cube=%d closed=%d\n",
+              responses, commits, opens.load(), closes.load(), checkedRoot.load(),
+              checkedHTML.load(), cubeLifecycle::finished, probe->closed);
+      abort();
+    });
+    dispatch_group_notify(resourceProbes, dispatch_get_main_queue(), ^{
+      completed = true;
       assert([NSFileManager.defaultManager changeCurrentDirectoryPath:original]);
       assert(cubeLifecycle::finished);
       assert(checkedRoot.load() && rootWindow.contentView);
@@ -854,10 +883,6 @@ int main(int argc, char **argv) {
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         CefQuitMessageLoop();
       });
-    });
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-      @autoreleasepool { checkInlineHTML(); }
-      checkedHTML.store(true);
     });
     CefRunMessageLoop();
     CefShutdown();
