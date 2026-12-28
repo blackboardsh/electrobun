@@ -113,6 +113,7 @@ test("only the wrapper recipe, archive validation and target inputs invalidate a
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, readFileSync(new URL("../../../package/" + name, import.meta.url)));
 	}
+	const invalidate = new Set();
 	for (const host of [windows, mac]) {
 		const baseline = wrapperKey(host, tool);
 		assert.equal(wrapperKey(host, tool, root), baseline);
@@ -120,10 +121,24 @@ test("only the wrapper recipe, archive validation and target inputs invalidate a
 			const path = join(root, "package", name);
 			const original = readFileSync(path);
 			writeFileSync(path, name === "build.ts" ? "stageAnotherLibrary();" : "changed input");
-			assert.equal(wrapperKey(host, tool, root) !== baseline, affected.includes(host), name);
+			const changed = wrapperKey(host, tool, root) !== baseline;
+			assert.equal(changed, affected.includes(host), name);
+			if (changed) invalidate.add("package/" + name);
 			writeFileSync(path, original);
 		}
 	}
+	// Compare the main push filter with the actual key changes above.
+	// A new hashed dependency missing from the fixture also fails the probe.
+	const warmer = readFileSync(new URL("../../workflows/cef-cache.yml", import.meta.url), "utf8");
+	const push = warmer.match(/^  push:\r?\n((?:    .*\r?\n)+)/m)?.[1] ?? "";
+	assert.match(push, /^    branches: \[main\]\r?$/m);
+	assert.match(push, /^    paths:\r?$/m);
+	const watched = new Set(Array.from(push.matchAll(/^      - ([^\s]+)\r?$/gm), m => m[1]));
+	assert.deepEqual(watched, new Set([
+		".github/actions/cef-wrapper/action.yml",
+		".github/actions/cef-wrapper/key.mjs",
+		...invalidate,
+	]));
 	rmSync(join(root, "package/scripts/cef-wrapper-recipe.ts"));
 	assert.throws(() => wrapperKey(windows, tool, root), { code: "ENOENT" });
 });

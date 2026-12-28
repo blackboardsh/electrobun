@@ -1,8 +1,24 @@
 name: Warm static CEF wrappers
 on:
   workflow_dispatch:
+  # Populate an exact entry before the next tag, even if the static recipe
+  # changes between scheduled runs. Ordinary package builds reuse the entry.
+  push:
+    branches: [main]
+    paths:
+      - .github/actions/cef-wrapper/action.yml
+      - .github/actions/cef-wrapper/key.mjs
+      - package/scripts/cef-wrapper-recipe.ts
+      - package/scripts/cef-wrapper-cache.mjs
+      - package/src/shared/cef-version.ts
+      - package/src/shared/windows-build-target.ts
+      - package/scripts/windows-msvc-environment.mjs
+      - package/scripts/macos-release.js
   schedule:
     - cron: '41 5 * * 1,4'
+concurrency:
+  group: cef-cache-${{ github.ref }}
+  cancel-in-progress: false
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
