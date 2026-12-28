@@ -138,6 +138,61 @@ class TestProbe(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 paired.verify_controls(report)
 
+    def test_after_idle_click_uses_next_receipt_and_skips_warmups(self):
+        prior = dict(id=21, receiptAtMs=100, bunReportMs=90, domAtMs=75)
+        desktop = SimpleNamespace(server=Mock(), display=Mock(), env={})
+        desktop.server.poll.return_value = None
+        ready = (10.01, dict(pid=12, sequence=0, packet=dict(kind="ready", userAgent="AppleWebKit/605")))
+        packet = dict(kind="click", id=22, text="Value 377", eventAtMs=7020, domAtMs=7024, eventToDomMs=4)
+        receipt = (17.02, dict(pid=12, sequence=22, host=dict(id=22, advanceMs=7010, reportMs=7026), packet=packet))
+        modules = {"Xlib": SimpleNamespace(X=Mock()), "Xlib.ext": SimpleNamespace(xtest=Mock())}
+        with patch.dict(sys.modules, modules), patch.object(paired.time, "monotonic") as clock, \
+             patch.object(paired.time, "sleep"), patch.object(paired.subprocess, "Popen"), \
+             patch.object(paired, "Receipts") as stream, patch.object(paired, "target"), \
+             patch.object(paired.linux, "verify_child", return_value=1), patch.object(paired.studio, "stop_group"), \
+             patch.object(tree, "sample", return_value=({}, {})) as sample, \
+             patch.object(paired, "measure_clicks", side_effect=lambda *args: ({}, [prior])):
+            def trial(seconds):
+                clock.side_effect = [10, 17]
+                stream.return_value.read.side_effect = [ready, receipt]
+                with tempfile.TemporaryDirectory() as tmp:
+                    return paired.run(desktop, Path("fake"), Path(tmp) / "home", seconds, paired.schedule(False, 0))
+
+            self.assertIsNone(trial(0)["afterIdleClick"])
+            sample.assert_not_called()
+            self.assertEqual(stream.return_value.read.call_count, 1)
+            result = trial(5)
+            self.assertEqual(result["clicks"], [prior])
+            self.assertEqual(result["afterIdleClick"]["id"], 22)
+            self.assertAlmostEqual(result["values"]["after_idle_dispatch_to_receipt_ms"], 20)
+            for key, bad in [("id", 21), ("text", "Value 1")]:
+                with patch.dict(packet, {key: bad}), self.assertRaisesRegex(RuntimeError, "button response"):
+                    trial(5)
+
+    def test_all_bun_tasks_contribute_and_reused_or_missing_ids_invalidate_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "12"
+            for tid, count in [(12, 2), (17, 30)]:
+                task = root / "task" / str(tid)
+                task.mkdir(parents=True)
+                (task / "stat").write_text(f"{tid} (a ) thread) S " + "0 " * 18 + str(tid))
+                (task / "status").write_text(f"nonvoluntary_ctxt_switches: 1024\nvoluntary_ctxt_switches: {count}\n")
+            _, before, error = tree.task_snapshot(root)
+            self.assertIsNone(error)
+            self.assertEqual(before["17"], dict(startTicks=17, voluntary=30))
+            after = {"12": dict(startTicks=12, voluntary=4), "17": dict(startTicks=17, voluntary=48)}
+            self.assertEqual(tree.voluntary_rate(before, after, 2), (10, None))
+            for changed, expected in [(dict(after["17"], startTicks=99), "reused"),
+                                      (dict(after["17"], voluntary=10), "decreased")]:
+                rate, reason = tree.voluntary_rate(before, {**after, "17": changed}, 2)
+                self.assertIsNone(rate)
+                self.assertIn(expected, reason)
+            self.assertIsNone(tree.voluntary_rate(before, {"12": after["12"]}, 2)[0])
+            with patch.object(Path, "read_text", side_effect=PermissionError()):
+                self.assertIn("permission denied", tree.task_snapshot(root)[2])
+            (task / "status").unlink()
+            self.assertIn("disappeared", tree.task_snapshot(root)[2])
+
     def test_tree_membership_and_tick_units(self):
         def process(pid, name):
             fields = ["S", str(pid - 1)] + ["0"] * 20
@@ -150,10 +205,13 @@ class TestProbe(unittest.TestCase):
         self.assertEqual(before[0]["cpuTicks"], 7)
         after = [dict(row, cpuTicks=9, pssBytes=100) for row in before]
         with patch.object(tree, "snapshot", side_effect=[(1, before), (3, after)]), \
+             patch.object(tree, "task_snapshot", side_effect=[(1, {}, None), (3, {}, "permission denied")]), \
              patch.object(tree.time, "sleep"), patch.object(tree, "end_memory"), \
              patch.object(tree.os, "sysconf", return_value=100):
-            values, _ = tree.sample(11, 12, 2)
-        self.assertEqual(values, dict(tree_cpu_percent=3, tree_rss_sum_bytes=3 * 8 * 4096, tree_pss_sum_bytes=300))
+            values, evidence = tree.sample(11, 12, 2)
+        self.assertEqual(evidence["bunThreads"]["limitation"], "permission denied")
+        self.assertEqual(values, dict(tree_cpu_percent=3, tree_rss_sum_bytes=3 * 8 * 4096, tree_pss_sum_bytes=300,
+                                      bun_voluntary_switches_per_s=None))
         del after[2]["pssBytes"]
         values, reason = tree.summarize(before, after, 2, 100, 11, 12)
         self.assertIsNone(values["tree_pss_sum_bytes"])

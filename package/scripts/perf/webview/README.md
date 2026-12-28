@@ -71,6 +71,18 @@ runner configurations and WebKit versions separate.
   missing WebKit web-process evidence omit the tree estimates. Short-lived
   helpers between snapshots can escape detection. Inspect each idle record
   and the complete block count before quoting results.
+* `bun_voluntary_switches_per_s` sums voluntary context switch deltas across
+  every live Bun task over the measured thread interval. These scheduler
+  events include threads entering blocking waits. Device wakeups and timer
+  firings require separate measurement. Missing threads, reused IDs, lost
+  access or invalid counters omit only this rate. See `idle.bunThreads` for
+  individual task IDs, start ticks, counters and any limitation. Threads
+  that start and finish between the two snapshots can escape detection.
+* After idle, the driver requires one more trusted click without first moving
+  the pointer or sending an RPC. It validates the next ID, Bun response and
+  DOM text using the same checks as the other clicks. Its record lives in
+  `afterIdleClick`, with separate `after_idle_*` metrics. Warmups skip this
+  step. Steady input summaries exclude this click.
 * Differences are candidate minus baseline. Each balanced block averages
   two adjacent reversed-order differences. Missing values invalidate that
   metric's block. Medians and MAD are diagnostic and carry no release gate.
