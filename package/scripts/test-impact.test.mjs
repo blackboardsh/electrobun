@@ -2398,11 +2398,12 @@ test("CEF wrapper key recipes and cache contracts follow only the release jobs c
 	const action = dir + "action.yml";
 	const contract = dir + "cache.test.mjs";
 	const recipe = "package/scripts/cef-wrapper-recipe.ts";
+	const warmer = ".github/workflows/cef-cache.yml";
 	const release = ".github/workflows/release.yml";
-	const tree = trackedFiles(key, action, contract, recipe, release, "package/scripts/test-macos-webview-resources.sh",
+	const tree = trackedFiles(key, action, contract, recipe, warmer, release, "package/scripts/test-macos-webview-resources.sh",
 		"package/scripts/test-windows-cef-lifecycle.mjs");
 	const inactive = { revision: "old", files: new Map(tree.files).set(release, "# uses: ./.github/actions/cef-wrapper") };
-	for (const input of [key, contract, recipe]) {
+	for (const input of [key, contract, recipe, action, warmer]) {
 		assert.deepEqual(targets(analyze(inactive, inactive, [input]), "architecture-checks"), []);
 		const result = analyze(tree, inactive, [input]);
 		assert.deepEqual(targets(result, "architecture-checks"), ["macos", "win"]);
@@ -2411,6 +2412,8 @@ test("CEF wrapper key recipes and cache contracts follow only the release jobs c
 		assert.ok(result.testFiles.includes(contract));
 		assert.ok(result.fallback.length);
 	}
+	const noRead = { revision: "noRead", files: new Map(tree.files).set(contract, 'import "./key.mjs"') };
+	assert.deepEqual(targets(analyze(noRead, noRead, [warmer]), "architecture-checks"), []);
 	const legacy = { revision: "legacy", files: new Map(tree.files)
 		.set(key, 'const hosts = ["macOS-X64", "Windows-ARM64"];')
 		.set(action, 'CEF_RECIPE: hashFiles("package/build.ts")\nrun: node "$GITHUB_ACTION_PATH/key.mjs"')

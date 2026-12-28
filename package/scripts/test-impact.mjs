@@ -265,6 +265,7 @@ const smokeDriver = "scripts/desktop-smoke/desktop.py";
 const launcherWorkflow = ".github/workflows/launcher-stdio.yml";
 const cefAction = ".github/actions/cef-wrapper/action.yml";
 const cefKey = ".github/actions/cef-wrapper/key.mjs";
+const cefWarmer = ".github/workflows/cef-cache.yml";
 const cefCacheTest = ".github/actions/cef-wrapper/cache.test.mjs";
 const nativeReleaseProbes = new Set([macLaunch, macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
 	macSparkUpdates, linuxSpark, metalPresenters, sparkFuel, sparkTemplates, ...sceneTemplates.keys(), ...winDllTasks.keys()]);
@@ -718,7 +719,7 @@ function snapshot(cwd, commit) {
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
-		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction ||
+		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction || file === cefWarmer ||
 		file === namespaceAction || file === managedAction || file === warmWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
@@ -884,7 +885,14 @@ function workflowChecks(files, consumers, edge) {
 		release.includes("uses: ./.github/actions/cef-wrapper") &&
 		release.some(line => line.startsWith("ELECTROBUN_CEF_WRAPPER_KEY:") && line.includes("steps.cef-wrapper.outputs.key"))) {
 		edge(cefKey, cefAction);
-		if (action.includes('node --test "$GITHUB_ACTION_PATH/cache.test.mjs"') && files.has(cefCacheTest)) edge(cefCacheTest, cefAction);
+		const contract = files.get(cefCacheTest);
+		if (action.includes('node --test "$GITHUB_ACTION_PATH/cache.test.mjs"') && contract) {
+			edge(cefCacheTest, cefAction);
+			// Both workflows are inputs to the release action's own tests.
+			if (contract.includes('new URL("action.yml", import.meta.url)')) edge(cefAction, cefCacheTest);
+			if (files.has(cefWarmer) && contract.includes('new URL("../../workflows/cef-cache.yml", import.meta.url)'))
+				edge(cefWarmer, cefCacheTest);
+		}
 		// The recipe moved from a hashFiles expression to key.mjs.
 		const recipe = action.find(line => line.startsWith("CEF_RECIPE:")) ?? key;
 		for (const [, file] of recipe.matchAll(/["'](package\/[\w./-]+\.(?:ts|js|mjs))["']/g)) if (files.has(file)) edge(file, cefKey);
@@ -1926,6 +1934,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 						for (const next of consumers ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === sparkComponentTests || next === macRunner ||
 								packagedSidecars.has(next) || graph.contractImports.get(file)?.has(next) ||
+								(file === cefCacheTest && next === cefAction) ||
 								(file === linuxKitchenCef && next === linuxCefLifecycle) ||
 								(file === linuxCefLifecycle && next === linuxCefUnit) ||
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
