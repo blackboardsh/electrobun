@@ -25,6 +25,7 @@
 #include <memory>
 #include <pthread.h>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <iostream>
 #include <cstring>
@@ -3955,6 +3956,7 @@ typedef uint32_t (*UIViewKeyCallback)(void* ctx, uint32_t keyCode,
 typedef void (*UIViewTextCallback)(void* ctx, uint32_t kind, const char* text,
                                    uint32_t selLoc);
 typedef void (*UIViewFrameCallback)(void* ctx, double timestamp);
+typedef void (*UIViewMotionCallback)(void* ctx, bool reduced);
 typedef void (*UIViewDestroyCallback)(void* ctx);
 typedef void (*UIViewA11yRequestCallback)(void* ctx);
 typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId,
@@ -3968,6 +3970,7 @@ struct UIViewHandlers {
     UIViewTextCallback text = nullptr;
     UIViewFrameCallback frame = nullptr;
     UIFileDropCallback fileDrop = nullptr;
+    UIViewMotionCallback motion = nullptr;
 };
 
 // Handlers and the frame timer are protected by mutex. The event thread
@@ -3978,6 +3981,10 @@ struct UIViewHost {
     bool retired = false; // protected by mutex
     void* destroyCtx = nullptr;
     UIViewDestroyCallback destroy = nullptr;
+    GtkSettings* motionGtk = nullptr;
+    GSettings* motionDesktop = nullptr;
+    gulong motionGtkSignal = 0, motionDesktopSignal = 0;
+    std::optional<bool> reducedMotion;
     bool installed = false;      // input mask/XIC set up on the X window
     electrobun::UIFrameTimer frames;
     double lastFrameStart = 0;
@@ -9120,6 +9127,72 @@ static void uiUninstallInput(WGPUViewImpl* view) {
     view->ui.wantsFocus = true;
 }
 
+static void uiStopMotion(WGPUViewImpl* view) {
+    auto& ui = view->ui;
+    if (ui.motionGtk) {
+        g_signal_handler_disconnect(ui.motionGtk, ui.motionGtkSignal);
+        g_clear_object(&ui.motionGtk);
+    }
+    if (ui.motionDesktop) {
+        g_signal_handler_disconnect(ui.motionDesktop, ui.motionDesktopSignal);
+        g_clear_object(&ui.motionDesktop);
+    }
+    ui.reducedMotion.reset();
+}
+
+// Match the Linux UI preference sampler. Either the desktop or the toolkit
+// can suppress animations. Avoid the separate appearance observer's portal IPC.
+static GSettings* uiDesktopMotionSettings() {
+    auto* source = g_settings_schema_source_get_default();
+    if (!source) return nullptr;
+    auto* schema = g_settings_schema_source_lookup(source, "org.gnome.desktop.interface", TRUE);
+    if (!schema) return nullptr;
+    GSettings* settings = nullptr;
+    if (g_settings_schema_get_path(schema) && g_settings_schema_has_key(schema, "enable-animations")) {
+        auto* key = g_settings_schema_get_key(schema, "enable-animations");
+        if (g_variant_type_equal(g_settings_schema_key_get_value_type(key), G_VARIANT_TYPE_BOOLEAN))
+            settings = g_settings_new_full(schema, nullptr, nullptr);
+        g_settings_schema_key_unref(key);
+    }
+    g_settings_schema_unref(schema);
+    return settings;
+}
+
+static void uiPublishMotion(WGPUViewImpl* view, void* ctx) {
+    auto& ui = view->ui;
+    if (g_eventLoopStopping.load() || (!ui.motionGtk && !ui.motionDesktop)) return;
+    gboolean enabled = TRUE;
+    if (ui.motionGtk) g_object_get(ui.motionGtk, "gtk-enable-animations", &enabled, nullptr);
+    // Read both sources on first use so GSettings starts notifying even
+    // when GTK already suppresses animations.
+    const bool desktop = !ui.motionDesktop || g_settings_get_boolean(ui.motionDesktop, "enable-animations");
+    const bool reduced = !enabled || !desktop;
+    const auto h = uiHandlersOf(view);
+    if (!h.motion || h.ctx != ctx || ui.reducedMotion == reduced) return;
+    ui.reducedMotion = reduced;
+    h.motion(ctx, reduced); // May detach or remove this view.
+}
+
+struct UIMotionWatch {
+    std::weak_ptr<WGPUViewImpl> owner;
+    void* ctx;
+    std::thread::id thread = std::this_thread::get_id();
+};
+
+static void uiMotionChanged(gpointer data) {
+    auto deliver = +[](gpointer data) -> gboolean {
+        const auto& watch = *static_cast<UIMotionWatch*>(data);
+        if (auto view = liveWGPUView(watch.owner)) uiPublishMotion(view.get(), watch.ctx);
+        return G_SOURCE_REMOVE;
+    };
+    // A GSettings writer can temporarily own the GLib context. Only the
+    // thread that installed the handler may deliver a change inline.
+    const auto& watch = *static_cast<UIMotionWatch*>(data);
+    if (watch.thread == std::this_thread::get_id()) deliver(data);
+    else g_idle_add_full(G_PRIORITY_DEFAULT, deliver, new UIMotionWatch(watch),
+        [](gpointer data) { delete static_cast<UIMotionWatch*>(data); });
+}
+
 static void uiHostViewRemoved(WGPUViewImpl* view) {
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
@@ -9127,6 +9200,7 @@ static void uiHostViewRemoved(WGPUViewImpl* view) {
         view->ui.frames.bind(false);
         view->ui.handlers = {};
     }
+    uiStopMotion(view);
     view->fileDrop = {};
     file_drag::cancel(file_drag::toplevel(view->xDisplay, view->parentXWindow), uiInputWindowOf(view));
     // Retire the UI attachment while its native surface is still valid. Both
@@ -9174,12 +9248,50 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         auto current = liveWGPUView(owner);
         if (!current) return;
         const auto h = uiHandlersOf(current.get());
+        if (!h.motion) uiStopMotion(current.get());
         if (h.pointer || h.key || h.text || h.frame) {
             uiInstallInput(current.get());
         } else {
             uiUninstallInput(current.get());
         }
     });
+}
+
+// Installed on the event thread immediately after the main UI handlers.
+ELECTROBUN_EXPORT void wgpuViewSetUIMotionHandler(AbstractView* abstractView, void* ctx,
+                                                   UIViewMotionCallback callback) {
+    if (!isEventLoopThread() || g_eventLoopStopping.load()) return;
+    auto view = liveWGPUView(lookupWGPUView(abstractView));
+    if (!view) return;
+    auto& ui = view->ui;
+    {
+        std::lock_guard<std::mutex> lock(ui.mutex);
+        auto& h = ui.handlers;
+        if (ui.retired || h.ctx != ctx || !(h.pointer || h.key || h.text || h.frame)) return;
+        h.motion = callback;
+    }
+    uiStopMotion(view.get());
+    if (!callback) return;
+
+    auto watch = [&](gpointer settings, const char* signal, GCallback notify) {
+        return g_signal_connect_data(settings, signal, notify, new UIMotionWatch{view, ctx},
+            [](gpointer data, GClosure*) { delete static_cast<UIMotionWatch*>(data); }, GConnectFlags(0));
+    };
+    // Private X11 parents have no GtkWidget, but the CEF loop initializes GTK.
+    auto parent = view->container.lock();
+    auto* gtk = parent ? gtk_widget_get_settings(parent->window) :
+        (gdk_display_get_default() ? gtk_settings_get_default() : nullptr);
+    if (gtk && g_object_class_find_property(G_OBJECT_GET_CLASS(gtk), "gtk-enable-animations")) {
+        ui.motionGtk = GTK_SETTINGS(g_object_ref(gtk));
+        ui.motionGtkSignal = watch(gtk, "notify::gtk-enable-animations",
+            G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) { uiMotionChanged(data); }));
+    }
+    ui.motionDesktop = uiDesktopMotionSettings();
+    if (ui.motionDesktop) {
+        ui.motionDesktopSignal = watch(ui.motionDesktop, "changed::enable-animations",
+            G_CALLBACK(+[](GSettings*, gchar*, gpointer data) { uiMotionChanged(data); }));
+    }
+    uiPublishMotion(view.get(), ctx);
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
