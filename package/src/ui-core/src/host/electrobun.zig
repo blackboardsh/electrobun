@@ -23,6 +23,8 @@ const ImeEditCb = *const fn (?*anyopaque, u32, [*:0]const u8, usize, usize, usiz
 const ImeRangesCb = *const fn (?*anyopaque, *[4]usize) callconv(.c) bool;
 const FrameCb = *const fn (?*anyopaque, f64) callconv(.c) void;
 const RequestFrameAfter = *const fn (?*anyopaque, u32) callconv(.c) bool;
+const MotionCb = *const fn (?*anyopaque, bool) callconv(.c) void;
+const SetMotion = *const fn (?*anyopaque, ?*anyopaque, MotionCb) callconv(.c) void;
 const DestroyCb = *const fn (?*anyopaque) callconv(.c) void;
 const A11yRequestCb = *const fn (?*anyopaque) callconv(.c) void;
 const A11yActionCb = *const fn (?*anyopaque, u32, u32, [*:0]const u8) callconv(.c) void;
@@ -49,6 +51,8 @@ const Native = struct {
     /// One normal frame after a positive delay. Called on the event thread
     /// under the UI lock. Ordinary requests preempt the native timer.
     requestFrameAfter: ?RequestFrameAfter = null,
+    // Optional on older wrappers. Clearing UI handlers retires this callback too.
+    setMotion: ?SetMotion = null,
     setImeHandlers: ?*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void = null,
     setImeRect: *const fn (?*anyopaque, f64, f64, f64, f64) callconv(.c) void,
     getMetrics: *const fn (?*anyopaque, *f64, *f64, *f64) callconv(.c) void,
@@ -116,6 +120,7 @@ fn loadNative() ?Native {
         .setUIHandlers = sym(@FieldType(Native, "setUIHandlers"), "wgpuViewSetUIHandlers") orelse return null,
         .requestFrame = sym(@FieldType(Native, "requestFrame"), "wgpuViewRequestFrame") orelse return null,
         .requestFrameAfter = sym(RequestFrameAfter, "wgpuViewRequestFrameAfter"),
+        .setMotion = sym(SetMotion, "wgpuViewSetUIMotionHandler"),
         .setImeHandlers = sym(*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void, "wgpuViewSetUIImeHandlers"),
         .setImeRect = sym(@FieldType(Native, "setImeRect"), "wgpuViewSetImeRect") orelse return null,
         .getMetrics = sym(@FieldType(Native, "getMetrics"), "wgpuViewGetMetrics") orelse return null,
@@ -406,7 +411,13 @@ fn publish(n: Native, hv: ?*View) bool {
     if (n.setImeHandlers) |install| install(attached.view, callbackContext(attached), onImeEdit, onImeRanges);
     if (n.setA11yHandlers) |f| f(attached.view, callbackContext(attached), onA11yRequest, onA11yAction);
     n.setUIDestroyHandler(attached.view, callbackContext(attached), onNativeViewDestroyed);
-    n.requestFrame(attached.view);
+    // The first frame is asynchronous. The optional setter delivers an
+    // initial sample synchronously and can request a frame via capi.unlock.
+    // Do not dereference the attachment after publishing the callback.
+    const view = attached.view;
+    const ctx = callbackContext(attached);
+    n.requestFrame(view);
+    if (n.setMotion) |install| install(view, ctx, onMotion);
     return true;
 }
 
@@ -934,6 +945,17 @@ fn onText(ctx: ?*anyopaque, kind: u32, text: [*:0]const u8, sel: u32) callconv(.
     textEvent(ctx, kind, std.mem.span(text), .{ .bytes = sel }, .{});
 }
 
+// Only the current attachment may invalidate the UI, even when a delayed
+// desktop notification targets a reused native view. A real change marks
+// the document dirty and capi.unlock schedules the normal presenter once.
+fn onMotion(ctx: ?*anyopaque, reduced: bool) callconv(.c) void {
+    capi.lock();
+    defer capi.unlock();
+    const hv = liveView(ctx) orelse return;
+    const ui = uiOf(hv) orelse return;
+    _ = ui.setReducedMotion(reduced);
+}
+
 fn onImeEdit(ctx: ?*anyopaque, kind: u32, text: [*:0]const u8, start: usize, len: usize, replace_start: usize, replace_len: usize) callconv(.c) void {
     textEvent(ctx, kind, std.mem.span(text), .{ .utf16 = .{ .start = start, .len = len } }, .{ .start = replace_start, .len = replace_len });
 }
@@ -1299,6 +1321,7 @@ const TestCaretHost = struct {
         var n: Native = undefined;
         n.requestFrame = request;
         n.requestFrameAfter = after;
+        n.setMotion = null;
         n.runOnMainThread = null;
         n.textDrag = null;
         n.composition = null;
@@ -2245,6 +2268,67 @@ test "host detach retires callbacks before native unregister without holding the
     try std.testing.expect(liveView(h.ctx) == null);
     try std.testing.expect(liveView(callbackContext(&hv)) == &hv);
     onFrame(h.ctx, 0);
+}
+
+test "native motion preference wakes an idle presenter and ignores retired attachments" {
+    const Harness = struct {
+        var notify: ?MotionCb = null;
+        var token: ?*anyopaque = null;
+        fn handlers(_: ?*anyopaque, ctx: ?*anyopaque, _: ?PointerCb, _: ?KeyCb, _: ?TextCb, _: ?FrameCb) callconv(.c) void {
+            token = ctx;
+            notify = null;
+        }
+        fn install(_: ?*anyopaque, ctx: ?*anyopaque, callback: MotionCb) callconv(.c) void {
+            std.debug.assert(ctx != null and ctx == token);
+            notify = callback;
+            callback(ctx, true);
+        }
+        fn destroy(_: ?*anyopaque, _: ?*anyopaque, _: ?DestroyCb) callconv(.c) void {}
+        fn release() void {}
+    };
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<div></div>");
+    const saved = native;
+    defer native = saved;
+    var n = TestCaretHost.callbacks();
+    n.setUIHandlers = Harness.handlers;
+    n.setUIDestroyHandler = Harness.destroy;
+    n.fileDrop = null;
+    n.setImeHandlers = null;
+    n.setA11yHandlers = null;
+    n.setMotion = Harness.install;
+    native = n;
+    var target = TestCaretHost{};
+    const presenter = Presenter{ .draw = undefined, .release = Harness.release };
+    defer ebui_detach_view(id);
+
+    try t.expect(attachPresenter(id, &target, presenter));
+    const callback = Harness.notify.?;
+    const old = Harness.token;
+    try t.expect(ui.reduced_motion);
+    _ = try ui.update();
+    target.immediate = 0;
+    callback(old, true);
+    try t.expectEqual(0, target.immediate);
+    callback(old, false);
+    try t.expect(!ui.reduced_motion);
+    try t.expectEqual(1, target.immediate);
+    _ = try ui.update();
+    try t.expect(!ui.doc.needs_paint and !ui.wantsFrames());
+
+    ebui_detach_view(id);
+    try t.expect(Harness.notify == null);
+    try t.expect(attachPresenter(id, &target, presenter));
+    try t.expect(ui.reduced_motion and old != Harness.token);
+    _ = try ui.update();
+    target.immediate = 0;
+    callback(old, false);
+    try t.expect(ui.reduced_motion and !ui.doc.needs_paint);
+    try t.expectEqual(0, target.immediate);
 }
 
 test "native view accepts one UI owner until its destroy callback retires it" {
