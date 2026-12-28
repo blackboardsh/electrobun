@@ -2767,6 +2767,7 @@ test "accessibility host always answers requests and skips unchanged automatic p
     const Harness = struct {
         pushes: usize = 0,
         nodes: u32 = 0,
+        fn request(_: ?*anyopaque) callconv(.c) void {}
         fn receive(view: ?*anyopaque, bytes: [*]const u8, len: usize) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(view.?));
             std.debug.assert(len >= 4);
@@ -2777,27 +2778,36 @@ test "accessibility host always answers requests and skips unchanged automatic p
     const t = std.testing;
     const saved_native = native;
     defer native = saved_native;
-    var fixture: Native = undefined;
+    var fixture = TestCaretHost.callbacks();
+    fixture.requestFrame = Harness.request;
+    fixture.requestFrameAfter = null;
     fixture.setA11yTree = Harness.receive;
     native = fixture;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
     var h: Harness = .{};
-    var hv = View{ .callback_id = 0, .ui_id = 0, .view = &h, .surface = undefined, .renderer = undefined };
+    var hv = View{ .callback_id = next_callback_id, .ui_id = id, .view = &h, .surface = undefined, .renderer = undefined };
     defer hv.semantic.deinit(gpa);
-    const ui = try ui_mod.Ui.create(t.allocator, .{ .fonts = try @import("../text/font.zig").MockBackend.create(t.allocator) });
-    ui.owns_fonts = true;
-    defer ui.destroy();
+    _ = try register(&hv, ui, fixture);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
     try ui.setHtml("<button id='b'>Run</button>");
-    pushA11y(&hv, ui, true);
+    onA11yRequest(ctx);
     try t.expectEqual(@as(usize, 1), h.pushes);
     try t.expectEqual(@as(u32, 1), h.nodes);
     const b = ui.doc.elementById("b");
     ui.doc.setState(b, .{ .hover = true });
     pushA11y(&hv, ui, false);
     try t.expectEqual(@as(usize, 1), h.pushes);
-    pushA11y(&hv, ui, true);
+    onA11yRequest(ctx);
     try t.expectEqual(@as(usize, 2), h.pushes);
     try ui.doc.setAttribute(b, "aria-hidden", "true");
     pushA11y(&hv, ui, false);
     try t.expectEqual(@as(usize, 3), h.pushes);
     try t.expectEqual(@as(u32, 0), h.nodes);
+    try t.expect(retireView(id) == &hv);
+    onA11yRequest(ctx);
+    try t.expectEqual(@as(usize, 3), h.pushes);
 }
