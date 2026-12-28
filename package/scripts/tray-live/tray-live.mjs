@@ -68,6 +68,10 @@ async function main() {
   // configured endpoint, including one made during a build or on startup.
   const endpoint = createServer(socket => { ++evidence.endpointConnections; socket.destroy() })
   try {
+    // Hutch .12 resolves Bun 1.4.4 for build configuration as well as scripts.
+    // Verify the exact offline environment before preparing the app.
+    evidence.bun = line(cli, ['-e', 'console.log(process.versions.bun)'], env)
+    assert.equal(evidence.bun, '1.4.4', 'Unexpected Hutch build runtime')
     const expected = join(scratch, 'expected-package.json')
     // The product commit precedes the version bump. Pin the expected kit
     // independently, without modifying the checked-out package.json.

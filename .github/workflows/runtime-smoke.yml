@@ -28,7 +28,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 2
+          # Include the release commit beneath both diagnostic commits.
+          fetch-depth: 3
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
@@ -62,6 +63,16 @@ jobs:
         run: |
           mkdir -p package/dist
           tar -xzf kit/electrobun-core-win-${{ matrix.arch }}.tar.gz -C package/dist
+      - name: Prepare Hutch's pinned Bun runtime before the offline build
+        shell: pwsh
+        run: |
+          $cli = (hutch self path 0.32.0-canary.12).Trim()
+          if ($LASTEXITCODE) { throw 'Expected the release CLI' }
+          # A managed-compiler cache hit restores Zig without running Hutch sync.
+          # Use the exact engine that will package the fixture to stage Bun.
+          & $cli -e 'console.log(process.versions.bun)'
+          if ($LASTEXITCODE) { throw 'Hutch could not stage its build runtime' }
+          "HUTCH_BINARY=$cli" >> $env:GITHUB_ENV
       - name: Prepare secondary desktop shell
         if: runner.environment == 'github-hosted' && matrix.arch == 'arm64'
         env:
@@ -72,9 +83,7 @@ jobs:
         if: runner.environment == 'github-hosted'
         shell: pwsh
         run: |
-          $cli = (hutch self path 0.32.0-canary.12).Trim()
-          if ($LASTEXITCODE) { throw 'Expected the release CLI' }
-          node package/scripts/tray-live/tray-live.mjs $cli
+          node package/scripts/tray-live/tray-live.mjs
           if ($LASTEXITCODE) { throw 'Expected the managed tray on a frameless desktop' }
       - uses: actions/upload-artifact@v7
         if: always()
