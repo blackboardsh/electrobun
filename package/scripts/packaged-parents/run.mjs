@@ -125,8 +125,11 @@ function checkBundle(cwd, sdk, manifest, result) {
     assert.equal(existsSync(join(paths.resources, 'main.wasm')), sdk === 'sparkSmall')
     assert.equal(existsSync(paths.guest), sdk === 'sparkFast')
   }
-  const binaryCheck = verifyNativeBinaries(paths.bin, {
-    ...target, requiredPaths: [...new Set([basename(entry), basename(paths.launcher), basename(paths.supervisor)])],
+  // Cottontail links from MacOS to its bytecode under Contents/Resources.
+  // Traverse the entire app and keep all linked targets under that root.
+  const binaryCheck = verifyNativeBinaries(mac ? paths.app : paths.bin, {
+    ...target, requiredPaths: [...new Set([basename(entry), basename(paths.launcher), basename(paths.supervisor)])]
+      .map(name => mac ? 'Contents/MacOS/' + name : name),
   })
   result.nativeBinaryCount = binaryCheck.count
   const declared = json(join(paths.sidecars, 'sidecars.json')).sidecars.reader
@@ -136,7 +139,7 @@ function checkBundle(cwd, sdk, manifest, result) {
   result.readerSha256 = hash(packagedReader)
   if (mac) {
     // Signing a nested executable can change its bytes.
-    probe('codesign', ['--verify', '--strict', '--deep', paths.app])
+    if (modes[sdk]) probe('codesign', ['--verify', '--strict', '--deep', paths.app])
     probe('codesign', ['--verify', '--strict', packagedReader])
   } else {
     assert.equal(result.readerSha256, summary.readerSha256)

@@ -12,7 +12,10 @@ fn drain(reader: &Sidecar<'_>, stream: SidecarStream, expected: &[u8]) {
         };
         match result {
             Ok(n) => used += n,
-            Err(SidecarError::WouldBlock) => reader.wait_ready(stream).unwrap(),
+            Err(SidecarError::WouldBlock) => match reader.wait_ready(stream) {
+                Ok(()) | Err(SidecarError::Closed) => continue,
+                Err(err) => panic!("{stream:?} wait: {err}"),
+            },
             Err(SidecarError::Closed) => break,
             Err(err) => panic!("{stream:?}: {err}"),
         }

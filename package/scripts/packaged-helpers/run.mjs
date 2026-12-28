@@ -179,7 +179,7 @@ function verifyPackage(root, kitManifest) {
   summary.appBinaries = verifyNativeBinaries(paths.bin, { ...target,
     requiredPaths: [basename(paths.launcher), basename(paths.supervisor)] }).count
   if (mac) {
-    probe('codesign', ['--verify', '--strict', '--deep', paths.app])
+    // This is a dev Bun host. Only Spark seals the outer dev bundle.
     probe('codesign', ['--verify', '--strict', join(paths.sidecars, sidecars.echo.executable)])
   }
   return paths.launcher

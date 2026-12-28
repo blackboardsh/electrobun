@@ -20,7 +20,10 @@ func drain(child *eb.Sidecar, stream eb.SidecarStream, expected string) {
 	for {
 		n, err := child.ReadOutput(stream, data[used:])
 		if err == eb.SidecarWouldBlock {
-			check(child.WaitReady(stream))
+			// EOF can arrive between a nonblocking read and the wait.
+			if ready := child.WaitReady(stream); ready != eb.SidecarClosed {
+				check(ready)
+			}
 			continue
 		}
 		if err == eb.SidecarClosed {

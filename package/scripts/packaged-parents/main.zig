@@ -11,7 +11,9 @@ fn drain(child: eb.Sidecar, output: eb.Sidecar.Output, expected: []const u8) !vo
         const n = child.read(output, buffer[used..]) catch |err| switch (err) {
             error.Closed => break,
             error.WouldBlock => {
-                try child.ready(if (output == .stdout) .stdout else .stderr);
+                child.ready(if (output == .stdout) .stdout else .stderr) catch |ready_err| {
+                    if (ready_err != error.Closed) return ready_err;
+                };
                 continue;
             },
             else => return err,
