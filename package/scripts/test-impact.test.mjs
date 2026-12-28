@@ -1810,6 +1810,43 @@ test("managed Zig restore follows only its active release, VM and hosted smoke j
 	assert.deepEqual(targets(analyze(ungated, ungated, [cache]), "desktop-smoke"), all);
 });
 
+test("the desktop Python cache follows Windows callers and the independent cross-platform Node contracts", () => {
+	const dir = ".github/actions/windows-arm-desktop-python/";
+	const action = dir + "action.yml";
+	const helper = dir + "cache.mjs";
+	const contract = dir + "cache.test.mjs";
+	const suites = ["desktop-smoke", "source-desktop-smoke", "zig-cache"];
+	const workflows = suites.map(name => ".github/workflows/" + name + ".yml");
+	const driver = "scripts/desktop-smoke/source-run.mjs";
+	const other = ".github/actions/managed-compiler/cache.mjs";
+	const active = trackedFiles(action, helper, contract, ...workflows, driver, other);
+	const all = ["linux", "macos", "win"];
+	const cacheOnly = { revision: "cache", files: new Map(active.files) };
+	const retired = { revision: "removed", files: new Map(active.files) };
+	for (const flow of workflows) {
+		const body = active.files.get(flow).replace(contract, "unrelated/cache.test.mjs");
+		cacheOnly.files.set(flow, body);
+		retired.files.set(flow, body.replace("uses: ./" + dir.slice(0, -1), "# removed"));
+	}
+	for (const input of [helper, action, contract]) {
+		assert.deepEqual(analyze(retired, retired, [input]).recommendations, []);
+		const direct = analyze(cacheOnly, cacheOnly, [input]);
+		for (const suite of suites) assert.deepEqual(targets(direct, suite), input === contract ? [] : ["win"]);
+		for (const [before, after] of [[active, retired], [retired, active]]) {
+			const r = analyze(before, after, [input]);
+			for (const suite of ["desktop-smoke", "zig-cache"]) assert.deepEqual(targets(r, suite), all);
+			assert.deepEqual(targets(r, "source-desktop-smoke"), input === contract ? [] : ["win"]);
+			assert.deepEqual(targets(r, "test:vm"), []);
+			assert.ok(r.testFiles.includes(contract) && r.fallback.length && r.advisoryOnly);
+			assert.equal(r.requiredCoverage, "full");
+		}
+	}
+	assert.deepEqual(targets(analyze(active, active, [workflows[1]]), "zig-cache"), all);
+	const noPlan = { revision: "removed", files: new Map(cacheOnly.files).set(action, '# node "$env:GITHUB_ACTION_PATH/cache.mjs" plan') };
+	assert.deepEqual(analyze(noPlan, noPlan, [helper]).recommendations, []);
+	for (const input of [driver, other]) assert.ok(!analyze(active, active, [input]).testFiles.includes(contract));
+});
+
 test("managed Zig separates warming contracts, generated lock checks and packaged cold starts", () => {
 	const dir = ".github/actions/managed-compiler/";
 	const action = dir + "action.yml";
