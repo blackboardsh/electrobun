@@ -13,9 +13,13 @@ Stay within **4 m/s descent**, **3 m/s sideways** and **10° tilt** when both fe
 
 ## Remix the flight
 
-Run `hutch run dev` for a live preview and `hutch run build` for a packaged app.
+Open `main.ts` and try these edits near the top. Rebuild after each change to see the difference.
 
-- Edit `sites` in `main.ts` to change the initial position, drift, pad location, fuel and pad width. Distances use metres and fuel is measured in seconds of full thrust.
-- Tune `GRAVITY` and `ENGINE` together. The brake cue uses the remaining stopping distance. The simulation advances at 120 Hz with bounded catch-up after a stall.
-- Draw new parts in `artwork.ts`. The planet, craters, mountains and spacecraft are generated locally. Thunder reuses the textures and one indexed quad across frames.
-- Customize the status strip in `view.html` and `style.css`.
+- In the `DAWN SEA` row, change `padX: 10` to `padX: -24`. The pad moves 34 metres left. Steer left early to overcome your starting drift.
+- Change `GRAVITY` from `2.4` to `1.2`, then click **Launch**. The capsule falls more slowly. Raise `ENGINE` to brake harder or `STEERING` to change horizontal speed faster.
+
+Copy a row in `sites` to add a landing. Keep at least one row. `startX` and `padX` measure metres from the centre, and positive `drift` moves right. `fuel` gives seconds at full thrust. The pad `width` is in metres. The feet span 16 metres.
+
+The simulation runs at 120 Hz with bounded catch-up after a stall. Thunder reuses one indexed quad and locally generated textures for the landscape, capsule and instruments.
+
+For a local preview, run `hutch run dev`. Use `hutch run build` to package the game. Draw new parts in `artwork.ts` or customize the status strip in `view.html` and `style.css`.

@@ -3,19 +3,45 @@ import { IndexedGeometry, Texture, RenderPass, Key, keyDown, pointerX, pointerY,
   surfaceWidth, surfaceHeight, prefersReducedMotion } from "electrobun/thunder"
 import * as art from "./artwork"
 
-// Flight is measured in metres and seconds. Altitude increases upwards.
-// The pilot gets a wide pad and a gentle approach before the cross-range runs.
-class Approach {
-  constructor(public name: string, public start: f32, public drift: f32,
-    public target: f32, public fuel: f32, public padWidth: f32) {}
-}
-const sites = [
-  new Approach("DAWN SEA", -11, 2, 10, 7.5, 44),
-  new Approach("WEST RIM", 19, -3.5, -23, 6.4, 39),
-  new Approach("ECHO BASE", -27, 1.5, 23, 5.7, 33),
+// Remix the flight. Accelerations are in m/s². Try GRAVITY = 1.2
+// for a slower descent, or raise ENGINE for a shorter braking burn.
+const GRAVITY: f32 = 2.4
+const ENGINE: f32 = 7.2
+const STEERING: f32 = 4.2  // side jets, even with the main engine off
+
+// Try padX: -24 on Dawn Sea to move the target to the left.
+// X is metres from centre, positive drift moves right in m/s, width is
+// metres and fuel is seconds of full thrust. Copy a row to add a site.
+const sites: Approach[] = [
+  { name: "DAWN SEA",  startX: -11, drift: 2,    padX: 10,  fuel: 7.5, width: 44 },
+  { name: "WEST RIM",  startX: 19,  drift: -3.5, padX: -23, fuel: 6.4, width: 39 },
+  { name: "ECHO BASE", startX: -27, drift: 1.5, padX: 23,  fuel: 5.7, width: 33 },
 ]
+
+class Approach {
+  name: string = ""
+  startX: f32
+  drift: f32
+  padX: f32
+  fuel: f32
+  width: f32
+
+  // Both feet span 16 metres. Leave a little clearance, keep the pad in
+  // view and make sure an empty tank never causes division by zero.
+  prepare(): void {
+    this.name = this.name.toUpperCase().slice(0,9)
+    this.startX = Mathf.max(-70,Mathf.min(70,this.startX))
+    this.padX = Mathf.max(-44,Mathf.min(44,this.padX))
+    this.width = Mathf.max(18,Mathf.min(80,this.width))
+    this.fuel = Mathf.max(.1,this.fuel)
+  }
+}
+
+// Keep brake guidance and gauges valid while experimenting.
+const gravity = Mathf.max(.1, GRAVITY)
+const thrust = Mathf.max(gravity+.1, ENGINE)
 const STEP: f32 = 1.0/120
-const GRAVITY: f32 = 2.4, ENGINE: f32 = 7.2, START: f32 = 62
+const START: f32 = 62
 const SINK: f32 = 4, DRIFT: f32 = 3, TILT: f32 = 10
 const RAD: f32 = Mathf.PI/180
 const briefing = "Land on the lit pad  ·  Descent ≤ 4 m/s  ·  Drift ≤ 3 m/s  ·  Tilt ≤ 10°"
@@ -40,7 +66,7 @@ function message(s: string, warning: bool = false): void {
 function reset(): void {
   const route=sites[site]
   phase=Phase.Ready
-  x=route.start
+  x=route.startX
   vx=route.drift
   vy=2
   altitude=START
@@ -82,10 +108,14 @@ function percent(): i32 {
   return i32(Mathf.ceil(fuel*100/sites[site].fuel))
 }
 
+function siteNumber(): string {
+  return (site<9 ? "0" : "")+(site+1).toString()
+}
+
 function contact(): void {
   altitude=0
   const route=sites[site]
-  if (Mathf.abs(x-route.target)+8>route.padWidth*.5)
+  if (Mathf.abs(x-route.padX)+8>route.width*.5)
     finish(false,"OFF TARGET","Both feet need to fit on the lit pad. Steer early to line up.")
   else if (vy>SINK)
     finish(false,"HARD LANDING","Hold thrust sooner. Touch down at 4 m/s or less.")
@@ -95,8 +125,9 @@ function contact(): void {
     finish(false,"TIPPED OVER","Release the tilt controls before contact to level out.")
   else {
     const last=site==sites.length-1
+    const success=sites.length==3 ? "All three sites reached!" : "Mission complete!"
     finish(true,last ? "MISSION COMPLETE" : "TOUCHDOWN",
-      (last ? "All three sites reached!" : "Pad 0"+(site+1).toString()+" secured!") +
+      (last ? success : "Pad "+siteNumber()+" secured!") +
       "  ·  "+percent().toString()+"% fuel left  ·  "+decimal(vy)+" m/s at contact")
     tilt=0
   }
@@ -105,7 +136,7 @@ function contact(): void {
 function guidance(): void {
   // Warn a little before the last possible braking point. Leave the cue
   // up during the burn until the speed returns to a safe range.
-  const stop = (vy*vy-SINK*SINK)/(2*(ENGINE-GRAVITY))
+  const stop = (vy*vy-SINK*SINK)/(2*(thrust-gravity))
   const brake = vy>SINK && (hint==Cue.Brake || altitude<stop+vy*.32)
   const cue = fuel<=0 ? Cue.Empty : brake ? Cue.Brake : vy < -1 ? Cue.Climb : Cue.Coast
   if (cue==hint) return
@@ -123,11 +154,11 @@ function fly(dt: f32, burn: bool, turn: i32): void {
   const goal=f32(steering)*24
   tilt+=Mathf.max(-92*dt,Mathf.min(goal-tilt,92*dt))
   throttle=burn && fuel>0
-  const power=throttle ? ENGINE : f32(0)
+  const power=throttle ? thrust : f32(0)
   const side=f32(steering)
   fuel=Mathf.max(0,fuel-dt*((throttle ? f32(1) : 0)+Mathf.abs(side)*.12))
-  vx+=(side*4.2+Mathf.sin(tilt*RAD)*power)*dt
-  vy+=(GRAVITY-Mathf.cos(tilt*RAD)*power)*dt
+  vx+=(side*STEERING+Mathf.sin(tilt*RAD)*power)*dt
+  vy+=(gravity-Mathf.cos(tilt*RAD)*power)*dt
   altitude-=vy*dt
   x+=vx*dt
   if (Mathf.abs(x)>72) {
@@ -217,25 +248,26 @@ function background(t: f32): void {
     const k=f32((i%3)*2+5)
     sprite(star,w*u,skyH*v,k,k,0xdbfaff,.62+.33*Mathf.sin(t*1.7+f32(i)))
   }
-  const ex=w*(site==1 ? f32(.76) : .21)
+  const backdrop=site%3
+  const ex=w*(backdrop==1 ? f32(.76) : .21)
   const ey=Mathf.max(53*scale+(stacked ? 51 : tiny ? 34 : 40),skyH*.475)
-  const z=scale*(site==2 ? f32(.69) : .91)
+  const z=scale*(backdrop==2 ? f32(.69) : .91)
   spot(ex,ey,z*238,0x2355cd,.64)
   sprite(earth,ex,ey,113*z,113*z)
 
   const baseY=floorY+9*scale
   box(0,baseY,w,h-baseY,0x192342)
   const landW=Mathf.max(w,f32(art.TERRAIN_W)*scale)
-  const shift=(w-landW)*(.5+f32(site)*.14)
+  const shift=(w-landW)*(.5+f32(backdrop)*.14)
   if (land===null) land=art.landscape()
   sprite(land,shift+landW*.5,baseY-8.5*scale,landW,151*scale)
-  const sx=w*(site==1 ? f32(.15) : .85)
+  const sx=w*(backdrop==1 ? f32(.15) : .85)
   sprite(station,sx,baseY-34*scale,87*scale,44*scale)
   spot(sx-12*scale,baseY-39*scale,9*scale,0xff3519,.67+.33*Mathf.cos(t*4))
 }
 
 function platform(cx: f32, t: f32): void {
-  const half=sites[site].padWidth*scale
+  const half=sites[site].width*scale
   sprite(glow,cx,floorY+10*scale,half*3,19*scale,INK,.9)
   sprite(deck,cx,floorY+6.5*scale,half*2,13*scale)
   for (let side=-1; side<=1; side+=2) {
@@ -273,8 +305,8 @@ function dust(px: f32, age: f32, explosion: bool): void {
 }
 
 function flag(px: f32): void {
-  const direction=px>w*.5+sites[site].target*scale*2 ? f32(-1) : 1
-  const base=w*.5+(sites[site].target*2+direction*(sites[site].padWidth+8))*scale
+  const direction=px>w*.5+sites[site].padX*scale*2 ? f32(-1) : 1
+  const base=w*.5+(sites[site].padX*2+direction*(sites[site].width+8))*scale
   const rise=reducedMotion ? f32(1) : Mathf.min(1,resultAge*1.7)
   const tip=floorY+(7-37*rise)*scale
   box(base,tip,2*scale,floorY+7*scale-tip,WHITE)
@@ -348,7 +380,7 @@ function instruments(): void {
   if (stacked || logo) {
     const offset=stacked ? Mathf.max(7,Mathf.round((w-168)*.5)) : f32(14)
     sprite(mark,offset+50,stacked ? 12 : 18,102,19)
-    label("0"+(site+1).toString()+(stacked ? " " : " / ")+sites[site].name,
+    label(siteNumber()+(stacked ? " " : " / ")+sites[site].name,
       stacked ? offset+100 : offset,stacked ? 9 : 31,AMBER)
   }
   const left=logo ? f32(119) : 4
@@ -416,7 +448,7 @@ function paint(): void {
   const feet=floorY-travel*Mathf.min(1.04,altitude/START)
   background(t)
   box(0,0,w,stacked ? 50 : tiny ? 37 : 43,INK,.63)
-  platform(w*.5+sites[site].target*scale*2,t)
+  platform(w*.5+sites[site].padX*scale*2,t)
   vehicle(px,feet,t)
   instruments()
   controls()
@@ -426,6 +458,7 @@ function paint(): void {
 export function start(): void {
   window("Moonfall")
   size(1040,648)
+  for (let i=0; i<sites.length; i++) sites[i].prepare()
   earth=art.earth()
   veil=art.nebula()
   for (let i=0; i<4; i++) {

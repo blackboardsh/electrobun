@@ -8,10 +8,15 @@ const files = (root, names) => Object.fromEntries(names.map(name =>
   [name, readFileSync(new URL(root+name, import.meta.url), 'utf8')]))
 const sources = files('./spark-moonfall/', ['main.ts','artwork.ts'])
 const sdk = files('../package/src/sdks/hop/', ['index.ts','thunder.ts','thumper.ts'])
-const binary = await compile(sources, sdk, undefined, {optimize:true})
-const invoke = launch(await WebAssembly.compile(binary))
-const start = invoke('start')
-assert.deepEqual(start.find(c=>c.kind==='size').value,[1040,648])
+async function build(main) {
+  const binary = await compile({...sources, 'main.ts': main}, sdk, undefined, {optimize:true})
+  // No desktop snapshot. The strict browser guest rejects unsupported imports.
+  const guest = launch(await WebAssembly.compile(binary))
+  const start = guest('start')
+  assert.deepEqual(start.find(c=>c.kind==='size').value,[1040,648])
+  return guest
+}
+let invoke = await build(sources['main.ts'])
 
 const left=1, right=2, up=4, down=8, space=16
 const state = {}
@@ -44,7 +49,7 @@ function draw(id) {
   for (let i=0;i<scene.draws.length;i+=48)
     if (scene.draws[i+45]===id) return scene.draws.subarray(i,i+48)
 }
-const spawn=draw(ship)
+const spawn=draw(ship), originalPad=draw(pad)
 fly(10)
 assert.deepEqual(draw(ship),spawn)
 assert.equal(scene.updates.length,0)
@@ -54,8 +59,9 @@ tick()
 assert.deepEqual(draw(ship),spawn)
 send('action')
 assert.equal(state.button,'Reset')
-fly(14)
-assert.ok(draw(ship)[13] < spawn[13] && !draw(flame))
+fly(40)
+const coasting=draw(ship)
+assert.ok(coasting[13] < spawn[13] && !draw(flame))
 send('action')
 assert.equal(state.button,'Launch')
 tick()
@@ -144,4 +150,18 @@ assert.match(state.status,/All three sites/)
 send('action')
 tick()
 assert.deepEqual(draw(ship),spawn)
-console.log('Moonfall passed keyboard and pointer flights, fuel, crash, replay and all three sites')
+
+// Recompile the two edits described in the README. Measure the pad shift
+// in units of the original 44 m deck, then coast for the same two seconds.
+invoke = await build(sources['main.ts']
+  .replace('padX: 10', 'padX: -24')
+  .replace('GRAVITY: f32 = 2.4', 'GRAVITY: f32 = 1.2'))
+tick()
+const movedPad=draw(texture(88,13)), remixedShip=texture(45,43)
+assert.ok(Math.abs((originalPad[12]-movedPad[12])/originalPad[0]-34/44) < .001)
+assert.deepEqual(draw(remixedShip),spawn)
+send('action')
+fly(40)
+assert.equal(draw(remixedShip)[12],coasting[12])
+assert.ok(draw(remixedShip)[13] > coasting[13]+.025,'half gravity slows the fall')
+console.log('Moonfall passed controls, fuel, crashes, all sites, replay and recompiled flight edits')
