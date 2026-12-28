@@ -1,5 +1,10 @@
 # App performance
 
+Use the [packaged Bun and WebKitGTK comparison](webview/README.md) for
+Linux system WebView startup, real clicks through native RPC, and idle
+CPU, memory and context switches. It runs independently of the Spark
+Studio measurements below.
+
 ## Windows Zig build experiment
 
 With native MSVC configured, Hutch on PATH and the pinned Windows Zig in
