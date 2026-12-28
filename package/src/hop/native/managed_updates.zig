@@ -37,17 +37,37 @@ pub fn trayTitle(os: std.Target.Os.Tag, managed: bool, icon_present: bool, name:
     return name;
 }
 
-// Called only while serializing the host's built-in tray. Avoid storing host
-// strings in guest-owned slots, which can be updated and freed at runtime.
-pub fn insertTrayCommand(allocator: std.mem.Allocator, items: anytype, label: []const u8) !?usize {
-    var before_quit: ?usize = null;
-    for (items.items, 0..) |item, i| {
-        if (same(item.action, tray_action) or same(item.label, "Updates…") or same(item.label, label)) return null;
-        if (same(item.action, "@quit")) before_quit = i;
+pub const TrayItem = struct { label: []const u8, action: []const u8, checked: bool = false, enabled: bool = true };
+
+// The guest owns every string in its mutable item list. Write host commands
+// straight to the wire so a later checkbox update can only replace guest data.
+pub fn trayMenu(allocator: std.mem.Allocator, items: []const TrayItem, show: []const u8, update: ?[]const u8) !struct { json: [:0]u8, has_update: bool } {
+    var open = TrayItem{ .label = show, .action = "@show" };
+    var quit = TrayItem{ .label = "Quit", .action = "@quit" };
+    var command = update;
+    for (items) |item| {
+        if (same(item.action, open.action)) open = item;
+        if (same(item.action, quit.action)) quit = item;
+        if (command) |label| {
+            if (same(item.action, tray_action) or same(item.label, "Updates…") or same(item.label, label)) command = null;
+        }
     }
-    const index = before_quit orelse return null;
-    try items.insert(allocator, index, .{ .label = label, .action = tray_action });
-    return index;
+    if (command) |label| {
+        if (same(show, "Updates…") or same(show, label)) command = null;
+    }
+    var buffer: std.Io.Writer.Allocating = .init(allocator);
+    defer buffer.deinit();
+    var json: std.json.Stringify = .{ .writer = &buffer.writer };
+    try json.beginArray();
+    if (show.len != 0) try json.write(open);
+    for (items) |item| {
+        if (same(item.action, quit.action) or (show.len != 0 and same(item.action, open.action))) continue;
+        try json.write(item);
+    }
+    if (command) |label| try json.write(TrayItem{ .label = label, .action = tray_action });
+    try json.write(quit);
+    try json.endArray();
+    return .{ .json = try buffer.toOwnedSliceSentinel(0), .has_update = command != null };
 }
 
 const Build = struct {
