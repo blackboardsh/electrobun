@@ -69,7 +69,7 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
         if previous < values["mounted_view_ms"]:
             raise ValueError("Invalid Windows editor setup time")
         for _, duration, timestamp in replies:
-            if duration > timestamp - previous + 0.00001:
+            if duration >= 3000 or duration > timestamp - previous + 0.00001:
                 raise ValueError("Invalid Windows acknowledgement timing")
             previous = timestamp
         input_ms[:] = [duration for _, duration, _ in replies[1:]]

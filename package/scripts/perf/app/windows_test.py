@@ -64,6 +64,17 @@ class WindowsTest(unittest.TestCase):
             self.assertEqual(evidence["ackMethod"], "wm-gettext-v1")
             self.assertEqual(evidence["ackSinceLaunchMs"][-1], 4200)
 
+    def test_slow_dispatches_must_complete_inside_each_input_deadline(self):
+        def run(delay):
+            log = START + CPU + "ack_method wm-gettext-v1\n"
+            log += "".join(f"ack {i} {delay} {i * 3100}\n" for i in range(1, 22))
+            return windows.parse(log, "input", True, False, [], {})
+
+        self.assertEqual(run(750)["input_p50_ms"], 750)
+        self.assertEqual(run(2999.75)["input_p50_ms"], 2999.75)
+        with self.assertRaisesRegex(ValueError, "timing"):
+            run(3000)
+
     def test_reject_old_or_ambiguous_acknowledgement_method(self):
         for method in ("", "ack_method cached\n", "ack_method wm-gettext-v1\n" * 2):
             records = method + ACKS.split("\n", 1)[1]
