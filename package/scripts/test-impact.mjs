@@ -218,7 +218,7 @@ const desktopHeaders = new Set([
 	"appearance_observer", "webkit_session_network", "webview2_session_network", "power", "tray", "tray_menu", "native_image", "image_codec", "tray_image",
 ]);
 function desktopBridge(file) {
-	if (!file.startsWith(native)) return false;
+	if (!file.startsWith(native) || cefDecoderHeaders.has(file)) return false;
 	const name = path.basename(file).split(".")[0];
 	return desktopHeaders.has(name) || /^(?:webview2?|webkit|cef|session)_(?:downloads?|output|resources|network)(?:_|$)/.test(name);
 }
@@ -233,9 +233,12 @@ const cefBuild = cefTests + "build_cef_output.sh";
 const cefResources = cefTests + "run_cef_resources.sh";
 const retentionTest = cefTests + "test_cef_output_retention.py";
 const retentionProbe = cefTests + "cef_output_retention.py";
-const cefProbes = [native + "shared/cef_viewport_png_test.cpp", cefTests + "cef_output_test.cpp",
-	cefTests + "cef_output_wrapper_test.cpp", cefTests + "cef_resources_test.cpp"];
-const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated, cefResources, retentionProbe, retentionTest,
+const cefDecoders = ["cef_viewport_png", "cef_output_bytes"].map(name => native + "shared/" + name);
+const cefDecoderHeaders = new Set(cefDecoders.map(file => file + ".h"));
+const cefProbes = new Set([...cefDecoders.map(file => file + "_test.cpp"), cefTests + "cef_output_test.cpp",
+	cefTests + "cef_output_wrapper_test.cpp", cefTests + "cef_resources_test.cpp"]);
+const cefFixtures = new Set([...cefProbes, native + "shared/cef_output_pdf_fixture.h",
+	cefTests + "cef_output_fixture.h", cefBuild, cefIsolated, cefResources, retentionProbe, retentionTest,
 	cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile"]);
 const linuxCefLifecycle = "package/scripts/test-linux-cef-lifecycle.mjs";
 const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
@@ -509,7 +512,6 @@ featureEdges.push(
 	...[native + "macos/ui_text.cpp", "package/build.ts", wrapperManifest, wrapperFlags].map(input => [input, macTextTest]),
 	// The isolated verifier links both vendor CEF and the staged wrapper.
 	// It does not run the Kitchen app or depend on its VM launcher.
-	...cefProbes.map(input => [input, cefBuild]),
 	...[cefBuild, cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile",
 		...linuxWrapperInputs, native + "linux/cef_loader.cpp", native + "linux/cef_process_helper_linux.cpp",
 		"package/scripts/verify-linux-elf-abi.js", src + "shared/build-dependencies.ts"]
@@ -1455,6 +1457,16 @@ function reverseGraph(files, inputPaths, includes) {
 		if (file === cefIsolated && /\bpython3 -B -m unittest -q test_cef_output_retention\b/.test(body.replace(/#.*/g, ""))) {
 			local("test_cef_output_retention.py");
 		}
+		// The decoder changed names when PDF support joined PNG capture.
+		// Only credit sources actually compiled by this revision's Linux script.
+		if (file === cefBuild) {
+			const commands = body.replace(/#.*/g, "").replace(/\\\r?\n/g, " ").split("\n");
+			for (const line of commands) {
+				const [compiler, ...args] = line.trim().split(/\s+/).map(arg => arg.replace(/^["']|["']$/g, ""));
+				if (!["${CXX:-c++}", "$CXX", "c++", "clang++", "g++"].includes(compiler)) continue;
+				for (const arg of args) if (cefProbes.has(path.join(cefTests, arg))) local(arg);
+			}
+		}
 		// The standalone runner predates the isolated release step. Record the
 		// local command as evidence without attributing it to the later suite.
 		if (file === cefResources && body.replace(/#.*/g, "").includes("cef_resources_test.cpp")) local("cef_resources_test.cpp");
@@ -2030,7 +2042,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 		if (dataFixtures.has(file) || desktopBridge(file) ||
 			[textBitmap, macWrapperScript, native + "macos/ui_text.cpp", wrapperFlags].includes(file) ||
 			file.startsWith(native + "shared/wgpu_") || linuxHarness.test(file) ||
-			cefFixtures.has(file) || file === native + "shared/cef_viewport_png.h" ||
+			cefFixtures.has(file) || cefDecoderHeaders.has(file) ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||
 			(!base.files.has(file) && !head.files.has(file)) ||
