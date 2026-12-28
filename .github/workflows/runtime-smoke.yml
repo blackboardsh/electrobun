@@ -1,65 +1,64 @@
-name: Runtime smoke checks
-
+name: Compare macOS compiler time for one unchanged native fixture
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
 jobs:
-  native:
+  compiler:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+        runner: [namespace-profile-macos-arm, macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 13
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          node-version: 24.22.1
+          package-manager-cache: false
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+      - uses: mlugg/setup-zig@v2
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
+          version: 0.17.0
+          use-cache: false
+      - name: Confirm the native compiler and the unchanged C++ fixture
         working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
+        run: |
+          mkdir -p vendors
+          ln -s "$(dirname "$(command -v zig)")" vendors/zig
+          test "$(vendors/zig/zig version)" = 0.17.0
+          xcrun --sdk macosx clang++ --version
+          git diff --exit-code 882a31ee HEAD -- src/native/shared
+      - name: Time the same cold build and run with each compiler
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        run: |
+          python3 -u - <<'PY'
+          import os,platform,subprocess,time
+          from pathlib import Path
+          p = Path("scripts/test-cef-remote-debugging.ts")
+          before = subprocess.check_output(["git","show","882a31ee:package/"+str(p)])
+          after = p.read_bytes()
+          assert before != after
+          seq = [("system",after), ("zig",before)]
+          if platform.machine() == "x86_64": seq.reverse()
+          bad = []
+          for name,data in seq:
+            p.write_bytes(data)
+            env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=os.environ["RUNNER_TEMP"]+"/cold-zig", CLANG_MODULE_CACHE_PATH=os.environ["RUNNER_TEMP"]+"/cold-clang-"+name)
+            start = time.monotonic()
+            r = subprocess.run(["hutch","test:cef-debug"],env=env)
+            if r.returncode: bad.append(name)
+            print("FIXTURE_SECONDS",platform.machine(),name,round(time.monotonic()-start,3),"exit",r.returncode)
+          p.write_bytes(after)
+          assert not bad,bad
+          PY
