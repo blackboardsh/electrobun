@@ -289,6 +289,16 @@ const warmWorkflow = ".github/workflows/zig-cache.yml";
 const perfRunner = perf + "run.mjs";
 const appBench = perf + "app/";
 const studio = appBench + "studio.py";
+const webviewWorkflow = ".github/workflows/webview-performance.yml";
+const webviewBench = perf + "webview/";
+const webviewDriver = webviewBench + "paired.py";
+const webviewContract = webviewBench + "test_paired.py";
+const webviewFixture = webviewBench + "fixture/";
+const webviewModules = new Map([
+	["paired", webviewDriver], ["bundles", webviewBench + "bundles.py"], ["tree", webviewBench + "tree.py"],
+	["linux", appBench + "linux.py"], ["studio", studio], ["metal", appBench + "metal.py"],
+]);
+const webviewCode = new Set(webviewModules.values());
 const rpcBench = perf + "rpc/bench.mjs";
 const bindingBench = perf + "bindings/bench.mjs";
 const bindingSource = perf + "bindings/bench.zig";
@@ -715,12 +725,12 @@ function snapshot(cwd, commit) {
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		const file = record.slice(i + 1);
 		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/") ||
-			file.startsWith(uiData)) inputPaths.add(file);
+			file.startsWith(uiData) || file.startsWith(webviewFixture)) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
 		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction || file === cefWarmer ||
-		file === namespaceAction || file === managedAction || file === warmWorkflow) && mode.startsWith("100"));
+		file === namespaceAction || file === managedAction || file === warmWorkflow || file === webviewWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -805,6 +815,40 @@ function managedCompilerChecks(files, consumers, edge, checks, register, command
 	}
 }
 
+// The dispatch builds canaries from published kits. The report workflow
+// runs the Python contracts with synthetic receipts, without building apps.
+function webviewChecks(files, manual, report, register, edge) {
+	const python = new Set(manual.map(line => /^(?:dbus-run-session\s+--\s+)?python3\s+-B\s+(\S+)/.exec(line)?.[1]));
+	const runs = file => files.has(file) && python.has(file);
+	const measure = runs(webviewDriver);
+	const discover = files.has(webviewContract) && report.includes("python3 -B -m unittest discover -s " + perf + "webview");
+	if (!measure && !discover) return;
+	for (const file of [webviewDriver, webviewContract]) {
+		if (measure && runs(file)) {
+			register(webviewWorkflow, "webview-performance", ["linux"], file);
+			register(file, "webview-performance", ["linux"], file);
+		}
+		for (const [, name] of (files.get(file) ?? "").matchAll(/^(?:import |from )(\w+)\b/gm)) {
+			const module = webviewModules.get(name);
+			if (module && files.has(module)) edge(module, file);
+		}
+	}
+	if (discover) {
+		register(perfWorkflow, "performance-contracts", ["linux"], webviewContract);
+		register(webviewContract, "performance-contracts", ["linux"], webviewContract);
+	}
+	if (!measure) return;
+	const published = appBench + "published.mjs";
+	if (manual.some(line => /^import\s*\{\s*stage\s*\}\s*from\s*["']\.\/package\/scripts\/perf\/app\/published\.mjs["']/.test(line)) &&
+		manual.some(line => /\bawait stage\(/.test(line)) && files.has(published)) edge(published, webviewDriver);
+	if (manual.includes("- uses: ./.github/actions/install-hutch")) edge(".github/actions/install-hutch/action.yml", webviewDriver);
+	// As with Studio, a runtime change warrants a comparison using a kit
+	// built from that revision. These binaries are verified before timing.
+	for (const file of ["launcher/main.zig", "core/main.zig", "native/linux/nativeWrapper.cpp"]) {
+		if (files.has(src + file)) edge(src + file, webviewDriver);
+	}
+}
+
 // Keep workflow changes separate from the narrower inputs to individual
 // jobs. For example the desktop driver affects the entire smoke matrix,
 // whereas the script that prepares a Windows session only affects Windows.
@@ -869,6 +913,7 @@ function workflowChecks(files, consumers, edge) {
 		register(launcherWorkflow, "core-sidecars", ["linux", "macos"]);
 
 	const perfCommands = commands(perfWorkflow);
+	webviewChecks(files, commands(webviewWorkflow), perfCommands, register, edge);
 	linkCommands(perfWorkflow, perfCommands, [zigBench, perf + "windows/zig-build.test.mjs", appBench + "published.mjs", rpcBench]);
 	if (perfCommands.some(line => /^python3? -B -m unittest discover -s package\/scripts\/perf\/app$/.test(line) ||
 		(line.startsWith("node --test ") && line.includes("package/scripts/perf/*.test.mjs"))))
@@ -1269,7 +1314,22 @@ function reverseGraph(files, inputPaths, includes) {
 	// Some tests read source or compile a fixture via paths assembled from fragments.
 	// Use all matching filenames as an overestimate and report these tests as evidence.
 	const byName = new Map();
+	const bundles = webviewModules.get("bundles");
+	const copyFixture = /^\s*shutil\.copytree\(FIXTURE,\s*project\)/m.test(files.get(bundles) ?? "");
+	if (copyFixture) {
+		for (const input of inputPaths ?? []) if (input.startsWith(webviewFixture) && !files.has(input)) edge(input, bundles);
+	}
 	for (const file of files.keys()) {
+		// The packaged WebView workload is copied as a directory. Its main.ts
+		// and electrobun.config.ts are unrelated to other template fixtures.
+		if (file.startsWith(webviewFixture)) {
+			if (copyFixture) {
+				edge(file, bundles);
+				if (/\bfrom\s*["']electrobun\/main["']/.test(files.get(file))) edge(src + "sdks/main/index.ts", file);
+				if (/\bfrom\s*["']electrobun\/view["']/.test(files.get(file))) edge(src + "browser/index.ts", file);
+			}
+			continue;
+		}
 		// This action is its own project. Its cache and manifest names are
 		// also used by unrelated workflows and scratch projects. The exact
 		// consumers are registered above, including the release pin check.
@@ -1816,8 +1876,8 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					for (const suite of ["spark-scene", "spark-host"]) probe(suite, ["linux", "win"]);
 				}
 				if (file === zigBench || zigBenchTests.includes(file)) probe("windows-zig", ["win"]);
-				// The Linux report runs all Node contracts and discovers Python tests
-				// under app only. Windows separately exercises its native probes.
+				// The WebView discovery command is versioned independently above.
+				// Windows separately exercises its native probes.
 				if ((file.startsWith(perf) && file.endsWith(".test.mjs")) ||
 					(file.startsWith(appBench + "test_") && file.endsWith(".py"))) {
 					probe("performance-contracts", ["linux"]);
@@ -2021,6 +2081,15 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					suggest("desktop-smoke");
 				}
 				for (const next of consumers ?? []) {
+					// Only imported Python code can change the offline contract.
+					// Studio's workloads, the Spark UI host's wrapper contract and
+					// the other workflow calling stage() are separate consumers.
+					if (next === webviewContract && !webviewCode.has(input)) continue;
+					if (next === webviewDriver) {
+						if (input === perfWorkflow || parents.get(file) === uiHost) continue;
+						if (file === studio && input !== studio &&
+							(input !== webviewModules.get("metal") || !/^import metal\b/m.test(tree.files.get(studio)))) continue;
+					}
 					// A Windows-only setup step does not feed every release job.
 					if ((file === desktopSetup || file === desktopShell) && desktopWorkflows.has(next)) {
 						suggest(desktopWorkflows.get(next), ["win"], true, next);

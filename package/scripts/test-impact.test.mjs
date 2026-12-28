@@ -2806,6 +2806,86 @@ test("a release over 500 paths keeps full fallback and both revisions' evidence 
 	assert.deepEqual(new Set(r.recommendations.map(s => s.platform + "/" + s.suite)), union);
 });
 
+test("packaged WebView measurements follow workload and kit inputs without claiming offline or release coverage", () => {
+	const perf = "package/scripts/perf/";
+	const web = perf + "webview/";
+	const fixture = web + "fixture/";
+	const driver = web + "paired.py";
+	const contract = web + "test_paired.py";
+	const bundles = web + "bundles.py";
+	const workflow = ".github/workflows/webview-performance.yml";
+	const report = ".github/workflows/performance.yml";
+	const stage = perf + "app/published.mjs";
+	const verify = "package/scripts/verify-architecture-devkit.mjs";
+	const workload = ["main.ts", "view.ts", "electrobun.config.ts", "view.html"].map(name => fixture + name);
+	const tree = trackedFiles(workflow, report, driver, contract, bundles, stage, verify, ...workload.slice(0, 3));
+	tree.inputPaths = new Set([workload[3], ".github/actions/install-hutch/action.yml"]);
+	const runtime = ["launcher/main.zig", "core/main.zig", "native/linux/nativeWrapper.cpp"].map(f => src + f);
+	const main = src + "sdks/main/index.ts";
+	const view = src + "browser/index.ts";
+	for (const file of [...runtime, main, view, src + "ui-core/src/host/electrobun.zig"]) tree.files.set(file, "");
+	tree.files.set("templates/template-manifests.test.ts", 'read("main.ts"); read("electrobun.config.ts")');
+	for (const chain of [...workload.map(file => [file, bundles, driver]), ...runtime.map(file => [file, driver]),
+		[main, workload[0], bundles, driver], [view, workload[1], bundles, driver], [verify, stage, driver],
+		[".github/actions/install-hutch/action.yml", driver]]) {
+		const r = analyze(tree, tree, [chain[0]]);
+		assert.deepEqual(targets(r, "webview-performance"), ["linux"]);
+		assert.deepEqual(r.recommendations.find(item => item.suite === "webview-performance").chain, chain);
+		assert.ok(r.testFiles.includes(driver) && !r.testFiles.includes(contract));
+		if (workload.includes(chain[0])) {
+			assert.equal(r.recommendations.length, 1, chain[0]);
+			assert.ok(r.fallback.length && r.advisoryOnly);
+			assert.equal(r.requiredCoverage, "full");
+		}
+	}
+	const dispatch = analyze(tree, tree, [workflow]);
+	assert.deepEqual(dispatch.recommendations.map(item => item.suite), ["webview-performance"]);
+	assert.deepEqual(dispatch.testFiles, [driver, contract]);
+	const reportOnly = analyze(tree, tree, [report]);
+	assert.deepEqual(targets(reportOnly, "webview-performance"), []);
+	assert.ok(reportOnly.testFiles.includes(contract));
+	assert.deepEqual(targets(analyze(tree, tree, [src + "ui-core/src/host/electrobun.zig"]), "webview-performance"), []);
+});
+
+test("WebView Python imports follow dispatch and offline discovery separately on both revisions", () => {
+	const perf = "package/scripts/perf/";
+	const web = perf + "webview/";
+	const app = perf + "app/";
+	const workflow = ".github/workflows/webview-performance.yml";
+	const report = ".github/workflows/performance.yml";
+	const driver = web + "paired.py";
+	const contract = web + "test_paired.py";
+	const shared = [app + "studio.py", app + "linux.py", app + "metal.py"];
+	const modules = [web + "bundles.py", web + "tree.py", driver, contract, ...shared];
+	const active = trackedFiles(workflow, report, ...modules);
+	const inactive = { revision: "local", files: new Map(active.files) };
+	for (const file of [workflow, report]) inactive.files.set(file, active.files.get(file).replace(/^/gm, "# "));
+	for (const input of modules) {
+		assert.deepEqual(targets(analyze(inactive, inactive, [input]), "webview-performance"), []);
+		for (const [base, head] of [[active, inactive], [inactive, active]]) {
+			const result = analyze(base, head, [input]);
+			for (const suite of ["webview-performance", "performance-contracts"]) {
+				assert.deepEqual(targets(result, suite), ["linux"], input);
+				assert.equal(result.recommendations.find(r => r.suite === suite).revision, active.revision);
+			}
+			assert.ok(result.testFiles.includes(contract), input);
+		}
+	}
+	const offline = { revision: "report", files: new Map(active.files) };
+	offline.files.delete(workflow);
+	assert.deepEqual(analyze(offline, offline, [driver]).recommendations.map(r => r.suite), ["performance-contracts"]);
+	const manual = { revision: "manual", files: new Map(active.files) };
+	manual.files.delete(report);
+	assert.deepEqual(analyze(manual, manual, [driver]).recommendations.map(r => r.suite), ["webview-performance"]);
+	for (const key of [perf + "run.mjs", app + "editor/main.ts", app + "input/driver.m", app + "windows.py",
+		"templates/spark-ui-kitchen-sink/view.html", src + "hop/native/main.zig", src + "native/win/nativeWrapper.cpp"]) {
+		active.files.set(key, "");
+		const result = analyze(active, active, [key]);
+		assert.deepEqual(targets(result, "webview-performance"), [], key);
+		assert.ok(!result.testFiles.includes(contract), key);
+	}
+});
+
 test("Studio follows packaged code and workload files while keeping driver changes on their native hosts", () => {
 	const perf = "package/scripts/perf/";
 	const app = perf + "app/";
