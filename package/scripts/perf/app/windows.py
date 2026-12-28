@@ -15,6 +15,8 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
     required = {"spawn_ms", "mount_ms", "mounted_view_ms"}
     if cpu:
         required.add("bitmap_submit_ms")
+    elif fixture != "studio":
+        required.add("hit_ready_ms")
     if idle:
         required.update(("idle_ms", "cpu_percent", "rss_bytes", "private_commit_bytes"))
     if fixture == "editor":
@@ -74,8 +76,11 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
     if method != ("wm-gettext-v1" if replies else None):
         raise ValueError("Unexpected Windows acknowledgement method")
     if replies:
-        previous = values.get("caret_ready_ms", values["mounted_view_ms"])
-        if previous < values["mounted_view_ms"]:
+        hit = values.get("hit_ready_ms", values["mounted_view_ms"])
+        if hit < values["mounted_view_ms"]:
+            raise ValueError("Hit test preceded the visible Windows view")
+        previous = values.get("caret_ready_ms", hit)
+        if previous < hit:
             raise ValueError("Invalid Windows editor setup time")
         for _, duration, timestamp in replies:
             if duration >= 3000 or duration > timestamp - previous + 0.00001:

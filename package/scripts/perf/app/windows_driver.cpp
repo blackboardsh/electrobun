@@ -68,9 +68,9 @@ struct Surface {
 
 // Poll only while awaiting launch markers and asynchronous title changes.
 // Avoid Sleep(1)'s ~16 ms quantization without changing the system timer.
-static void pauseProbe(HANDLE timer) {
+static void pauseProbe(HANDLE timer, int halfMilliseconds = 1) {
     LARGE_INTEGER due{};
-    due.QuadPart = -5000; // 0.5 ms nominal
+    due.QuadPart = -5000LL * halfMilliseconds;
     check(SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
           WaitForSingleObject(timer, 2000) == WAIT_OBJECT_0, "Probe timer");
 }
@@ -100,12 +100,32 @@ static std::string caption(const std::wstring& text) {
     throw observed == previous ? "Missing guest acknowledgement" : "Unexpected guest acknowledgement";
 }
 
-static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_point start) {
+// Hop ready proves the guest is mounted, but the native scheduler can still
+// be waiting for its first WM_PAINT. Wait for hit testing on the real target.
+// Never resend a click, key, or edit, even if its acknowledgement is late.
+static void awaitHit(const Surface& target, HANDLE timer, Clock::time_point start) {
+    const auto began = Clock::now();
+    for (unsigned i = 0; ; ++i) {
+        check(ms(began) < 3000, "Timed out waiting for first hit test");
+        target.send(WM_MOUSEMOVE, 0, MAKELPARAM(80 + (i & 1), 80));
+        const double remaining = 3000 - ms(began);
+        check(remaining >= 1, "Timed out dispatching first hit test");
+        const auto title = target.title(static_cast<UINT>(remaining));
+        check(ms(began) < 3000, "Timed out reading first hit test");
+        if (title == L"Spark pointer ready") break;
+        check(title == L"Spark probe 0", "Unexpected reply during first hit test");
+        pauseProbe(timer, 8); // 4 ms nominal, no system timer changes
+    }
+    std::printf("hit_ready_ms %.6f\n", ms(start));
+}
+
+static void input(const Surface& target, bool editor, bool forceCpu, HANDLE timer, Clock::time_point start) {
     constexpr UINT deadlineMs = 3000;
     std::puts("ack_method wm-gettext-v1");
     // The owner can still be drawing its first frame on a software adapter.
     const auto initial = target.title(deadlineMs);
     if (initial != L"Spark probe 0") failReply(target, editor, 0, L"", L"Spark probe 0", initial, ms(start));
+    if (!forceCpu) awaitHit(target, timer, start);
     const LPARAM point = MAKELPARAM(80, 80); // interior of the 410x290 button
     if (editor) {
         // Saturate at the top irrespective of trailing empty-line layout.
@@ -119,7 +139,8 @@ static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_
     for (int n = 1; n <= 21; ++n) {
         if (n > 1) Sleep(33);
         const auto expected = L"Spark probe " + std::to_wstring(n);
-        const auto previous = L"Spark probe " + std::to_wstring(n - 1);
+        const std::wstring previous = n == 1 && !forceCpu ? L"Spark pointer ready" :
+                                      L"Spark probe " + std::to_wstring(n - 1);
         const auto sent = Clock::now();
         if (editor) {
             // VK_PACKET clears the WM_CHAR suppression from the navigation key.
@@ -304,7 +325,7 @@ static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle
     }
     std::printf("mounted_view_ms %.6f\n", ms(start));
     if (!forceCpu) std::puts("mount_method visible-hwnd-v1");
-    if (fixture != L"studio") input(target, fixture == L"editor", timer, start);
+    if (fixture != L"studio") input(target, fixture == L"editor", forceCpu, timer, start);
     if (settle) Sleep(settle);
     if (idle) {
         const auto before = cpu(child);

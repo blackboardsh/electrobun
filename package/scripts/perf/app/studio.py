@@ -101,7 +101,7 @@ def install_input_driver(app, editor=False, metal_timing=False):
         subprocess.run(command, check=True, stdout=sys.stderr, timeout=60)
 
 
-def compile_fixture(kit, work, template, env):
+def compile_fixture(kit, work, template, env, *, windows_hit_test=False):
     resources = work / "resources"
     resources.mkdir()
     for name in ("view.html", "style.css"):
@@ -112,7 +112,28 @@ def compile_fixture(kit, work, template, env):
         view = resources / "view.html"
         html = view.read_text().replace("DOCUMENT", editor_document().replace("{", "{openBrace}"))
         view.write_bytes(html.encode("utf-8"))  # Keep the caret byte offset independent of host newlines.
-    subprocess.run(["node", kit / "hop-compiler.mjs", template / "main.ts", resources / "main.wasm"],
+    entry = template / "main.ts"
+    if windows_hit_test:
+        # Automatic Windows kits can report mount before the first layout.
+        # Record a positive hit on the actual control before its single click
+        # or caret setup. Both kits share this compiled guest and its markup.
+        view = resources / "view.html"
+        element = {INPUT: "<button ", EDITOR: "<textarea "}[template]
+        markup = view.read_text(encoding="utf-8")
+        if markup.count(element) != 1:
+            raise ValueError("Expected one Windows input target")
+        view.write_bytes(markup.replace(element, element + "onpointermove={probeHit} ").encode())
+        guest = entry.read_text(encoding="utf-8")
+        entry = work / "main.ts"
+        entry.write_bytes((guest + """
+let probeReady = false
+export function probeHit(): void {
+  if (probeReady || count != 0) return
+  probeReady = true
+  setTitle("Spark pointer ready")
+}
+""").encode())
+    subprocess.run(["node", kit / "hop-compiler.mjs", entry, resources / "main.wasm"],
                    check=True, stdout=sys.stderr, env=env, timeout=120)
     return resources
 
@@ -446,7 +467,8 @@ def main():
         work = Path(folder).resolve()
         # Compile once to keep compiler changes out of runtime comparisons.
         compiler = kits.get("baseline", kits["candidate"])
-        resources = compile_fixture(compiler, work, instrument or TEMPLATE, env)
+        resources = compile_fixture(compiler, work, instrument or TEMPLATE, env,
+                                    windows_hit_test=bool(target_os == "win" and instrument and not args.cpu))
         workload = {name: digest(resources / name) for name in ("main.wasm", "style.css", "view.html")}
         apps = {role: build(kit, work / role, modes, resources, workload, env, instrument, args.metal_timing, target_os)
                 for role, kit in kits.items()}

@@ -65,7 +65,7 @@ class WindowsTest(unittest.TestCase):
         ]:
             with self.subTest(records=records):
                 evidence = {}
-                values = windows.parse(START + AUTO + records.rstrip() + "\n" + ACKS, "input", False, False, [], evidence)
+                values = windows.parse(START + AUTO + records.rstrip() + "\nhit_ready_ms 40\n" + ACKS, "input", False, False, [], evidence)
                 self.assertEqual(values["mounted_view_ms"], 32)
                 self.assertEqual(values["first_interactive_ms"], 200)
                 self.assertEqual(evidence["mountMethod"], "visible-hwnd-v1")
@@ -82,6 +82,20 @@ class WindowsTest(unittest.TestCase):
         for records in ["d3d12_submit_ms 35\nrenderer d3d12", "bitmap_submit_ms 30\nrenderer unknown"]:
             with self.subTest(records=records), self.assertRaises(ValueError):
                 windows.parse(START + AUTO + records, "studio", False, False, None, {})
+
+    def test_auto_input_requires_a_hit_before_one_complete_input_sequence(self):
+        auto = START + AUTO + "renderer unknown\n"
+        setup = "hit_ready_ms 64\ncaret_ready_ms 100\n"
+        values = windows.parse(auto + setup + ACKS, "editor", False, False, [], {})
+        self.assertEqual(values["hit_ready_ms"], 64)
+        self.assertEqual(values["first_interactive_ms"], 200)
+        for bad in ("", "hit_ready_ms 31\n", "hit_ready_ms 101\n", "hit_ready_ms 90\n" * 2):
+            with self.subTest(hit=bad), self.assertRaises(ValueError):
+                windows.parse(auto + bad + "caret_ready_ms 100\n" + ACKS, "editor", False, False, [], {})
+        with self.assertRaises(ValueError):
+            windows.parse(auto + "hit_ready_ms 105\n" + ACKS, "input", False, False, [], {})
+        with self.assertRaises(ValueError):
+            windows.parse(START + CPU + "hit_ready_ms 50\n" + ACKS, "input", True, False, [], {})
 
     def test_warmup_ack_excluded_from_distribution(self):
         for fixture, setup in [("input", ""), ("editor", "caret_ready_ms 100\n")]:
