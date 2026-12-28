@@ -18,7 +18,7 @@ const library = dlopen(process.argv[2]!, {
   sendHostMessageToWebviewViaTransport: { args: ["u32", "cstring"], returns: "bool" },
   popNextQueuedHostMessage: { args: ["ptr"], returns: "ptr" },
   popQueuedHostMessageBatch: { args: ["u32", "ptr"], returns: "ptr" },
-  setHostMessageWakeHandler: { args: ["ptr"], returns: "u32" },
+  setHostMessageWakeHandler: { args: ["ptr", "bool"], returns: "u32" },
   getHostTransportDebugJSON: { args: [], returns: "ptr" },
   freeCoreString: { args: ["ptr"], returns: "void" },
   getHostMessageWakeupReadFD: { args: [], returns: "int" },
@@ -47,7 +47,7 @@ function detachWakeHandler() {
   // Bun may already have posted callbacks. Keep the callback rooted by the
   // exit listener for the lifetime of this process, even after detaching.
   if (!callback || !attached) return;
-  if (core.setHostMessageWakeHandler(null) !== 0) throw new Error("Failed to detach the host wake handler");
+  if (core.setHostMessageWakeHandler(callback.ptr, false) !== 0) throw new Error("Failed to detach the host wake handler");
   attached = false;
 }
 
@@ -103,7 +103,7 @@ if (process.argv[5] === "callback") {
     if (attached) drainCallbackTurn();
   }, { args: [], returns: "void", threadsafe: true });
   process.once("exit", detachWakeHandler);
-  if (!callback.ptr || core.setHostMessageWakeHandler(callback.ptr) !== 0) throw new Error("Failed to register the host wake handler");
+  if (!callback.ptr || core.setHostMessageWakeHandler(callback.ptr, true) !== 0) throw new Error("Failed to register the host wake handler");
   attached = true;
 }
 const preload = core.testHostTransportPreload(2);

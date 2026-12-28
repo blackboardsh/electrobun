@@ -67,6 +67,7 @@ test("Cottontail uses its own readiness stream despite a Bun compatibility versi
   assert.equal(state.drains, 2);
   state.socket.emit("error", { code: "EAGAIN" });
   state.socket.emit("close");
+  state.socket.emit("data"); // A late stream event must not race the fallback.
   assert.equal(state.destroyed, true);
   assert.equal(state.intervals, 1, "A failed stream must start exactly one fallback");
   state.tick();
@@ -511,6 +512,17 @@ test("Bun: background queue wakes survive idle, yield during bursts and detach c
     socket?.close();
     await peer.stop();
   }
+});
+
+test("Bun: the host wake alone keeps an idle SDK worker alive until detach", () => {
+  const { binary, library } = runtimeFixtures.get("Bun");
+  const fixture = join(packageRoot, "scripts", "fixtures", "core-host-wake-lifetime.ts");
+  const result = spawnSync(binary, [fixture, library], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, killSignal: "SIGKILL",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `Bun wake worker failed (${result.signal}): ${result.stderr}`);
+  assert.equal(result.stdout.trim(), "delivered twice; detached and exited");
 });
 
 if (runtimeNames.includes("Cottontail")) {
