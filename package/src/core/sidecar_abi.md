@@ -43,8 +43,10 @@ Duplicate object fields, embedded NULs and unknown fields are invalid.
 The process executable determines the location of
 `../Resources/sidecars/sidecars.json`. The bundle supplies the executable,
 working directory, allowed environment names and argument policy. The helper
-gets the requested environment without inheriting the app's secrets. There
-is no shell expansion. Unknown helpers or forbidden options return denied,
+gets the requested environment without inheriting the app's secrets.
+For Cottontail on Windows the supervisor also supplies `SystemRoot` from
+`GetSystemWindowsDirectoryW` unless the caller supplies a permitted value.
+There is no shell expansion. Unknown helpers or forbidden options return denied,
 missing files or incompatible manifests return unavailable, and the 16-child
 limit returns would_block. Release a handle to free a slot. Start failures
 are separate from a successful launch followed by a nonzero exit.

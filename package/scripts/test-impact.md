@@ -83,9 +83,19 @@ steps. They do not imply that a job already runs in release CI.
   `test:zig-webview-observations` from `kitchen`. Each task builds a separate
   fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.
 - `spark-sdk` covers the portable SDK, projected Zig host and native runner
-  build arguments in the Linux x64 build. `spark-native-build` also records
+  build arguments in the Linux x64 build. It also covers Cursor Bunny
+  through the archived compiler and guest workers, plus the native fuel
+  meter. The meter uses the revision’s literal list of template directories,
+  their top-level TypeScript sources, the Spark SDK and the release build’s
+  zwasm checkout. An unreadable list retains all Spark template sources and
+  records fallback. `spark-native-build` also records
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
+- `linux/spark-bindings` includes the template catalog, 3D, tab and scene
+  tests. Individual Remix tests recompile edits from the original main and
+  artwork modules. Tab Browser also supplies the Kitchen tabs fixture.
+  The browser kit build includes compilation and archiving, so a failure
+  of the enclosing step cannot identify a particular test.
 - The planner reads literal wrapper source lists from each revision of
   `package/scripts/native-wrapper-build.mjs` without running the module.
   A moved unit retains both sets of consumers. An unreadable list or a
@@ -105,14 +115,25 @@ steps. They do not imply that a job already runs in release CI.
   the Spark host and both Linux release builds. Windows timer fixtures run
   in the native diagnostic and desktop validation. AppKit timer coverage
   shares the macOS WebView focus harness.
-- `spark-metal-presenters` covers the two macOS pixel tests and checks the
-  scheduling hook in the staged Dawn library even on a host without a GPU.
+- `macos/spark-managed-updates` follows the staged release kit, local AOT
+  host, helper and scripted AppKit decisions. Only Apple Silicon runs the
+  installed update and state restoration step. The separate Linux menu
+  fixture runs via `spark-host` with the shared JSON menu parser.
+- `spark-metal-presenters` covers the AppKit menu, pointer passthrough and
+  two macOS pixel tests. It also checks the scheduling hook in the staged
+  Dawn library even on a host without a GPU.
   `spark-native-presenters` follows the Linux and Windows fixtures separately
   through their shared launcher. A shared bitmap header or staged shader
   change reaches both. The Linux-only `spark-x11-exposure` runs the staged
   app on a private Xvfb display and checks the pixels after two kinds of
   exposure in automatic and forced CPU modes. The `spark-host` suite also tests retained
-  frame recovery after a lost submission.
+  frame recovery after a lost submission. Its manual Linux job runs the
+  compiled AOT bridge with pinned WABT, independently of the offline compiler
+  checks. The planner follows the guest, bridge, compiler and workflow inputs.
+- `packaged-parents` and `packaged-helpers` are separate manual checks for
+  an exact release tag. Their fixtures, build inputs and SDK dependencies
+  map to the [sidecar matrix](packaged-sidecars/README.md). Their results
+  do not count as saved release time.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
   fixture and its ray checks, which translate a query shader on macOS.

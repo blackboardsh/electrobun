@@ -65,22 +65,11 @@ static void eb_app_reopen(void) { electrobunAppReopenHandler(); }
 static void eb_quit_requested(void) { electrobunQuitRequestedHandler(); }
 
 #ifdef _WIN32
-static void* eb_dlopen(const char* path) { return (void*)LoadLibraryA(path); }
 static void eb_dlclose(void* lib) { FreeLibrary((HMODULE)lib); }
 static void* eb_dlsym(void* handle, const char* name) { return (void*)GetProcAddress((HMODULE)handle, name); }
-static const char* eb_dlerror(void) {
-	static char message[512];
-	DWORD err = GetLastError();
-	if (err == 0) return "unknown dynamic loader error";
-	DWORD written = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0, message, sizeof(message), NULL);
-	if (written == 0) return "unknown dynamic loader error";
-	return message;
-}
 #else
-static void* eb_dlopen(const char* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
 static void eb_dlclose(void* lib) { dlclose(lib); }
 static void* eb_dlsym(void* handle, const char* name) { return dlsym(handle, name); }
-static const char* eb_dlerror(void) { return dlerror(); }
 #endif
 
 typedef const char* (*eb_last_error_fn)(void);
@@ -678,12 +667,9 @@ func LoadWgpuNative() (*WgpuNative, error) {
 }
 
 func loadWgpuNativeAt(libPath string) (*WgpuNative, error) {
-	pathCString := C.CString(libPath)
-	defer C.free(unsafe.Pointer(pathCString))
-
-	lib := C.eb_dlopen(pathCString)
-	if lib == nil {
-		return nil, fmt.Errorf("failed to open %s: %s", libPath, cConstString(C.eb_dlerror()))
+	lib, err := openNativeLibrary(libPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open %s: %w", libPath, err)
 	}
 
 	native := &WgpuNative{lib: lib}
@@ -838,11 +824,9 @@ func LoadCore() (*Core, error) {
 
 func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 	libPath := filepath.Join(bundlePaths.ExeDir, coreLibraryName())
-	pathCString := C.CString(libPath)
-	defer C.free(unsafe.Pointer(pathCString))
-	lib := C.eb_dlopen(pathCString)
-	if lib == nil {
-		return nil, fmt.Errorf("failed to open %s: %s", libPath, cConstString(C.eb_dlerror()))
+	lib, err := openNativeLibrary(libPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open %s: %w", libPath, err)
 	}
 
 	core := &Core{lib: lib, symbols: make(map[string]unsafe.Pointer)}
@@ -3229,11 +3213,9 @@ func loadGPUUI(path string) (map[string]unsafe.Pointer, error) {
 	if api := gpuUILibs[path]; api != nil {
 		return api, nil
 	}
-	p := C.CString(path)
-	defer C.free(unsafe.Pointer(p))
-	lib := C.eb_dlopen(p)
-	if lib == nil {
-		return nil, fmt.Errorf("GPU UI: %s: %s", path, cConstString(C.eb_dlerror()))
+	lib, err := openNativeLibrary(path)
+	if err != nil {
+		return nil, fmt.Errorf("GPU UI: %s: %w", path, err)
 	}
 	// The host library must stay resident while native callbacks can be queued.
 	api := make(map[string]unsafe.Pointer)

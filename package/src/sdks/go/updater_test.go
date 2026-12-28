@@ -157,6 +157,18 @@ FIXTURE_EXPORT void freeCoreString(char* value) {}
 	if err != nil {
 		t.Fatalf("build ABI fixture: %v\n%s", err, output)
 	}
+	if runtime.GOOS == "windows" {
+		// Move the built DLL so the Core and Dawn tests exercise the loader
+		// independently of the compiler's handling of Unicode output paths.
+		bundle := filepath.Join(dir, "Desktop 雪 🚀")
+		if err := os.Mkdir(bundle, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, coreLibraryName()), filepath.Join(bundle, coreLibraryName())); err != nil {
+			t.Fatal(err)
+		}
+		dir = bundle
+	}
 	core, err := loadCoreFromBundle(BundlePaths{ExeDir: dir, ResourcesDir: filepath.Join(dir, "Resources")})
 	if err != nil {
 		t.Fatal(err)

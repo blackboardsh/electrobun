@@ -108,6 +108,7 @@ try {
       const checks = readFileSync(source, 'utf8')
       source = join(temp, 'tabs.ts')
       writeFileSync(source, app.replace('export function start()', 'function interactiveStart()') + '\n' + checks)
+      copyFileSync(new URL('artwork.ts', template), join(temp, 'artwork.ts'))
       for (const file of ['view.html', 'style.css']) copyFileSync(new URL(file, template), join(resources, file))
       for (const page of ['left', 'right', 'detail']) writeFileSync(
         join(resources, 'app/views/mainview', page + '.html'),

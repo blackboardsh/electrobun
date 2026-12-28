@@ -1,4 +1,4 @@
-// A headless contract test for the actual Hello Spark module. Validate every
+// A headless contract test for the fixed Hello Spark probe. Validate every
 // command, including both names of each menu item and the numeric signals.
 const std = @import("std");
 const Kind = enum { window, tray, menu, checkbox, signal };

@@ -22,6 +22,12 @@ Windows ARM64 context register fix to zwasm, and leaves artifacts there for
 inspection. Omit MATRIX for native tests alone. The matrix only cross-builds
 the zwasm interpreter probe. Windows ARM64 still needs an actual runtime test.
 
+To check the guest commands without building either engine, run
+`node /absolute/path/to/probe/fixture.mjs` from an empty temporary directory.
+It writes four Wasm files and prints their sizes. The fixture uses the current
+Spark SDK with a fixed counter, tray and theme workload so desktop starter
+changes cannot silently change the event benchmark.
+
 ## What the numbers mean
 
 Sample medians from 11 runs on one macOS ARM64 environment.
@@ -32,7 +38,7 @@ Sample medians from 11 runs on one macOS ARM64 environment.
 | WAMR fast interpreter | 280,104 | 2,732 µs | 309 ns | 8.1 ms |
 | zwasm JIT, no imports | 1,045,544 | — | — | 3.2 ms |
 
-Init begins after reading the 726-byte starter. The probes check window,
+Init begins after reading the guest (726 bytes in the original run). The probes check window,
 tray and signal commands in memory. There is no native UI, process startup
 measurement or rendering. Each event sample averages 50,000 guest calls
 including the return signal and validation. The compute fixture adds one

@@ -476,6 +476,52 @@ test "supervised process policy, binary stdio, independent instances and forced 
     try t.expectError(error.Closed, s.start("reader", &.{}, &.{}));
 }
 
+test "Windows supplies SystemRoot only to Cottontail and honors a declared override" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const fixture = t.environ.getAlloc(t.allocator, "ELECTROBUN_SIDECAR_FIXTURE") catch |err| {
+        if (err == error.EnvironmentVariableNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer t.allocator.free(fixture);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const resources = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(resources);
+    try tmp.dir.createDirPath(t.io, "sidecars/_runtimes");
+    try Io.Dir.cwd().copyFile(fixture, tmp.dir, "sidecars/_runtimes/report.exe", t.io, .{});
+    inline for (.{ "cotton", "control" }) |name| {
+        try tmp.dir.createDirPath(t.io, "sidecars/" ++ name);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "sidecars/" ++ name ++ "/report-system-root.js", .data = "" });
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sidecars/sidecars.json", .data =
+        \\{"schemaVersion":1,"target":"
+    ++ manifest.target ++
+        \\","sidecars":{
+        \\ "cotton":{"runtime":"cottontail","executable":"_runtimes/report.exe","entrypoint":"cotton/report-system-root.js","launch":{"allowArgs":false,"env":["SYSTEMROOT"]}},
+        \\ "control":{"runtime":"bun","executable":"_runtimes/report.exe","entrypoint":"control/report-system-root.js","launch":{"allowArgs":false,"env":[]}}}}
+    });
+    var s = try Supervisor.init(t.allocator, t.io, resources, 1);
+    defer s.deinit();
+    const root = try @import("sidecar_windows.zig").systemRoot(t.allocator);
+    defer t.allocator.free(root);
+    try t.expect(std.fs.path.isAbsolute(root));
+    const override = try std.mem.concat(t.allocator, u8, &.{ root, "\\" });
+    defer t.allocator.free(override);
+    for ([_]struct { name: String, env: []const Environment = &.{}, expected: String }{
+        .{ .name = "control", .expected = "<absent>" },
+        .{ .name = "cotton", .expected = root },
+        .{ .name = "cotton", .env = &.{.{ .name = "SYSTEMROOT", .value = override }}, .expected = override },
+    }) |case| {
+        const id = try s.start(case.name, &.{}, case.env);
+        var term: Term = undefined;
+        try t.expectEqual(Status.ok, s.wait(id, timeoutMs(5000), &term));
+        try t.expect(term.success());
+        try collect(&s, id, .stdout, case.expected);
+        try t.expectEqual(Status.ok, s.release(id));
+    }
+}
+
 test "POSIX external child reaping leaves no status or stale process group ownership" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;

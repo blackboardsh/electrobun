@@ -13,6 +13,21 @@ const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
 extern "kernel32" fn InitializeProcThreadAttributeList(?*anyopaque, u32, u32, *usize) callconv(.winapi) win.BOOL;
 extern "kernel32" fn UpdateProcThreadAttribute(*anyopaque, u32, usize, *const anyopaque, usize, ?*anyopaque, ?*usize) callconv(.winapi) win.BOOL;
 extern "kernel32" fn DeleteProcThreadAttributeList(*anyopaque) callconv(.winapi) void;
+extern "kernel32" fn GetSystemWindowsDirectoryW([*]u16, u32) callconv(.winapi) u32;
+
+pub fn systemRoot(a: std.mem.Allocator) ![]u8 {
+    var buf: [win.MAX_PATH]u16 = undefined;
+    const len = GetSystemWindowsDirectoryW(&buf, buf.len);
+    if (len == 0) return error.MissingSystemRoot;
+    if (len < buf.len) return std.unicode.wtf16LeToWtf8Alloc(a, buf[0..len]);
+
+    // On insufficient space Windows reports the size including the terminator.
+    const wide = try a.alloc(u16, len);
+    defer a.free(wide);
+    const written = GetSystemWindowsDirectoryW(wide.ptr, len);
+    if (written == 0 or written >= len) return error.MissingSystemRoot;
+    return std.unicode.wtf16LeToWtf8Alloc(a, wide[0..written]);
+}
 
 // CreateProcessW takes one mutable command line. argv[0] is an executable
 // path. For subsequent CRT arguments double backslashes before literal quotes

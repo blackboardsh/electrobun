@@ -171,6 +171,16 @@ test("release subsets match their local fixture suite without claiming nearby st
 	assert.equal(groupFor("desktop-smoke / smoke (macos-15-intel, macos-x64, x64)", "Upload screenshots and logs"), null);
 });
 
+test("only the Apple Silicon release build exercises installed Spark updates", () => {
+	const step = "Exercise installed Spark update choices, relaunch and saved state";
+	for (const job of ["build (macos-26, darwin, arm64, darwin, macos)", "build (macos-arm64)"]) {
+		assert.equal(groupFor(job, step), "macos/spark-managed-updates");
+		assert.equal(groupFor(job, step + " diagnostics"), null);
+	}
+	for (const job of ["build (macos-15-intel, darwin, x64, darwin, macos)", "build (macos-x64)",
+		"Managed SDK and native core (macos-arm64)", "build (linux-x64)"]) assert.equal(groupFor(job, step), null);
+});
+
 test("standalone release fixtures are attributed only to their own steps and platforms", () => {
 	const mac = "build (macos-15-intel, darwin, x64, darwin, macos)";
 	const win = "build (windows-11-arm, win32, arm64, win, win)";

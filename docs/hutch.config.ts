@@ -1,4 +1,4 @@
-// @hutch cli=0.32.0-canary.10 cottontail=0.7.3
+// @hutch cli=0.32.0-canary.11 cottontail=0.7.3
 export default {
   packageManager: "npm",
   scripts: {

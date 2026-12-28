@@ -70,6 +70,8 @@ export function groupFor(job, step) {
 		return linuxX64Builds.has(job) ? "linux/spark-scene-idle" : null;
 	if (step === "Verify Linux X11 window resize handles")
 		return linuxX64Builds.has(job) ? "linux/test:linux-window-resize-native" : null;
+	if (step === "Exercise installed Spark update choices, relaunch and saved state")
+		return macArm64Builds.has(job) ? "macos/spark-managed-updates" : null;
 	// The reusable producer has no matrix label. Only its Linux contract
 	// tests count here. Compilation, packaging and transfer remain unmapped.
 	if (job === "windows-core / build-core-tests" && step === "Test synchronization package contracts")
@@ -137,6 +139,7 @@ export function collect(run, pages) {
 // expanded Actions matrix tuples. An unknown layout cannot certify a base.
 const coverage = new Map();
 const linuxX64Builds = new Set();
+const macArm64Builds = new Set();
 function requireCheck(suite, step, ...jobs) {
 	if (!coverage.has(suite)) coverage.set(suite, []);
 	coverage.get(suite).push({ step, jobs });
@@ -155,6 +158,7 @@ for (const [runner, os, arch, platform, name, display] of [
 	const linux = os === "linux";
 	const primary = arch === (os === "macos" ? "arm64" : "x64");
 	const build = [`build (${runner}, ${platform}, ${arch}, ${name}, ${os === "windows" ? "win" : os})`, `build (${target})`];
+	if (target === "macos-arm64") for (const job of build) macArm64Builds.add(job);
 	if (primary) {
 		requireCheck("test:managed-services", "Test managed SDKs, native Insights, and lifecycle adapter",
 			`Managed SDK and native core (${target})`);
