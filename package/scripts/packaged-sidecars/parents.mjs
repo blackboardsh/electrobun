@@ -100,12 +100,10 @@ function checkBundle(cwd, sdk, manifest, result, summary) {
   verifyNativeBinaries(paths.sidecars, { ...target, requiredPaths: [declared.executable] })
   const packagedReader = join(paths.sidecars, declared.executable)
   result.readerSha256 = hash(packagedReader)
+  assert.equal(result.readerSha256, summary.readerSha256, 'Dev package changed the prebuilt reader')
   if (mac) {
-    // Signing a nested executable can change its bytes.
     if (modes[sdk]) probe('codesign', ['--verify', '--strict', '--deep', paths.app])
     probe('codesign', ['--verify', '--strict', packagedReader])
-  } else {
-    assert.equal(result.readerSha256, summary.readerSha256)
   }
   return paths.launcher
 }

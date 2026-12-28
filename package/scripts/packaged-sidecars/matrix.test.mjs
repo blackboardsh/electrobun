@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { cleanup, exe, hasOdin, json, parseOnly, projectPrefix, requiredTools } from './common.mjs'
+import { cleanup, exe, hasOdin, json, parseOnly, projectPrefix, reader, requiredTools } from './common.mjs'
 import { selectParents } from './parents.mjs'
 import { makeProject, selectHelpers, verifyHelpers, verifyResults } from './helpers.mjs'
 
@@ -107,6 +107,26 @@ test('a filtered bundle needs exactly its own worker files and runtimes', t => {
   assert.throws(() => check('zig,cottontail,bun'))
   write(sidecars.second.entrypoint, 'different module')
   assert.equal(check('zig,cottontail,bun').expected.size, 3)
+})
+
+test('dev helper packages preserve a prebuilt binary byte for byte', t => {
+  const root = mkdtempSync(join(tmpdir(), 'helper-binary-'))
+  t.after(() => cleanup(root))
+  const paths = { sidecars: join(root, 'sidecars') }
+  const kit = { target: { os: 'macos', arch: 'x64' } }
+  const custom = { launch: { allowArgs: true, env: [] }, runtime: 'binary', executable: 'custom/' + reader }
+  const check = () => verifyHelpers(root, paths, kit, root, selectHelpers('binary').probes)
+  mkdirSync(join(paths.sidecars, 'custom'), { recursive: true })
+  writeFileSync(join(paths.sidecars, 'sidecars.json'), JSON.stringify({
+    schemaVersion: 1, target: 'macos-x64', sidecars: { custom },
+  }))
+  writeFileSync(join(paths.sidecars, 'custom/description.txt'), 'Bundled helper companion\n')
+  writeFileSync(join(root, reader), Buffer.from([0, 2, 255]))
+  const staged = join(paths.sidecars, custom.executable)
+  writeFileSync(staged, Buffer.from([0, 2, 255]))
+  check()
+  writeFileSync(staged, Buffer.from([0, 3, 255]))
+  assert.throws(check, /Dev package changed the custom binary/)
 })
 
 test('only executables using Cottontail on Windows avoid Unicode paths', () => {

@@ -50,6 +50,12 @@ workers to check runtime sharing. Only the `binary` helper and the parent
 suite build the Zig reader. To investigate one host, use
 `parents.mjs --only go`. The Spark host names are `sparkSmall` and `sparkFast`.
 
+The parent suite supplies a signed reader on both Mac architectures.
+It prepares the temporary Intel fixture before packaging because Zig can
+emit an unsigned Intel binary. The helper suite uses the unmodified compiler
+output. Both suites verify byte-for-byte preservation of the prebuilt reader
+in dev packages. Release signing is tested separately in Hutch.
+
 The summary lists supported and selected runtimes. A subset is marked
 partial and must be followed by a full run for comprehensive validation.
 Each command prints its diagnostics directory. The workflow keeps the
