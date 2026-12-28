@@ -37,8 +37,9 @@ sampling. App shutdown performance is outside this trial.
 - The button and editor guests acknowledge each event by changing the window
   title. Each observation sends a bounded `WM_GETTEXT` to the window owner.
   Latency includes synchronous input delivery, guest work and the title request.
-  Only the previous title permits polling within the 3 s acknowledgement
-  deadline. An unexpected reply immediately fails the trial. Compare samples
+  The initial title read allows 3 s for the first draw. Each input has its own
+  3 s deadline shared by delivery and all title reads. Only the previous title
+  permits another read. An unexpected reply immediately fails the trial. Compare samples
   tagged `evidence.ackMethod = "wm-gettext-v1"` separately from older cached
   caption measurements, which could race an update as the title grew.
   The first acknowledgement measures launch to interaction. Twenty

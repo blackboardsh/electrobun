@@ -3850,13 +3850,20 @@ fn runWgpuAdapterContextDeviceTest(state: *AppState) !void {
     var native = try electrobun.WgpuNative.load(state.allocator);
     defer native.close();
 
-    const context = try electrobun.WgpuContext.createForWgpuView(state.core, &native, wgpu_view_id);
-    if (context.instance_ptr == null or context.surface_ptr == null or context.device_ptr == null) {
-        return error.WgpuContextMissingPointers;
-    }
+    // Recreate on the same view. Retiring a context must leave its view live.
+    for (0..2) |_| {
+        var context = try electrobun.WgpuContext.createForWgpuView(state.core, &native, wgpu_view_id);
+        defer context.release(state.core, &native);
+        if (context.view_ptr == null or context.instance_ptr == null or context.surface_ptr == null or
+            context.adapter_ptr == null or context.device_ptr == null)
+            return error.WgpuContextMissingPointers;
 
-    if (context.getQueue(&native) == null) {
-        return error.WgpuQueueMissing;
+        const queue = context.getQueue(&native) orelse return error.WgpuQueueMissing;
+        native.releaseQueue(queue);
+        context.release(state.core, &native);
+        if (context.view_ptr != null or context.instance_ptr != null or context.surface_ptr != null or
+            context.adapter_ptr != null or context.device_ptr != null or context.getQueue(&native) != null)
+            return error.WgpuContextStillLive;
     }
 }
 

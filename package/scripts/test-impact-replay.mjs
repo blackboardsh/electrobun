@@ -19,6 +19,12 @@ const mappings = [
 	["build (", "test:native-symbol-contract", /^Test cross-platform native symbol contracts$/],
 	// These standalone checks can attribute failures. They do not contribute
 	// to the candidate-time estimate or change the historical baseline matrix.
+	// These commands run subsets of the named local suites. In particular
+	// Kitchen's quit test lives in src/sdks/main, unlike its runner tests.
+	["build (", "test:unit", /^Test Kitchen quit exit codes$/],
+	["build (", "test:unit", /^Test host WebView delivery and RPC backpressure$/],
+	["build (", "test:windows-release-contract", /^Test cold Windows toolchain ZIP extraction$/, ["win"]],
+	["template-acceptance (", "test:templates", /^Test template acceptance harness$/],
 	["build (", "test:rust-webview-observations", /^Test Rust Kitchen callback isolation$/],
 	["build (", "test:go-webview-observations", /^Test Go Kitchen callback isolation$/],
 	["build (", "test:zig-webview-observations", /^Test Zig Kitchen callback isolation$/],
@@ -35,11 +41,16 @@ const mappings = [
 	["build (", "spark-sockets", /^Verify Spark socket delivery on Windows and macOS$/, ["macos", "win"]],
 	["build (", "spark-sdk", /^Verify portable Spark SDK and projected Zig host$/, ["linux"]],
 	["build (", "spark-metal-presenters", /^Verify Spark bitmap and Metal presenter pixels$/, ["macos"]],
+	["build (", "wgpu-cube", /^Verify shared WebGPU resource ownership$/],
+	["build (", "macos-text", /^Verify macOS text measurement and rasterization$/, ["macos"]],
 	["build (", "spark-native-presenters", /^Verify Spark native UI presenters$/, ["linux", "win"]],
 	["build (", "spark-x11-exposure", /^Verify Spark X11 exposure recovery$/, ["linux"]],
 	["build (", "linux-ui-frame", /^Verify Linux UI frame scheduling$/, ["linux"]],
 	["build (", "linux-x11-event-source", /^Verify Linux X11 event source$/, ["linux"]],
 	["build (", "linux-cef-parent", /^Verify Linux CEF parent lifetime$/, ["linux"]],
+	["build (", "cef-isolated", /^Verify isolated Linux CEF resources and viewport output$/, ["linux"]],
+	["build (", "cef-find-session", /^Test portable CEF find behavior$/],
+	["build (", "test:cef-debug", /^Test CEF remote debugging policy$/],
 	["build (", "macos-cef-resources", /^Verify macOS CEF resource ownership$/, ["macos"]],
 	["build (", "test:windows-sessions", /^Verify Windows sessions and UI reattachment$/, ["win"]],
 	["build (", "test:windows-menus", /^Verify Windows menu command routing$/, ["win"]],
@@ -53,6 +64,8 @@ const mappings = [
 ];
 
 export function groupFor(job, step) {
+	if (job === "Managed SDK and native core (linux-x64)" && step === "Test Spark shader generation and stage SPIR-V")
+		return "linux/spark-shader-generation";
 	if (step === "Verify Linux Spark scene idle and input")
 		return linuxX64Builds.has(job) ? "linux/spark-scene-idle" : null;
 	// The reusable producer has no matrix label. Only its Linux contract

@@ -4,6 +4,7 @@
 //   xcrun clang++ -std=c++20 -fobjc-arc -I"$out" -framework Cocoa -framework Metal -framework QuartzCore component_metal_test.mm -o "$out/test"
 //   "$out/test"
 #include "component_presenter.mm"
+#include "component_opacity_test.h"
 
 // Host just the Spark UI bridge. The scene view is never mounted here.
 @protocol SparkHostView
@@ -200,6 +201,36 @@ static int compareImageOpacity(MetalUI &m, TestLayer *layer) {
     return 0;
 }
 
+// Compare the two encodings at fractional edges on clear and opaque backgrounds.
+// HOP_UI_METAL_TIMING=1 repeats each variant at desktop size. Use the stream
+// and frame ranges to match GPU timestamps, excluding readback and first use.
+static int compareRectOpacity(MetalUI &m, TestLayer *layer) {
+    const unsigned w=m.timingID ? 1280 : 64, h=m.timingID ? 720 : 64;
+    const unsigned repeats=m.timingID ? 8 : 1;
+    for (unsigned i=0;i<RectOpacityScene::cases;++i) @autoreleasepool {
+        RectOpacityScene scene(i,w,h);
+        auto draw=[&]() {
+            if (m.timingID) fprintf(stderr,"rect-opacity stream=%u case=%u folded=%d frames=%u..%u\n",
+                                    m.timingID,i,!scene.layerCount,m.frames+1,m.frames+repeats);
+            for (unsigned k=0;k<repeats;++k) @autoreleasepool {
+                if (!m.thunderUIRender(w,h,1,scene.prim,scene.bytes,false,nullptr,0,
+                                       scene.layerCount ? scene.ops : nullptr,scene.layerCount)) return false;
+            }
+            return true;
+        };
+        if (!draw() || !m.layers[0]) return 55;
+        auto expected=readback(m,layer);
+        scene.fold();
+        if (!draw() || m.layers[0]) return 56;
+        auto actual=readback(m,layer);
+        if (expected.length!=w*h*4 || actual.length!=expected.length) return 57;
+        const auto *a=static_cast<const uint8_t *>(actual.bytes);
+        const auto *b=static_cast<const uint8_t *>(expected.bytes);
+        if (!scene.matches(b,a,2)) return 58; // BGRA8 drawable
+    }
+    return 0;
+}
+
 static int compareRetained(id<MTLDevice> device) {
     MetalUI &m = uiSurfaces[0], ref{};
     MetalUI *presenters[]={&m,&ref};
@@ -361,6 +392,7 @@ int main() {
         if (!m.thunderUIRender(64,64,1,scene,sizeof(scene),false) || m.layers[0]) return 9;
         if (int code=checkBitmapFailure(m,layer)) return code;
         if (int code=compareImageOpacity(m,layer)) return code;
+        if (int code=compareRectOpacity(m,layer)) return code;
         m.thunderUIRelease();
         if (int code=checkDrawableRecovery(layer.device,false)) return code;
         if (int code=checkDrawableRecovery(layer.device,true)) return code;

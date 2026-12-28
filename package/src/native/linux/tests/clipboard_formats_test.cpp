@@ -44,6 +44,8 @@ static void check(uint32_t format, const Items& expected) {
     assert(items == expected);
 }
 static void checkAll() {
+    // Both HTML targets are advertised by publish(), locally and across processes.
+    assert(c::availableFormats() == "text,image,files,html");
     check(c::text, {plain});
     check(c::html, {html});
     check(c::png, {png()});
@@ -87,9 +89,11 @@ static void bounds() {
 }
 static void explicitFormatsOnly() {
     struct Requests {
+        int total = 0;
         int files = 0;
         static void serve(GtkClipboard*, GtkSelectionData* data, guint bit, gpointer raw) {
             auto& requests = *static_cast<Requests*>(raw);
+            ++requests.total;
             if (bit == c::files) ++requests.files;
             const char* bytes = bit == c::text ? "fallback" : bit == c::files ? "file://remote/no" : "\xff";
             gtk_selection_data_set(data, gtk_selection_data_get_target(data), 8,
@@ -103,12 +107,22 @@ static void explicitFormatsOnly() {
     };
     assert(gtk_clipboard_set_with_data(c::selection(), targets, G_N_ELEMENTS(targets),
                                        Requests::serve, nullptr, &requests));
+    assert(c::availableFormats() == "text,files,html");
+    assert(requests.total == 0);
     check(c::text, {"fallback"});
     Items items;
     assert(c::read(c::html, &items, collect) == 4 && items.empty());
     assert(requests.files == 0);
     assert(c::read(c::files, &items, collect) == 4 && items.empty());
     assert(requests.files == 1);
+    gtk_clipboard_clear(c::selection());
+
+    // Some owners offer only the UTF-8 alias. Listing it must not fetch markup.
+    GtkTargetEntry markup{const_cast<char*>("text/html;charset=utf-8"), 0, c::html};
+    assert(gtk_clipboard_set_with_data(c::selection(), &markup, 1, Requests::serve, nullptr, &requests));
+    const int before = requests.total;
+    assert(c::availableFormats() == "html");
+    assert(requests.total == before);
     gtk_clipboard_clear(c::selection());
 }
 int main(int argc, char** argv) {
@@ -124,6 +138,7 @@ int main(int argc, char** argv) {
     bounds();
     checkAll(); // Original foreign selection survived all rejected writes.
     assert(c::write("", nullptr, nullptr, 0, nullptr, 0) == 0);
+    assert(c::availableFormats() == "text");
     check(c::text, {""});
     check(c::files, {});
     check(c::html, {});
@@ -131,6 +146,7 @@ int main(int argc, char** argv) {
     publish();
     checkAll();
     gtk_clipboard_clear(c::selection());
+    assert(c::availableFormats().empty());
     check(c::text, {});
     explicitFormatsOnly();
     std::puts("private cross-process and local multi-format clipboard passed");

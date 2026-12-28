@@ -279,10 +279,36 @@ for (const engine of ['chromium','webkit']) {
     assert.equal(await focused(),'later-tab')
     const box = await first.boundingBox()
     assert.equal(await first.evaluate(el=>getComputedStyle(el).pointerEvents),'none')
-    await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
-    await list.getByRole('tab',{name:'First',selected:true}).waitFor()
-    assert.equal(await focused(),'first-tab')
-    assert.deepEqual(await page.evaluate(()=>window.calls),['add','Later','First','Later','First','Later','Later','First'])
+    const checkFirst = async () => {
+      assert.deepEqual(await list.evaluate(list=>[
+        document.activeElement.id,
+        list.closest('[aria-activedescendant]')?.getAttribute('aria-activedescendant'),
+        ...[...list.querySelectorAll('[role=tab]')].map(tab=>[
+          tab.id,tab.getAttribute('aria-selected'),tab.getAttribute('tabindex')]),
+      ]),['first-tab','first-tab',['first-tab','true','0'],['skip-tab','false',null],['later-tab','false','-1']])
+    }
+    // A second click hands focus to the surface again without changing
+    // the semantic snapshot. Both clicks must return focus to the tab.
+    for (let i=0; i<2; i++) {
+      await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
+      await list.getByRole('tab',{name:'First',selected:true}).and(page.locator(':focus')).waitFor()
+      await checkFirst()
+    }
+    // Activate Later and then First in one task, guaranteeing the renderer
+    // sees the same snapshot even on a slow or heavily loaded runner.
+    const pending = await first.evaluate(async tab=>{
+      tab.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}))
+      const next = document.activeElement
+      const order = [next.id,tab.tabIndex,next.tabIndex]
+      tab.click()
+      await new Promise(resolve=>requestAnimationFrame(resolve))
+      return order
+    })
+    assert.deepEqual(pending,['later-tab',-1,0])
+    await checkFirst()
+    assert.deepEqual(await page.evaluate(()=>window.calls),['add','Later','First','Later','First','Later','Later','First','First','Later','First'])
+    await page.keyboard.press('Tab')
+    assert.equal(await focused(),'first-panel')
     console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
   } finally {await browser.close()}
 }

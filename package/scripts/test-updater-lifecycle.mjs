@@ -34,7 +34,7 @@ import { parseUpdaterLifecycleBackend, parseWindowsLifecycleMode, updaterLifecyc
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
-import { startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
+import { markWindowsRecoveryRequests, startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
 import { assertOnlyHeldWindowsInstance, startWindowsExtraInstance, windowsProcessesAtImages } from "./updater-lifecycle-windows-extra-instance.mjs";
 
 const FOCUSES = new Set(["build", "install", "install-uninstall", "update", "uninstall", "full"]);
@@ -1123,7 +1123,9 @@ async function verifyPersistentWindowsBlocker(source, target, previousFailure) {
 	try {
 		const launcher = launchInstalledApp(target.metadata.version,
 			previousFailure ? { expectedPreviousFailure: previousFailure } : {});
+		let recoveryRequestStart;
 		const handoff = await waitForWindowsApplyHandoff(launcher, target, plan => {
+			recoveryRequestStart = markWindowsRecoveryRequests(requests, `/${basename(target.updatePath)}`);
 			writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
 				blockedRecovery: { transactionId: plan.transaction_id, sourceHash: source.metadata.hash, targetHash: target.metadata.hash } });
 		});
@@ -1166,9 +1168,7 @@ async function verifyPersistentWindowsBlocker(source, target, previousFailure) {
 		assert.equal(prepared.hash, target.metadata.hash);
 		assert.equal(pathExists(prepared.staging_path), true, "recovery must publish a fresh stage before retry");
 		assert.equal(readJson(platform.versionPath(appBundlePath)).hash, source.metadata.hash);
-		const recoveryStart = events.find(event => event.event === "failed-update-recovery-started" && event.pid === recovered.pid);
-		const requestStart = requests.findIndex(request => request.time >= Date.parse(recoveryStart.time));
-		assert.notEqual(requestStart, -1, "recovery must use the real release host");
+		const requestStart = recoveryRequestStart();
 		writeFileSync(join(signalDirectory, "windows-persistent-blocker.json"), JSON.stringify({
 			...handoff, blocker: blocker.ready, elapsedMs, result, recovered,
 		}));

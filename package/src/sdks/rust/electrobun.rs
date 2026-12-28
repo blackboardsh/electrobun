@@ -572,6 +572,53 @@ impl WebviewLifecycleEvent {
     }
 }
 
+/// Latest native main-document activity, independent of the event backlog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebviewLifecycleState {
+    pub webview_id: u32,
+    pub sequence: u64,
+    /// Zero when there is no active navigation.
+    pub navigation_id: u64,
+    pub document_epoch: u64,
+    pub loading: bool,
+    pub renderer_gone: bool,
+    /// Last observed commit, possibly before the active navigation. Excludes
+    /// same-document changes and can be empty if no URL was observed.
+    pub committed_url: String,
+}
+
+impl WebviewLifecycleState {
+    fn decode(view_id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(json).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let state = Self {
+            webview_id: get("webviewId")?.parse().map_err(|_| InvalidResponse)?,
+            sequence: get("sequence")?.parse().map_err(|_| InvalidResponse)?,
+            navigation_id: get("navigationId")?.parse().map_err(|_| InvalidResponse)?,
+            document_epoch: get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?,
+            loading: get("loading")?.parse().map_err(|_| InvalidResponse)?,
+            renderer_gone: get("rendererGone")?.parse().map_err(|_| InvalidResponse)?,
+            committed_url: insights_decode_string(get("committedURL")?).ok_or(InvalidResponse)?,
+        };
+        if state.webview_id == 0
+            || state.webview_id != view_id
+            || state.sequence == 0
+            || state.loading != (state.navigation_id != 0)
+            || (state.loading && state.renderer_gone)
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(state)
+    }
+}
+
 fn read_webview_json<T>(
     read: ReadWebviewJsonFn,
     webview_id: u32,
@@ -3853,6 +3900,23 @@ impl WgpuNative {
             Ok(queue)
         }
     }
+
+    /// Drops one owned queue reference.
+    ///
+    /// # Safety
+    /// Pass a live queue obtained from this library. Call once per successful
+    /// get_queue or device_get_queue, even for repeated identical pointers.
+    pub unsafe fn release_queue(&self, queue: *mut c_void) {
+        self.release("wgpuQueueRelease", queue);
+    }
+
+    fn release(&self, name: &str, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            if let Ok(release) = self.symbol::<unsafe extern "C" fn(*mut c_void)>(name) {
+                unsafe { release(ptr) };
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3865,23 +3929,70 @@ pub struct WgpuContext {
 }
 
 impl WgpuContext {
+    const EMPTY: Self = Self {
+        view_ptr: std::ptr::null_mut(),
+        instance_ptr: std::ptr::null_mut(),
+        surface_ptr: std::ptr::null_mut(),
+        adapter_ptr: std::ptr::null_mut(),
+        device_ptr: std::ptr::null_mut(),
+    };
+
+    /// Retires the owned Dawn handles and clears this value. Repeated calls
+    /// on the same value are harmless. The native view remains borrowed.
+    ///
+    /// # Safety
+    /// Release only the original context, with the same live Core and Dawn
+    /// library, before removing its native view. Stop rendering and release
+    /// all frame, pipeline, buffer and queue references first. Copies borrow
+    /// the handles and must not be released separately or used afterwards.
+    pub unsafe fn release(&mut self, core: &Core, native: &WgpuNative) {
+        self.release_owned(core, native);
+    }
+
+    fn release_owned(&mut self, core: &Core, native: &WgpuNative) {
+        let owned = std::mem::replace(self, Self::EMPTY);
+        if !owned.surface_ptr.is_null() {
+            // The Windows wrapper must retire its bridge and HWND mapping
+            // before releasing the device. Other wrappers defer to Dawn.
+            native.release("wgpuSurfaceUnconfigure", owned.surface_ptr);
+            let released = core
+                ._lib
+                .symbol::<unsafe extern "C" fn(*mut c_void) -> bool>("wgpuReleaseSurfaceForView")
+                .is_ok_and(|f| unsafe { f(owned.surface_ptr) });
+            if !released {
+                native.release("wgpuSurfaceRelease", owned.surface_ptr);
+            }
+        }
+        native.release("wgpuDeviceRelease", owned.device_ptr);
+        native.release("wgpuAdapterRelease", owned.adapter_ptr);
+        native.release("wgpuInstanceRelease", owned.instance_ptr);
+    }
+
     pub fn create_for_view(
         core: &Core,
         native: &WgpuNative,
         view_ptr: *mut c_void,
     ) -> Result<Self, String> {
-        let instance_ptr = native.create_instance()?;
-        let surface_ptr = core.wgpu_create_surface_for_view(instance_ptr, view_ptr)?;
-        let adapter_device =
-            core.wgpu_create_adapter_device_main_thread(instance_ptr, surface_ptr)?;
-
-        Ok(Self {
+        let mut ctx = Self {
             view_ptr,
-            instance_ptr,
-            surface_ptr,
-            adapter_ptr: adapter_device.adapter,
-            device_ptr: adapter_device.device,
-        })
+            instance_ptr: native.create_instance()?,
+            ..Self::EMPTY
+        };
+        ctx.surface_ptr = match core.wgpu_create_surface_for_view(ctx.instance_ptr, view_ptr) {
+            Ok(surface) => surface,
+            Err(err) => {
+                ctx.release_owned(core, native);
+                return Err(err);
+            }
+        };
+        let (pair, status) = core.wgpu_adapter_device(ctx.instance_ptr, ctx.surface_ptr);
+        ctx.adapter_ptr = pair.adapter;
+        ctx.device_ptr = pair.device;
+        if let Err(err) = status {
+            ctx.release_owned(core, native);
+            return Err(err);
+        }
+        Ok(ctx)
     }
 
     pub fn create_for_wgpu_view(
@@ -3893,7 +4004,11 @@ impl WgpuContext {
         Self::create_for_view(core, native, view_ptr)
     }
 
+    /// Returns an owned reference. Balance each call with WgpuNative::release_queue.
     pub fn get_queue(&self, native: &WgpuNative) -> Result<*mut c_void, String> {
+        if self.device_ptr.is_null() {
+            return Err("WGPU context has no live device".to_string());
+        }
         native.device_get_queue(self.device_ptr)
     }
 }
@@ -6528,6 +6643,23 @@ impl Core {
         })
     }
 
+    /// Recover after a sequence gap or drain without consuming events. Apply
+    /// only events newer than `sequence` when updating this snapshot. Returns
+    /// Unavailable on older cores or without a lifecycle wake handler, WouldBlock
+    /// before the first observation, and InvalidHandle after removal.
+    pub fn get_webview_lifecycle_state(
+        &self,
+        webview_id: u32,
+    ) -> Result<WebviewLifecycleState, DesktopError> {
+        if webview_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let get = self.desktop_symbol("electrobunGetWebviewLifecycleState")?;
+        read_webview_json(get, webview_id, 32768, |bytes| {
+            WebviewLifecycleState::decode(webview_id, bytes)
+        })
+    }
+
     pub fn create_webview(&self, options: WebviewOptions<'_>) -> Result<u32, String> {
         let renderer = to_c_string(options.renderer.as_str(), "renderer")?;
         let url = to_c_string(options.url, "webview url")?;
@@ -7806,6 +7938,27 @@ impl Core {
         instance: *mut c_void,
         surface: *mut c_void,
     ) -> Result<WgpuAdapterDevice, String> {
+        let (pair, status) = self.wgpu_adapter_device(instance, surface);
+        if let Err(err) = status {
+            // This entry point borrows instance and surface. Only the returned
+            // handles are ours. Context construction already holds Dawn.
+            if !pair.adapter.is_null() || !pair.device.is_null() {
+                let native = WgpuNative::load()
+                    .map_err(|cause| format!("{err} (could not release WGPU handles: {cause})"))?;
+                native.release("wgpuDeviceRelease", pair.device);
+                native.release("wgpuAdapterRelease", pair.adapter);
+            }
+            return Err(err);
+        }
+        Ok(pair)
+    }
+
+    // An adapter can be returned even when requesting its device fails.
+    fn wgpu_adapter_device(
+        &self,
+        instance: *mut c_void,
+        surface: *mut c_void,
+    ) -> (WgpuAdapterDevice, Result<(), String>) {
         let mut adapter_device = [0_usize; 2];
         unsafe {
             (self.symbols.wgpu_create_adapter_device_main_thread)(
@@ -7816,11 +7969,14 @@ impl Core {
         }
         let adapter = adapter_device[0] as *mut c_void;
         let device = adapter_device[1] as *mut c_void;
-        if device.is_null() {
-            Err(self.last_error())
-        } else {
-            Ok(WgpuAdapterDevice { adapter, device })
-        }
+        let status = self.ensure_last_call_succeeded().and_then(|()| {
+            if adapter.is_null() || device.is_null() {
+                Err("missing WGPU adapter or device".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        (WgpuAdapterDevice { adapter, device }, status)
     }
 
     pub fn wgpu_surface_configure_main_thread(
@@ -9074,6 +9230,13 @@ mod updater_tests {
     }
 
     fn load_fixture(extra_exports: &str) -> (FixtureDir, PathBuf, Core) {
+        load_fixture_with_overrides(extra_exports, &[])
+    }
+
+    fn load_fixture_with_overrides(
+        extra_exports: &str,
+        overrides: &[&str],
+    ) -> (FixtureDir, PathBuf, Core) {
         use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9196,7 +9359,7 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             .skip(1)
             .map(|part| part.split('"').next().unwrap())
         {
-            if !implemented.contains(&symbol) {
+            if !implemented.contains(&symbol) && !overrides.contains(&symbol) {
                 source.push_str(&format!("EB_EXPORT void {symbol}(void) {{}}\n"));
             }
         }
@@ -9246,6 +9409,81 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
         );
         let core = directory.client();
         (directory, log, core)
+    }
+
+    #[test]
+    fn wgpu_context_failure_releases_only_owned_handles() {
+        let (directory, log, core) = load_fixture_with_overrides(
+            r#"
+static int mode, instance, surface, adapter, device, queue;
+EB_EXPORT void* wgpuCreateInstance(const void *unused) {
+    fixture_error = "";
+    return ++mode == 1 ? NULL : &instance;
+}
+EB_EXPORT void* wgpuCreateSurfaceForView(void *i, void *view) {
+    return i == &instance && view && mode != 2 ? &surface : NULL;
+}
+EB_EXPORT void wgpuCreateAdapterDeviceMainThread(void *i, void *s, void *out) {
+    void **pair = out;
+    if (i != &instance || s != &surface) return;
+    pair[0] = mode == 4 ? NULL : &adapter;
+    pair[1] = mode == 3 ? NULL : &device;
+    if (mode == 5) fixture_error = "request failed";
+}
+EB_EXPORT bool wgpuReleaseSurfaceForView(void *s) {
+    fixture_error = "";
+    if (mode == 3) return false;
+    record(s == &surface ? "W" : "!");
+    return true;
+}
+EB_EXPORT void wgpuSurfaceUnconfigure(void *s) { record(s == &surface ? "U" : "!"); }
+EB_EXPORT void wgpuSurfaceRelease(void *s) { record(s == &surface ? "S" : "!"); }
+EB_EXPORT void wgpuDeviceRelease(void *d) { record(d == &device ? "D" : "!"); }
+EB_EXPORT void wgpuAdapterRelease(void *a) { record(a == &adapter ? "A" : "!"); }
+EB_EXPORT void wgpuInstanceRelease(void *i) { record(i == &instance ? "I" : "!"); }
+EB_EXPORT void* wgpuDeviceGetQueue(void *d) { return d == &device ? &queue : NULL; }
+EB_EXPORT void wgpuQueueRelease(void *q) { record(q == &queue ? "Q" : "!"); }
+"#,
+            &[
+                "wgpuCreateSurfaceForView",
+                "wgpuCreateAdapterDeviceMainThread",
+            ],
+        );
+        let lib = dynlib::DynamicLibrary::open(&directory.0.join(core_library_name())).unwrap();
+        let native = WgpuNative {
+            create_instance: lib.symbol("wgpuCreateInstance").unwrap(),
+            device_get_queue: lib.symbol("wgpuDeviceGetQueue").unwrap(),
+            _lib: lib,
+        };
+        let mut view = 0u8;
+        let ptr = std::ptr::addr_of_mut!(view).cast();
+        for trace in ["", "I", "USAI", "UWDI", "UWDAI"] {
+            fs::write(&log, "").unwrap();
+            let err = WgpuContext::create_for_view(&core, &native, ptr)
+                .err()
+                .unwrap();
+            if trace == "UWDAI" {
+                assert_eq!(err, "request failed");
+            }
+            assert_eq!(fs::read_to_string(&log).unwrap(), trace);
+        }
+        fs::write(&log, "").unwrap();
+        let mut ctx = WgpuContext::create_for_view(&core, &native, ptr).unwrap();
+        assert_eq!(ctx.view_ptr, ptr);
+        assert!(!ctx.device_ptr.is_null());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        for _ in 0..2 {
+            let queue = ctx.get_queue(&native).unwrap();
+            unsafe { native.release_queue(queue) };
+        }
+        unsafe {
+            ctx.release(&core, &native);
+            ctx.release(&core, &native);
+        }
+        assert!(ctx.view_ptr.is_null() && ctx.instance_ptr.is_null());
+        assert!(ctx.surface_ptr.is_null() && ctx.adapter_ptr.is_null() && ctx.device_ptr.is_null());
+        assert!(ctx.get_queue(&native).is_err());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "QQUWDAI");
     }
 
     #[test]
@@ -10037,6 +10275,112 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
     }
 
     #[test]
+    fn webview_lifecycle_state_preserves_exact_values_and_rejects_incomplete_snapshots() {
+        let sample = r#"{"webviewId":42,"sequence":18446744073709551615,"navigationId":0,"documentEpoch":9007199254740993,"loading":false,"rendererGone":true,"committedURL":"","future":true}"#;
+        let decode = |json: &str| WebviewLifecycleState::decode(42, json.as_bytes());
+        assert_eq!(
+            decode(sample).unwrap(),
+            WebviewLifecycleState {
+                webview_id: 42,
+                sequence: u64::MAX,
+                navigation_id: 0,
+                document_epoch: 9007199254740993,
+                loading: false,
+                renderer_gone: true,
+                committed_url: String::new(),
+            }
+        );
+        for invalid in [
+            sample.replace("42", "43"),
+            sample.replace("18446744073709551615", "0"),
+            sample.replace("18446744073709551615", "18446744073709551616"),
+            sample.replace("\"navigationId\":0,", ""),
+            sample.replace("\"navigationId\":0", "\"navigationId\":3"),
+            sample.replace("false", "true").replace(":0,", ":3,"),
+            sample.replace("false", "\"false\""),
+            sample.replace("\"rendererGone\":true,", ""),
+            sample.replace("\"\"", "null"),
+            sample.replace("\"future\"", "\"loading\""),
+        ] {
+            assert_eq!(decode(&invalid), Err(DesktopError::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn webview_lifecycle_state_does_not_subscribe_or_drain() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static void (*observer)(uint32_t);
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        observer = wake;
+        record(wake ? "subscribe\n" : "detach\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewLifecycleEvent(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int drained;
+        if (!observer) return 1;
+        if (id != 42) return 6;
+        if (drained++) return 8;
+        const char json[] = "{\"webviewId\":42,\"sequence\":47,\"navigationId\":12,\"documentEpoch\":5,\"phase\":\"started\",\"url\":\"views://a/new\",\"code\":0,\"reason\":\"\"}";
+        *len = sizeof(json)-1;
+        if (cap < *len) return 7;
+        memcpy(dst, json, *len);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunGetWebviewLifecycleState(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (!observer) return 1;
+        if (id == 9) return 8;
+        if (id == 10) { *len = 32769; return 7; }
+        if (id == 11) { *len = cap+1; return 0; }
+        if (id != 42) return 6;
+        const char json[] = "{\"webviewId\":42,\"sequence\":47,\"navigationId\":12,\"documentEpoch\":5,\"loading\":true,\"rendererGone\":false,\"committedURL\":\"views://a/\\u96ea\"}";
+        *len = 32768;
+        if (cap < *len) return 7;
+        memset(dst, ' ', *len);
+        memcpy(dst, json, sizeof(json)-1);
+        return 0;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        let snapshot = |id| core.get_webview_lifecycle_state(id);
+        assert_eq!(snapshot(42), Err(DesktopError::Unavailable));
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        let expected = WebviewLifecycleState {
+            webview_id: 42,
+            sequence: 47,
+            navigation_id: 12,
+            document_epoch: 5,
+            loading: true,
+            renderer_gone: false,
+            committed_url: "views://a/雪".to_string(),
+        };
+        assert_eq!(snapshot(42).unwrap(), expected);
+        let event = core.read_webview_lifecycle_event(42).unwrap();
+        assert_eq!(event.sequence, expected.sequence);
+        assert_eq!(event.url, "views://a/new");
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(snapshot(42).unwrap(), expected);
+        assert_eq!(snapshot(0), Err(DesktopError::InvalidArgument));
+        assert_eq!(snapshot(7), Err(DesktopError::InvalidHandle));
+        assert_eq!(snapshot(9), Err(DesktopError::WouldBlock));
+        for id in [10, 11] {
+            assert_eq!(snapshot(id), Err(DesktopError::InvalidResponse));
+        }
+        core.set_webview_lifecycle_wake_handler(None).unwrap();
+        assert_eq!(snapshot(42), Err(DesktopError::Unavailable));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "subscribe\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
     fn webview_lifecycle_drains_growth_and_detaches_before_unloading() {
         let _lock = TEST_LOCK.lock().unwrap();
         let (_dir, log, core) = load_fixture(
@@ -10077,6 +10421,11 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
         );
         core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
         assert_eq!(VIEW.load(Ordering::Acquire), 42);
+        // A Core with the event stream but no state export still delivers events.
+        assert_eq!(
+            core.get_webview_lifecycle_state(42),
+            Err(DesktopError::Unavailable)
+        );
         let event = core.read_webview_lifecycle_event(42).unwrap();
         assert_eq!(event.phase, WebviewLifecyclePhase::Destroyed);
         assert_eq!(event.sequence, 33);

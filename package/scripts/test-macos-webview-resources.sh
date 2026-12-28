@@ -19,6 +19,10 @@ ln -s "$V/zig-asar/libasar.dylib" "$C/MacOS/"
 for bundle in "$C" "$H"; do
   name=Fixture
   if [[ "$bundle" == "$H" ]]; then name="Fixture Helper"; fi
+  policy=LSBackgroundOnly
+  if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 && "$bundle" == "$C" ]]; then
+    policy=LSUIElement
+  fi
   cat >"$bundle/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>$name</string>
@@ -26,10 +30,21 @@ for bundle in "$C" "$H"; do
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>LSBackgroundOnly</key><true/>
+<key>$policy</key><true/>
 </dict></plist>
 PLIST
 done
+
+# ELECTROBUN_CEF_OUTPUT_TEST=1 or both requires a disposable logged-in GUI session.
+# The page changes color on a same-URL reload underneath an opaque green cover.
+if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 || "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
+  cat >"$D/viewport.html" <<'HTML'
+<!doctype html><html><head><script>
+document.documentElement.style.background = sessionStorage.painted ? 'blue' : 'red';
+sessionStorage.painted = 'yes';
+</script></head><body></body></html>
+HTML
+fi
 
 # After initWebview, switch only the fixture process to another package.
 # Its deferred custom preload and renderer must both use the original tree.
@@ -95,15 +110,32 @@ if [[ "${ELECTROBUN_CEF_ASSET_BENCH:-}" == 1 ]]; then
   "$V/zig-asar/zig-asar" pack "$tmp/archive" "$C/Resources/app.asar"
 fi
 xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
-  -I"$V/cef" -I"$V/wgpu/macos-$arch/include" "$P/webview_resources_cef.test.mm" "$P/../shared/webview_html.cpp" \
+  -I"$V/cef" -I"$V/wgpu/macos-$arch/include" "$P/webview_resources_cef.test.mm" \
+  "$P/../shared/webview_html.cpp" "$P/../shared/wgpu_cube.cpp" "$P/../shared/wgpu_request.cpp" \
+  "$P/../shared/wgpu_readback.cpp" "$P/../shared/wgpu_status.cpp" \
   "$V/zig-asar/libasar.dylib" -framework Cocoa -framework WebKit -framework QuartzCore \
   -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit \
   -F"$V/cef/Release" -framework 'Chromium Embedded Framework' \
   -L"$V/cef/build/libcef_dll_wrapper" -lcef_dll_wrapper -Wl,-rpath,@executable_path \
   -o "$C/MacOS/Fixture"
-cd "$C/MacOS"
-/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture \
-  --disable-background-networking --disable-component-update --disable-domain-reliability \
-  --disable-sync --disable-default-apps '--host-resolver-rules=MAP * ~NOTFOUND' \
-  --proxy-server=127.0.0.1:9 --disable-gpu --no-first-run --disable-breakpad \
-  --disable-crash-reporter --use-mock-keychain
+run_fixture() (
+  cd "$1/MacOS"
+  export ELECTROBUN_CEF_OUTPUT_TEST="$2"
+  /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture \
+    --disable-background-networking --disable-component-update --disable-domain-reliability \
+    --disable-sync --disable-default-apps '--host-resolver-rules=MAP * ~NOTFOUND' \
+    --proxy-server=127.0.0.1:9 --disable-gpu --no-first-run --disable-breakpad \
+    --disable-crash-reporter --use-mock-keychain
+)
+if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
+  # Reuse the compiled test while keeping the two profiles, activation
+  # policies and renderer processes independent. Preserve framework links.
+  mkdir "$tmp/viewport"
+  cp -RP "$tmp/Fixture.app" "$tmp/viewport/"
+  gui="$tmp/viewport/Fixture.app/Contents"
+  sed 's/LSBackgroundOnly/LSUIElement/' "$C/Info.plist" > "$gui/Info.plist"
+  run_fixture "$C" 0
+  run_fixture "$gui" 1
+else
+  run_fixture "$C" "${ELECTROBUN_CEF_OUTPUT_TEST:-0}"
+fi

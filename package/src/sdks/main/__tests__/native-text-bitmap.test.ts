@@ -1,33 +1,40 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { dlopen, FFIType, type Pointer } from "bun:ffi";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { rasterizeNativeText } from "../proc/nativeTextBitmap";
 
 (process.platform === "darwin" ? describe : describe.skip)("CoreText bitmap FFI", () => {
     const compileTimeoutMs = 60_000;
     let directory: string | undefined;
     let library: string;
+    let probe: string;
 
     beforeAll(() => {
         directory = mkdtempSync(join(tmpdir(), "electrobun-text-"));
         // Cold SDK compilation on Intel can exceed the runtime test's five-second
         // deadline. Give only fixture setup its own bounded compilation window.
-        const source = readFileSync(new URL("../../../native/macos/nativeWrapper.mm", import.meta.url), "utf8");
-        const start = source.indexOf("static CTFontRef uiCreateFont");
-        const end = source.indexOf("@interface WGPUInputView", start);
-        expect(start).toBeGreaterThan(0);
-        expect(end).toBeGreaterThan(start);
-        const fixture = join(directory, "text.mm");
+        const source = fileURLToPath(new URL("../../../native/macos/ui_text.cpp", import.meta.url));
+        const test = fileURLToPath(new URL("../../../native/macos/ui_text_test.cpp", import.meta.url));
         library = join(directory, "text.dylib");
-        writeFileSync(fixture, '#import <Cocoa/Cocoa.h>\n#import <CoreText/CoreText.h>\n' + source.slice(start, end));
-        execFileSync("clang++", ["-dynamiclib", fixture, "-framework", "Cocoa", "-framework", "CoreText", "-o", library], { timeout: compileTimeoutMs });
+        probe = join(directory, "text-probe");
+        execFileSync("clang++", [
+            "-std=c++20", "-dynamiclib", source, "-o", library,
+            "-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "CoreFoundation",
+        ], { timeout: compileTimeoutMs });
+        execFileSync("clang++", ["-std=c++20", "-UNDEBUG", test, library, "-o", probe],
+            { timeout: compileTimeoutMs });
     }, compileTimeoutMs + 5_000);
 
     afterAll(() => {
         if (directory) rmSync(directory, { recursive: true, force: true });
+    });
+
+    it("bounds native bitmap allocations and preserves single-line measurement", () => {
+        execFileSync(probe, [], { timeout: 4_000 });
     });
 
     it("preserves dimensions and visible pixels across repeated rasterization", () => {

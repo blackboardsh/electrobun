@@ -1,10 +1,213 @@
 // Standalone packaged CEF probe. The native callbacks model a host whose
 // headers and body arrive asynchronously and whose reads are short.
+// Only the synthetic Dawn library handle routes to the CPU double. Keep
+// the real platform wrapper, renderer, timers and window delegate in use.
+#include <dlfcn.h>
+static void *fixtureLookup(void *handle, const char *name);
+#define dlsym fixtureLookup
 #include "nativeWrapper.mm"
+#undef dlsym
+#include "../shared/wgpu_cube_fake.h"
 #include <cassert>
 #include <algorithm>
 #include <ctime>
 #include <thread>
+
+static void *fixtureLookup(void *handle, const char *name) {
+  namespace fake = electrobun::cube::fake;
+  if (handle == &fake::gpu) return reinterpret_cast<void *>(fake::lookup(name));
+  return dlsym(handle, name);
+}
+
+// Each dispatch is a FIFO barrier behind the API commands under test. Drive
+// ticks explicitly so the probe never waits for a display refresh or a GPU.
+namespace cubeLifecycle {
+namespace fake = electrobun::cube::fake;
+static constexpr uint32_t viewID = 79;
+static bool destroyed, finished;
+static __weak NSView *surfaceOwner;
+static void *originalLibrary;
+
+static void checkRunning(AbstractView *owner) {
+  assert(g_cubeSession && g_cubeTimer && !dispatch_source_testcancel(g_cubeTimer));
+  assert(g_cubeView && g_cubeView == owner.nsView && g_cubeView.window);
+  surfaceOwner = g_cubeView;
+}
+
+static void checkStopped(dispatch_source_t timer) {
+  assert(dispatch_source_testcancel(timer));
+  assert(!g_cubeSession && !g_cubeTimer && !g_cubeView && !surfaceOwner);
+  fake::checkHandles(true);
+}
+
+static void deliverRetiredAdapter() {
+  const auto before = fake::releases();
+  fake::deliverAdapter();
+  fake::awaitRelease(before + 1);
+}
+
+static void checkClose(NSWindow *window, bool shutdown) {
+  auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  wgpuRunGPUTest(owner);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(owner);
+    auto timer = g_cubeTimer;
+    if (shutdown) {
+      // Exercise the shutdown cleanup without quitting the CEF message loop.
+      closeGPUInteractions(nil);
+    } else {
+      // The queued command must stay retired while the JS owner is registered.
+      wgpuRunGPUTest(owner);
+      closeWindow(window);
+      assert(((ElectrobunWindow *)window).webFocusClosing);
+    }
+    checkStopped(timer);
+    deliverRetiredAdapter();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      checkStopped(timer);
+      wgpuViewRemove(owner);
+      assert(!globalWGPUViews[@(viewID)]);
+      if (shutdown) return checkClose(window, false);
+      wgpuLibHandle = originalLibrary;
+      finished = true;
+    });
+  });
+}
+
+static void checkNestedClose(NSWindow *window) {
+  auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  fake::gpu.beforeAdapterRequest = [] {
+    fake::gpu.beforeAdapterRequest = nullptr;
+    surfaceOwner = g_cubeView;
+    assert(surfaceOwner.window);
+    closeGPUInteractions(nil);
+    assert(!g_cubeTimer && !g_cubeSession && !g_cubeView);
+  };
+  wgpuRunGPUTest(owner);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    assert(!fake::gpu.beforeAdapterRequest && !surfaceOwner);
+    assert(!g_cubeTimer && !g_cubeSession && !g_cubeView);
+    deliverRetiredAdapter();
+    fake::checkHandles(true);
+    wgpuViewRemove(owner);
+    checkClose(window, true);
+  });
+}
+
+static void checkNestedPresent(NSWindow *window, bool remove) {
+  auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  wgpuRunGPUTest(owner);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(owner);
+    auto timer = g_cubeTimer;
+    fake::deliverAdapter();
+    CAMetalLayer *layer = (CAMetalLayer *)owner.nsView.layer;
+    auto drawable = owner.nsView;
+    auto close = +[] {
+      fake::gpu.beforePresent = nullptr;
+      closeGPUInteractions(nil);
+      assert(!g_cubeSession && !g_cubeTimer && !g_cubeView);
+      // The surface must be released only after leaving the driver.
+      assert(surfaceOwner.window);
+    };
+    auto detach = +[] {
+      fake::gpu.beforePresent = nullptr;
+      WGPUViewImpl *target = globalWGPUViews[@(viewID)];
+      wgpuViewRemove(target);
+      assert(!g_cubeSession && !g_cubeTimer && !g_cubeView);
+      assert(target.isRemoved && !globalWGPUViews[@(viewID)] && surfaceOwner.window);
+    };
+    fake::gpu.beforePresent = remove ? detach : close;
+    tickCube(layer);
+    assert(!fake::gpu.beforePresent);
+    checkStopped(timer);
+    if (remove) assert(!drawable.superview && !owner.nsView);
+    wgpuViewRemove(owner);
+    if (!remove) return checkNestedPresent(window, true);
+    checkNestedClose(window);
+  });
+}
+
+static void checkRendering(NSWindow *window, AbstractView *owner) {
+  checkRunning(owner);
+  fake::deliverAdapter();
+  CAMetalLayer *layer = (CAMetalLayer *)owner.nsView.layer;
+  tickCube(layer);
+  assert(fake::gpu.presentations && fake::gpu.alpha == WGPUCompositeAlphaMode_Premultiplied);
+  const auto primary = fake::gpu.pipeline;
+  const auto width = fake::gpu.width;
+  wgpuToggleGPUTestShader(owner);
+  wgpuViewSetFrame(owner, 0, 0, 40, 32);
+  drainPendingResizes();
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(owner);
+    tickCube(layer);
+    assert(fake::gpu.pipeline != primary && fake::gpu.width != width);
+    assert(fake::gpu.width == layer.drawableSize.width && fake::gpu.height == layer.drawableSize.height);
+    auto timer = g_cubeTimer;
+    wgpuViewSetUIDestroyHandler(owner, nullptr, [](void *) {
+      assert(!g_cubeSession && !g_cubeTimer);
+      destroyed = true;
+    });
+    wgpuRunGPUTest(owner);
+    wgpuViewRemove(owner);
+    assert(destroyed);
+    checkStopped(timer);
+    checkNestedPresent(window, false);
+  });
+}
+
+static void run() {
+  for (int scale : {1, 2}) {
+    const auto pixels = CGSizeMake(64 * scale, 32 * scale);
+    const auto bounds = NSMakeRect(3, 5, 64, 32);
+    for (bool flipped : {false, true}) {
+      const auto mid = cubeFrame(pixels, bounds, NSMakePoint(35, 21), flipped, true);
+      assert(mid.width == pixels.width && mid.height == pixels.height);
+      assert(mid.mouseX == 0.5f && mid.mouseY == 0.5f && mid.mouseDown == 1);
+      const auto first = cubeFrame(pixels, bounds, NSMakePoint(3, flipped ? 5 : 37), flipped, false);
+      const auto last = cubeFrame(pixels, bounds, NSMakePoint(69, flipped ? 37 : 5), flipped, false);
+      assert(first.mouseX == 0 && first.mouseY == 0 && first.mouseDown == 0);
+      assert(last.mouseX == 1 && last.mouseY == 1);
+    }
+  }
+  auto window = createWindowWithFrameAndStyleFromWorker(viewID, 0, 0, 64, 64,
+      NSWindowStyleMaskBorderless, "default", false, 0, 0,
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  originalLibrary = wgpuLibHandle;
+  wgpuLibHandle = &fake::gpu;
+  fake::gpu.delayAdapter = true;
+  fake::gpu.beforeSurfaceRelease = [] {
+    assert(NSThread.isMainThread && surfaceOwner.window);
+    surfaceOwner = nil;
+  };
+  const auto before = g_cubeGeneration;
+  auto first = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  wgpuRunGPUTest(first); // Attachment is still queued.
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(first);
+    auto timer = g_cubeTimer;
+    NSView *oldDrawable = first.nsView;
+    ContainerView *container = (ContainerView *)oldDrawable.superview;
+    assert([container.abstractViews containsObject:first]);
+    wgpuRunGPUTest(first);
+    auto replacement = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+    checkStopped(timer);
+    assert(first.isRemoved && !first.nsView && !oldDrawable.superview);
+    assert(![container.abstractViews containsObject:first]);
+    deliverRetiredAdapter();
+    fake::checkHandles(true);
+    wgpuRunGPUTest(replacement);
+    wgpuRunGPUTest(first);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      assert(g_cubeGeneration == before + 2);
+      wgpuViewRemove(first);
+      assert(globalWGPUViews[@(viewID)] == replacement);
+      checkRendering(window, replacement);
+    });
+  });
+}
+} // namespace cubeLifecycle
 
 // Both Core registries start at ID 1. Removing the older view from one
 // container must leave its newer sibling attached and able to resize.
@@ -360,6 +563,162 @@ public:
   bool closed = false;
 };
 
+// Opt-in window-server probe. Only the two synthetic windows are ordered.
+// The cover stays in front throughout capture, including a same-URL reload.
+namespace viewport {
+static constexpr uint32_t viewID = 78;
+static constexpr const char *url = "views://fixture/viewport.html";
+static NSWindow *target, *cover;
+static CEFWebViewImpl *page;
+static uint64_t first, second;
+static std::atomic<unsigned> deliveries;
+static unsigned stage;
+
+static void done(uint64_t token, uint32_t status, const uint8_t *data, uint32_t length) {
+  @autoreleasepool {
+    assert(token == deliveries.load() + 1);
+    if (token == 1 || token == 3) {
+      assert(status == 0 && data && length > 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8));
+      NSData *bytes = [NSData dataWithBytes:data length:length];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        assert(target.isVisible && cover.isVisible && cover.parentWindow == target);
+        assert(NSContainsRect(cover.frame, target.frame));
+        NSBitmapImageRep *image = [NSBitmapImageRep imageRepWithData:bytes];
+        assert(image.pixelsWide >= 160 && image.pixelsHigh >= 100);
+        NSColor *pixel = [[image colorAtX:image.pixelsWide / 2 y:image.pixelsHigh / 2]
+            colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        assert(pixel && pixel.greenComponent < .2); // The cover is green.
+        if (token == 1) assert(pixel.redComponent > .8 && pixel.blueComponent < .2);
+        else assert(pixel.blueComponent > .8 && pixel.redComponent < .2);
+        ++deliveries;
+      });
+    } else {
+      assert(status == 3 && !data && !length);
+      ++deliveries;
+    }
+  }
+}
+
+static uint32_t capture(uint64_t token, uint64_t ticket) {
+  return electrobunNativeStartWebviewOutputForDocument(viewID, ticket, 4, nullptr, token, done);
+}
+
+static void step() {
+  uint64_t ticket = 0;
+  uint32_t flags = 0;
+  auto frame = !stage && page.browser && page.browser->IsValid()
+      ? page.browser->GetMainFrame() : nullptr;
+  if (!stage && frame && frame->IsValid() && frame->GetURL().ToString() == url &&
+      !page.client->output.document(page.browser, &first)) {
+    // The live document alone is insufficient while the window is unordered.
+    flags = 4;
+    ticket = first;
+    assert(electrobunNativeWebviewOutputCapabilities(viewID, &flags) == 1 && !flags);
+    assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 1 && !ticket);
+    assert(capture(9, 0) == 5 && capture(9, first) == 1);
+    [target orderFront:nil];
+    assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == first);
+    assert(first && !electrobunNativeWebviewOutputCapabilities(viewID, &flags) && flags == 4);
+    EBPageSettings settings{};
+    assert(electrobunNativeStartWebviewOutput(viewID, 1, nullptr, 9, done) == 1);
+    assert(electrobunNativeStartWebviewOutput(viewID, 2, nullptr, 9, done) == 1);
+    assert(electrobunNativeStartWebviewOutput(viewID, 4, &settings, 9, done) == 1);
+    [page setHidden:YES];
+    assert(electrobunNativeWebviewOutputCapabilities(viewID, &flags) == 1 && !flags);
+    assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 1 && !ticket);
+    assert(capture(9, first) == 1);
+    [page setHidden:NO];
+    assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == first);
+    stage = 1;
+  } else if (stage == 1) {
+    [target addChildWindow:cover ordered:NSWindowAbove];
+    [cover orderWindow:NSWindowAbove relativeTo:target.windowNumber];
+    stage = 2;
+  } else if (stage == 2) {
+    assert(!capture(1, first) && capture(9, first) == 8);
+    stage = 3;
+  } else if (stage == 3 && deliveries == 1) {
+    assert(!electrobunNativeStartWebviewOutput(viewID, 4, nullptr, 2, done));
+    std::thread([] { electrobunNativeCancelWebviewOutput(2); }).join();
+    assert(deliveries == 2);
+    [page reload];
+    stage = 4;
+  } else if (stage == 4 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket) &&
+             ticket != first) {
+    assert(ticket && capture(9, first) == 3);
+    second = ticket;
+    stage = 5;
+  } else if (stage == 5) {
+    assert(!capture(3, second));
+    stage = 6;
+  } else if (stage == 6 && deliveries == 3) {
+    assert(!capture(4, second));
+    // Inject the UI callback before CEF can return the frame. Unlike the
+    // real reload above, this also tests cancellation during navigation
+    // without depending on which asynchronous operation finishes first.
+    auto navigation = CefRequest::Create();
+    navigation->SetURL(url);
+    assert(!page.client->OnBeforeBrowse(page.browser, page.browser->GetMainFrame(),
+                                        navigation, false, false));
+    assert(deliveries == 4 && capture(9, second) == 3);
+    [page reload];
+    stage = 7;
+  } else if (stage == 7 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket)) {
+    assert(ticket && ticket != second && !capture(5, ticket));
+    WKWebViewImpl *replacement = [WKWebViewImpl new];
+    replacement.webviewId = viewID;
+    trackBrowserView(replacement);
+    assert(deliveries == 5);
+    webviewRemove(page);
+    assert(globalAbstractViews[@(viewID)] == replacement);
+    webviewRemove(replacement);
+    assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 6 && !ticket);
+    assert(capture(9, second) == 6);
+    [target removeChildWindow:cover];
+    [target orderOut:nil];
+    [cover orderOut:nil];
+    stage = 8;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      CefQuitMessageLoop();
+    });
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                 dispatch_get_main_queue(), ^{ step(); });
+}
+
+static int run() {
+  [NSApp finishLaunching];
+  globalAbstractViews = [NSMutableDictionary new];
+  webviewHTMLReady.store(true);
+  useCEF = true;
+  const NSRect bounds = NSMakeRect(0, 0, 160, 100);
+  target = [[NSWindow alloc] initWithContentRect:bounds styleMask:NSWindowStyleMaskBorderless
+                                         backing:NSBackingStoreBuffered defer:NO];
+  target.contentView = [[ContainerView alloc] initWithFrame:bounds];
+  [target center];
+  cover = [[NSWindow alloc] initWithContentRect:target.frame styleMask:NSWindowStyleMaskBorderless
+                                        backing:NSBackingStoreBuffered defer:NO];
+  cover.backgroundColor = NSColor.greenColor;
+  cover.opaque = YES;
+  page = (CEFWebViewImpl *)initWebview(viewID, target, "cef", url, 0, 0, 160, 100, false, "",
+      nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+  assert(page);
+  dispatch_async(dispatch_get_main_queue(), ^{ step(); });
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    fprintf(stderr, "CEF viewport timeout at stage %u\n", stage);
+    abort();
+  });
+  CefRunMessageLoop();
+  assert(stage == 8 && deliveries == 5);
+  page = nil;
+  cover = target = nil;
+  CefShutdown();
+  puts("PASS macOS CEF viewport, occlusion, same-URL reload, cancellation and replacement");
+  return 0;
+}
+} // namespace viewport
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     g_electrobunIdentifier = std::string("dev.electrobun.asset-probe.") + NSUUID.UUID.UUIDString.UTF8String;
@@ -368,7 +727,10 @@ int main(int argc, char **argv) {
     g_electrobunIdentifier.clear();
     g_electrobunChannel.clear();
     [ElectrobunNSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    const char *output = getenv("ELECTROBUN_CEF_OUTPUT_TEST");
+    const bool viewportTest = output && !strcmp(output, "1");
+    [NSApp setActivationPolicy:(viewportTest ? NSApplicationActivationPolicyAccessory
+                                            : NSApplicationActivationPolicyProhibited)];
     CefSettings settings;
     settings.no_sandbox = true;
     settings.windowless_rendering_enabled = true;
@@ -382,6 +744,7 @@ int main(int argc, char **argv) {
     CefMainArgs args(argc, argv);
     g_app = new ElectrobunApp();
     if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
+    if (viewportTest) return viewport::run();
     const char *bench = getenv("ELECTROBUN_CEF_ASSET_BENCH");
     const bool benchmark = bench && !strcmp(bench, "1");
     fixtureAssets = std::make_shared<MacCEFAssets>(70, true, false, nullptr);
@@ -391,6 +754,7 @@ int main(int argc, char **argv) {
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
     checkMixedContainerIDs();
+    cubeLifecycle::run();
     // Use two windows with the same numeric view ID. Exercise the real
     // registries before deferred attachment, without requiring a Metal device.
     NSRect gpuBounds = NSMakeRect(0, 0, 64, 64);
@@ -475,7 +839,10 @@ int main(int argc, char **argv) {
     assert([NSFileManager.defaultManager changeCurrentDirectoryPath:alternate]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       assert([NSFileManager.defaultManager changeCurrentDirectoryPath:original]);
+      assert(cubeLifecycle::finished);
       assert(checkedRoot.load() && rootWindow.contentView);
+      uint32_t flags = 42;
+      assert(electrobunNativeWebviewOutputCapabilities(74, &flags) == 1 && !flags); // OSR
       webviewRemove(rootView);
       assert(probe->closed && !assetsForBrowser(probe->browserId));
       assert(!closing.client && !closing.browser && !closing.nsView && !globalAbstractViews[@72]);

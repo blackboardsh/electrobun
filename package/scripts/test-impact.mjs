@@ -42,20 +42,36 @@ const presenterPlatforms = new Map([
 	[src + "hop/native/component_windows_test.cpp", "win"],
 ]);
 const stageSdk = "package/scripts/stage-zig-sdk.mjs";
+const stageSdkTest = "package/scripts/stage-zig-sdk.test.mjs";
+const vmGuest = src + "hop/native/fixture/component-vm/fixture.wasm";
+const vmTest = src + "hop/native/component_vm_test.zig";
 const stageShaders = "package/scripts/stage-spark-shaders.mjs";
+const shaderTest = "package/scripts/stage-spark-shaders.test.mjs";
+const spirv = src + "hop/native/spirv.py";
+const spirvTest = src + "hop/native/test-spirv.py";
+const sceneFragment = src + "hop/native/fixture/scene/shade.wgsl";
+const vulkanInclude = "@linux/shader.inc";
 const nativeBuild = src + "hop/native/build-target.py";
 const nativeBuildTest = src + "hop/native/test-build-target.py";
 const releaseScript = "package/scripts/package-release.js";
 const releaseWorkflow = ".github/workflows/release.yml";
+const wrapperManifest = "package/scripts/native-wrapper-build.mjs";
+const wrapperFlags = src + "shared/native-compile-flags.ts";
+const cubeRunner = "package/scripts/test-wgpu-cube.mjs";
+const textBitmap = src + "sdks/main/__tests__/native-text-bitmap.test.ts";
+const macTextTest = native + "macos/ui_text_test.cpp";
+const macWrapperScript = src + "hop/native/wrapper.sh";
+const linuxSymbols = "package/scripts/linux-release-symbols.mjs";
 const linuxSymbolTest = "package/scripts/linux-release-symbols.test.mjs";
 // Staging rewrites selected binaries in dist before the ABI checks run.
 // Other binaries in the same tarball are not inputs to these two helpers.
+const linuxWrapperInputs = [native + "linux/nativeWrapper.cpp", native + "linux/global_shortcuts.cpp",
+	native + "linux/wayland_screen_capture.cpp", native + "linux/wayland_pipewire_capture.cpp",
+	src + "shared/linux-wrapper-build.ts"];
 const symbolStages = [
 	{
-		module: "package/scripts/linux-release-symbols.mjs",
-		binaries: [native + "linux/nativeWrapper.cpp", native + "linux/global_shortcuts.cpp",
-			native + "linux/wayland_screen_capture.cpp", native + "linux/wayland_pipewire_capture.cpp",
-			src + "shared/linux-wrapper-build.ts",
+		module: linuxSymbols,
+		binaries: [...linuxWrapperInputs,
 			src + "extractor/build.zig", src + "extractor/main.zig", src + "extractor/headless_installer.zig"],
 		checks: ["package/scripts/verify-linux-elf-abi.test.ts"],
 	},
@@ -69,6 +85,19 @@ const symbolStages = [
 const nativeBuildInputs = new Set(["hop/native/build.zig.zon", "hop/native/zwasm-hop-jit.patch",
 	"hop/probe/windows-arm64.patch"].map(name => src + name));
 const windowsLauncher = src + "launcher/windows_process_identity.integration.test.mjs";
+const updaterBindings = "package/scripts/test-updater-bindings.mjs";
+const wgpuTemplates = "package/scripts/test-wgpu-templates.mjs";
+const wgpuTemplateTest = "package/scripts/test-wgpu-templates.test.mjs";
+// These inputs are copied into scratch projects. In particular, a main.zig
+// in an unrelated template must not select the native SDK tests.
+const wgpuInputs = [
+	...["go.mod", "src/go/main.go", "src/go/renderer_test.go", "src/go/internal/wgpuprobe/probe.go"]
+		.map(name => "templates/go-maze-wgpu/" + name),
+	...["Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs"].map(name => "templates/rust-flock-wgpu/" + name),
+	"templates/zig-wgpu/src/zig/main.zig",
+	src + "sdks/go/go.mod", src + "sdks/rust/Cargo.toml", src + "sdks/rust/electrobun.rs",
+	src + "sdks/zig/electrobun.zig", resourceRoutes,
+];
 const updaterLifecycle = "package/scripts/test-updater-lifecycle.mjs";
 const updaterFixture = "package/scripts/updater-lifecycle-fixture.test.mjs";
 const sdkArchitecture = "package/scripts/test-native-sdk-architecture.mjs";
@@ -81,6 +110,30 @@ const windowsContracts = new Set(["windows-release-validation", "windows-signing
 	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const linuxSpark = src + "hop/native/test-linux.sh";
+const aotTest = src + "hop/native/aot/compile.test.mjs";
+const rayBatchTest = src + "hop/native/ray/test_batch.cpp";
+const linuxApplications = src + "hop/native/test-applications.sh";
+const linuxRpc = src + "hop/native/test-rpc.mjs";
+const sparkHostWorkflow = ".github/workflows/spark-host.yml";
+const webkitPartitions = "package/scripts/test-linux-webkit-partitions.mjs";
+const webkitLifecycle = "package/scripts/test-webkit-lifecycle.mjs";
+const webkitFocus = native + "linux/tests/run_webkit_focus.sh";
+const uiWorkflow = ".github/workflows/ui-core.yml";
+const uiData = src + "ui-core/testdata/";
+const uiDataModule = uiData + "testdata.zig";
+const uiComponents = src + "browser/gpu-ui/components/";
+const uiPanels = uiComponents + "panels.test.mjs";
+const browserHop = src + "browser/hop/";
+const browserBuild = browserHop + "build.mjs";
+const portableCef = src + "shared/cef-find-session.test.ts";
+const cefFlags = "package/scripts/test-cef-remote-debugging.ts";
+const assetBenchmark = native + "shared/asset_read_bench.cpp";
+const linuxAutomation = src + "shared/linux-webkit-automation.test.ts";
+const viewAssetTest = native + "linux/tests/view_asset_test.cpp";
+const browserProbes = new Set(["accessibility", "accessibility-stream", "window"]
+	.map(name => browserHop + "test-" + name + ".mjs"));
+const browserFonts = [uiData + "fonts/Roboto-Subset.ttf", uiData + "fonts/LICENSE-Roboto.txt",
+	uiComponents + "JetBrainsMono-Regular.ttf", uiComponents + "LICENSE-JetBrainsMono.txt"];
 const sparkTemplates = "templates/test-hop.mjs";
 const sparkTemplateSources = ["main.ts", "cube.ts", "artwork.ts", "shaders.ts", "electrobun.config.ts"];
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
@@ -88,6 +141,13 @@ const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
+	...[wgpuTemplates, wgpuTemplateTest].map(runner => [runner, wgpuInputs.map(file => path.basename(file))]),
+	[linuxAutomation, ["main.zig", "automation.zig", "nativeWrapper.cpp", "view_asset_test.cpp"]],
+	[linuxRpc, ["rpc.js"]],
+	[aotTest, ["compile.mjs"]],
+	[browserHop + "test-window.mjs", ["surface.js"]],
+	[browserHop + "test-accessibility.mjs", ["runtime.js"]],
+	[browserHop + "test-accessibility-stream.mjs", ["accessibility.js"]],
 	["package/scripts/validate-native-devkit.test.mjs", ["build.ts", "cottontail-version.ts",
 		"verify-macho-deployment-target.js", "verify-macho-code-signing.js", "verify-linux-elf-abi.js"]],
 	[sparkTemplates, [...sparkTemplateSources, "view.html", "index.ts", "thunder.ts", "thumper.ts"]],
@@ -98,7 +158,8 @@ const skipBasenames = new Map([
 	[sparkSidecarContract, ["index.js"]],
 	["package/scripts/perf/windows/zig-build.test.mjs", ["build.ts"]],
 	[sparkKitchen, ["main.ts", "compile.mjs"]],
-	["package/scripts/stage-zig-sdk.test.mjs", ["main.zig", "build.zig"]],
+	[stageSdkTest, ["main.zig", "build.zig", "guest.zig", "component_vm_test.zig"]],
+	[shaderTest, ["main.zig", "build.zig", "root.zig"]],
 	["package/scripts/stage-spark-sdk.test.mjs", ["main.ts"]],
 	["package/scripts/spark-bundle.test.mjs", ["compile.mjs"]],
 ]);
@@ -115,10 +176,19 @@ function desktopBridge(file) {
 	const name = path.basename(file).split(".")[0];
 	return desktopHeaders.has(name) || /^(?:webview2?|webkit|cef|session)_(?:downloads?|output|resources|network)(?:_|$)/.test(name);
 }
-const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
+const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay|webkit_focus)\.sh$/;
 const linuxFrame = native + "linux/tests/run_ui_frame.sh";
 const linuxX11Source = native + "linux/tests/run_x11_event_source.sh";
 const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
+const cefTests = native + "linux/tests/";
+const cefIsolated = cefTests + "verify_cef_isolated.sh";
+const cefBuild = cefTests + "build_cef_output.sh";
+const retentionTest = cefTests + "test_cef_output_retention.py";
+const retentionProbe = cefTests + "cef_output_retention.py";
+const cefProbes = [native + "shared/cef_viewport_png_test.cpp", cefTests + "cef_output_test.cpp",
+	cefTests + "cef_output_wrapper_test.cpp", cefTests + "cef_resources_test.cpp"];
+const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated, retentionProbe, retentionTest,
+	cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile"]);
 const linuxCefLifecycle = "package/scripts/test-linux-cef-lifecycle.mjs";
 const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
 const linuxKitchenCef = "kitchen/src/tests/macos-cef.test.ts";
@@ -132,8 +202,16 @@ const winDllTasks = new Map(["sessions", "webview-focus", "menus", "cef-lifecycl
 const winCef = "package/scripts/test-windows-cef-lifecycle.mjs";
 const sceneIdle = src + "hop/native/fixture/scene/check.sh";
 const desktopShell = "scripts/ci-desktop-shell.mjs";
-const nativeReleaseProbes = new Set([macResources, sceneIdle, ...winDllTasks.keys()]);
+const desktopSetup = "scripts/prepare-windows-desktop.ps1";
+const desktopWorkflows = new Map([
+	[releaseWorkflow, "architecture-checks"],
+	[".github/workflows/test-vm.yml", "test:vm"],
+	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
+	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
+]);
+const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
+const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
 const uiHost = src + "ui-core/src/host/electrobun.zig";
 const macRunner = "package/scripts/test-macos-native.mjs";
@@ -182,6 +260,13 @@ const desktopFeatures = {
 const coreFeatures = new Set([src + "core/system_observer.zig"]);
 const bindings = new Set([src + "sdks/main/proc/systemObserver.ts"]);
 const featureEdges = [];
+// Both VM lanes build Kitchen from source. The architecture harness invokes
+// Hutch with a variant environment, so its imports don't identify the mains.
+for (const input of ["kitchen/electrobun.config.ts", "kitchen/build.zig", "kitchen/Cargo.toml", "kitchen/Cargo.lock",
+	"kitchen/go.mod", "kitchen/src/zig/main.zig", "kitchen/src/odin/main.odin", "kitchen/src/go/main.go",
+	"kitchen/src/rust/main.rs"]) {
+	featureEdges.push([input, vmRunner], [input, sdkArchitecture]);
+}
 // Published-kit measurements consume staged binaries from the selected
 // release. A runtime change recommends measuring a kit built from that change.
 featureEdges.push(
@@ -223,7 +308,7 @@ featureEdges.push(
 	[bindingSource, bindingBench], [perfRunner, bindingBench],
 	// The scene diagnostic substitutes the mapped buffer and final sink.
 	// Request it for changes to the real caller as well as the compiled fixture.
-	...[perfRunner, sceneSource, ".github/actions/spark-scene/action.yml", ".github/workflows/spark-host.yml",
+	...[perfRunner, sceneSource, ".github/actions/spark-scene/action.yml", sparkHostWorkflow,
 		src + "hop/native/platform.cpp", src + "hop/native/presenter.zig", src + "hop/native/component_device.zig"]
 		.map(name => [name, sceneBench]),
 );
@@ -247,6 +332,7 @@ for (const [language, ext, fullscreen] of [
 // The deployment tests launch helpers and stage outputs that have no
 // import edge. Only connect them in revisions containing the actual runner.
 featureEdges.push(
+	...wgpuInputs.map(input => [input, wgpuTemplates]),
 	// The producer imports the native harness's flags and links the same
 	// Core and adapter sources. Native execution stays on Windows ARM.
 	[src + "core/main.zig", syncRunner],
@@ -300,12 +386,31 @@ featureEdges.push(
 	[verifyDevkit, "package/scripts/verify-spark-devkit.test.mjs"],
 	[native + "macos/webview_focus.test.mm", macFocus],
 	[native + "macos/nativeWrapper.mm", macFocus],
+	// Only the standalone translation unit resolves this include through
+	// test_stubs. The production wrapper uses the vendor header.
+	[native + "shared/test_stubs/include/cef_command_line.h", native + "shared/chromium_flags.test.cpp"],
+	["package/hutch.config.ts", cefFlags],
+	[src + "shared/build-dependencies.ts", cefFlags],
 	// The subprocess executable and vendor libraries are copied or linked
 	// into a temporary app. Neither fixture imports the helper's source.
 	[native + "macos/cef_process_helper_mac.cc", macResources],
 	["package/scripts/macos-release.js", macResources],
 	[native + "win/cef_process_helper_win.cpp", winCef],
-	...[macResources, winCef, linuxCefLifecycle].map(runner => [src + "shared/cef-version.ts", runner]),
+	...[native + "shared/wgpu_cube.cpp", native + "shared/wgpu_cube_test.cpp", src + "shared/build-dependencies.ts",
+		native + "shared/wgpu_request.cpp", native + "shared/wgpu_request_test.cpp",
+		native + "shared/wgpu_readback.cpp", native + "shared/wgpu_readback_test.cpp",
+		native + "shared/wgpu_status.cpp", native + "shared/wgpu_status_test.cpp",
+		native + "shared/wgpu_status_ffi.cpp", src + "sdks/main/__tests__/webgpuStatus.ffi.ts",
+		"package/hutch.config.ts"].map(input => [input, cubeRunner]),
+	...[native + "macos/ui_text.cpp", "package/build.ts", wrapperManifest, wrapperFlags].map(input => [input, macTextTest]),
+	// The isolated verifier links both vendor CEF and the staged wrapper.
+	// It does not run the Kitchen app or depend on its VM launcher.
+	...cefProbes.map(input => [input, cefBuild]),
+	...[cefBuild, cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile",
+		...linuxWrapperInputs, native + "linux/cef_loader.cpp", native + "linux/cef_process_helper_linux.cpp",
+		"package/scripts/verify-linux-elf-abi.js", src + "shared/build-dependencies.ts"]
+		.map(input => [input, cefIsolated]),
+	...[macResources, winCef, linuxCefLifecycle, cefIsolated, linuxCefParent].map(runner => [src + "shared/cef-version.ts", runner]),
 	...[linuxKitchenCef, native + "linux/nativeWrapper.cpp", native + "linux/cef_process_helper_linux.cpp",
 		"kitchen/scripts/kitchen-matrix.ts", src + "launcher/main.zig", src + "core/main.zig",
 		src + "sdks/main/core/BrowserView.ts", src + "sdks/main/core/BrowserWindow.ts"]
@@ -318,8 +423,11 @@ featureEdges.push(
 	...[...nativeBuildInputs, src + "hop/native/build.zig", src + "hop/native/rpc.js",
 		src + "sdks/zig/thunder.zig"].map(name => [name, nativeBuild]),
 	[nativeBuild, nativeBuildTest],
-	[nativeBuild, "package/scripts/stage-zig-sdk.test.mjs"],
-	[src + "browser/hop/build.mjs", "package/scripts/stage-spark-sdk.test.mjs"],
+	[nativeBuild, stageSdkTest],
+	[browserBuild, "package/scripts/stage-spark-sdk.test.mjs"],
+	...browserFonts.map(asset => [asset, browserBuild]),
+	...["html", "css", "json"].map(ext => [uiData + "components/panels." + ext, uiPanels]),
+	[uiData + "fonts/Roboto-Subset.ttf", uiPanels],
 	...["aot/compile.mjs", "aot/gen-bridge.mjs", "aot/bridge.c", "spark-bundle.mjs"]
 		.map(name => [src + "hop/native/" + name, "package/scripts/verify-spark-devkit.test.mjs"]),
 	[stageShaders, metalPresenters],
@@ -369,7 +477,7 @@ for (const name of ["hop/native/fixture/sidecar/echo.ts", "hop/native/worker.zig
 }
 for (const name of ["hop/native/fixture/sidecar/main.ts", "hop/native/fixture/sidecar/witness.c",
 	"launcher/main.zig", "hop/native/main.zig",
-	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "sdks/hop/index.ts",
+	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "hop/native/images.zig", "sdks/hop/index.ts",
 	"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c"]) {
 	featureEdges.push([src + name, sparkSidecars]);
 }
@@ -384,11 +492,9 @@ const externalEdges = [
 	...[native + "linux/nativeWrapper.cpp", winDll, native + "macos/nativeWrapper.mm",
 		native + "shared/webview_html_test.cpp"]
 		.map(consumer => [native + "shared/webview_html.cpp", consumer]),
-	[native + "shared/webview_html_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[native + "linux/nativeWrapper.cpp", linuxCefParent],
 	[native + "shared/pending_resize_queue_test.cpp", linuxCefParent],
 	[native + "shared/pending_resize_queue_test.cpp", winUi],
-	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
 	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
 	[src + "core/file_drag.zig", src + "hop/native/file_drag.zig"],
@@ -404,8 +510,9 @@ const externalEdges = [
 	[stageShaders, "@native-shaders"],
 	["@native-shaders", src + "hop/native/main.zig"],
 	[src + "ui-core/src/browser.zig", "@ui.wasm"],
-	["@ui.wasm", src + "browser/hop/build.mjs"],
-	[src + "browser/hop/build.mjs", "@mobile-browser-kit"],
+	[src + "ui-core/build-browser.sh", "@ui.wasm"],
+	["@ui.wasm", browserBuild],
+	[browserBuild, "@mobile-browser-kit"],
 	[src + "core/main.zig", "@Core-ABI"],
 	["@Core-ABI", src + "shared/native-symbol-contract.test.ts"],
 	[src + "core/updater_spawn.c", src + "core/main.zig"],
@@ -444,7 +551,7 @@ const taskConsumers = new Map([
 	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
 	["package/scripts/run-bun-test.js", bunHarness],
 	[vmRunner, ["test:vm"]],
-	["package/scripts/test-updater-bindings.mjs", ["test:updater-unit"]],
+	[updaterBindings, ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
 	[syncRunner, ["test:core-synchronization", "test:vm", "architecture-checks"]],
@@ -486,7 +593,7 @@ const zigModules = {
 // Preserve the path of every explicit runtime input, including workflow
 // definitions, icons and markup. Only source and known text fixtures need
 // their blobs read to construct additional dependency edges.
-const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs]);
+const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest]);
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -498,9 +605,11 @@ function snapshot(cwd, commit) {
 		const i = record.indexOf("\t");
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		const file = record.slice(i + 1);
-		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
+		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/") ||
+			file.startsWith(uiData)) inputPaths.add(file);
 		return { file, mode, oid };
-	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === releaseWorkflow) && mode.startsWith("100"));
+	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
+		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === uiWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -521,29 +630,104 @@ function snapshot(cwd, commit) {
 
 // Local probes can predate release registration. Check command lines,
 // not hashFiles guards, comments or a neighboring step's desktop shell.
-function releaseProbeEdges(files, edge) {
+function workflowProbeEdges(files, edge) {
+	// Only the workflows that actually invoke this helper use it. Source
+	// smoke runs under Windows PowerShell directly, outside the Node shell.
+	let releaseSetup;
+	if (files.has(desktopSetup)) {
+		for (const contract of ["package/scripts/release-publication-contract.test.mjs", "package/scripts/test-impact.test.mjs"]) {
+			if (!files.get(contract)?.includes(desktopSetup)) continue;
+			edge(desktopSetup, contract);
+			for (const workflow of desktopWorkflows.keys()) edge(workflow, contract);
+		}
+		for (const workflow of desktopWorkflows.keys()) {
+			const step = files.get(workflow)?.split(/^[ \t]*- name:/m).find(body =>
+				body.split("\n").some(line => line.trim().replace(/^run:\s*/, "") === "& ./" + desktopSetup));
+			if (!step) continue;
+			if (workflow === releaseWorkflow) releaseSetup = step;
+			edge(desktopSetup, workflow);
+			if (/^[ \t]*shell: node scripts\/ci-desktop-shell\.mjs\b/m.test(step)) edge(desktopShell, workflow);
+		}
+	}
+	let prepared = false;
 	for (const step of files.get(releaseWorkflow)?.split(/^[ \t]*- name:/m) ?? []) {
+		if (step === releaseSetup) prepared = true;
 		for (const line of step.split("\n")) {
-			const command = line.trim().replace(/^run:\s*/, "").replace(/^ZIG="[^"]*"\s+/, "");
-			const match = /^(?:node|bash)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
+			const command = line.trim().replace(/^run:\s*/, "").replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
+			if (command === "hutch test:cef-debug" && files.has(cefFlags)) edge(releaseWorkflow, cefFlags);
+			const match = /^(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
 			if (!match) continue;
 			const runner = "package/" + match[1];
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;
 			edge(releaseWorkflow, runner);
 			if (winDllTasks.has(runner) && /^[ \t]*shell: node \.\.\/scripts\/ci-desktop-shell\.mjs\b/m.test(step)) {
 				edge(desktopShell, runner);
+				if (prepared) edge(desktopSetup, runner);
 			}
 		}
 	}
 	if (files.has(linuxCefUnit) && files.get(checkRelease)?.includes("scripts/test-linux-cef-lifecycle.test.mjs")) {
 		edge(checkRelease, linuxCefUnit);
 	}
+	for (const line of files.get(sparkHostWorkflow)?.split("\n") ?? []) {
+		const runner = /(?:^|\s)(?:bash|sh|node)\s+(package\/[\w./-]+)/.exec(line.split("#", 1)[0])?.[1];
+		if (runner && files.has(runner) &&
+			([linuxSpark, sparkSockets, webkitPartitions, webkitLifecycle].includes(runner) || linuxHarness.test(runner))) {
+			edge(sparkHostWorkflow, runner);
+		}
+	}
+	for (const [, name] of files.get(uiWorkflow)?.replace(/#.*/g, "").matchAll(/\bnode\s+(test-[\w-]+\.mjs)\b/g) ?? []) {
+		const runner = browserHop + name;
+		if (browserProbes.has(runner) && files.has(runner)) edge(uiWorkflow, runner);
+	}
+}
+
+// The wrapper manifest is code from a Git revision. Read only the literal
+// source lists. Never evaluate it or borrow another revision's target list.
+function wrapperEdges(files, edge) {
+	const body = files.get(wrapperManifest);
+	const roots = { linux: native + "linux/nativeWrapper.cpp", macos: native + "macos/nativeWrapper.mm", win: winDll };
+	if (files.get("package/build.ts")?.includes("shared/native-compile-flags")) {
+		for (const root of Object.values(roots)) if (files.has(root)) edge(wrapperFlags, root);
+	}
+	if (body === undefined && !files.has(native + "shared/wgpu_cube.cpp") &&
+		!files.get("package/build.ts")?.includes("native-wrapper-build")) return true;
+	const link = (source, root) => {
+		if (source !== root && files.has(root)) edge(source, root);
+	};
+	for (const root of Object.values(roots)) link(wrapperManifest, root);
+	function readList(text) {
+		if (!text) return null;
+		let list;
+		try { list = JSON.parse(text.replace(/,\s*\]$/, "]")); } catch { return null; }
+		return list.every(name => typeof name === "string" &&
+			/^(linux|macos|win|shared)\/[\w./-]+\.(cpp|cc|mm)$/.test(name) && files.has(native + name)) ? list : null;
+	}
+	const shared = readList(/^const\s+shared\s*=\s*(\[[^\]]*\])\s*;/m.exec(body)?.[1]);
+	const targets = new Set();
+	const declaration = /^export const \w+\s*=\s*plan\(\s*"(linux|macos|win)"\s*,\s*(\[[^\]]*\])\s*\)\s*;/gm;
+	for (const [, platform, text] of body?.matchAll(declaration) ?? []) {
+		const list = readList(text);
+		if (!list?.includes(roots[platform].slice(native.length))) continue;
+		targets.add(platform);
+		for (const name of [...list, ...(shared ?? [])]) link(native + name, roots[platform]);
+	}
+	if (shared && targets.size === platforms.length && body.includes("[...files, ...shared]") &&
+		!/\bshared\s*(?:\.|\[)/.test(body)) return true;
+	// A missing unit, renamed manifest, or generated list cannot establish
+	// platform isolation. Retain every native target and flag the uncertainty.
+	for (const file of files.keys()) {
+		if (file.startsWith(native) && /\.(?:cpp|mm|cc|h|hpp|inc)$/.test(file)) {
+			for (const root of Object.values(roots)) link(file, root);
+		}
+	}
+	return false;
 }
 
 // Limit candidate edges before de-duplication. Reading a fixture by basename
 // can fan out to many files, even when very few unique edges would survive.
 const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
-function reverseGraph(files, inputPaths) {
+function reverseGraph(files, inputPaths, includes) {
 	let remainingEdges = 100_000;
 	const consumers = new Map();
 	function edge(input, output) {
@@ -551,10 +735,14 @@ function reverseGraph(files, inputPaths) {
 		if (!consumers.has(input)) consumers.set(input, new Set());
 		consumers.get(input).add(output);
 	}
+	const knownWrappers = wrapperEdges(files, edge);
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
-	releaseProbeEdges(files, edge);
+	// The component guest is checked in, but generated from the sibling
+	// AssemblyScript fixture. Track its path without parsing the Wasm blob.
+	if (inputPaths?.has(vmGuest)) edge(src + "hop/native/fixture/component-vm/fixture.ts", vmGuest);
+	workflowProbeEdges(files, edge);
 	// The guest compiler reads a fixed list from each Spark template. HTML
 	// is recorded by path only, so it never enters the source parser below.
 	if (files.has(sparkTemplates)) {
@@ -575,6 +763,21 @@ function reverseGraph(files, inputPaths) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
+		// Zig imports are parsed below. Go compiles sibling files, and the other
+		// Kitchen mains import native observation modules by package name.
+		const kitchen = /^kitchen\/src\/(go|rust|odin)\/(.+)\.(go|rs|odin)$/.exec(file);
+		if (kitchen && !kitchen[2].endsWith("_test") && kitchen[2] !== "main") {
+			const main = "kitchen/src/" + kitchen[1] + "/main." + kitchen[3];
+			if (files.has(main)) edge(file, main);
+		}
+		// Only the newer Linux parent check compiles a fake against Dawn headers.
+		// The Metal hook loads the library staged from the same dependency pin.
+		if ((file === linuxCefParent && body.includes("vendors/wgpu/")) ||
+			(file === metalPresenters && body.includes("ELECTROBUN_UI_TEST_DAWN"))) {
+			edge(src + "shared/build-dependencies.ts", file);
+		}
+		if (files.has(wgpuTemplates) && /^package\/src\/sdks\/go\/[^/]+\.go$/.test(file) &&
+			!file.endsWith("_test.go")) edge(file, wgpuTemplates);
 		// Request the wake/idle diagnostic only in a revision containing
 		// that fixture. It exercises the contract with a synthetic guest.
 		if (file === sceneSource && body.includes("THUNDER_SCENE_WAIT")) {
@@ -588,6 +791,22 @@ function reverseGraph(files, inputPaths) {
 		if (file === stageShaders && body.includes("compileRayFixture")) {
 			for (const input of ["compile.py", "query.wgsl"]) edge(src + "hop/native/ray/" + input, file);
 		}
+		// Thunder's Linux backend consumes WGSL literals extracted from browser
+		// modules. Local and pre-staged bytecode produce the same C++ include.
+		if (file === spirv) {
+			for (const name of ["thunder.js", "indexed-renderer.js"]) {
+				if (body.includes(name)) edge(browserHop + name, file);
+			}
+			if (body.includes("shader.inc") && files.get(nativeBuild)?.includes("spirv.py")) edge(file, vulkanInclude);
+			// The standalone scene fragment is not compiled into the runtime.
+			if (body.includes("fixture/scene/shade.wgsl")) {
+				if (files.has(spirvTest)) edge(sceneFragment, spirvTest);
+				if (files.get(sceneIdle)?.includes("spirv.py")) edge(sceneFragment, sceneIdle);
+			}
+		}
+		if (file === spirvTest && body.includes("import spirv")) edge(spirv, file);
+		if (file === sceneIdle && body.includes("spirv.py")) edge(spirv, file);
+		if (file === src + "hop/native/vulkan_backend.h" && body.includes('"shader.inc"')) edge(vulkanInclude, file);
 		// stageZigSdk copies the entire UI module and a fixed list of native
 		// files. Read that revision's staging list without loading its JS.
 		if (file === stageSdk) {
@@ -598,19 +817,69 @@ function reverseGraph(files, inputPaths) {
 				}
 			}
 		}
+		if (file === stageSdkTest) {
+			// The projected SDK used the guest before it also ran the host tests.
+			if (body.includes("aot/guest.zig")) local("../src/hop/native/aot/guest.zig");
+			if (body.includes("fixture/component-vm/fixture.wasm")) edge(vmGuest, file);
+			if (files.has(vmTest) && body.includes("component_vm_test.zig")) edge(vmTest, file);
+		}
 		if (file.startsWith(src + "ui-core/src/") && files.has(stageSdk)) edge(file, stageSdk);
 		function local(relative) {
 			const candidate = path.join(path.dirname(file), relative);
-			if (files.has(candidate) || candidate === preload) edge(candidate, file);
+			if (files.has(candidate) || candidate === preload ||
+				((candidate === vmGuest || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) {
+				edge(candidate, file);
+				return candidate;
+			}
 		}
-		// Guest strings and the indexed scene test are compiled by filename.
-		// A native fixture can exist before its Linux registration.
-		if (file === linuxSpark) {
-			for (const [, relative] of body.matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp))\b/g)) local(relative);
+		if ((file.startsWith(uiComponents) && file.endsWith(".test.mjs")) || browserProbes.has(file)) {
+			if (body.includes("ui.wasm") || body.includes("SPARK_BROWSER_OUT")) edge("@ui.wasm", file);
+			if (body.includes("JetBrainsMono-Regular.ttf")) edge(uiComponents + "JetBrainsMono-Regular.ttf", file);
+		}
+		if (file === browserHop + "test-window.mjs") local("../gpu-ui/components/surface.js");
+		if (file === browserHop + "test-accessibility.mjs") local("runtime.js");
+		// Follow local sources and nested shell/Node commands only when
+		// registered by that revision's host runner.
+		if (file === linuxSpark || file === linuxApplications) {
+			const commands = body.replace(/#.*/g, "");
+			for (const [, relative] of commands.matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp|sh|mjs))\b/g)) local(relative);
+			// The CPU test links bvh.cpp alongside the fixture, outside the include graph.
+			if (file === linuxSpark && files.has(rayBatchTest) && commands.includes("ray/bvh.cpp ray/test_batch.cpp")) {
+				edge(src + "hop/native/ray/bvh.cpp", rayBatchTest);
+			}
+		}
+		if (file === aotTest && body.includes("fixture/component-vm/fixture.wasm")) edge(vmGuest, file);
+		if (file === retentionTest && /^import cef_output_retention\b/m.test(body)) local("cef_output_retention.py");
+		if (file === cefIsolated && /\bpython3 -B -m unittest -q test_cef_output_retention\b/.test(body.replace(/#.*/g, ""))) {
+			local("test_cef_output_retention.py");
+		}
+		if (file === linuxRpc) local("rpc.js");
+		if (file === webkitPartitions) {
+			// The mask loop constructs two compiler arguments from fixture stems.
+			for (const [, name] of body.matchAll(/["'](webkit_mask(?:_region)?)["']/g)) {
+				local("../src/native/linux/tests/" + name + "_test.cpp");
+			}
+		}
+		if (file === portableCef) {
+			// The shared runner assembles its C++ source path from a test name.
+			for (const [, name] of body.matchAll(/compileAndRunBehaviorProgram\(\s*["'](\w+_test)["']/g)) {
+				local("../native/shared/" + name + ".cpp");
+			}
+		}
+		if (file === linuxAutomation) {
+			// Resolve the paths under src. Windows has a nativeWrapper.cpp too.
+			for (const [, relative] of body.matchAll(/["']((?:native\/linux|launcher)\/[\w./-]+\.(?:cpp|zig))["']/g)) {
+				local("../" + relative);
+			}
 		}
 		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
 			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) {
-				local(relative);
+				const header = local(relative);
+				if (header && includes) {
+					// A link edge between two translation units is not a compiler include.
+					if (!includes.has(file)) includes.set(file, new Set());
+					includes.get(file).add(header);
+				}
 				// The scene fixture is compiled with -I package/src/hop/native.
 				if (file === sceneSource) {
 					const input = path.join(src + "hop/native", relative);
@@ -618,7 +887,9 @@ function reverseGraph(files, inputPaths) {
 				}
 			}
 		}
-		if (file === macResources && body.includes("$P/")) {
+		if (file === macWrapperScript) {
+			for (const [name] of body.matchAll(/\.\.\/\.\.\/native\/[\w./-]+\.(?:cpp|mm)\b/g)) local(name);
+		} else if (file === macResources && body.includes("$P/")) {
 			for (const [, relative] of body.matchAll(/\$P\/([\w./-]+\.(?:mm|cpp))\b/g)) {
 				const target = path.join(native, "macos", relative);
 				if (files.has(target)) edge(target, file);
@@ -631,7 +902,9 @@ function reverseGraph(files, inputPaths) {
 		}
 		if (file.endsWith(".zig")) {
 			for (const [, dep] of body.matchAll(/@(?:import|embedFile)\s*\(\s*"([^"]+)"/g)) {
-				if (Object.hasOwn(zigModules, dep)) {
+				if (dep === "testdata" && file.startsWith(src + "ui-core/src/") && files.has(uiDataModule)) {
+					edge(uiDataModule, file);
+				} else if (Object.hasOwn(zigModules, dep)) {
 					for (const module of zigModules[dep]) edge(module, file);
 				} else local(dep);
 			}
@@ -645,7 +918,11 @@ function reverseGraph(files, inputPaths) {
 					local(stem + "/index" + ext);
 				}
 			}
-			if (winDllTasks.has(file)) {
+			if (file === winWrapperTest) {
+				// The test traverses the real DLL sources and creates a separate
+				// scratch tree. Its synthetic filenames have no other consumers.
+				if (files.has(winDll)) edge(winDll, file);
+			} else if (winDllTasks.has(file)) {
 				// The DLL is injected via ELECTROBUN_NATIVE_WRAPPER_DLL.
 				// Resolve cl.exe arguments from packageRoot, not by basename.
 				if (files.has(winDll)) edge(winDll, file);
@@ -659,7 +936,7 @@ function reverseGraph(files, inputPaths) {
 				}
 			}
 		}
-		if (file.startsWith(src + "sdks/hop/")) edge(file, src + "browser/hop/build.mjs");
+		if (file.startsWith(src + "sdks/hop/")) edge(file, browserBuild);
 		if (file.startsWith(src + "native/") && /\/nativeWrapper\.(?:mm|cpp)$/.test(file)) {
 			edge(file, src + "shared/native-symbol-contract.test.ts");
 		}
@@ -671,7 +948,7 @@ function reverseGraph(files, inputPaths) {
 		for (const binary of binaries) edge(binary, module);
 		for (const check of checks) if (files.has(check)) edge(module, check);
 	}
-	return { consumers, stages };
+	return { consumers, stages, knownWrappers };
 }
 
 function report() {
@@ -687,8 +964,25 @@ function reasonChain(parents, file) {
 	return chain.reverse();
 }
 
-// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
 export function analyze(base, head, changed) {
+	return analyzeTrees(base, head, changed);
+}
+
+// One independent prediction per input, all against the same immutable tree.
+// Grouping changes would let one correctly mapped header hide every miss.
+export function analyzeInputs(cwd, commit, inputs) {
+	const tree = snapshot(cwd, commit);
+	const includes = new Map();
+	const graph = reverseGraph(tree.files, tree.inputPaths, includes);
+	const reports = new Map();
+	for (const input of new Set(inputs)) {
+		reports.set(input, analyzeTrees(tree, tree, [input], graph));
+	}
+	return { revision: tree.revision, reports, includes, knownWrappers: graph.knownWrappers };
+}
+
+// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
+function analyzeTrees(base, head, changed, singleGraph) {
 	const result = { ...report(), base: base.revision, head: head.revision, changed };
 	// Policy and analysis limits serve different purposes. A large release
 	// still needs every test even when its dependency evidence fits the budget.
@@ -706,11 +1000,11 @@ export function analyze(base, head, changed) {
 	// Count visited nodes and outgoing edges across both trees, including
 	// repeated walks. Discard partial evidence if either tree exceeds a cap.
 	let remainingWork = 1_000_000;
-	for (const tree of [base, head]) {
+	for (const tree of singleGraph ? [head] : [base, head]) {
 		const studioHosts = platforms.filter(os => os === "macos" || tree.files.has(appBench + (os === "win" ? "windows" : os) + ".py"));
 		let graph;
 		try {
-			graph = reverseGraph(tree.files, tree.inputPaths);
+			graph = singleGraph ?? reverseGraph(tree.files, tree.inputPaths);
 		} catch (error) {
 			if (error !== denseGraph) throw error;
 			result.fallback.push(error.message);
@@ -719,6 +1013,12 @@ export function analyze(base, head, changed) {
 		for (const input of changed) {
 			if (!tree.files.has(input) && !tree.inputPaths?.has(input)) continue;
 			const parents = new Map([[input, null]]);
+			if (!graph.knownWrappers && (input.startsWith(native) || input === wrapperManifest || input === "package/build.ts")) {
+				fallback.add("Unresolved native wrapper source list: " + input);
+			}
+			if ((input === "package/build.ts" || input === "package/hutch.config.ts") && tree.files.has(wrapperManifest)) {
+				parents.set(wrapperManifest, input);
+			}
 			// Direct edits to shared packaging affect each active branch. Walking
 			// back through its imports would also send ELF changes to Mach-O.
 			if (input === releaseScript || input === releaseWorkflow || input === "package/build.ts") {
@@ -727,6 +1027,10 @@ export function analyze(base, head, changed) {
 					if (nativeReleaseProbes.has(runner)) parents.set(runner, input);
 				}
 			}
+			// Symbol staging also consumes installer binaries. Only edits to the
+			// staging code itself affect this probe through that path.
+			if (input === linuxSymbols && graph.stages.some(stage => stage.module === input) &&
+				graph.consumers.get(releaseWorkflow)?.has(cefIsolated)) parents.set(cefIsolated, input);
 			let classified = false;
 			let fixtureMatch = false;
 			for (const file of parents.keys()) {
@@ -758,11 +1062,57 @@ export function analyze(base, head, changed) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (file === aotTest || file === rayBatchTest) {
+					tests.add(file);
+					if (consumers?.has(linuxSpark)) {
+						tests.add(linuxSpark);
+						suggest("spark-host", ["linux"], true, linuxSpark);
+					}
+					continue;
+				}
+				if (file === cubeRunner) probe("wgpu-cube");
+				if (file === macTextTest) probe("macos-text", ["macos"]);
+				if (file === macWrapperScript) {
+					probe("spark-native-build", ["macos"]);
+					continue;
+				}
+				if (file === textBitmap) {
+					tests.add(file);
+					for (const suite of ["test:unit", "test:vm"]) probe(suite, ["macos"]);
+					continue;
+				}
+				if (file === uiWorkflow) probe("ui-core");
+				if (file === vulkanInclude) probe("spark-native-build", ["linux"]);
+				if (file === shaderTest || file === spirvTest) probe("spark-shader-generation", ["linux"]);
+				if (browserProbes.has(file)) {
+					tests.add(file);
+					if (graph.consumers.get(uiWorkflow)?.has(file)) probe("ui-core", ["linux"]);
+					continue;
+				}
+				if (file.startsWith(uiComponents) && file.endsWith(".test.mjs")) {
+					probe("ui-core", file === uiPanels ? platforms : ["linux"]);
+				}
+				// The named testdata module is present only in the Zig test build.
+				// Do not follow its imports in renderer modules into the shipped SDK.
+				if (file === uiDataModule) {
+					for (const next of consumers ?? []) {
+						if (fixture.test(next)) tests.add(next);
+						suggest("ui-core", platforms, true, next);
+					}
+					continue;
+				}
+				if (file.startsWith(uiData) || browserFonts.includes(file)) {
+					for (const next of consumers ?? []) if (!parents.has(next)) parents.set(next, file);
+					continue;
+				}
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
 				if (file === syncBuilder || (syncContracts.includes(file) && tree.files.has(syncBuilder))) {
 					probe("windows-core-fixtures", ["linux"]);
 				}
 				if (file === syncBuilder) probe("architecture-checks", ["win"]);
+				if (desktopWorkflows.has(file) && graph.consumers.get(desktopSetup)?.has(file)) {
+					probe(desktopWorkflows.get(file), ["win"]);
+				}
 				if (file === syncComparison) probe("windows-core-comparison", ["win"]);
 				if (file === studio) probe("spark-studio", studioHosts);
 				if (file === bindingBench || file === perf + "bindings/bench.test.mjs") probe("spark-binding-benchmark");
@@ -791,7 +1141,12 @@ export function analyze(base, head, changed) {
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
 				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
+				if (file === cefIsolated) probe("cef-isolated", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
+				if (file === portableCef) probe("cef-find-session");
+				if (file === cefFlags) probe("test:cef-debug");
+				if (file === assetBenchmark) probe("asset-read-benchmark", ["linux", "win"]);
+				if (file === linuxAutomation && parents.get(file) === viewAssetTest) probe("test:vm", ["linux"]);
 				if (file === linuxCefLifecycle) {
 					probe("linux-cef-lifecycle", ["linux"]);
 					if (consumers?.has(vmRunner)) {
@@ -805,6 +1160,12 @@ export function analyze(base, head, changed) {
 				}
 				if (file === linuxSymbolTest) probe("linux-release-symbols", ["linux"]);
 				if (file === macFocus) probe("test:vm", ["macos"]);
+				if (file === winWrapperTest) {
+					// The Node fixtures run before the platform guard in test:windows-ui-native.
+					probe("test:unit");
+					probe("test:windows-ui-native", ["win"]);
+					if (file === input || input === "package/scripts/windows-ui-wrapper.mjs") probe("test:vm");
+				}
 				if (file === winUi) {
 					probe("windows-native-harness", ["win"]);
 					probe("test:windows-ui-native", ["win"]);
@@ -830,8 +1191,12 @@ export function analyze(base, head, changed) {
 				}
 				if (file === winRunner || file === "package/scripts/test-windows-native-harness.test.mjs") probe("windows-native-harness", ["win"]);
 				if (file === "scripts/test-spark-webview2.mjs") probe("spark-host", ["win"]);
-				if ((linuxHarness.test(file) && file !== linuxCefParent) || file === "package/scripts/test-webkit-lifecycle.mjs" ||
-					file === linuxSpark) {
+				if (file === webkitPartitions) {
+					for (const suite of ["test:linux-webkit-partitions", "test:unit", "test:vm"]) probe(suite, ["linux"]);
+				}
+				if ((linuxHarness.test(file) && file !== linuxCefParent &&
+					(file !== webkitFocus || graph.consumers.get(sparkHostWorkflow)?.has(file))) ||
+					file === webkitLifecycle || file === webkitPartitions || file === linuxSpark) {
 					probe("spark-host", ["linux"]);
 				}
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner || file === sparkTemplates ||
@@ -849,7 +1214,7 @@ export function analyze(base, head, changed) {
 					suggest("core-sidecars");
 					suggest("sdk-architecture");
 				}
-				if (fixture.test(file) || linuxHarness.test(file)) {
+				if ((fixture.test(file) && !desktopWorkflows.has(file)) || linuxHarness.test(file) || cefFixtures.has(file)) {
 					if (tree.files.has(file)) tests.add(file);
 					// A source-read test can run on another OS without requiring
 					// that OS's entire VM. Never treat it as a production import.
@@ -862,8 +1227,9 @@ export function analyze(base, head, changed) {
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
 								(file === sparkSidecars && next === sparkSidecarContract) ||
 								(file === updaterLifecycle && next === updaterFixture) ||
+								(file === wgpuTemplates && (next === updaterBindings || next === wgpuTemplateTest)) ||
 								(file === sparkRays && next === sparkKitchen) ||
-								(file === sparkSockets && next === linuxSpark)) && !parents.has(next)) {
+								((file === sparkSockets || file === linuxRpc) && next === linuxSpark)) && !parents.has(next)) {
 								parents.set(next, file);
 							}
 						}
@@ -874,6 +1240,10 @@ export function analyze(base, head, changed) {
 				const unit = file.startsWith(native) && nativeRoot.exec(file.slice(native.length));
 				if (unit) {
 					if (input === file) fallback.add("Native entry point or exports: " + file);
+					if (path.basename(file).startsWith("nativeWrapper.") && tree.files.has(cubeRunner)) {
+						tests.add(cubeRunner);
+						suggest("wgpu-cube", [unit[1]], true, cubeRunner);
+					}
 					// Runtime lookup of the wrapper affects every renderer and language on this OS.
 					for (const suite of ["test:vm", "test:unit", "spark-kitchen", "desktop-smoke"]) suggest(suite, [unit[1]]);
 					suggest("test:native-symbol-contract", ["linux"]);
@@ -893,7 +1263,9 @@ export function analyze(base, head, changed) {
 					suggest("spark-kitchen");
 					suggest("test:native-symbol-contract");
 				}
-				if (desktopBridge(file) || coreFeatures.has(file)) {
+				// CEF probe names also begin with webview_resources, cef_output or cef_resources.
+				// These are consumers of the bridge, never SDK entry points.
+				if ((desktopBridge(file) && !cefFixtures.has(file) && file !== native + "macos/webview_resources_cef.test.mm") || coreFeatures.has(file)) {
 					suggest("sdk-architecture");
 					suggest("test:updater-unit");
 				}
@@ -929,6 +1301,11 @@ export function analyze(base, head, changed) {
 					suggest("desktop-smoke");
 				}
 				for (const next of consumers ?? []) {
+					// A Windows-only setup step does not feed every release job.
+					if ((file === desktopSetup || file === desktopShell) && desktopWorkflows.has(next)) {
+						suggest(desktopWorkflows.get(next), ["win"], true, next);
+						continue;
+					}
 					// This one VM command is Linux-only. Its enclosing task is
 					// already attributed above without selecting other desktops.
 					if (file === linuxCefLifecycle && next === vmRunner) continue;
@@ -951,7 +1328,10 @@ export function analyze(base, head, changed) {
 		}
 	}
 	for (const file of changed) {
-		if (dataFixtures.has(file) || desktopBridge(file) || linuxHarness.test(file) ||
+		if (dataFixtures.has(file) || desktopBridge(file) ||
+			[textBitmap, macWrapperScript, native + "macos/ui_text.cpp", wrapperFlags].includes(file) ||
+			file.startsWith(native + "shared/wgpu_") || linuxHarness.test(file) ||
+			cefFixtures.has(file) || file === native + "shared/cef_viewport_png.h" ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||
 			(!base.files.has(file) && !head.files.has(file)) ||

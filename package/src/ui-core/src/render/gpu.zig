@@ -680,21 +680,26 @@ pub const Renderer = struct {
         }
     }
 
-    // An empty group or one textured quad needs no canvas-sized intermediate.
+    // An empty group or one solid or textured quad needs no canvas-sized intermediate.
     // Preserve groups with child overlap, other effects or nested commands.
-    fn foldImageOpacity(r: *Renderer, opacity: f32) bool {
+    fn foldOpacity(r: *Renderer, opacity: f32, allow_rect: bool) bool {
         const push = r.layer_commands.getLast();
         if (push[1] != 1) return false;
         const first = push[0];
         if (first != r.prims.items.len) {
             if (first + 1 != r.prims.items.len) return false;
             const prim = &r.prims.items[first];
-            if (prim.xf1[2] != kindBits(.image)) return false;
-            // Keep the direct alpha for older hosts. The current shader
-            // reproduces the former layer's UNORM conversion before opacity.
-            prim.params[2] = prim.params[0];
+            // Older hosts use the attenuated premultiplied color or image
+            // alpha directly. The current shader also has the original value
+            // to reproduce the layer's UNORM conversion before opacity.
+            if (prim.xf1[2] == kindBits(.image)) {
+                prim.params[2] = prim.params[0];
+                prim.params[0] *= opacity;
+            } else if (allow_rect and prim.xf1[2] == kindBits(.rect) and opacity > 0 and opacity <= 1) {
+                prim.c1 = prim.color;
+                for (&prim.color) |*channel| channel.* *= opacity;
+            } else return false;
             prim.params[3] = opacity;
-            prim.params[0] *= opacity;
         }
         _ = r.layer_commands.pop();
         return true;
@@ -919,7 +924,7 @@ pub const Renderer = struct {
                     };
                     // A backdrop has a variable-length payload, not a tail push/pop.
                     // CSS opacity() filters multiply the same final group alpha.
-                    if (depth == 0 and r.simple_backdrop == null and opacity_only and r.foldImageOpacity(opacity)) continue;
+                    if (depth == 0 and r.simple_backdrop == null and opacity_only and r.foldOpacity(opacity, layer.filters.len == 0)) continue;
                     try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
                     // The children already carry the transform and rounded clips.
                     // Composite in device space once, including overflowing children.
@@ -1718,5 +1723,96 @@ test "full canvas skips equal opaque fills only inside solid coverage" {
     try dl.push(.{ .rect = .{ .rect = box, .radii = .{}, .color = .white } });
     try dl.push(.pop_layer);
     _ = try renderer.browserFrame(&dl, 320, 260, 1);
-    try t.expectEqual(3, renderer.prims.items.len);
+    // White on white still needs a child in the group before folding.
+    try t.expectEqual(2, renderer.prims.items.len);
+    try t.expectEqual([4]f32{ 0.5, 0.5, 0.5, 0.5 }, renderer.prims.items[1].color);
+}
+
+test "opacity folds a clipped rounded fill but preserves overlapping, nested and filtered groups" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    var renderer = Renderer.initBrowser(t.allocator, fonts);
+    defer renderer.deinitSinglePass();
+    renderer.layer_limit = 2;
+    var dl = paint.DisplayList.init(t.allocator);
+    defer dl.deinit();
+    const box = Rect{ .x = 2.25, .y = 4.5, .w = 48, .h = 24 };
+    const color = Color.rgba(198, 37, 78, 183);
+    const group = paint.Cmd{ .push_layer = .{ .bounds = box, .opacity = 0.5 } };
+    const fill = paint.Cmd{ .rect = .{ .rect = box, .radii = .all(6), .color = color } };
+    try dl.push(group);
+    try dl.push(.{ .push_clip = .{ .rect = box.outset(-1), .radii = .all(8) } });
+    try dl.push(fill);
+    try dl.push(.pop_clip);
+    try dl.push(.pop_layer);
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqual(0, renderer.layer_commands.items.len);
+    try t.expectEqual(2, renderer.prims.items.len);
+    const folded = renderer.prims.items[1];
+    try t.expectEqual(0.5, folded.params[3]);
+    try t.expectEqual(Renderer.premulF(color), folded.c1);
+    for (folded.c1, folded.color) |orig, direct| try t.expectEqual(orig * 0.5, direct);
+    try t.expectEqual(1, folded.xf1[3]);
+    try t.expectEqual([4]f32{ 6, 6, 6, 6 }, folded.radii);
+    try t.expectEqual([4]f32{ 8, 8, 8, 8 }, folded.clip_radii);
+    try t.expectEqual([4]f32{ 6.5, 11, 98.5, 55 }, folded.clip);
+
+    dl.cmds.items[0].push_layer.filters = &.{.{ .brightness = 0.5 }};
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 2, 0 } }, renderer.layer_commands.items);
+    try t.expectEqual(0, renderer.prims.items[1].params[3]);
+    dl.cmds.items[0] = group;
+    dl.cmds.items[1] = group;
+    dl.cmds.items[3] = .pop_layer;
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 1, 1 }, .{ 2, 0 }, .{ 3, 0 } }, renderer.layer_commands.items);
+    dl.cmds.items[1] = fill;
+    _ = dl.cmds.pop();
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 3, 0 } }, renderer.layer_commands.items);
+    for (renderer.prims.items[1..3]) |prim| try t.expectEqual(Renderer.premulF(color), prim.color);
+}
+
+test "opacity skeleton pulse avoids viewport composites in native frame assembly" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const ui = try @import("../ui.zig").Ui.create(t.allocator, .{ .fonts = fonts });
+    defer ui.destroy();
+    try ui.useComponents();
+    const bar = "<div class='eb-skeleton' style='width:120px;height:14px'></div>";
+    var markup: [12 * bar.len]u8 = undefined;
+    for (0..12) |i| @memcpy(markup[i * bar.len ..][0..bar.len], bar);
+    try ui.setHtml(&markup);
+    ui.resize(1280, 720, 2);
+    ui.tick(0);
+    _ = try ui.update();
+    ui.tick(0.8);
+    _ = try ui.update();
+
+    const w = 2560;
+    const h = 1440;
+    var renderer = Renderer.initBrowser(t.allocator, fonts);
+    defer renderer.deinitSinglePass();
+    renderer.configureNativeFrame(&ui.images, w, h);
+    // Force the original group path for identical geometry and opacity.
+    for (ui.dl.cmds.items) |*cmd| {
+        if (cmd.* != .push_layer) continue;
+        try t.expectEqual(0, cmd.push_layer.filters.len);
+        try t.expectApproxEqAbs(@as(f32, 0.45), cmd.push_layer.opacity, 0.01);
+        cmd.push_layer.filters = &.{.{ .opacity = 1 }};
+    }
+    const before = (try renderer.browserFrame(&ui.dl, w, h, 2)).len;
+    const groups = renderer.layer_commands.items.len / 2;
+    try t.expectEqual(12, groups);
+    for (ui.dl.cmds.items) |*cmd| {
+        if (cmd.* == .push_layer) cmd.push_layer.filters = &.{};
+    }
+    const after = (try renderer.browserFrame(&ui.dl, w, h, 2)).len;
+    try t.expectEqual(0, renderer.layer_commands.items.len);
+    try t.expectEqual(groups * @sizeOf(Prim), before - after);
+    // Count logical sampled RGBA8 bytes only. Sibling groups can reuse one
+    // target, and actual memory traffic is hardware dependent.
+    std.debug.print("skeleton {d}x{d}: removed {d} composites, {d} logical sample bytes, {d} primitive bytes/frame\n", .{ w, h, groups, groups * w * h * 4, before - after });
 }

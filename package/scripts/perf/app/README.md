@@ -116,9 +116,9 @@ versions **and** identical binaries on both sides count as A/A.
 A metric needs five prior controls and a current run with at least two full
 blocks each, with no missing pairs. At four rounds that requires 40 measured
 control launches per mode across the five invocations, plus eight launches
-for the comparison. Warmups are excluded. CPU and interrupt wakeup rates also
-require `--idle-seconds 60` or longer. Ineligible metrics show control counts
-without a threshold.
+for the comparison. Warmups are excluded. CPU, macOS interrupt wakeups and
+Linux context switch rates each require `--idle-seconds 60` or longer.
+Ineligible metrics show control counts without a threshold.
 
 For each eligible metric, take the five or more A/A block medians. The
 advisory threshold is the largest of the following values.
@@ -126,8 +126,8 @@ advisory threshold is the largest of the following values.
 - The largest absolute A/A delta.
 - The absolute median A/A delta plus 4 × 1.4826 × MAD of those deltas.
 - 10% of the median A/A `reference`.
-- One microsecond, one byte, one interrupt wakeup or one millisecond of CPU
-  time, converted to the reported units.
+- One microsecond, one byte, one interrupt wakeup, one context switch
+  or one millisecond of CPU time, converted to the reported units.
 
 Only a candidate whose block median minus its own MAD exceeds the threshold
 raises an advisory. Repeat the comparison and investigate raw samples before
@@ -296,3 +296,7 @@ deltas. Single-build history excludes frame diagnostics. Paired runs add
 have all 20 steady intervals for that metric. For example, a missing GPU
 timestamp can exclude a GPU block while leaving CPU submission intact.
 Missing presentation evidence never becomes a zero latency.
+
+For pacing across the full launch, read the [Metal presentation
+intervals](macos.md) under each sample's `evidence.metalPacing`. These
+include redraws between inputs and the pauses introduced by the driver.

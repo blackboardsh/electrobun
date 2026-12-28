@@ -8,9 +8,18 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$(dirname "$0")"
 mkdir "$work/Resources"
 ln -s "$dist/cef" "$work/cef"
+# Keep fake Dawn beside this executable only. The staged devkit is untouched.
+case "$(uname -m)" in
+    x86_64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "Unsupported Linux architecture" >&2; exit 1 ;;
+esac
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fPIC -shared \
+    -I"../../../../vendors/wgpu/linux-$arch/include" wgpu_cube_fixture.cpp \
+    -pthread $(pkg-config --cflags --libs glib-2.0 x11) -o "$work/libwebgpu_dawn.so"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror cef_parent_lifetime_test.cpp \
     -pthread ../../shared/pending_resize_queue_test.cpp \
-    "$dist/libNativeWrapper_cef.so" -Wl,--allow-shlib-undefined \
+    "$work/libwebgpu_dawn.so" "$dist/libNativeWrapper_cef.so" -Wl,--allow-shlib-undefined \
     $(pkg-config --cflags --libs gtk+-3.0 x11) -o "$work/check"
 cd "$work"
 # Exercise the real wrapper through a long installed path with a UTF-8 name.

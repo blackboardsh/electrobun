@@ -5294,13 +5294,25 @@ fn setWebviewLifecycleConsumer(handler: ?lifecycle.Wake, setter: ?lifecycle.Sett
 }
 
 export fn electrobunReadWebviewLifecycleEvent(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return readWebviewLifecycle(.event, id, dst, capacity, out_length);
+}
+
+export fn electrobunGetWebviewLifecycleState(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return readWebviewLifecycle(.state, id, dst, capacity, out_length);
+}
+
+fn readWebviewLifecycle(comptime source: enum { event, state }, id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
     const length = out_length orelse return .invalid_argument;
     length.* = 0;
     if (id == 0 or (capacity != 0 and dst == null)) return .invalid_argument;
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
     if (webview_wake == null) return .unavailable;
-    return webview_events.read(id, webview_registry.contains(id), dst, capacity, length);
+    const live = webview_registry.contains(id);
+    return switch (source) {
+        .event => webview_events.read(id, live, dst, capacity, length),
+        .state => webview_events.snapshot(id, live, dst, capacity, length),
+    };
 }
 
 test "WebView lifecycle native ingress supports nested delivery, removal and callback detach" {
@@ -5319,6 +5331,9 @@ test "WebView lifecycle native ingress supports nested delivery, removal and cal
             wakes += 1;
             if (depth != 1 or id != 45) ok = false;
             if (wakes == 1) sink.?(id, 3, "views://test", 0, null);
+            var probe_length: u32 = 0;
+            if (wakes == 2 and electrobunGetWebviewLifecycleState(id, null, 0, &probe_length) != .buffer_too_small) ok = false;
+            if (wakes == 4 and electrobunGetWebviewLifecycleState(id, null, 0, &probe_length) != .invalid_handle) ok = false;
             if (wakes == 4 and electrobunSetWebviewLifecycleWakeHandler(null) != .ok) ok = false;
         }
     };
@@ -5345,6 +5360,87 @@ test "WebView lifecycle native ingress supports nested delivery, removal and cal
     sink(45, 1, "views://stale", 0, null);
     try t.expectEqual(4, Mock.wakes);
     try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+}
+
+test "WebView lifecycle state is scoped to a live view and the installed wake handler" {
+    const t = std.testing;
+    const Mock = struct {
+        var sink: ?lifecycle.Native = null;
+        var wakes: usize = 0;
+        fn bind(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn wake(_: u32) callconv(.c) void {
+            wakes += 1;
+        }
+        fn replacement(_: u32) callconv(.c) void {}
+    };
+    var counter = t.FailingAllocator.init(t.allocator, .{});
+    const saved = webview_events;
+    const was_closed = webview_resources.closed;
+    webview_events = .{ .allocator = counter.allocator() };
+    defer {
+        _ = electrobunSetWebviewLifecycleWakeHandler(null);
+        webview_events = saved;
+        webview_resources.closed = was_closed;
+    }
+    try webview_registry.put(47, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(47);
+    var len: u32 = 1;
+    const get = electrobunGetWebviewLifecycleState;
+    try t.expectEqual(api.Status.invalid_argument, get(0, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(api.Status.invalid_argument, get(47, null, 1, &len));
+    try t.expectEqual(api.Status.invalid_argument, get(47, null, 0, null));
+    // Policy or resource consumers can keep native ingress attached by themselves.
+    nativeWebviewLifecycle(47, 1, null, 0, null);
+    nativeWebviewLifecycle(47, 3, "views://unobserved", 0, null);
+    try t.expectEqual(api.Status.unavailable, get(47, null, 0, &len));
+    try t.expectEqual(0, counter.allocations);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    try t.expectEqual(api.Status.invalid_handle, get(48, null, 0, &len));
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    const sink = Mock.sink.?;
+    sink(47, 4, "views://unobserved", 200, null);
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    sink(47, 1, null, 0, null);
+    sink(47, 3, "views://observed", 0, null);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    var buf: [lifecycle.max_json]u8 = @splat(0xaa);
+    try t.expectEqual(api.Status.buffer_too_small, get(47, null, 0, &len));
+    const required = len;
+    try t.expect(required > 0 and required < buf.len);
+    try t.expectEqual(api.Status.buffer_too_small, get(47, &buf, required - 1, &len));
+    try t.expectEqual(required, len);
+    try t.expect(std.mem.allEqual(u8, &buf, 0xaa));
+    try t.expectEqual(api.Status.ok, get(47, &buf, required, &len));
+    try t.expectEqual(required, len);
+    try t.expectEqual(0xaa, buf[len]);
+    try t.expect(std.mem.indexOf(u8, buf[0..len], "views://observed") != null);
+    try t.expectEqual(2, Mock.wakes);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.replacement, Mock.bind));
+    try t.expectEqual(counter.allocated_bytes, counter.freed_bytes);
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewLifecycleEvent(47, null, 0, &len));
+    sink(47, 1, null, 0, null);
+    sink(47, 3, "views://second", 0, null);
+    sink(47, 4, null, 200, null);
+    for (0..3) |_| try t.expectEqual(api.Status.ok, electrobunReadWebviewLifecycleEvent(47, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.ok, get(47, &buf, buf.len, &len));
+    webviewRemove(47);
+    try t.expectEqual(api.Status.invalid_handle, get(47, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewLifecycleEvent(47, &buf, buf.len, &len));
+    try t.expect(std.mem.indexOf(u8, buf[0..len], "destroyed") != null);
+    try webview_registry.put(47, std.mem.zeroes(WebviewState));
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    sink(47, 1, null, 0, null);
+    sink(47, 3, "views://shutdown", 0, null);
+    shutdownWebviewEvents();
+    try t.expect(Mock.sink == null);
+    try t.expectEqual(api.Status.unavailable, get(47, null, 0, &len));
+    try t.expectEqual(counter.allocated_bytes, counter.freed_bytes);
 }
 
 export fn webviewRemove(webview_id: u32) void {

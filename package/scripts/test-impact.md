@@ -86,6 +86,20 @@ steps. They do not imply that a job already runs in release CI.
   build arguments in the Linux x64 build. `spark-native-build` also records
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
+- The planner reads literal wrapper source lists from each revision of
+  `package/scripts/native-wrapper-build.mjs` without running the module.
+  A moved unit retains both sets of consumers. An unreadable list or a
+  missing unit broadens native coverage and flags fallback. The macOS
+  CoreText implementation also feeds the Spark wrapper build. Both Mac
+  build jobs link the C++ text test against the release object. The full
+  Mac VM also exercises the bitmap from Bun in `test:unit`.
+- `wgpu-cube` runs a CPU test double against the staged Dawn headers.
+  Changes to the shared cube implementation, test, Dawn pin or runner
+  warrant both architectures on all three platforms. A platform wrapper
+  change recommends the same check on that platform. The fake exports
+  also exercise Linux CEF parent lifetime and Windows sessions. The
+  macOS WebView resource fixture uses the fake directly. These tests
+  provide no evidence of hardware rendering speed or presentation latency.
 - The UI host dynamically loads the frame timer. A host change reaches all
   three wrappers and their staged export check. A GLib timer change reaches
   the Spark host and both Linux release builds. Windows timer fixtures run
@@ -114,10 +128,19 @@ steps. They do not imply that a job already runs in release CI.
   releaseSmall and releaseFast apps. Replay recognizes the Linux x64
   build only. `linux/linux-cef-lifecycle` checks the Bun + CEF Kitchen app.
   Failures in that probe are reported by the enclosing VM or architecture job.
+- `linux/cef-isolated` covers both Linux release architectures. The isolated
+  verifier tests the viewport decoder, vendor CEF, staged native wrapper
+  and resource handling. Its runtime image, scripts and private C++ fixtures
+  affect this check independently of Kitchen. Shared decoder and output
+  headers also reach macOS and Windows through their native wrappers.
+  Editing the verifier or its Dockerfile still requires full validation.
 - `macos/macos-cef-resources` checks resource ownership with the CEF helper.
   `win/test:windows-sessions` checks session isolation and UI reattachment.
   The Windows focus, menu, CEF lifecycle and browser behavior probes also load
   the staged wrapper. Replay scores only the separately named release steps.
+- Windows desktop preparation follows the actual PowerShell invocation in
+  each workflow revision. `win/source-desktop-smoke` uses Windows PowerShell
+  directly and remains a manual diagnostic outside release savings estimates.
 - `spark-rpc` is the manual macOS timer comparison in `performance.yml`.
   It instruments the native scheduler and links the bridge and Zig SDK.
   `performance-contracts` identifies Node and Python harness tests. All
@@ -208,6 +231,19 @@ identifies only the whole group. For example, the launcher argument
 step also runs the packaged desktop relaunch test in beta.57. An earlier
 failure of this step cannot establish a relaunch failure. These mappings
 do not change the baseline matrix or earn manual candidate time.
+
+Four more release steps run subsets of existing suites. Kitchen quit
+exit codes and WebView delivery/RPC backpressure run files from
+`test:unit`. The cold Windows ZIP test filters a file from
+`test:windows-release-contract`. The template acceptance harness runs a
+`test:templates` fixture before testing published templates. The separate
+Kitchen runner tests, typecheck and artifact checks have no equivalent
+planner suite. Across the 16 saved runs through beta.59, the four
+mappings account for 204 successful steps in successful final-attempt
+jobs (48, 48, 30 and 78 respectively). None failed. The original beta.58
+and beta.59 advisories returned empty predictions on large diffs, so
+their Windows architecture and macOS desktop smoke failures respectively
+remain misses despite full validation.
 
 Only successful comparisons with the known target counts, no retry
 failures, nonempty predictions and zero fallback reasons qualify for the

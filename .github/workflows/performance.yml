@@ -34,7 +34,7 @@ on:
         type: boolean
         default: true
       studio_samples:
-        description: Rounds per mode and kit (4+controls adds five A/A runs with studio_baseline, excludes long idle)
+        description: Rounds per mode and kit (4+controls adds five A/A runs with studio_baseline, about two hours for idle)
         type: choice
         default: '4'
         options: ['2', '4', '8', '4+controls']
@@ -126,7 +126,9 @@ jobs:
       ${{ fromJSON('{"macos-arm64":"namespace-profile-macos-arm","macos-x64":"macos-15-intel",
         "linux-x64":"namespace-profile-linux-x64","linux-arm64":"namespace-profile-linux-arm",
         "windows-x64":"windows-2025","windows-arm64":"windows-11-arm"}')[matrix.target] }}
-    timeout-minutes: 60
+    # Long calibration measures 6 runs × 4 rounds × 2 modes × 2 kits at
+    # 60 s each. Allow time for 24 warmups, settling and six fresh builds.
+    timeout-minutes: ${{ inputs.studio_workload == 'idle' && inputs.studio_samples == '4+controls' && 150 || 60 }}
     steps:
       - uses: actions/checkout@v6
         with:

@@ -4487,16 +4487,23 @@ runWgpuAdapterContextDeviceTest :: proc(state: ^AppState) -> string {
 	}
 	defer electrobun.wgpuNativeClose(&native)
 
-	wgpu_context, context_err := electrobun.createForWgpuView(state.core, &native, wgpu_view_id)
-	if context_err != .None {
-		return errName(context_err)
-	}
-	if wgpu_context.instance_ptr == nil || wgpu_context.surface_ptr == nil || wgpu_context.device_ptr == nil {
-		return "WgpuContextMissingPointers"
-	}
+	// Recreate on the same view. Retiring a context must leave its view live.
+	for _ in 0..<2 {
+		ctx, context_err := electrobun.createForWgpuView(state.core, &native, wgpu_view_id)
+		if context_err != .None { return errName(context_err) }
+		defer electrobun.wgpuContextRelease(&ctx, state.core, &native)
+		if ctx.view_ptr == nil || ctx.instance_ptr == nil || ctx.surface_ptr == nil ||
+		   ctx.adapter_ptr == nil || ctx.device_ptr == nil {
+			return "WgpuContextMissingPointers"
+		}
 
-	if electrobun.getQueue(wgpu_context, &native) == nil {
-		return "WgpuQueueMissing"
+		queue := electrobun.getQueue(ctx, &native)
+		if queue == nil { return "WgpuQueueMissing" }
+		electrobun.releaseQueue(&native, queue)
+		electrobun.wgpuContextRelease(&ctx, state.core, &native)
+		if ctx != (electrobun.WgpuContext{}) || electrobun.getQueue(ctx, &native) != nil {
+			return "WgpuContextStillLive"
+		}
 	}
 	return ""
 }

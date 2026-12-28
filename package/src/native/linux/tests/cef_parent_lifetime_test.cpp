@@ -3,6 +3,8 @@
 // caches and network sockets cannot hide a leaked X11 descriptor.
 #include "../../shared/callbacks.h"
 #include <gtk/gtk.h>
+#include <gdk/gdkx.h>
+#include <set>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -34,6 +36,9 @@ extern "C" {
 void* createWindowWithFrameAndStyleFromWorker(uint32_t, double, double, double, double,
     uint32_t, const char*, bool, double, double, WindowCloseHandler, WindowMoveHandler,
     WindowResizeHandler, WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler);
+void* createGTKWindow(uint32_t, double, double, double, double, const char*,
+    WindowCloseHandler, WindowMoveHandler, WindowResizeHandler, WindowFocusHandler,
+    WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler, const char*, bool);
 void showWindow(void*, bool);
 void setWindowTitle(void*, const char*);
 void setWindowIcon(void*, const char*);
@@ -52,11 +57,21 @@ void resizeWebview(AbstractView*, double, double, double, double, const char*);
 AbstractView* initWGPUView(uint32_t, void*, double, double, double, double, bool, bool, bool);
 void* wgpuViewGetNativeHandle(AbstractView*);
 void* wgpuViewGetNativeDisplay(AbstractView*);
+void* wgpuViewGetPresentationDisplay(AbstractView*);
 void wgpuViewSetUIHandlers(AbstractView*, void*, Pointer, Key, Text, void (*)(void*, double));
 void wgpuViewSetUIDestroyHandler(AbstractView*, void*, void (*)(void*));
 void wgpuViewRequestFrame(AbstractView*);
 void wgpuViewSetFrame(AbstractView*, double, double, double, double);
 void wgpuViewRemove(AbstractView*);
+void wgpuRunGPUTest(void*);
+void wgpuToggleGPUTestShader(void*);
+// Probes in this test's private Dawn library.
+void checkCubeReplacement(AbstractView*, AbstractView*);
+Display* startParentCube(AbstractView*, Display*);
+void checkCubeStopped();
+void removeCubeDuringPresent(AbstractView*, Display*, void*);
+void destroyCubeExternally(AbstractView*, Display*);
+void shutdownOnNextPresent(AbstractView*, Display*);
 }
 
 namespace {
@@ -75,6 +90,14 @@ void checkRetiredHandle() {
     webviewRemove(handle);
     resizeWebview(handle, 0, 0, 10, 10, "[]");
     wgpuViewSetFrame(handle, 0, 0, 10, 10);
+    assert(!wgpuViewGetNativeDisplay(handle) && !wgpuViewGetNativeHandle(handle));
+    assert(!wgpuViewGetPresentationDisplay(handle));
+    wgpuViewSetUIHandlers(handle, nullptr, nullptr, nullptr, nullptr, nullptr);
+    wgpuViewSetUIDestroyHandler(handle, nullptr, nullptr);
+    wgpuViewRequestFrame(handle);
+    wgpuViewRemove(handle);
+    wgpuRunGPUTest(handle);
+    wgpuToggleGPUTestShader(handle);
     assert(munmap(inaccessible, size) == 0);
 }
 
@@ -129,6 +152,125 @@ void until(Predicate done) {
     }
 }
 
+std::set<Window> childWindows(Display* observer, Window parent) {
+    Window root, ancestor, *children = nullptr;
+    unsigned count;
+    assert(XQueryTree(observer, parent, &root, &ancestor, &children, &count));
+    std::set<Window> result;
+    for (unsigned i = 0; i < count; ++i) result.insert(children[i]);
+    if (children) XFree(children);
+    return result;
+}
+
+// Compare the actual server-side children from an independent connection.
+// This observes the input XID too, which is not exposed through the SDK.
+void checkSameIdReplacement(void* parent, Window window, Display* observer, bool reenter) {
+    const auto baseline = childWindows(observer, window);
+    constexpr uint32_t id = 1001;
+    auto add = [parent]() { return initWGPUView(id, parent, 0, 0, 64, 32, false, false, false); };
+    auto* first = add();
+    assert(first);
+    auto* display = static_cast<Display*>(wgpuViewGetNativeDisplay(first));
+    assert(display && display != observer);
+    // Leave a request buffered on the owner. Presentation must synchronize
+    // that connection before using the child XID on GDK's connection.
+    const auto firstXid = reinterpret_cast<Window>(wgpuViewGetNativeHandle(first));
+    XStoreName(display, firstXid, "ready");
+    auto* presentation = static_cast<Display*>(wgpuViewGetPresentationDisplay(first));
+    assert(presentation == gdk_x11_display_get_xdisplay(gdk_display_get_default()));
+    char* name = nullptr;
+    assert(XFetchName(presentation, firstXid, &name) && name && !std::strcmp(name, "ready"));
+    XFree(name);
+    auto original = childWindows(observer, window);
+    for (auto xid : baseline) original.erase(xid);
+    assert(original.size() == 2 && original.contains(firstXid));
+
+    struct Context {
+        void* parent;
+        AbstractView* first;
+        bool reenter;
+        unsigned removed = 0;
+        AbstractView* nested = nullptr;
+    } ctx{parent, first, reenter};
+    wgpuViewSetUIHandlers(first, nullptr, nullptr, nullptr, nullptr, [](void*, double) {
+        assert(false && "frame from retired attachment");
+    });
+    wgpuViewSetUIDestroyHandler(first, &ctx, [](void* raw) {
+        auto& state = *static_cast<Context*>(raw);
+        assert(++state.removed == 1 && !wgpuViewGetNativeHandle(state.first));
+        wgpuViewRemove(state.first);
+        if (state.reenter)
+            state.nested = initWGPUView(id, state.parent, 0, 0, 64, 32, false, false, false);
+    });
+    wgpuRunGPUTest(first);
+    wgpuViewSetFrame(first, 0, 0, 9, 9);
+    wgpuViewRequestFrame(first);
+    auto* next = add();
+    if (reenter) {
+        assert(!next); // the nested publication already retired this owner
+        next = ctx.nested;
+    }
+    assert(next && next != first && ctx.removed == 1);
+    checkCubeStopped();
+    wgpuViewRemove(first);
+    wgpuViewSetFrame(first, 0, 0, 7, 7);
+    wgpuViewRequestFrame(first);
+    XSync(display, False);
+    const auto current = childWindows(observer, window);
+    assert(current.size() == baseline.size() + 2);
+    for (auto xid : original) assert(!current.contains(xid));
+    assert(current.contains(reinterpret_cast<Window>(wgpuViewGetNativeHandle(next))));
+    removeCubeDuringPresent(next, observer, nullptr);
+    assert(childWindows(observer, window) == baseline);
+
+    auto* external = add();
+    assert(external);
+    destroyCubeExternally(external, observer);
+    assert(childWindows(observer, window) == baseline);
+}
+
+GtkWidget* makeGtkParent() {
+    auto* parent = static_cast<GtkWidget*>(createGTKWindow(1000, 0, 0, 128, 96, "GTK retirement",
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "default", false));
+    assert(parent);
+    showWindow(parent, false);
+    return parent;
+}
+
+void checkGtkParent(Display* observer) {
+    auto* parent = makeGtkParent();
+    auto* native = gtk_widget_get_window(parent);
+    assert(native);
+    auto* display = gdk_x11_display_get_xdisplay(gdk_window_get_display(native));
+    XSync(display, False);
+    const Window window = GDK_WINDOW_XID(native);
+    checkSameIdReplacement(parent, window, observer, true);
+    auto* child = initWGPUView(1002, parent, 0, 0, 48, 32, false, false, false);
+    assert(child);
+    removeCubeDuringPresent(child, observer, parent);
+    XSync(display, False);
+    assert(!childWindows(observer, DefaultRootWindow(observer)).contains(window));
+}
+
+void checkShutdown() {
+    auto* observer = XOpenDisplay(nullptr);
+    assert(observer);
+    auto* parent = makeGtkParent();
+    auto* child = initWGPUView(1001, parent, 0, 0, 48, 32, false, false, false);
+    assert(child);
+    bool detached = false;
+    wgpuViewSetUIDestroyHandler(child, &detached, [](void* ctx) {
+        *static_cast<bool*>(ctx) = true;
+    });
+    shutdownOnNextPresent(child, observer);
+    gtk_main();
+    checkCubeStopped();
+    assert(detached && !wgpuViewGetNativeDisplay(child));
+    assert(!initWGPUView(1001, parent, 0, 0, 48, 32, false, false, false));
+    gtk_widget_destroy(parent);
+    XCloseDisplay(observer);
+}
+
 void checkDeferredBrowserClose() {
     // CEF's windowless browser can be destroyed by CloseBrowser itself.
     // Emulate that synchronous callback on the actual GLib event context.
@@ -163,7 +305,7 @@ void checkDeferredBrowserClose() {
 void checkPendingNativeChild(Display* chromium) {
     // A CEF client retains only the parent's Display. Chromium creates
     // its child over a separate connection after the parent is closed.
-    auto owner = std::make_unique<X11ParentConnection<int>>(XOpenDisplay(nullptr));
+    auto owner = std::make_unique<X11ParentConnection<int>>(XOpenDisplay(nullptr), chromium);
     auto pending = owner->display;
     assert(pending);
     const Window root = DefaultRootWindow(pending.get());
@@ -211,6 +353,7 @@ struct Parent {
     struct stat socket{};
     unsigned destroyed = 0;
     unsigned frames = 0;
+    Display* deferredDisplay = nullptr;
 
     explicit Parent(uint32_t id, bool transparent) : id(id) {
         owner = createWindowWithFrameAndStyleFromWorker(id, 0, 0, 128, 96, 0,
@@ -237,7 +380,15 @@ struct Parent {
         // Installs an XIC. Destruction must release the presenter before
         // retiring its X11 surface and the connection's shared input method.
         wgpuViewSetUIHandlers(child, this, nullptr, nullptr, nullptr, [](void* p, double) {
-            ++static_cast<Parent*>(p)->frames;
+            auto& host = *static_cast<Parent*>(p);
+            // Simulate Dawn retiring a swapchain on the next sibling frame.
+            // The retired parent's private X socket must already be gone.
+            if (host.deferredDisplay) {
+                XWindowAttributes attrs{};
+                assert(XGetWindowAttributes(host.deferredDisplay, host.window, &attrs));
+                host.deferredDisplay = nullptr;
+            }
+            ++host.frames;
         });
         wgpuViewSetUIDestroyHandler(child, this, [](void* p) {
             auto& host = *static_cast<Parent*>(p);
@@ -332,23 +483,42 @@ int main(int argc, char** argv) {
     checkRetiredHandle();
     sibling.checkWindow();
     sibling.ping();
+    checkGtkParent(sibling.display);
     unsigned leaked = 0;
     for (unsigned i = 0; i < rounds; ++i) {
         Parent parent(i + 2, (i & 2) != 0);
         assert(parent.display != sibling.display);
+        if (i == 0) checkSameIdReplacement(parent.owner, parent.window, sibling.display, false);
         auto* child = parent.addView(parent.id * 2 + 1);
         assert(wgpuViewGetNativeDisplay(child) == parent.display);
+        if (i == 0) checkCubeReplacement(child, sibling.view);
         wgpuViewSetFrame(child, 1, 2, 64, 32);
         wgpuViewRemove(child);
+        if (i == 0) checkCubeStopped();
         assert(parent.destroyed == 1);
         parent.destroyed = 0;
         parent.ping();
         wgpuViewSetFrame(parent.view, 2, 1, 64, 32);
+        // Exercise both close routes on transparent and opaque parents.
+        Display* borrowed = nullptr;
+        if (i < 4) {
+            borrowed = startParentCube(parent.view, sibling.display);
+            assert(borrowed != parent.display && borrowed == gdk_x11_display_get_xdisplay(gdk_display_get_default()));
+        }
         if (!parent.close(i & 1)) ++leaked;
+        if (i < 4) {
+            checkCubeStopped();
+            assert(!wgpuViewGetPresentationDisplay(parent.view));
+            sibling.deferredDisplay = borrowed;
+        }
         sibling.ping();
+        assert(!sibling.deferredDisplay);
     }
     std::fprintf(stderr, "Linux CEF parent sockets retained after %u closes: %u\n", rounds, leaked);
     assert(!leaked && sibling.close(true));
+    checkShutdown();
     g_main_context_release(context);
     std::puts("PASS Linux CEF parent and GPU child lifetimes");
+    std::puts("PASS Linux cube GLib timer, reentrant replacement and surface retirement");
+    std::puts("PASS CEF and GTK same-ID replacement, removal during present, external XID loss and shutdown");
 }

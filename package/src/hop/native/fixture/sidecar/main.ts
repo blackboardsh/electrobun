@@ -1,6 +1,7 @@
 // Packaged desktop guest for test-sidecars.mjs. No access to host process APIs.
 import {
   BrowserWindow, WindowOptions, onQuitRequested, quit, requestQuit, setTimeout, writeTextFile,
+  NativeImage, ImageFormat, ImageStatus,
   SidecarEvent as Event, SidecarStatus as Status, SidecarStream as Stream, SidecarTermination,
   sidecarStart, sidecarWait, sidecarRelease, sidecarReady, sidecarCloseInput, sidecarCancel,
   sidecarRead, sidecarWrite,
@@ -32,11 +33,38 @@ function fail(reason: string): void {
 
 export function deadline(): void { fail("deadline") }
 
+// Reuse the signed guest in both optimization modes to exercise the actual
+// image bridge and platform codec without another app build or display.
+function checkImages(): string {
+  const pixel = new Uint8Array(4)
+  pixel.set([23, 47, 89, 255])
+  const source = NativeImage.fromRGBA(pixel, 1, 1)
+  if (source.status) return "image create " + source.status.toString()
+  const scaled = source.withScale(2000)
+  if (source.close() || scaled.status) return "image scale " + scaled.status.toString()
+  const info = scaled.info()
+  if (!info || info.width != 2 || info.height != 2 || info.scale != 2000) return "image metadata"
+  const out = new Uint8Array(16384)
+  if (scaled.copyTo(out, ImageFormat.RGBA) != 16) return "image byte count"
+  if (scaled.copyTo(out.subarray(0, 8), ImageFormat.PNG) != ImageStatus.BufferTooSmall) return "image short buffer"
+  for (let i = 0; i < 16; i++) {
+    if (out[i] != pixel[i % 4]) return "image pixels"
+  }
+  const size = scaled.copyTo(out, ImageFormat.PNG)
+  if (scaled.close() || size <= 8 || size > out.length) return "image PNG " + size.toString()
+  const decoded = NativeImage.decode(out.subarray(0, size))
+  const dimensions = decoded.info()
+  if (!dimensions || dimensions.width != 2 || dimensions.height != 2 || decoded.close()) return "image decode"
+  return ""
+}
+
 export function start(): void {
   const opts = new WindowOptions()
   opts.hidden = true
   opts.activate = false
   new BrowserWindow("Sidecars", 300, 200, "", opts)
+  const problem = checkImages()
+  if (problem.length) return fail(problem)
   setTimeout("deadline", 20000)
   if (sidecarCancel(0) != Status.InvalidHandle) return fail("zero handle")
   missing = sidecarStart('{"name":"missing"}', "changed")

@@ -90,6 +90,17 @@ jobs:
         run: |
           cargo install naga-cli --version 30.0.2 --locked
           node scripts/stage-spark-shaders.mjs "$RUNNER_TEMP/spark-sdk-shaders"
+      # Both Linux targets use the same SPIR-V. Exercise local translation
+      # and the SDK's compiler-free path here while pinned Naga is installed.
+      - name: Test Spark shader generation and stage SPIR-V
+        if: matrix.platform == 'linux-x64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-spirv.py') != '')
+        run: |
+          NAGA="$(command -v naga)"
+          ZIG="$(command -v zig)"
+          export NAGA ZIG
+          python3 -B src/hop/native/spirv.py --stage "$RUNNER_TEMP/spark-sdk-shaders"
+          ELECTROBUN_SPARK_SPIRV="$RUNNER_TEMP/spark-sdk-shaders" python3 -B src/hop/native/test-spirv.py
+          node --test scripts/stage-spark-shaders.test.mjs
       - uses: actions/upload-artifact@v6
         if: matrix.platform == 'linux-x64'
         with:
@@ -379,7 +390,7 @@ jobs:
             cmake \
             pkg-config \
             xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils xdotool x11-xserver-utils desktop-file-utils \
-            mesa-utils mesa-vulkan-drivers vulkan-tools
+            mesa-utils mesa-vulkan-drivers vulkan-tools libegl1 libegl-mesa0 libgl1-mesa-dri
 
       - name: Configure Namespace compiler and dependency cache
         if: matrix.platform == 'linux' || (runner.environment == 'self-hosted' && (matrix.os == 'macos-26' || matrix.os == 'windows-2022'))
@@ -443,14 +454,16 @@ jobs:
           name: spark-sdk-shaders
           path: ${{ runner.temp }}/spark-sdk-shaders
 
-      # Linux builds SPIR-V locally. Manual releases can also target older
-      # tags whose Macs still translate the UI and ray fixture themselves.
+      # Manual releases can target older tags that still translate locally.
+      # Current tags require the same-run artifact and verify it before use.
       - name: Install the Thunder shader translator
         if: runner.os != 'Windows'
         run: |
           fixture="$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts"
           if [[ "$RUNNER_OS" == macOS && -s "$fixture" ]]; then
             echo "ELECTROBUN_SPARK_RAY_FIXTURE=$fixture" >> "$GITHUB_ENV"
+          elif [[ "$RUNNER_OS" == Linux && ( "$GITHUB_EVENT_NAME" != workflow_dispatch || -f package/src/hop/native/test-spirv.py ) ]]; then
+            echo "ELECTROBUN_SPARK_SPIRV=$RUNNER_TEMP/spark-sdk-shaders" >> "$GITHUB_ENV"
           else
             cargo install naga-cli --version 30.0.2 --locked
           fi
@@ -459,14 +472,55 @@ jobs:
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/linux-release-symbols.mjs') != '')
         run: node --test package/scripts/linux-release-symbols.test.mjs
 
+      - name: Prepare native compiler evidence
+        id: native-trace
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-impact-native.mjs') != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ runner.temp }}/native-deps
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" --init
+          printf 'directory=%s\n' "$TRACE" >> "$GITHUB_OUTPUT"
+
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
+          ELECTROBUN_NATIVE_TRACE_DIR: ${{ steps.native-trace.outputs.directory }}
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
           ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
           ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
           ELECTROBUN_LINUX_SYMBOLS_DIR: ${{ runner.temp }}/linux-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
+
+      - name: Audit native test impact against compiler dependencies
+        if: steps.native-trace.outputs.directory != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ steps.native-trace.outputs.directory }}
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" > native-impact.json
+          node -e 'const r = require("./native-impact.json"); console.log(r.status, r.units.length, "units,", r.inputCount, "inputs,", r.missingEdges.length, "missing edges,", r.missingSuites.length, "missing suites"); if (r.status !== "matched") console.log("::warning::Check native-impact.json before using test selection")'
+      - uses: actions/upload-artifact@v7
+        if: steps.native-trace.outputs.directory != ''
+        with:
+          name: native-impact-${{ matrix.artifact_platform }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: native-impact.json
+          if-no-files-found: error
+
+      - name: Verify shared WebGPU resource ownership
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-wgpu-cube.mjs') != ''
+        timeout-minutes: 4
+        run: node package/scripts/test-wgpu-cube.mjs
+
+      - name: Verify macOS text measurement and rasterization
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/macos/ui_text_test.cpp') != '')
+        working-directory: package/src/native/macos
+        run: |
+          clang++ -std=c++20 -UNDEBUG ui_text_test.cpp build/ui_text.o -framework CoreText \
+            -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/test-ui-text"
+          "$RUNNER_TEMP/test-ui-text"
 
       - name: Verify Spark bitmap and Metal presenter pixels
         if: runner.os == 'macOS'
@@ -479,6 +533,8 @@ jobs:
       - name: Verify macOS CEF resource ownership
         if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
         timeout-minutes: 6
+        env:
+          ELECTROBUN_CEF_OUTPUT_TEST: both
         run: bash package/scripts/test-macos-webview-resources.sh
 
       - name: Verify Linux UI frame scheduling
@@ -493,6 +549,11 @@ jobs:
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_cef_parent_lifetime.sh') != '')
         run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
 
+      - name: Verify isolated Linux CEF resources and viewport output
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/verify_cef_isolated.sh') != '')
+        timeout-minutes: 10
+        run: bash package/src/native/linux/tests/verify_cef_isolated.sh package/dist
+
       # A manual dispatch may build an old tag without the shared presenter.
       - name: Verify Spark native UI presenters
         if: runner.os != 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-presenters.mjs') != '')
@@ -501,6 +562,11 @@ jobs:
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          # Exercise the real staged GLSL on an offscreen Mesa context.
+          # Keep driver selection unchanged for desktop and scene checks.
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export HOP_TEST_GL=1 LIBGL_ALWAYS_SOFTWARE=1
+          fi
           node package/src/hop/native/test-presenters.mjs "package/dist/$sdk/spark-native/shaders"
 
       - name: Verify Spark X11 exposure recovery
@@ -530,51 +596,29 @@ jobs:
           path: ${{ runner.temp }}/linux-runtime-symbols
           if-no-files-found: error
 
+      # A manually selected older tag may predate this workflow helper.
+      # Keep the tag checkout untouched and use only the pinned helper.
+      - uses: actions/checkout@v6
+        id: legacyDesktop
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64' && github.event_name == 'workflow_dispatch' && hashFiles('scripts/prepare-windows-desktop.ps1') == ''
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: .ci-windows-desktop
+          sparse-checkout: /scripts/prepare-windows-desktop.ps1
+          sparse-checkout-cone-mode: false
+
       - name: Prepare secondary Windows desktop shell
         if: matrix.platform == 'win32' && matrix.arch == 'arm64'
         shell: node scripts/ci-desktop-shell.mjs {0} 120
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.os == 'windows-11-arm' && 'github' || 'unsupported' }}
         run: |
-          # Windows ARM images can leave first-sign-in privacy setup covering
-          # all app windows and blocking Shell_NotifyIcon, even with Explorer
-          # running. Suppress that experience on this disposable CI machine.
-          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
-          foreach ($root in @('HKLM:', 'HKCU:')) {
-            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
-            New-Item -Path $policy -Force | Out-Null
-            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
+          if ('${{ steps.legacyDesktop.outcome }}' -eq 'success') {
+            & ./.ci-windows-desktop/scripts/prepare-windows-desktop.ps1
+          } else {
+            & ./scripts/prepare-windows-desktop.ps1
           }
-          $runnerSession = (Get-Process -Id $PID).SessionId
-          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
-          if ($setupProcesses) {
-            $setupProcesses | Stop-Process -Force
-            Start-Sleep -Seconds 3
-          }
-          # First-login setup can leave a Start menu flyout covering the apps.
-          Add-Type -AssemblyName System.Windows.Forms
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          Start-Sleep -Seconds 1
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class DesktopShell {
-            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-            public static extern IntPtr FindWindow(string className, string title);
-          }
-          '@
-          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
-          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            Write-Host 'Starting Explorer for notification-area tests.'
-            Start-Process "$env:WINDIR\explorer.exe"
-          }
-          $deadline = (Get-Date).AddSeconds(30)
-          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            if ((Get-Date) -gt $deadline) {
-              throw 'Windows shell notification area is unavailable in the runner session.'
-            }
-            Start-Sleep -Milliseconds 500
-          }
-          Write-Host 'Windows shell notification area is ready.'
 
       - name: Verify Spark socket delivery on Windows and macOS
         if: runner.os != 'Linux'
@@ -660,8 +704,11 @@ jobs:
           export SPARK_BROWSER_OUT="$sdk/api/hop"
           export ZIG="$PWD/package/vendors/zig/zig"
           export ZWASM_SRC="$PWD/package/src/hop/native/build/targets/x86_64-linux-gnu/zwasm"
-          NAGA="$(command -v naga)"
-          export NAGA
+          # Older tags still run the Naga-dependent SDK tests here.
+          if [[ -z "${ELECTROBUN_SPARK_SPIRV:-}" ]]; then
+            NAGA="$(command -v naga)"
+            export NAGA
+          fi
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f package/src/hop/native/test-build-target.py ]]; then
             python3 -B package/src/hop/native/test-build-target.py
           fi

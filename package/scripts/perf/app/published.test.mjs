@@ -50,10 +50,7 @@ test("hosted profiles stay isolated across attempts and anonymous local runners 
 test("calibration runs the baseline five times before each comparison and rejects unmatched controls", async t => {
   const options = {STUDIO_SAMPLES: "4+controls", STUDIO_BASELINE: "2.0.9-beta.54"};
   assert.throws(() => linux({...options, STUDIO_BASELINE: ""}), /studio_baseline/);
-  assert.throws(() => linux({...options, STUDIO_WORKLOAD: "idle"}), /job limit/);
   const calls = [];
-  const config = linux(options);
-  const results = join(scratch(t), "reports");
   const prepare = (work, version) => ({kit: version, receipt: {version}});
   const run = (_node, args, count = 5) => {
     const flag = key => args[args.indexOf(key) + 1];
@@ -61,19 +58,27 @@ test("calibration runs the baseline five times before each comparison and reject
     const baseline = {devkitVersion: flag("--baseline-devkit")};
     assert.equal(baseline.devkitVersion, options.STUDIO_BASELINE);
     assert.equal(flag("--samples"), "4");
-    calls.push({devkitVersion, history: flag("--paired-history"), runner: flag("--runner")});
+    assert.equal(flag("--mode"), "both");
+    calls.push({devkitVersion, history: flag("--paired-history"), runner: flag("--runner"),
+      idle: args.includes("--idle-seconds") ? flag("--idle-seconds") : null});
     return JSON.stringify({devkitVersion, baseline, pairing: {control: devkitVersion === baseline.devkitVersion},
       pairedComparison: {priorControls: count, alerts: []}});
   };
-  await measure(config, results, {prepare, run: (node, args) => run(node, args)});
-  assert.equal(calls.length, 18);
-  assert.equal(new Set(calls.map(call => call.runner)).size, 1);
-  assert.equal(new Set(calls.map(call => call.history)).size, 3);
-  for (const {name} of config.jobs) {
-    assert.deepEqual(calls.splice(0, 6).map(call => call.devkitVersion), [...Array(5).fill(options.STUDIO_BASELINE), version]);
-    for (const suffix of ["", "-control-1", "-control-5"]) assert.ok(existsSync(join(results, name + suffix + ".json")));
+  for (const [workload, count] of [["all", 3], ["idle", 1]]) {
+    const config = linux({...options, STUDIO_WORKLOAD: workload});
+    const results = join(scratch(t), "reports");
+    await measure(config, results, {prepare, run: (node, args) => run(node, args)});
+    assert.equal(calls.length, count * 6);
+    assert.equal(new Set(calls.map(call => call.runner)).size, 1);
+    assert.equal(new Set(calls.map(call => call.history)).size, count);
+    for (const {name} of config.jobs) {
+      const group = calls.splice(0, 6);
+      assert.deepEqual(group.map(call => call.devkitVersion), [...Array(5).fill(options.STUDIO_BASELINE), version]);
+      assert.deepEqual(group.map(call => call.idle), Array(6).fill(name === "idle" ? "60" : name === "startup" ? "5" : null));
+      for (const suffix of ["", "-control-1", "-control-5"]) assert.ok(existsSync(join(results, name + suffix + ".json")));
+    }
   }
-  await assert.rejects(measure(config, join(scratch(t), "bad"), {prepare, run: (node, args) => run(node, args, 4)}), /distinct controls/);
+  await assert.rejects(measure(linux(options), join(scratch(t), "bad"), {prepare, run: (node, args) => run(node, args, 4)}), /distinct controls/);
 });
 
 test("single, same-kit and two-kit runs preserve both modes and archive each workload separately", async t => {

@@ -106,9 +106,17 @@ GPU execution time or guarantee display timing.
 
 After building the Linux devkit, run
 `bash package/src/hop/native/fixture/scene/check.sh package/dist` from the
-repository root. The check uses the release build's Naga and Zig toolchains,
-Mesa lavapipe, D-Bus, Xvfb, Xauth, Openbox, xdotool, x11-utils and
-x11-xserver-utils. Set `ZIG` to an absolute path if using a different compiler.
+repository root. The check uses Zig, Mesa lavapipe, D-Bus, Xvfb, Xauth,
+Openbox, xdotool, x11-utils and x11-xserver-utils. Local runs also use
+naga-cli 30.0.2. Set `ZIG` or `NAGA` to an absolute tool path if needed.
+
+Release CI translates the two Vulkan pipelines and this fixture once on
+Linux x64 with `python3 spirv.py --stage <directory>` from this directory.
+Linux runners use `ELECTROBUN_SPARK_SPIRV` to select that same run's shader
+directory. They check each payload against its WGSL, generator and version
+before use. A missing or mismatched input fails the build. The staged files
+stay out of the SDK. Run `NAGA="$(command -v naga)" python3 -B test-spirv.py`
+here to compare local and staged output byte for byte.
 
 The fixture bundles one guest as both releaseSmall and releaseFast and
 launches each on a private display. It checks silent startup frames, an idle

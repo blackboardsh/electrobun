@@ -164,6 +164,20 @@ pub const WebviewLifecycleEvent = struct {
     const max_bytes = 32768;
 };
 
+/// Latest observed native main-document state. The committed URL excludes
+/// provisional loads and same-document changes. It can be empty.
+pub const WebviewLifecycleState = struct {
+    webviewId: u32,
+    sequence: u64,
+    navigationId: u64, // Zero when there is no active navigation.
+    documentEpoch: u64,
+    loading: bool,
+    rendererGone: bool,
+    committedURL: []const u8,
+
+    const max_bytes = WebviewLifecycleEvent.max_bytes;
+};
+
 pub const WebviewEventHandler = *const fn (u32, [*:0]const u8, [*:0]const u8) callconv(.c) void;
 pub const WebviewPostMessageHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
 pub const StatusItemHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
@@ -1426,6 +1440,14 @@ pub const WgpuNative = struct {
     pub fn deviceGetQueue(self: *WgpuNative, device: ?*anyopaque) ?*anyopaque {
         return self.symbols.device_get_queue(device);
     }
+
+    /// Drop one reference per successful getQueue or deviceGetQueue, even
+    /// when repeated calls return the same pointer.
+    pub fn releaseQueue(self: *WgpuNative, queue: ?*anyopaque) void {
+        if (queue == null) return;
+        const Release = *const fn (?*anyopaque) callconv(.c) void;
+        if (self.lookup(Release, "wgpuQueueRelease")) |call| call(queue);
+    }
 };
 
 pub const WgpuContext = struct {
@@ -1435,30 +1457,78 @@ pub const WgpuContext = struct {
     adapter_ptr: ?*anyopaque,
     device_ptr: ?*anyopaque,
 
-    pub fn createForView(core: *Core, native: *WgpuNative, view_ptr: ?*anyopaque) !WgpuContext {
-        const instance_ptr = native.createInstance() orelse return error.ElectrobunCoreFailure;
-        const surface_ptr = try core.wgpuCreateSurfaceForView(instance_ptr, view_ptr);
+    // Keep cleanup optional for older cores and off the success path.
+    const Releases = struct {
+        const Drop = *const fn (?*anyopaque) callconv(.c) void;
+        const DropSurface = *const fn (?*anyopaque) callconv(.c) bool;
+        view_surface: ?DropSurface,
+        unconfigure: ?Drop,
+        surface: ?Drop,
+        device: ?Drop,
+        adapter: ?Drop,
+        instance: ?Drop,
 
-        var adapter_device = [2]usize{ 0, 0 };
-        try core.wgpuCreateAdapterDeviceMainThread(
-            instance_ptr,
-            surface_ptr,
-            @ptrCast(&adapter_device),
-        );
-
-        const adapter_ptr: ?*anyopaque = @ptrFromInt(adapter_device[0]);
-        const device_ptr: ?*anyopaque = @ptrFromInt(adapter_device[1]);
-        if (device_ptr == null) {
-            return error.ElectrobunCoreFailure;
+        fn load(core: *Core, native: *WgpuNative) Releases {
+            return .{
+                .view_surface = core.lib.lookup(DropSurface, "wgpuReleaseSurfaceForView"),
+                .unconfigure = native.lookup(Drop, "wgpuSurfaceUnconfigure"),
+                .surface = native.lookup(Drop, "wgpuSurfaceRelease"),
+                .device = native.lookup(Drop, "wgpuDeviceRelease"),
+                .adapter = native.lookup(Drop, "wgpuAdapterRelease"),
+                .instance = native.lookup(Drop, "wgpuInstanceRelease"),
+            };
         }
 
-        return .{
-            .view_ptr = view_ptr,
-            .instance_ptr = instance_ptr,
-            .surface_ptr = surface_ptr,
-            .adapter_ptr = adapter_ptr,
-            .device_ptr = device_ptr,
-        };
+        fn drop(fn_ptr: ?Drop, handle: ?*anyopaque) void {
+            if (handle != null) {
+                if (fn_ptr) |call| call(handle);
+            }
+        }
+
+        fn run(self: Releases, ctx: *WgpuContext) void {
+            const owned = ctx.*;
+            ctx.* = std.mem.zeroes(WgpuContext);
+            // Windows must retire the HWND mapping and presentation bridge
+            // before the device goes away. Other wrappers defer to Dawn.
+            if (owned.surface_ptr) |surface| {
+                drop(self.unconfigure, surface);
+                if (self.view_surface == null or !self.view_surface.?(surface))
+                    drop(self.surface, surface);
+            }
+            drop(self.device, owned.device_ptr);
+            drop(self.adapter, owned.adapter_ptr);
+            drop(self.instance, owned.instance_ptr);
+        }
+    };
+
+    pub fn createForView(core: *Core, native: *WgpuNative, view_ptr: ?*anyopaque) !WgpuContext {
+        return createForViewWith(core, native, view_ptr, Releases.load);
+    }
+
+    fn createForViewWith(
+        core: *Core,
+        native: *WgpuNative,
+        view_ptr: ?*anyopaque,
+        comptime resolve: fn (*Core, *WgpuNative) Releases,
+    ) !WgpuContext {
+        var ctx = std.mem.zeroes(WgpuContext);
+        ctx.view_ptr = view_ptr;
+        ctx.instance_ptr = native.createInstance() orelse return error.ElectrobunCoreFailure;
+        errdefer resolve(core, native).run(&ctx);
+        ctx.surface_ptr = try core.wgpuCreateSurfaceForView(ctx.instance_ptr, view_ptr) orelse
+            return error.ElectrobunCoreFailure;
+
+        var adapter_device = [2]usize{ 0, 0 };
+        const result = core.wgpuCreateAdapterDeviceMainThread(
+            ctx.instance_ptr,
+            ctx.surface_ptr,
+            @ptrCast(&adapter_device),
+        );
+        ctx.adapter_ptr = @ptrFromInt(adapter_device[0]);
+        ctx.device_ptr = @ptrFromInt(adapter_device[1]);
+        try result;
+        if (ctx.adapter_ptr == null or ctx.device_ptr == null) return error.ElectrobunCoreFailure;
+        return ctx;
     }
 
     pub fn createForWgpuView(core: *Core, native: *WgpuNative, wgpu_view_id: u32) !WgpuContext {
@@ -1466,7 +1536,17 @@ pub const WgpuContext = struct {
         return createForView(core, native, view_ptr);
     }
 
+    /// Releases the owned handles once and clears this value. Keep the borrowed
+    /// view, Core and Dawn alive until this returns. Stop rendering and release
+    /// every frame, pipeline, buffer and queue reference first. Copies borrow
+    /// these handles and must never be released separately or used afterwards.
+    pub fn release(self: *WgpuContext, core: *Core, native: *WgpuNative) void {
+        if (self.instance_ptr != null) Releases.load(core, native).run(self);
+    }
+
+    /// Returns an owned reference. Balance each call with native.releaseQueue.
     pub fn getQueue(self: WgpuContext, native: *WgpuNative) ?*anyopaque {
+        if (self.device_ptr == null) return null;
         return native.deviceGetQueue(self.device_ptr);
     }
 };
@@ -2463,6 +2543,7 @@ pub const Core = struct {
         read_webview_request: ?ReadWebviewPayloadFn,
         reply_webview_request: ?ReplyWebviewRequestFn,
         read_webview_lifecycle_event: ?ReadWebviewPayloadFn,
+        get_webview_lifecycle_state: ?ReadWebviewPayloadFn,
         set_launch_wake_handler: ?SetLaunchWakeHandlerFn,
         read_launch_event: ?ReadLaunchEventFn,
         set_url_open_handler: SetURLOpenHandlerFn,
@@ -2691,6 +2772,7 @@ pub const Core = struct {
                 .read_webview_request = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewRequest"),
                 .reply_webview_request = lib.lookup(ReplyWebviewRequestFn, "electrobunReplyWebviewRequest"),
                 .read_webview_lifecycle_event = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewLifecycleEvent"),
+                .get_webview_lifecycle_state = lib.lookup(ReadWebviewPayloadFn, "electrobunGetWebviewLifecycleState"),
                 .set_launch_wake_handler = lib.lookup(SetLaunchWakeHandlerFn, "electrobunSetLaunchWakeHandler"),
                 .read_launch_event = lib.lookup(ReadLaunchEventFn, "electrobunReadLaunchEvent"),
                 .set_url_open_handler = lib.lookup(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return error.MissingCoreSymbol,
@@ -3504,6 +3586,20 @@ pub const Core = struct {
         return self.readWebviewPayload(WebviewLifecycleEvent, read, webview_id);
     }
 
+    /// Query after draining or a sequence gap without consuming any events.
+    /// Returns error.Unavailable without a lifecycle subscription or on older
+    /// cores, error.WouldBlock before tracking, and error.InvalidHandle after
+    /// removal. Call deinit() on the result to release its owned URL.
+    pub fn getWebviewLifecycleState(self: *Core, webview_id: u32) !std.json.Parsed(WebviewLifecycleState) {
+        const get = self.symbols.get_webview_lifecycle_state orelse return error.Unavailable;
+        const parsed = try self.readWebviewPayload(WebviewLifecycleState, get, webview_id);
+        errdefer parsed.deinit();
+        const state = parsed.value;
+        if (state.sequence == 0 or state.loading != (state.navigationId != 0) or
+            (state.rendererGone and state.loading)) return error.ElectrobunCoreFailure;
+        return parsed;
+    }
+
     fn readWebviewPayload(self: *Core, comptime Payload: type, read: ReadWebviewPayloadFn, webview_id: u32) !std.json.Parsed(Payload) {
         var small: [2048]u8 = undefined;
         var buffer: []u8 = &small;
@@ -3512,8 +3608,8 @@ pub const Core = struct {
         var status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
         if (status == 7) {
             if (len <= small.len or len > Payload.max_bytes) return error.ElectrobunCoreFailure;
-            // Queue overflow can replace the head between reads. Cover the
-            // largest event in one retry, with no allocation on empty reads.
+            // A snapshot or queue head can change between reads. Cover the
+            // largest payload in one retry, with no allocation on empty reads.
             buffer = try self.allocator.alloc(u8, Payload.max_bytes);
             len = 0;
             status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
@@ -5309,6 +5405,89 @@ pub fn noopWebviewEvent(_: u32, _: [*:0]const u8, _: [*:0]const u8) callconv(.c)
 
 pub fn noopWebviewPostMessage(_: u32, _: [*:0]const u8) callconv(.c) void {}
 
+test "WGPU context rolls back exactly the handles it acquired" {
+    const Probe = struct {
+        var mode: usize = 0;
+        var requested = false;
+        var trace: [12]u8 = undefined;
+        var len: usize = 0;
+
+        fn lastError() callconv(.c) [*:0]const u8 {
+            return if (mode == 4 and requested) "request failed" else "";
+        }
+        fn instance(_: ?*const anyopaque) callconv(.c) ?*anyopaque {
+            return if (mode == 0) null else @ptrFromInt(1);
+        }
+        fn surface(i: ?*anyopaque, view: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return if (mode == 1 or @intFromPtr(i) != 1 or @intFromPtr(view) != 5) null else @ptrFromInt(2);
+        }
+        fn pair(_: ?*anyopaque, s: ?*anyopaque, out: ?*anyopaque) callconv(.c) void {
+            std.debug.assert(@intFromPtr(s) == 2);
+            requested = true;
+            const handles: *[2]usize = @ptrCast(@alignCast(out.?));
+            handles.* = .{ if (mode == 3) 0 else 3, if (mode == 2) 0 else 4 };
+        }
+        fn note(tag: u8, handle: ?*anyopaque, expected: usize) void {
+            trace[len] = if (@intFromPtr(handle) == expected) tag else '!';
+            len += 1;
+        }
+        fn viewSurface(ptr: ?*anyopaque) callconv(.c) bool {
+            if (mode == 2) return false;
+            note('W', ptr, 2);
+            return true;
+        }
+        fn dropSurface(ptr: ?*anyopaque) callconv(.c) void {
+            note('S', ptr, 2);
+        }
+        fn unconfigure(ptr: ?*anyopaque) callconv(.c) void {
+            note('U', ptr, 2);
+        }
+        fn dropDevice(ptr: ?*anyopaque) callconv(.c) void {
+            note('D', ptr, 4);
+        }
+        fn dropAdapter(ptr: ?*anyopaque) callconv(.c) void {
+            note('A', ptr, 3);
+        }
+        fn dropInstance(ptr: ?*anyopaque) callconv(.c) void {
+            note('I', ptr, 1);
+        }
+        fn releases(_: *Core, _: *WgpuNative) WgpuContext.Releases {
+            return .{
+                .view_surface = viewSurface,
+                .unconfigure = unconfigure,
+                .surface = dropSurface,
+                .device = dropDevice,
+                .adapter = dropAdapter,
+                .instance = dropInstance,
+            };
+        }
+    };
+    var core: Core = undefined;
+    core.symbols.last_error = Probe.lastError;
+    core.symbols.wgpu_create_surface_for_view = Probe.surface;
+    core.symbols.wgpu_create_adapter_device_main_thread = Probe.pair;
+    var native: WgpuNative = undefined;
+    native.symbols.create_instance = Probe.instance;
+    const expected = [_][]const u8{ "", "I", "USAI", "UWDI", "UWDAI" };
+    for (expected, 0..) |trace, mode| {
+        Probe.mode = mode;
+        Probe.requested = false;
+        Probe.len = 0;
+        try std.testing.expectError(error.ElectrobunCoreFailure, WgpuContext.createForViewWith(&core, &native, @ptrFromInt(5), Probe.releases));
+        try std.testing.expectEqualStrings(trace, Probe.trace[0..Probe.len]);
+    }
+    Probe.mode = expected.len;
+    Probe.len = 0;
+    var ctx = try WgpuContext.createForViewWith(&core, &native, @ptrFromInt(5), Probe.releases);
+    try std.testing.expect(@intFromPtr(ctx.view_ptr) == 5 and @intFromPtr(ctx.device_ptr) == 4);
+    try std.testing.expect(Probe.len == 0);
+    Probe.releases(&core, &native).run(&ctx);
+    ctx.release(&core, &native);
+    try std.testing.expectEqualStrings("UWDAI", Probe.trace[0..Probe.len]);
+    try std.testing.expectEqual(std.mem.zeroes(WgpuContext), ctx);
+    try std.testing.expect(ctx.getQueue(&native) == null);
+}
+
 test "dialog path JSON preserves commas and escaped characters" {
     const allocator = std.testing.allocator;
     const paths = try parseDialogPathsJson(
@@ -6346,6 +6525,86 @@ test "webview lifecycle retries a changed queue head, owns event strings and val
     try std.testing.expectEqual(-3, gone.value.code);
     try std.testing.expectEqualStrings("crashed", gone.value.reason);
     try std.testing.expectEqualStrings("https://example.org/🐇", gone.value.url);
+}
+
+test "webview lifecycle state recovers an owned snapshot without draining or subscribing" {
+    const Native = struct {
+        const active =
+            \\{"webviewId":42,"sequence":18446744073709551615,"navigationId":9007199254740993,"documentEpoch":7,"loading":true,"rendererGone":false,"committedURL":"https://example.org/雪","extra":1}
+        ;
+        const gone =
+            \\{"webviewId":42,"sequence":90,"navigationId":0,"documentEpoch":7,"loading":false,"rendererGone":true,"committedURL":""}
+        ;
+        const invalid =
+            \\{"webviewId":42,"sequence":90,"navigationId":0,"documentEpoch":7,"loading":true,"rendererGone":false,"committedURL":""}
+        ;
+        var payload: []const u8 = "";
+        var drains: usize = 0;
+        var observing = false;
+        fn wake(_: u32) callconv(.c) void {}
+        fn set(handler: ?WebviewLifecycleWakeHandler) callconv(.c) u32 {
+            observing = handler != null;
+            return 0;
+        }
+        fn read(_: u32, _: [*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            drains += 1;
+            return 8;
+        }
+        fn get(id: u32, dst: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            if (!observing) return 1;
+            if (id == 43) return 6;
+            if (id == 44) {
+                len.* = WebviewLifecycleState.max_bytes + 1;
+                return 7;
+            }
+            if (payload.len == 0) return 8;
+            const size = if (payload.len == active.len) WebviewLifecycleState.max_bytes else payload.len;
+            len.* = @intCast(size);
+            if (capacity < size) return 7;
+            @memcpy(dst[0..payload.len], payload);
+            @memset(dst[payload.len..size], ' ');
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.webview_lifecycle_registered = false;
+    core.symbols.set_webview_lifecycle_wake_handler = Native.set;
+    core.symbols.read_webview_lifecycle_event = Native.read;
+    core.symbols.get_webview_lifecycle_state = null;
+    try core.setWebviewLifecycleWakeHandler(Native.wake);
+    try std.testing.expectError(error.Unavailable, core.getWebviewLifecycleState(42));
+    try core.setWebviewLifecycleWakeHandler(null);
+    core.symbols.get_webview_lifecycle_state = Native.get;
+    try std.testing.expectError(error.Unavailable, core.getWebviewLifecycleState(42));
+    try std.testing.expect(!Native.observing);
+    try core.setWebviewLifecycleWakeHandler(Native.wake);
+    defer core.setWebviewLifecycleWakeHandler(null) catch unreachable;
+    try std.testing.expectError(error.WouldBlock, core.getWebviewLifecycleState(42));
+    try std.testing.expectError(error.InvalidHandle, core.getWebviewLifecycleState(43));
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getWebviewLifecycleState(44));
+    Native.payload = Native.active;
+    const active = try core.getWebviewLifecycleState(42);
+    defer active.deinit();
+    try std.testing.expectEqual(0, Native.drains);
+    try std.testing.expectError(error.WouldBlock, core.readWebviewLifecycleEvent(42));
+    const repeated = try core.getWebviewLifecycleState(42);
+    defer repeated.deinit();
+    try std.testing.expectEqual(1, Native.drains);
+    try std.testing.expectEqual(std.math.maxInt(u64), active.value.sequence);
+    try std.testing.expectEqual(active.value.sequence, repeated.value.sequence);
+    try std.testing.expectEqual(9007199254740993, active.value.navigationId);
+    try std.testing.expectEqual(7, active.value.documentEpoch);
+    try std.testing.expect(active.value.loading and !active.value.rendererGone);
+    Native.payload = Native.gone;
+    const gone = try core.getWebviewLifecycleState(42);
+    defer gone.deinit();
+    try std.testing.expect(gone.value.rendererGone and !gone.value.loading and gone.value.navigationId == 0);
+    try std.testing.expectEqualStrings("", gone.value.committedURL);
+    try std.testing.expectEqualStrings("https://example.org/雪", active.value.committedURL);
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getWebviewLifecycleState(45));
+    Native.payload = Native.invalid;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getWebviewLifecycleState(42));
 }
 
 test "launch wake can detach immediately and reads do not consume short buffers" {

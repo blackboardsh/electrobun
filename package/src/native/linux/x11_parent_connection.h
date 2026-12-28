@@ -18,10 +18,14 @@ struct UIXim {
 template<class Client>
 struct X11ParentConnection {
     std::shared_ptr<Display> display;
+    // Borrow GDK's connection on the same server for Vulkan. Its lifetime
+    // is independent of this parent and its private event connection.
+    Display* const presentationDisplay;
     UIXim xim{};
     X11OSRInput<Client> osr;
 
-    explicit X11ParentConnection(Display* d) : display(d, XCloseDisplay) {}
+    X11ParentConnection(Display* d, Display* presentation)
+        : display(d, XCloseDisplay), presentationDisplay(presentation) {}
     X11ParentConnection(const X11ParentConnection&) = delete;
     X11ParentConnection& operator=(const X11ParentConnection&) = delete;
     ~X11ParentConnection() {

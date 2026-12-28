@@ -52,7 +52,7 @@ function validatePublicationContract(source) {
 		"workflow permissions must default to read-only contents",
 	);
 	const checkoutSteps = stepsUsingPattern(source, /^actions\/checkout@/);
-	assert.equal(checkoutSteps.length, 7, "every release job checkout is audited");
+	assert.equal(checkoutSteps.length, 8, "audit every release checkout including the legacy desktop helper");
 	for (const checkout of checkoutSteps) {
 		assert.match(checkout, /^      - uses: actions\/checkout@\S+$/m);
 		assert.match(
@@ -989,6 +989,20 @@ test("release keeps six artifact builds and six published desktop acceptance tar
 		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
 });
 
+test("only the Windows x64 release VM can overlap Core stress with one updater lifecycle", () => {
+	const vm = job(windowDiagnosticWorkflow, "test");
+	const condition = vm.match(/^      ELECTROBUN_WINDOWS_VM_OVERLAP: (.+)$/m)?.[1];
+	const matrix = vm.match(/^        include: (.+)$/m)?.[1];
+	assert.ok(condition);
+	assert.ok(matrix);
+	for (const inputs of [{}, { release_validation: false }, { release_validation: true }]) {
+		const enabled = Array.from(evaluateWorkflowExpression(matrix, { inputs }))
+			.filter(target => evaluateWorkflowExpression(condition, { inputs, matrix: target }) === "1")
+			.map(({ runner, arch }) => [runner, arch]);
+		assert.deepEqual(enabled, inputs.release_validation ? [["windows-2022", "x64"]] : []);
+	}
+});
+
 test("only paired release VMs delegate callback fixtures to all six mandatory release builds", () => {
 	assert.match(job(workflow, "test-vm"), /^      callback_tests_in_build: true$/m);
 	assert.match(windowDiagnosticWorkflow,
@@ -1106,6 +1120,70 @@ test("secondary architecture checks reuse each release build and preserve deskto
 		["name: architecture-checks-${{ matrix.platform_name }}-${{ matrix.arch }}", "name: architecture-checks"],
 	]) {
 		assert.throws(() => validateSecondaryBuildChecks(workflow.replace(before, after)), { code: "ERR_ASSERTION" });
+	}
+});
+
+test("Windows desktop setup opts in only on the intended disposable runners in their original shell", () => {
+	const sourceSmoke = readFileSync(new URL("../../.github/workflows/source-desktop-smoke.yml", import.meta.url), "utf8");
+	for (const [source, release, standalone] of [
+		[workflow, true, false], [windowDiagnosticWorkflow, false, false],
+		[publishedSmokeWorkflow, false, false], [sourceSmoke, false, true],
+	]) {
+		const step = namedStep(source, release ? "Prepare secondary Windows desktop shell" : "Prepare Windows desktop shell");
+		assert.equal(step.match(/^        if: (.+)$/m)[1],
+			release ? "matrix.platform == 'win32' && matrix.arch == 'arm64'" : "runner.os == 'Windows'");
+		assert.equal(step.match(/^        shell: (.+)$/m)[1],
+			standalone ? "powershell" : "node scripts/ci-desktop-shell.mjs {0} 120");
+		assert.doesNotMatch(step, /working-directory:|continue-on-error:/);
+		assert.match(step, /^[ \t]+& \.\/scripts\/prepare-windows-desktop\.ps1$/m);
+		assert.doesNotMatch(source, /DisablePrivacyExperience|UserOOBEBroker|Shell_TrayWnd/);
+		const profile = step.match(/^          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: (.+)$/m)[1];
+		for (const image of ["windows-11-arm", "windows-2025", "windows-2022", "unknown"]) {
+			for (const environment of ["github-hosted", "self-hosted"]) {
+				const expected = environment === "github-hosted" && (image === "windows-11-arm" || standalone && image === "windows-2025")
+					? "github" : !release && !standalone && environment === "self-hosted" && image === "windows-2022"
+						? "namespace" : "unsupported";
+				const matrix = release ? { os: image } : { runner: image };
+				assert.equal(evaluateWorkflowExpression(profile, { matrix, runner: { environment } }), expected);
+				if (expected === "namespace") {
+					const bridge = source.match(/^      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: (.+)$/m)[1];
+					assert.equal(evaluateWorkflowExpression(bridge, { matrix }), "1");
+				}
+			}
+		}
+	}
+	const script = readFileSync(new URL("../../scripts/prepare-windows-desktop.ps1", import.meta.url), "utf8");
+	const guard = script.slice(0, script.search(/New-Item|Stop-Process|SendWait|Start-Process/));
+	assert.match(guard, /\$env:GITHUB_ACTIONS -ne 'true' -or \$env:RUNNER_OS -ne 'Windows' -or/);
+	assert.match(guard, /\$profileName = \$env:ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP/);
+	assert.match(guard, /\$bridged = \$env:ELECTROBUN_WINDOWS_DESKTOP_BRIDGE -eq '1'/);
+	assert.match(guard, /-not \(\(\$profileName -eq 'github' -and -not \$bridged\) -or\s+\(\$profileName -eq 'namespace' -and \$bridged\)\)\) \{\s+throw /);
+	assert.match(script, /\$runnerSession = \(Get-Process -Id \$PID\).SessionId/);
+	assert.match(script, /UserOOBEBroker,CloudExperienceHostBroker,WWAHost .*Where-Object SessionId -eq \$runnerSession/);
+	assert.match(script, /\$setupProcesses \| Stop-Process -Force/);
+	assert.match(script, /while \(\[DesktopShell\]::FindWindow\('Shell_TrayWnd'.*\) \{\s+if \(\(Get-Date\) -gt \$deadline\) \{\s+throw /);
+});
+
+test("Windows desktop setup fetches only the pinned helper for manually selected tags missing it", () => {
+	for (const source of [job(workflow, "build"), job(windowDiagnosticWorkflow, "test")]) {
+		const checkout = stepsUsingPattern(source, /^actions\/checkout@/).find(step => step.includes("id: legacyDesktop"));
+		assert.match(checkout, /ref: \$\{\{ github\.workflow_sha \}\}/);
+		assert.match(checkout, /persist-credentials: false/);
+		assert.match(checkout, /path: \.ci-windows-desktop\s+sparse-checkout: \/scripts\/prepare-windows-desktop\.ps1\s+sparse-checkout-cone-mode: false/);
+		assert.match(source, /if \('\$\{\{ steps\.legacyDesktop\.outcome \}\}' -eq 'success'\) \{\s+& \.\/\.ci-windows-desktop\/scripts\/prepare-windows-desktop\.ps1\s+\} else \{\s+& \.\/scripts\/prepare-windows-desktop\.ps1/);
+		const condition = checkout.match(/^        if: (.+)$/m)[1];
+		for (const event_name of ["workflow_dispatch", "push"]) {
+			for (const hash of ["", "present"]) {
+				const enabled = evaluateWorkflowExpression(`\${{ ${condition} }}`, {
+					matrix: { platform: "win32", arch: "arm64" }, runner: { os: "Windows" },
+					inputs: { ref: "refs/tags/v1" }, github: { event_name }, hashFiles: file => {
+						assert.equal(file, "scripts/prepare-windows-desktop.ps1");
+						return hash;
+					},
+				});
+				assert.equal(enabled, event_name === "workflow_dispatch" && !hash);
+			}
+		}
 	}
 });
 

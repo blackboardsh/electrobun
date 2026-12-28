@@ -170,6 +170,15 @@ committed documents and `sequence` to detect gaps when the bounded queue
 overflows. `url` and `reason` can be empty. `code` can carry an HTTP status
 on completion or a native error on failure, with zero for unknown values.
 
+After a gap, call `page.getLifecycleState()` to read the latest main-document
+state without consuming events. This also works outside the callback.
+The result includes the Spark view ID, `sequence`, `documentEpoch`,
+`navigationId` (zero when idle), `loading`, `rendererGone` and
+`committedURL`. A redirect during a provisional load leaves the last
+committed URL intact. The URL is empty when unavailable or outside the
+view's original scheme. The query returns `null` before the first observation,
+after removal and on hosts without this capability.
+
 A lost renderer is terminal. Remove that view and wait for `destroyed` to
 create a fresh one. This example retries once and checks the parent window
 before opening a replacement.

@@ -1,6 +1,6 @@
 import { dirname, join, resolve } from "node:path";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
 import { captureMacosHostResources } from "../../kitchen/scripts/kitchen-hang-diagnostics";
 import {
 	KITCHEN_MAIN_PROCESSES,
@@ -10,10 +10,12 @@ import {
 import {
 	resolveHutchBinary,
 	runCommandWithSignalForwarding,
+	windowsTaskkill,
 	type DevCommand,
 } from "./dev";
 import { createTestRunDiagnostics } from "./test-run-diagnostics.mjs";
 import { createMatrixDevCommands } from "./dev-matrix";
+import { createReleaseCheckCommands } from "./check-release";
 
 type CreateVmTestCommandsOptions = {
 	hutchBinary: string;
@@ -100,6 +102,40 @@ export type VmTestFailure = {
 
 type VmCommandRunner = (command: VmTestCommand) => Promise<void>;
 type VmFailureReporter = (failure: VmTestFailure) => void;
+
+type WindowsPair = { lifecycle: VmTestCommand; stress: VmTestCommand };
+
+// Full Core stress owns its own scratch directory and child
+// watchdogs. Run it beside a single app fixture on large x64 workers.
+// The installer fixtures still serialize all desktop and signing operations.
+export function planWindowsVmOverlap(commands: VmTestCommand[], {
+	enabled, releaseValidation, platform, arch, cpus, canStopTree,
+}: {
+	enabled: boolean; releaseValidation: boolean; platform: string;
+	arch: string; cpus: number; canStopTree: boolean;
+}): { commands: VmTestCommand[]; pair?: WindowsPair } {
+	if (!enabled || !releaseValidation || platform !== "win32" || arch !== "x64" ||
+		!Number.isInteger(cpus) || cpus < 8 || !canStopTree) return { commands };
+
+	const release = commands.find(command => command.args[0] === "scripts/check-release.ts" &&
+		command.args[1] === "release-vm");
+	const lifecycle = commands.find(command => command.args[0] === "scripts/test-updater-lifecycle.mjs" &&
+		command.args[1] === "--backend=bun");
+	if (!release || !lifecycle?.requires || commands.indexOf(release) <= commands.indexOf(lifecycle)) {
+		throw new Error("Windows overlap requires the full release VM plan");
+	}
+	// Expand the existing catalog directly into the VM report, so every
+	// check keeps independent logs and timings. There is no skip mode.
+	const checks = createReleaseCheckCommands({
+		hutchBinary: release.command, packageDir: release.cwd, suite: "release-vm",
+	});
+	const stress = checks.filter(check => check.args[0] === "test:core-synchronization");
+	if (stress.length !== 1) throw new Error("Expected one full Core synchronization check");
+	return {
+		commands: commands.flatMap(command => command === release ? checks : [command]),
+		pair: { lifecycle, stress: stress[0]! },
+	};
+}
 
 function linuxCefLifecycle(packageDir: string, kitchenDir: string, requires: string): VmTestCommand {
 	return {
@@ -653,20 +689,20 @@ export async function runVmTestCommands(
 	commands: VmTestCommand[],
 	runCommand: VmCommandRunner = runCommandWithSignalForwarding,
 	reportFailure: VmFailureReporter = defaultFailureReporter,
+	pair?: WindowsPair,
 ): Promise<VmTestFailure[]> {
 	const failures: VmTestFailure[] = [];
-	for (const command of commands) {
-		if (
-			command.requires &&
-			failures.some((failure) => failure.command.label === command.requires)
-		) {
+	const blocked = (command: VmTestCommand) => command.requires &&
+		failures.some(failure => failure.command.label === command.requires);
+	const run = async (command: VmTestCommand) => {
+		if (blocked(command)) {
 			const failure = {
 				command,
 				error: new Error(`Skipped because "${command.requires}" failed.`),
 			};
 			failures.push(failure);
 			reportFailure(failure);
-			continue;
+			return;
 		}
 		try {
 			await runCommand(command);
@@ -676,6 +712,20 @@ export async function runVmTestCommands(
 			const failure = { command, error };
 			failures.push(failure);
 			reportFailure(failure);
+		}
+	};
+	let stressRan = false;
+	for (const command of commands) {
+		if (pair && command === pair.lifecycle && !blocked(command)) {
+			// Settle both streams even on interruption, before finalizing
+			// the report or starting the next lifecycle.
+			const results = await Promise.allSettled([run(command), run(pair.stress)]);
+			for (const result of results) if (result.status === "rejected") throw result.reason;
+			stressRan = true;
+		} else if (!stressRan || command !== pair?.stress) {
+			// A failed devkit verification skips the lifecycle, but the
+			// independent stress suite must still run in its normal slot.
+			await run(command);
 		}
 	}
 	return failures;
@@ -689,10 +739,17 @@ async function main(): Promise<void> {
 		? mkdtempSync(join(process.env.ELECTROBUN_DIAGNOSTICS_TEMP || tmpdir(), "electrobun-window-diagnostic-"))
 		: undefined;
 	const excludeCottontail = process.env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === "1";
-	const commands = createVmTestCommands({
+	const plan = createVmTestCommands({
 		hutchBinary, packageDir, ...selection, excludeCottontail, reportDir,
 		callbackTestsInBuild: process.env.ELECTROBUN_CALLBACK_TESTS_IN_BUILD === "1",
 	});
+	const { commands, pair } = planWindowsVmOverlap(plan, {
+		enabled: process.env.ELECTROBUN_WINDOWS_VM_OVERLAP === "1",
+		releaseValidation: selection.releaseValidation,
+		platform: process.platform, arch: process.arch, cpus: availableParallelism(),
+		canStopTree: process.platform === "win32" && existsSync(windowsTaskkill),
+	});
+	if (pair) console.log("[test:vm] Running full Core stress alongside the Windows Bun lifecycle");
 	if (selection.releaseValidation || selection.architectureOnly) {
 		console.log(`[test:vm] Release coverage: ${selection.architectureOnly ? "architecture" : "full"} (${process.platform}/${process.arch})`);
 	}
@@ -704,7 +761,10 @@ async function main(): Promise<void> {
 		failures = await runVmTestCommands(commands,
 			async (command) => {
 				await diagnostics.run(command, async (stage: VmTestCommand, options: Parameters<typeof runCommandWithSignalForwarding>[1]) => {
-					await runCommandWithSignalForwarding(stage, options);
+					await runCommandWithSignalForwarding(stage, {
+						...options,
+						stopWindowsTree: stage === pair?.lifecycle || stage === pair?.stress,
+					});
 					// Focused window runs must exercise real input/display behavior;
 					// a capability skip remains visible in its report and fails this
 					// diagnostic instead of being counted as a successful test.
@@ -724,6 +784,7 @@ async function main(): Promise<void> {
 				diagnostics.recordFailure(failure);
 				defaultFailureReporter(failure);
 			},
+			pair,
 		);
 		diagnostics.finish(failures);
 	} catch (error) {

@@ -2832,6 +2832,22 @@ export const ffi = {
 	internal: _ffiImpl.internal,
 };
 
+// Optional wrapper extensions are resolved from the same library the raw
+// WebGPU shims came from, and only when an adapter actually needs them.
+export const webgpuStatusSymbols = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	wgpuBufferMapStatusCallbackShim: { args: [], returns: FFIType.ptr },
+	wgpuQueueWorkDoneStatusCallbackShim: { args: [], returns: FFIType.ptr },
+});
+
+export const webgpuReadbackSymbols = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	wgpuBufferReadbackBeginCopyShim: {
+		args: [FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.ptr,
+	},
+	wgpuBufferReadbackCopyShim: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32,
+	},
+});
+
 export const WGPUBridge = {
 	available: !!native?.symbols?.wgpuInstanceCreateSurfaceMainThread,
 	instanceCreateSurface: (instancePtr: Pointer, descriptorPtr: Pointer): Pointer =>
@@ -3367,6 +3383,13 @@ const viewLifecycleSymbols = optionalSymbols(coreFileName, {
 	},
 });
 
+// Older Core versions still support the event stream without snapshots.
+const viewStateSymbols = optionalSymbols(coreFileName, {
+	electrobunGetWebviewLifecycleState: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+
 let viewWake: JSCallback | undefined;
 let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
 let lifecycleStopped = false;
@@ -3392,11 +3415,17 @@ export function onWebviewLifecycle(handler: WebviewLifecycleHandler): (() => voi
 			if (api.electrobunSetWebviewLifecycleWakeHandler(viewWake.ptr) !== 0) return;
 			return {
 				read: api.electrobunReadWebviewLifecycleEvent,
+				readState: (id, dst, capacity, used) =>
+					viewStateSymbols()?.electrobunGetWebviewLifecycleState(id, dst, capacity, used) ?? 1,
 				detach: () => api.electrobunSetWebviewLifecycleWakeHandler(null),
 			};
 		});
 	}
 	return viewLifecycle.subscribe(handler);
+}
+
+export function getWebviewLifecycleState(id: number) {
+	return viewLifecycle?.getState(id) ?? null;
 }
 
 const launchSymbols = optionalSymbols(coreFileName, {

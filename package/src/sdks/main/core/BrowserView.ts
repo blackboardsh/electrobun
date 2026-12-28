@@ -2,8 +2,8 @@ import { prepareResources, type WebviewResources } from "../proc/webviewResource
 import type { DownloadSaveOptions, DownloadStatus, WebviewDownloadHandler } from "../proc/webviewDownloads";
 import { prepareWebviewPolicy, type WebviewPolicy } from "../proc/webviewPolicy";
 import { DesktopError } from "../proc/windowDisplay";
-import { ffi, onWebviewLifecycle } from "../proc/native";
-import type { WebviewLifecycleHandler } from "../proc/webviewLifecycle";
+import { ffi, getWebviewLifecycleState, onWebviewLifecycle } from "../proc/native";
+import type { WebviewLifecycleHandler, WebviewLifecycleState } from "../proc/webviewLifecycle";
 import electrobunEventEmitter from "../events/eventEmitter";
 import {
 	type ElectrobunRPCSchema,
@@ -718,6 +718,13 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	 */
 	static onLifecycle(handler: WebviewLifecycleHandler): (() => void) | null {
 		return onWebviewLifecycle(handler);
+	}
+
+	/** Read current native main-document state without consuming events.
+	 * Register BrowserView.onLifecycle before creating the view. Returns null
+	 * if no state has been observed, the view was removed or Core lacks support. */
+	getLifecycleState(): WebviewLifecycleState | null {
+		return this.isRemoved ? null : getWebviewLifecycleState(this.id);
 	}
 
 	static getById(id: number) {

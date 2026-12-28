@@ -66,6 +66,7 @@ static void eb_quit_requested(void) { electrobunQuitRequestedHandler(); }
 
 #ifdef _WIN32
 static void* eb_dlopen(const char* path) { return (void*)LoadLibraryA(path); }
+static void eb_dlclose(void* lib) { FreeLibrary((HMODULE)lib); }
 static void* eb_dlsym(void* handle, const char* name) { return (void*)GetProcAddress((HMODULE)handle, name); }
 static const char* eb_dlerror(void) {
 	static char message[512];
@@ -77,6 +78,7 @@ static const char* eb_dlerror(void) {
 }
 #else
 static void* eb_dlopen(const char* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+static void eb_dlclose(void* lib) { dlclose(lib); }
 static void* eb_dlsym(void* handle, const char* name) { return dlsym(handle, name); }
 static const char* eb_dlerror(void) { return dlerror(); }
 #endif
@@ -275,6 +277,9 @@ static void eb_call_ptr_ptr_ptr(void* fn, void* a, void* b, void* c) { ((eb_ptr_
 
 typedef void (*eb_ptr_ptr_fn)(void*, void*);
 static void eb_call_ptr_ptr(void* fn, void* a, void* b) { ((eb_ptr_ptr_fn)fn)(a, b); }
+
+static void eb_wgpu_release(void* fn, void* value) { ((void (*)(void*))fn)(value); }
+static bool eb_wgpu_release_surface(void* fn, void* surface) { return ((bool (*)(void*))fn)(surface); }
 
 typedef int (*eb_ptr_int_ret_fn)(void*);
 static int eb_call_ptr_int_ret(void* fn, void* value) { return ((eb_ptr_int_ret_fn)fn)(value); }
@@ -662,12 +667,17 @@ type Core struct {
 	images imageAPI
 }
 
+// LoadWgpuNative acquires one reference to the application's Dawn library.
+// Keep the returned pointer until all users are finished and then call Close.
 func LoadWgpuNative() (*WgpuNative, error) {
 	bundlePaths, err := ResolveBundlePaths()
 	if err != nil {
 		return nil, err
 	}
-	libPath := filepath.Join(bundlePaths.ExeDir, wgpuLibraryName())
+	return loadWgpuNativeAt(filepath.Join(bundlePaths.ExeDir, wgpuLibraryName()))
+}
+
+func loadWgpuNativeAt(libPath string) (*WgpuNative, error) {
 	pathCString := C.CString(libPath)
 	defer C.free(unsafe.Pointer(pathCString))
 
@@ -680,13 +690,30 @@ func LoadWgpuNative() (*WgpuNative, error) {
 	var ok bool
 	native.createInstance, ok = native.Symbol("wgpuCreateInstance")
 	if !ok {
+		native.Close()
 		return nil, errors.New("missing WGPU symbol wgpuCreateInstance")
 	}
 	native.deviceGetQueue, ok = native.Symbol("wgpuDeviceGetQueue")
 	if !ok {
+		native.Close()
 		return nil, errors.New("missing WGPU symbol wgpuDeviceGetQueue")
 	}
 	return native, nil
+}
+
+// Close drops this load's reference. First stop rendering, release all queues,
+// contexts and other handles, wait for pending callbacks and discard any
+// retained symbols from this load. Do not copy the value or call Close
+// concurrently with use. Repeated calls on the same pointer are harmless.
+func (n *WgpuNative) Close() {
+	if n == nil {
+		return
+	}
+	lib := n.lib
+	*n = WgpuNative{}
+	if lib != nil {
+		C.eb_dlclose(lib)
+	}
 }
 
 func lookupLibrarySymbol(lib unsafe.Pointer, name string) unsafe.Pointer {
@@ -696,11 +723,17 @@ func lookupLibrarySymbol(lib unsafe.Pointer, name string) unsafe.Pointer {
 }
 
 func (n *WgpuNative) Symbol(name string) (unsafe.Pointer, bool) {
+	if n == nil || n.lib == nil {
+		return nil, false
+	}
 	symbol := lookupLibrarySymbol(n.lib, name)
 	return symbol, symbol != nil
 }
 
 func (n *WgpuNative) CreateInstance() (unsafe.Pointer, error) {
+	if n == nil || n.createInstance == nil {
+		return nil, errors.New("WGPU library is closed")
+	}
 	instance := C.eb_call_ptr_ret(n.createInstance, nil)
 	if instance == nil {
 		return nil, errors.New("failed to create WGPU instance")
@@ -709,6 +742,9 @@ func (n *WgpuNative) CreateInstance() (unsafe.Pointer, error) {
 }
 
 func (n *WgpuNative) DeviceGetQueue(device unsafe.Pointer) (unsafe.Pointer, error) {
+	if n == nil || n.deviceGetQueue == nil {
+		return nil, errors.New("WGPU library is closed")
+	}
 	queue := C.eb_call_ptr_ret(n.deviceGetQueue, device)
 	if queue == nil {
 		return nil, errors.New("failed to get WGPU queue")
@@ -716,26 +752,64 @@ func (n *WgpuNative) DeviceGetQueue(device unsafe.Pointer) (unsafe.Pointer, erro
 	return queue, nil
 }
 
+// ReleaseQueue drops one owned queue reference. Call once per successful
+// GetQueue or DeviceGetQueue, even when repeated calls return the same pointer.
+func (n *WgpuNative) ReleaseQueue(queue unsafe.Pointer) {
+	n.release("wgpuQueueRelease", queue)
+}
+
+func (n *WgpuNative) release(name string, ptr unsafe.Pointer) {
+	if ptr != nil {
+		if fn, ok := n.Symbol(name); ok {
+			C.eb_wgpu_release(fn, ptr)
+		}
+	}
+}
+
+// Release retires the instance, surface, adapter and device and clears ctx.
+// Call on the single owning value after rendering has stopped and all frame,
+// pipeline, buffer and queue handles have been released. Keep the native view,
+// Core and Dawn library alive until this returns. Copies borrow the same
+// handles and must never be released separately or used afterwards.
+// Release is idempotent for this value. It never destroys the view.
+func (ctx *WgpuContext) Release(core *Core, native *WgpuNative) {
+	if ctx == nil {
+		return
+	}
+	owned := *ctx
+	*ctx = WgpuContext{}
+	// Windows owns a surface-to-HWND map and an optional presentation bridge.
+	// Retire both before releasing the device. Other wrappers defer to Dawn.
+	if owned.Surface != nil {
+		native.release("wgpuSurfaceUnconfigure", owned.Surface)
+		fn := core.symbol("wgpuReleaseSurfaceForView")
+		if fn == nil || !bool(C.eb_wgpu_release_surface(fn, owned.Surface)) {
+			native.release("wgpuSurfaceRelease", owned.Surface)
+		}
+	}
+	native.release("wgpuDeviceRelease", owned.Device)
+	native.release("wgpuAdapterRelease", owned.Adapter)
+	native.release("wgpuInstanceRelease", owned.Instance)
+}
+
 func CreateWgpuContextForView(core *Core, native *WgpuNative, view unsafe.Pointer) (WgpuContext, error) {
 	instance, err := native.CreateInstance()
 	if err != nil {
 		return WgpuContext{}, err
 	}
-	surface, err := core.WgpuCreateSurfaceForView(instance, view)
+	ctx := WgpuContext{View: view, Instance: instance}
+	ctx.Surface, err = core.WgpuCreateSurfaceForView(instance, view)
 	if err != nil {
+		ctx.Release(core, native)
 		return WgpuContext{}, err
 	}
-	adapterDevice, err := core.WgpuCreateAdapterDeviceMainThread(instance, surface)
+	pair, err := core.wgpuAdapterDevice(instance, ctx.Surface)
+	ctx.Adapter, ctx.Device = pair.Adapter, pair.Device
 	if err != nil {
+		ctx.Release(core, native)
 		return WgpuContext{}, err
 	}
-	return WgpuContext{
-		View:     view,
-		Instance: instance,
-		Surface:  surface,
-		Adapter:  adapterDevice.Adapter,
-		Device:   adapterDevice.Device,
-	}, nil
+	return ctx, nil
 }
 
 func CreateWgpuContextForWGPUView(core *Core, native *WgpuNative, viewID uint32) (WgpuContext, error) {
@@ -746,7 +820,11 @@ func CreateWgpuContextForWGPUView(core *Core, native *WgpuNative, viewID uint32)
 	return CreateWgpuContextForView(core, native, view)
 }
 
+// GetQueue returns an owned reference. Balance each call with native.ReleaseQueue.
 func (ctx WgpuContext) GetQueue(native *WgpuNative) (unsafe.Pointer, error) {
+	if ctx.Device == nil {
+		return nil, errors.New("WGPU context has no live device")
+	}
 	return native.DeviceGetQueue(ctx.Device)
 }
 
@@ -790,7 +868,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunGetPowerState", "electrobunSetPowerEventHandler",
 		"electrobunAcquireSleepInhibitor", "electrobunReleaseSleepInhibitor", "electrobunReleaseAllSleepInhibitors",
 		"electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler",
-		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
+		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent", "electrobunGetWebviewLifecycleState",
 		"electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload",
 		"electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
 		"electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput",
@@ -799,7 +877,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunInstallWebviewResources", "electrobunReadWebviewResourceEvent", "electrobunBeginWebviewResourceResponse",
 		"electrobunWriteWebviewResource", "electrobunCancelWebviewResource",
 		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",
-		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
+		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus", "wgpuReleaseSurfaceForView",
 		"electrobunSetTrayTooltip", "electrobunSetTrayClickHandler", "electrobunSetTrayMenuTrigger",
 		"electrobunPopupTrayMenu", "electrobunUpdateTrayMenu", "electrobunGetTrayBounds", "electrobunGetTrayPopupBounds",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
@@ -2704,6 +2782,24 @@ func (c *Core) WgpuCreateSurfaceForView(instance, viewPtr unsafe.Pointer) (unsaf
 }
 
 func (c *Core) WgpuCreateAdapterDeviceMainThread(instance, surface unsafe.Pointer) (WgpuAdapterDevice, error) {
+	pair, err := c.wgpuAdapterDevice(instance, surface)
+	if err == nil || pair == (WgpuAdapterDevice{}) {
+		return pair, err
+	}
+	// The raw SDK call borrows the instance and surface. Only the returned
+	// handles belong to this call. The context constructor already has Dawn.
+	native, loadErr := LoadWgpuNative()
+	if loadErr != nil {
+		return WgpuAdapterDevice{}, errors.Join(err, loadErr)
+	}
+	defer native.Close()
+	native.release("wgpuDeviceRelease", pair.Device)
+	native.release("wgpuAdapterRelease", pair.Adapter)
+	return WgpuAdapterDevice{}, err
+}
+
+// Even on error the caller must release any handles written by the wrapper.
+func (c *Core) wgpuAdapterDevice(instance, surface unsafe.Pointer) (WgpuAdapterDevice, error) {
 	buffer := C.calloc(2, C.size_t(unsafe.Sizeof(uintptr(0))))
 	if buffer == nil {
 		return WgpuAdapterDevice{}, errors.New("failed to allocate WGPU adapter/device buffer")
@@ -2711,13 +2807,13 @@ func (c *Core) WgpuCreateAdapterDeviceMainThread(instance, surface unsafe.Pointe
 	defer C.free(buffer)
 	defer pinCoreCall()()
 	C.eb_call_ptr_ptr_ptr(c.symbol("wgpuCreateAdapterDeviceMainThread"), instance, surface, buffer)
-	if err := c.ensureLastCallSucceeded(); err != nil {
-		return WgpuAdapterDevice{}, err
-	}
 	values := (*[2]unsafe.Pointer)(buffer)
 	adapterDevice := WgpuAdapterDevice{Adapter: values[0], Device: values[1]}
+	if err := c.ensureLastCallSucceeded(); err != nil {
+		return adapterDevice, err
+	}
 	if adapterDevice.Adapter == nil || adapterDevice.Device == nil {
-		return WgpuAdapterDevice{}, errors.New("missing WGPU adapter or device")
+		return adapterDevice, errors.New("missing WGPU adapter or device")
 	}
 	return adapterDevice, nil
 }

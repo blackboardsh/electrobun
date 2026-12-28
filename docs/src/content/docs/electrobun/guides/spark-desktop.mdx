@@ -145,8 +145,10 @@ These calls run synchronously. Inputs are limited to 1 MiB and 512 pixels
 on each side, even when requesting a smaller thumbnail. Prepare larger
 assets before loading them. Each app can hold up to 16 live images.
 `info()` returns physical width, height and scale while the image is live.
-`crop(x, y, width, height)` and `resize(width, height)` create independent
-images. Call `close()` on each successful result.
+`crop(x, y, width, height)`, `resize(width, height)` and `withScale(scale)`
+create independent images. Call `close()` on each successful result.
+Use `withScale(2000)` for a 2× variant. A 22 × 22 image at scale 1000
+becomes 44 × 44 at scale 2000. A variant must still fit the 512-pixel limit.
 
 ```ts sdk=spark
 import { Tray, NativeImage, ImageStatus } from "electrobun"
@@ -162,6 +164,19 @@ export function updateIcon(tray: Tray, png: Uint8Array): bool {
   return status == ImageStatus.Ok
 }
 ```
+
+To read pixels or encode a small icon, import `ImageFormat` from
+`electrobun` and call `image.copyTo(out, ImageFormat.PNG)`. Pass a nonempty
+`Uint8Array` of at most 1 MiB. The return value is the number of bytes
+written or a negative `ImageStatus`. On failure the array is unchanged.
+Even a 512 × 512 PNG can exceed the limit. If you get
+`ImageStatus.BufferTooSmall`, use a larger buffer within the limit
+or resize the image first.
+
+`ImageFormat.RGBA` uses four bytes per pixel in row order.
+`ImageFormat.JPEG` takes an optional third argument for quality from 1
+to 100, defaults to 90 and flattens transparency over white.
+Leave the third argument out for PNG or RGBA.
 
 The tray retains a successful update after the image closes. Include
 `default.png` as a packaged tray asset for this fallback. Check each

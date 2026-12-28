@@ -34,10 +34,7 @@ export function plan(env, platform = process.platform, arch = process.arch) {
   const baseline = env.STUDIO_BASELINE ? beta(env.STUDIO_BASELINE) : undefined;
   const {STUDIO_CPU: cpu, STUDIO_SAMPLES: requested, STUDIO_WORKLOAD: workload} = env;
   const controls = requested === "4+controls";
-  if (controls) {
-    assert.ok(baseline, "4+controls requires a published studio_baseline");
-    assert.notEqual(workload, "idle", "Six long idle runs exceed the job limit. Use startup for short idle calibration");
-  }
+  if (controls) assert.ok(baseline, "4+controls requires a published studio_baseline");
   const samples = controls ? "4" : requested;
   assert.ok(["true", "false"].includes(cpu) && ["2", "4", "8"].includes(samples), "Invalid Studio settings");
   const flags = {

@@ -69,7 +69,7 @@ export type {
 	WebviewPageSettings, WebviewOutputCapabilities, WebviewPrintOptions, WebviewPrintResult,
 	WebviewPDFOptions, WebviewPNGOptions, WebviewExportResult,
 } from "./proc/webviewOutput";
-export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
+export type { WebviewLifecycleEvent, WebviewLifecycleHandler, WebviewLifecycleState } from "./proc/webviewLifecycle";
 export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "./proc/clipboard";
 export type { NetworkRule, SessionNetworkOptions, NetworkStatus, NetworkSnapshotResult } from "./proc/sessionNetwork";
 export type { SecretResult, SecretStatus } from "./proc/secrets";

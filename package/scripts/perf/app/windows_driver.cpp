@@ -101,8 +101,10 @@ static std::string caption(const std::wstring& text) {
 }
 
 static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_point start) {
+    constexpr UINT deadlineMs = 3000;
     std::puts("ack_method wm-gettext-v1");
-    const auto initial = target.title(500);
+    // The owner can still be drawing its first frame on a software adapter.
+    const auto initial = target.title(deadlineMs);
     if (initial != L"Spark probe 0") failReply(target, editor, 0, L"", L"Spark probe 0", initial, ms(start));
     const LPARAM point = MAKELPARAM(80, 80); // interior of the 410x290 button
     if (editor) {
@@ -129,18 +131,21 @@ static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_
             target.send(WM_LBUTTONUP, 0, point);
         }
         bool polled = false;
+        double elapsed;
         for (;;) {
-            const double remaining = 3000 - ms(sent);
+            const double remaining = deadlineMs - ms(sent);
             if (remaining < 1)
                 failReply(target, editor, n, previous, expected, polled ? previous : L"<unread>", ms(sent));
-            const auto title = target.title(remaining > 500 ? 500 : static_cast<UINT>(remaining));
-            if (title == expected && ms(sent) < 3000) break;
-            if (title != previous || ms(sent) >= 3000)
-                failReply(target, editor, n, previous, expected, title, ms(sent));
+            // Allow one slow message dispatch to use the remaining budget.
+            // Reading the previous title never starts another deadline.
+            const auto title = target.title(static_cast<UINT>(remaining));
+            elapsed = ms(sent);
+            if (title == expected && elapsed < deadlineMs) break;
+            if (title != previous || elapsed >= deadlineMs)
+                failReply(target, editor, n, previous, expected, title, elapsed);
             polled = true;
             pauseProbe(timer);
         }
-        const double elapsed = ms(sent);
         std::printf("ack %d %.6f %.6f\n", n, elapsed, ms(start));
     }
 }

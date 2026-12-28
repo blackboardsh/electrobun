@@ -908,6 +908,17 @@ deviceGetQueue :: proc(self: ^WgpuNative, device: rawptr) -> rawptr {
 	return self.symbols.wgpuDeviceGetQueue(device)
 }
 
+// Drop one reference per successful getQueue or deviceGetQueue, even
+// when repeated calls return the same pointer.
+releaseQueue :: proc(self: ^WgpuNative, queue: rawptr) {
+	if queue == nil || self.symbols.__handle == nil { return }
+	address, found := dynlib.symbol_address(self.symbols.__handle, "wgpuQueueRelease", context.allocator)
+	if found {
+		release := cast(proc "c" (rawptr))address
+		release(queue)
+	}
+}
+
 WgpuContext :: struct {
 	view_ptr:     rawptr,
 	instance_ptr: rawptr,
@@ -916,30 +927,71 @@ WgpuContext :: struct {
 	device_ptr:   rawptr,
 }
 
+@(private)
+WgpuReleases :: struct {
+	wgpuReleaseSurfaceForView: proc "c" (rawptr) -> bool,
+	wgpuSurfaceUnconfigure:    proc "c" (rawptr),
+	wgpuSurfaceRelease:        proc "c" (rawptr),
+	wgpuDeviceRelease:         proc "c" (rawptr),
+	wgpuAdapterRelease:        proc "c" (rawptr),
+	wgpuInstanceRelease:       proc "c" (rawptr),
+}
+
+// Resolve cleanup only on failure or explicit retirement. Older cores
+// may omit wgpuReleaseSurfaceForView and defer to Dawn.
+@(private)
+load_wgpu_releases :: proc(core: ^Core, native: ^WgpuNative) -> (api: WgpuReleases) {
+	for field in reflect.struct_fields_zipped(WgpuReleases) {
+		lib := native.symbols.__handle
+		if field.name == "wgpuReleaseSurfaceForView" { lib = core.symbols.__handle }
+		if lib == nil { continue }
+		address, found := dynlib.symbol_address(lib, field.name, context.allocator)
+		if found { (^rawptr)(uintptr(&api) + field.offset)^ = address }
+	}
+	return api
+}
+
+@(private)
+release_wgpu_owned :: proc(ctx: ^WgpuContext, api: WgpuReleases) {
+	owned := ctx^
+	ctx^ = {}
+	// Retire the Windows presentation bridge and HWND mapping before the device.
+	if owned.surface_ptr != nil {
+		if api.wgpuSurfaceUnconfigure != nil { api.wgpuSurfaceUnconfigure(owned.surface_ptr) }
+		retired := api.wgpuReleaseSurfaceForView != nil && api.wgpuReleaseSurfaceForView(owned.surface_ptr)
+		if !retired && api.wgpuSurfaceRelease != nil { api.wgpuSurfaceRelease(owned.surface_ptr) }
+	}
+	if owned.device_ptr != nil && api.wgpuDeviceRelease != nil { api.wgpuDeviceRelease(owned.device_ptr) }
+	if owned.adapter_ptr != nil && api.wgpuAdapterRelease != nil { api.wgpuAdapterRelease(owned.adapter_ptr) }
+	if owned.instance_ptr != nil && api.wgpuInstanceRelease != nil { api.wgpuInstanceRelease(owned.instance_ptr) }
+}
+
 createForView :: proc(core: ^Core, native: ^WgpuNative, view_ptr: rawptr) -> (ctx: WgpuContext, err: Error) {
-	instance_ptr := createInstance(native)
-	if instance_ptr == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-	surface_ptr := wgpuCreateSurfaceForView(core, instance_ptr, view_ptr) or_return
+	return create_for_view_with(core, native, view_ptr, load_wgpu_releases)
+}
 
-	adapter_device := [2]uintptr{0, 0}
-	wgpuCreateAdapterDeviceMainThread(core, instance_ptr, surface_ptr, &adapter_device) or_return
+@(private)
+create_for_view_with :: proc(
+	core: ^Core,
+	native: ^WgpuNative,
+	view_ptr: rawptr,
+	resolve: proc(^Core, ^WgpuNative) -> WgpuReleases,
+) -> (ctx: WgpuContext, err: Error) {
+	owned := WgpuContext{view_ptr = view_ptr, instance_ptr = createInstance(native)}
+	if owned.instance_ptr == nil { return {}, .ElectrobunCoreFailure }
+	transferred := false
+	defer if !transferred { release_wgpu_owned(&owned, resolve(core, native)) }
+	owned.surface_ptr = wgpuCreateSurfaceForView(core, owned.instance_ptr, view_ptr) or_return
+	if owned.surface_ptr == nil { return {}, .ElectrobunCoreFailure }
 
-	adapter_ptr := rawptr(adapter_device[0])
-	device_ptr := rawptr(adapter_device[1])
-	if device_ptr == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-
-	return WgpuContext{
-			view_ptr = view_ptr,
-			instance_ptr = instance_ptr,
-			surface_ptr = surface_ptr,
-			adapter_ptr = adapter_ptr,
-			device_ptr = device_ptr,
-		},
-		.None
+	pair: [2]uintptr
+	status := wgpuCreateAdapterDeviceMainThread(core, owned.instance_ptr, owned.surface_ptr, &pair)
+	owned.adapter_ptr = rawptr(pair[0])
+	owned.device_ptr = rawptr(pair[1])
+	if status != .None { return {}, status }
+	if owned.adapter_ptr == nil || owned.device_ptr == nil { return {}, .ElectrobunCoreFailure }
+	transferred = true
+	return owned, .None
 }
 
 createForWgpuView :: proc(core: ^Core, native: ^WgpuNative, wgpu_view_id: u32) -> (ctx: WgpuContext, err: Error) {
@@ -947,7 +999,18 @@ createForWgpuView :: proc(core: ^Core, native: ^WgpuNative, wgpu_view_id: u32) -
 	return createForView(core, native, view_ptr)
 }
 
+// Release once on the owning value and clear its handles. Keep the borrowed
+// view, Core and Dawn alive until this returns. Stop rendering and release
+// every frame, pipeline, buffer and queue reference first. Copies borrow
+// these handles and must never be released separately or used afterwards.
+wgpuContextRelease :: proc(self: ^WgpuContext, core: ^Core, native: ^WgpuNative) {
+	if self == nil || self.instance_ptr == nil { return }
+	release_wgpu_owned(self, load_wgpu_releases(core, native))
+}
+
+// Returns an owned reference. Balance each call with releaseQueue.
 getQueue :: proc(self: WgpuContext, native: ^WgpuNative) -> rawptr {
+	if self.device_ptr == nil { return nil }
 	return deviceGetQueue(native, self.device_ptr)
 }
 
@@ -1287,6 +1350,7 @@ Symbols :: struct {
 	electrobunReadWebviewRequest:           ReadWebviewLifecycleEventFn,
 	electrobunReplyWebviewRequest:          ReplyWebviewRequestFn,
 	electrobunReadWebviewLifecycleEvent:    ReadWebviewLifecycleEventFn,
+	electrobunGetWebviewLifecycleState:     ReadWebviewLifecycleEventFn,
 	electrobunReadLaunchEvent:              ReadLaunchEventFn,
 	electrobunGetLoginItem:                  GetLoginItemFn,
 	electrobunSetLoginItem:                  SetLoginItemFn,
@@ -5298,6 +5362,18 @@ WebviewLifecycleEvent :: struct {
 	reason: string,
 }
 
+// Latest observed native main-document state. The committed URL excludes
+// provisional loads and same-document changes. It can be empty.
+WebviewLifecycleState :: struct {
+	webview_id: u32,
+	sequence: u64,
+	navigation_id: u64, // Zero when there is no active navigation.
+	document_epoch: u64,
+	loading: bool,
+	renderer_gone: bool,
+	committed_url: string,
+}
+
 @(private = "file")
 webview_lifecycle_generation: u64
 
@@ -5325,6 +5401,12 @@ readWebviewLifecycleJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n:
 	return read_webview_record(self.symbols.electrobunReadWebviewLifecycleEvent, webview_id, dst, WEBVIEW_LIFECYCLE_LIMIT)
 }
 
+// A nil or short dst reports the required size. The snapshot can change
+// between calls, so prefer a reusable WEBVIEW_LIFECYCLE_LIMIT byte buffer.
+getWebviewLifecycleStateJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n: int, status: CoreStatus) {
+	return read_webview_record(self.symbols.electrobunGetWebviewLifecycleState, webview_id, dst, WEBVIEW_LIFECYCLE_LIMIT)
+}
+
 @(private = "file")
 read_webview_record :: proc(read: ReadWebviewLifecycleEventFn, webview_id: u32, dst: []u8, limit: int) -> (n: int, status: CoreStatus) {
 	if read == nil { return 0, .Unavailable }
@@ -5349,6 +5431,44 @@ readWebviewLifecycleEvent :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (e
 	event, ok = decode_webview_lifecycle(dst[:n], self.allocator)
 	if !ok || event.webview_id != webview_id { return {}, 0, .Failed }
 	return event, n, .Ok
+}
+
+// Query after draining or a sequence gap without consuming any events.
+// Returns Unavailable without a lifecycle subscription or on older cores,
+// WouldBlock before tracking, and InvalidHandle after removal. The committed
+// URL borrows dst until its next use. On BufferTooSmall n is the required size.
+getWebviewLifecycleState :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (state: WebviewLifecycleState, n: int, status: CoreStatus) {
+	n, status = getWebviewLifecycleStateJSON(self, webview_id, dst)
+	if status != .Ok { return {}, n, status }
+	Field :: enum { webviewId, sequence, navigationId, documentEpoch, loading, rendererGone, committedURL }
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .sequence, .navigationId, .documentEpoch:
+			v, valid := host_record_integer(token)
+			if !valid || v < 0 || v > i128(max(u64)) { return {}, 0, .Failed }
+			#partial switch field {
+			case .webviewId:
+				if v != i128(webview_id) { return {}, 0, .Failed }
+				state.webview_id = webview_id
+			case .sequence: state.sequence = u64(v)
+			case .navigationId: state.navigation_id = u64(v)
+			case .documentEpoch: state.document_epoch = u64(v)
+			}
+		case .loading, .rendererGone:
+			if token.kind != .True && token.kind != .False { return {}, 0, .Failed }
+			if field == .loading { state.loading = token.kind == .True } else { state.renderer_gone = token.kind == .True }
+		case .committedURL:
+			url, valid := webview_string(dst[:n], token, self.allocator)
+			if !valid { return {}, 0, .Failed }
+			state.committed_url = url
+		}
+	}
+	if state.sequence == 0 || state.loading != (state.navigation_id != 0) || (state.renderer_gone && state.loading) {
+		return {}, 0, .Failed
+	}
+	return state, n, .Ok
 }
 
 // Borrow ordinary strings directly. Only escaped strings need a temporary
@@ -5704,7 +5824,7 @@ optional_core_symbol :: proc(name: string) -> bool {
 		return true
 	case "electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest":
 		return true
-	case "electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent":
+	case "electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent", "electrobunGetWebviewLifecycleState":
 		return true
 	case "electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent",
 	     "electrobunClaimInstance", "electrobunReleaseInstance":

@@ -201,16 +201,9 @@ describe("Windows per-monitor DPI and window shell", () => {
 		expect(bridgeFrames).toContain("presentContext->Signal(");
 		expect(bridgeFrames).toContain("bridge->unusable.store(true)");
 		expect(bridgeFrames).not.toContain("pendingFences");
-		expect(deviceCreation).toContain("WGPUFeatureName zeroCopyFeatures[2]");
-		expect(deviceCreation).toContain(
-			"WGPUFeatureName_SharedTextureMemoryDXGISharedHandle",
-		);
-		expect(deviceCreation).toContain(
-			"WGPUFeatureName_SharedFenceDXGISharedHandle",
-		);
-		expect(deviceCreation).toContain(
-			"deviceDesc.requiredFeatures = zeroCopyFeatures",
-		);
+		// The shared request test verifies all four feature combinations.
+		// Only this platform opts its native wrapper into D3D12 interop.
+		expect(deviceCreation).toContain("electrobun::wgpu::AdapterMode::D3D12Interop");
 	});
 
 	it("converts public child-view DIPs to raw Win32 pixels and reapplies them on DPI changes", () => {

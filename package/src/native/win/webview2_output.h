@@ -114,11 +114,8 @@ struct Document {
     // Navigation IDs are only unique within one controller. A delayed
     // Save As response must also fail after view destruction and ID reuse.
     void commit(UINT64 navigationId) {
-        static std::atomic<uint64_t> sequence{1};
-        auto next = sequence.load(std::memory_order_relaxed);
-        while (next && !sequence.compare_exchange_weak(next, next + 1, std::memory_order_relaxed)) {}
         committed = navigationId;
-        ticket = next;
+        ticket = nextOutputDocument();
     }
 
     uint32_t capture(uint64_t* out) const {

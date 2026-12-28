@@ -42,24 +42,55 @@ def frames(lines):
         elapsed("encode_ms", "acquired_s", "submit_s")
         if row.get("completed") == 1:
             elapsed("gpu_ms", "gpu_start_s", "gpu_end_s")
-            elapsed("submit_to_present_ms", "submit_s", "presented_s")
-        # Missing events cannot distinguish a dropped frame from a lost log line.
-        if previous != (stream, frame - 1) or "presented_s" not in row:
+        # A known skip leaves the previous drawable on screen. A missing
+        # callback or an impossible timestamp breaks the interval instead.
+        if previous != (stream, frame - 1):
             last_shown = 0
         previous = stream, frame
-        shown = row.get("presented_s", 0)
-        if shown > last_shown:
+        shown = row.get("presented_s")
+        if shown is None:
+            row["presentation"] = "missing"
+            last_shown = 0
+        elif shown == 0:
+            row["presentation"] = "skipped"
+        elif (not isfinite(shown) or shown <= last_shown or shown <= row.get("submit_s", 0)
+              or ("gpu_ms" in row and shown < row["gpu_end_s"])):
+            row["presentation"] = "invalid"
+            last_shown = 0
+        else:
+            row["presentation"] = "shown"
+            if row.get("completed") == 1:
+                elapsed("submit_to_present_ms", "submit_s", "presented_s")
             if last_shown:
                 row["present_interval_ms"] = round((shown - last_shown) * 1000, 6)
             last_shown = shown
         yield dict(stream=stream, frame=frame, **row)
 
 
-def input_frames(lines, boundaries):
+def summarize_pacing(trace):
+    """Summarize one presenter's whole trace, independent of input attribution."""
+    statuses = Counter(shown=0, skipped=0, missing=0, invalid=0)
+    statuses.update(row["presentation"] for row in trace)
+    intervals = sorted(row["present_interval_ms"] for row in trace if "present_interval_ms" in row)
+    timing = {"samples": len(intervals)}
+    if intervals:
+        timing.update(p50=median(intervals), p95=intervals[ceil(.95 * len(intervals)) - 1], max=intervals[-1])
+    return {
+        "presentation": statuses,
+        "missingFrameIds": sum(b["frame"] - a["frame"] - 1 for a, b in zip(trace, trace[1:])),
+        "missingCompletions": sum("completed" not in row for row in trace),
+        "failedCompletions": sum(row.get("completed") == 0 for row in trace),
+        "present_interval_ms": timing,
+    }
+
+
+def input_frames(lines, boundaries, *, pacing=None):
     """Associate frames by time only. The trace has no guest state identifiers."""
     trace = list(frames(lines))
     if len({f["stream"] for f in trace}) != 1:
         raise ValueError("Expected one Metal UI stream for the input fixture")
+    if pacing is not None:
+        pacing.update(summarize_pacing(trace))
     for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
         if not 0 < start < end or not isfinite(end):
             raise ValueError("Invalid dispatch timing window")
@@ -83,14 +114,10 @@ def input_frames(lines, boundaries):
         gpu_end = frame.get("gpu_end_s", 0)
         if submit <= frame.get("gpu_start_s", 0) < gpu_end and isfinite(gpu_end):
             sample["gpu_ms"] = frame["gpu_ms"]
-        presented = frame.get("presented_s")
-        if presented is None:
-            sample["presentation"] = "missing"
-        elif presented == 0:
-            sample["presentation"] = "skipped"
-        elif not isfinite(presented) or presented <= submit or ("gpu_ms" in sample and presented < gpu_end):
-            sample["presentation"] = "invalid"
+        if frame["presentation"] != "shown":
+            sample["presentation"] = frame["presentation"]
         else:
+            presented = frame["presented_s"]
             sample["presentation"] = "reported"
             sample["presented_s"] = presented
             sample["dispatch_to_present_ms"] = round((presented - start) * 1000, 6)

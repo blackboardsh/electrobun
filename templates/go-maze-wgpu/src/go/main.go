@@ -29,6 +29,11 @@ typedef struct {
 	size_t alphaModeCount;
 	const uint32_t* alphaModes;
 } goWgpuSurfaceCapabilities;
+typedef struct {
+	void* nextInChain;
+	void* texture;
+	uint32_t status;
+} goWgpuSurfaceTexture;
 typedef int32_t (*wgpuSurfaceGetCapabilitiesFn)(void*, void*, goWgpuSurfaceCapabilities*);
 typedef void (*wgpuSurfaceCapabilitiesFreeMembersFn)(goWgpuSurfaceCapabilities);
 
@@ -91,14 +96,15 @@ static int go_wgpuPickSurfaceConfiguration(
 		adapter,
 		&capabilities
 	);
-	if (status == 1 && capabilities.formatCount > 0 && capabilities.formats) {
+	int supported = status == 1 && capabilities.formatCount > 0 && capabilities.formats;
+	if (supported) {
 		*format = capabilities.formats[0];
 	}
 	if (status == 1 && capabilities.alphaModeCount > 0 && capabilities.alphaModes) {
 		*alphaMode = capabilities.alphaModes[0];
 	}
 	((wgpuSurfaceCapabilitiesFreeMembersFn)freeMembersFn)(capabilities);
-	return status == 1 && capabilities.formatCount > 0;
+	return supported;
 }
 */
 import "C"
@@ -300,6 +306,11 @@ type wgpuAPI struct {
 	queueWriteBuffer               unsafe.Pointer
 	queueSubmit                    unsafe.Pointer
 	instanceProcessEvents          unsafe.Pointer
+	queueRelease                   unsafe.Pointer
+	shaderModuleRelease            unsafe.Pointer
+	renderPipelineRelease          unsafe.Pointer
+	bufferRelease                  unsafe.Pointer
+	renderPassEncoderRelease       unsafe.Pointer
 	textureRelease                 unsafe.Pointer
 	textureViewRelease             unsafe.Pointer
 	commandBufferRelease           unsafe.Pointer
@@ -1113,12 +1124,69 @@ func currentSnapshot() (mazeSnapshot, bool) {
 	return snapshot, ok
 }
 
+type mazeRenderer struct {
+	viewID                       uint32
+	context                      electrobun.WgpuContext
+	queue                        unsafe.Pointer
+	pipeline                     gpuPipeline
+	format, alpha, width, height uint32
+}
+
+func (r *mazeRenderer) prepare(core *electrobun.Core, native *electrobun.WgpuNative, api wgpuAPI, snapshot mazeSnapshot) error {
+	var err error
+	r.context, err = electrobun.CreateWgpuContextForWGPUView(core, native, snapshot.ViewID)
+	if err != nil {
+		return fmt.Errorf("create context: %w", err)
+	}
+	r.queue, err = r.context.GetQueue(native)
+	if err != nil {
+		return fmt.Errorf("get queue: %w", err)
+	}
+	r.format, r.alpha, err = pickSurfaceConfiguration(api, r.context)
+	if err != nil {
+		return fmt.Errorf("read surface capabilities: %w", err)
+	}
+	r.pipeline, err = createMazePipeline(api, r.context, r.format)
+	if err != nil {
+		return fmt.Errorf("create pipeline: %w", err)
+	}
+	r.viewID = snapshot.ViewID
+	return r.resize(core, snapshot.SurfaceWidth, snapshot.SurfaceHeight)
+}
+
+func (r *mazeRenderer) resize(core *electrobun.Core, width, height uint32) error {
+	if r.width == width && r.height == height {
+		return nil
+	}
+	if err := configureSurface(core, r.context, width, height, r.format, r.alpha); err != nil {
+		return err
+	}
+	r.width, r.height = width, height
+	return nil
+}
+
+func (r *mazeRenderer) release(core *electrobun.Core, native *electrobun.WgpuNative, api wgpuAPI) {
+	owned := *r
+	*r = mazeRenderer{}
+	if owned.pipeline.vertexBuffer != nil {
+		C.go_wgpuRelease(api.bufferRelease, owned.pipeline.vertexBuffer)
+	}
+	if owned.pipeline.pipeline != nil {
+		C.go_wgpuRelease(api.renderPipelineRelease, owned.pipeline.pipeline)
+	}
+	if owned.queue != nil {
+		C.go_wgpuRelease(api.queueRelease, owned.queue)
+	}
+	owned.context.Release(core, native)
+}
+
 func mazeRenderLoop() {
 	native, err := electrobun.LoadWgpuNative()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to load WGPU library: %s\n", err)
 		return
 	}
+	defer native.Close()
 	api, err := loadWgpuAPI(native)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to load WGPU symbols: %s\n", err)
@@ -1126,86 +1194,43 @@ func mazeRenderLoop() {
 	}
 
 	vertices := make([]float32, 0, maxTileCount*verticesPerQuad*floatsPerVertex)
-	var activeViewID uint32
-	var context electrobun.WgpuContext
-	var pipeline gpuPipeline
-	var queue unsafe.Pointer
-	var hasContext bool
-	var configuredWidth uint32
-	var configuredHeight uint32
+	var active mazeRenderer
+	defer active.release(state.core, native, api)
 	var frame uint64
 	var statFrames int
 	var loggedFirstFrame bool
 	lastStat := time.Now()
 	lastFPS := 0.0
-	surfaceFormat := uint32(0x0000001b)
-	alphaMode := uint32(0x00000001)
 
 	for hostQueueRunning.Load() {
 		snapshot, ok := currentSnapshot()
-		if !ok || snapshot.ViewID == 0 {
+		if !ok || snapshot.ViewID == 0 || snapshot.SurfaceWidth == 0 || snapshot.SurfaceHeight == 0 {
 			time.Sleep(targetFrameTime)
 			continue
 		}
 
-		if !hasContext || activeViewID != snapshot.ViewID {
-			context, err = electrobun.CreateWgpuContextForWGPUView(state.core, native, snapshot.ViewID)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to create WGPU context: %s\n", err)
+		if active.viewID != snapshot.ViewID {
+			// Retain the live renderer until the replacement is fully configured.
+			var next mazeRenderer
+			if err := next.prepare(state.core, native, api, snapshot); err != nil {
+				next.release(state.core, native, api)
+				fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to prepare renderer: %s\n", err)
 				time.Sleep(250 * time.Millisecond)
 				continue
 			}
-			queue, err = context.GetQueue(native)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to get WGPU queue: %s\n", err)
-				time.Sleep(250 * time.Millisecond)
-				continue
-			}
-			surfaceFormat, alphaMode, err = pickSurfaceConfiguration(api, context)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to read surface capabilities: %s\n", err)
-				time.Sleep(250 * time.Millisecond)
-				continue
-			}
-			pipeline, err = createMazePipeline(api, context, surfaceFormat)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to create WGPU pipeline: %s\n", err)
-				time.Sleep(250 * time.Millisecond)
-				continue
-			}
-			activeViewID = snapshot.ViewID
-			configuredWidth = 0
-			configuredHeight = 0
-			hasContext = true
+			active.release(state.core, native, api)
+			active = next
 			loggedFirstFrame = false
-			fmt.Fprintf(
-				os.Stderr,
-				"[go-maze-wgpu] WGPU context ready for view %d (format=%d alpha=%d)\n",
-				snapshot.ViewID,
-				surfaceFormat,
-				alphaMode,
-			)
-		}
-
-		if configuredWidth != snapshot.SurfaceWidth || configuredHeight != snapshot.SurfaceHeight {
-			if err := configureSurface(
-				state.core,
-				context,
-				snapshot.SurfaceWidth,
-				snapshot.SurfaceHeight,
-				surfaceFormat,
-				alphaMode,
-			); err != nil {
-				fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to configure surface: %s\n", err)
-				time.Sleep(250 * time.Millisecond)
-				continue
-			}
-			configuredWidth = snapshot.SurfaceWidth
-			configuredHeight = snapshot.SurfaceHeight
+			fmt.Fprintf(os.Stderr, "[go-maze-wgpu] WGPU context ready for view %d (format=%d alpha=%d)\n",
+				snapshot.ViewID, active.format, active.alpha)
+		} else if err := active.resize(state.core, snapshot.SurfaceWidth, snapshot.SurfaceHeight); err != nil {
+			fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to configure surface: %s\n", err)
+			time.Sleep(250 * time.Millisecond)
+			continue
 		}
 
 		writeMazeVertices(snapshot, &vertices)
-		if err := renderFrame(state.core, api, context, pipeline, queue, vertices); err != nil {
+		if err := renderFrame(state.core, api, active.context, active.pipeline, active.queue, vertices); err != nil {
 			fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to render frame: %s\n", err)
 			time.Sleep(100 * time.Millisecond)
 			continue
@@ -1356,6 +1381,26 @@ func loadWgpuAPI(native *electrobun.WgpuNative) (wgpuAPI, error) {
 	if err != nil {
 		return api, err
 	}
+	api.queueRelease, err = get("wgpuQueueRelease")
+	if err != nil {
+		return api, err
+	}
+	api.shaderModuleRelease, err = get("wgpuShaderModuleRelease")
+	if err != nil {
+		return api, err
+	}
+	api.renderPipelineRelease, err = get("wgpuRenderPipelineRelease")
+	if err != nil {
+		return api, err
+	}
+	api.bufferRelease, err = get("wgpuBufferRelease")
+	if err != nil {
+		return api, err
+	}
+	api.renderPassEncoderRelease, err = get("wgpuRenderPassEncoderRelease")
+	if err != nil {
+		return api, err
+	}
 	api.textureRelease, err = get("wgpuTextureRelease")
 	if err != nil {
 		return api, err
@@ -1448,6 +1493,8 @@ func createMazePipeline(
 		return gpuPipeline{}, errors.New("missing shader module")
 	}
 
+	defer C.go_wgpuRelease(api.shaderModuleRelease, shaderModule)
+
 	attributes := make([]byte, 64)
 	writeVertexAttribute(attributes, 0, 0, 0, wgpuVertexFormatFloat32x2)
 	writeVertexAttribute(attributes, 1, 8, 1, wgpuVertexFormatFloat32x4)
@@ -1468,6 +1515,7 @@ func createMazePipeline(
 	vertexBufferDescriptor := makeBufferDescriptor(vertexBufferSize)
 	vertexBuffer := C.go_wgpuDeviceCreateBuffer(api.deviceCreateBuffer, context.Device, ptrFromBytes(vertexBufferDescriptor))
 	if vertexBuffer == nil {
+		C.go_wgpuRelease(api.renderPipelineRelease, pipeline)
 		return gpuPipeline{}, errors.New("missing vertex buffer")
 	}
 
@@ -1495,31 +1543,32 @@ func renderFrame(core *electrobun.Core, api wgpuAPI, context electrobun.WgpuCont
 		)
 	}
 
-	surfaceTexture := make([]byte, 24)
-	if err := core.WgpuSurfaceGetCurrentTextureMainThread(context.Surface, ptrFromBytes(surfaceTexture)); err != nil {
+	var acquired C.goWgpuSurfaceTexture
+	err := core.WgpuSurfaceGetCurrentTextureMainThread(context.Surface, unsafe.Pointer(&acquired))
+	if acquired.texture != nil {
+		defer C.go_wgpuRelease(api.textureRelease, acquired.texture)
+	}
+	if err != nil {
 		return err
 	}
-	texturePtr := unsafe.Pointer(uintptr(readU64(surfaceTexture, 8)))
-	status := readU32(surfaceTexture, 16)
-	if status != 1 && status != 2 {
+	if acquired.status != 1 && acquired.status != 2 {
 		return errors.New("surface texture unavailable")
 	}
-	if texturePtr == nil {
+	if acquired.texture == nil {
 		return errors.New("missing surface texture")
 	}
 
-	textureView := C.go_wgpuTextureCreateView(api.textureCreateView, texturePtr, nil)
+	textureView := C.go_wgpuTextureCreateView(api.textureCreateView, acquired.texture, nil)
 	if textureView == nil {
-		C.go_wgpuRelease(api.textureRelease, texturePtr)
 		return errors.New("missing texture view")
 	}
+	defer C.go_wgpuRelease(api.textureViewRelease, textureView)
 
 	encoder := C.go_wgpuDeviceCreateCommandEncoder(api.deviceCreateCommandEncoder, context.Device, nil)
 	if encoder == nil {
-		C.go_wgpuRelease(api.textureViewRelease, textureView)
-		C.go_wgpuRelease(api.textureRelease, texturePtr)
 		return errors.New("missing command encoder")
 	}
+	defer C.go_wgpuRelease(api.commandEncoderRelease, encoder)
 
 	colorAttachment := make([]byte, 72)
 	writePtr(colorAttachment, 8, textureView)
@@ -1537,9 +1586,6 @@ func renderFrame(core *electrobun.Core, api wgpuAPI, context electrobun.WgpuCont
 	writePtr(passDescriptor, 32, ptrFromBytes(colorAttachment))
 	pass := C.go_wgpuCommandEncoderBeginRenderPass(api.commandEncoderBeginRenderPass, encoder, ptrFromBytes(passDescriptor))
 	if pass == nil {
-		C.go_wgpuRelease(api.commandEncoderRelease, encoder)
-		C.go_wgpuRelease(api.textureViewRelease, textureView)
-		C.go_wgpuRelease(api.textureRelease, texturePtr)
 		return errors.New("missing render pass")
 	}
 
@@ -1548,26 +1594,18 @@ func renderFrame(core *electrobun.Core, api wgpuAPI, context electrobun.WgpuCont
 	C.go_wgpuRenderPassEncoderSetVertexBuffer(api.renderPassEncoderSetVertexBuff, pass, 0, pipeline.vertexBuffer, C.uint64_t(0), C.uint64_t(activeBytes))
 	C.go_wgpuRenderPassEncoderDraw(api.renderPassEncoderDraw, pass, C.uint32_t(vertexCount), 1, 0, 0)
 	C.go_wgpuRenderPassEncoderEnd(api.renderPassEncoderEnd, pass)
+	C.go_wgpuRelease(api.renderPassEncoderRelease, pass)
 
 	commandBuffer := C.go_wgpuCommandEncoderFinish(api.commandEncoderFinish, encoder, nil)
 	if commandBuffer == nil {
-		C.go_wgpuRelease(api.commandEncoderRelease, encoder)
-		C.go_wgpuRelease(api.textureViewRelease, textureView)
-		C.go_wgpuRelease(api.textureRelease, texturePtr)
 		return errors.New("missing command buffer")
 	}
+	defer C.go_wgpuRelease(api.commandBufferRelease, commandBuffer)
 
 	command := uintptr(commandBuffer)
 	C.go_wgpuQueueSubmit(api.queueSubmit, queue, C.uint64_t(1), unsafe.Pointer(&command))
-	if _, err := core.WgpuSurfacePresentMainThread(context.Surface); err != nil {
-		return err
-	}
-
-	C.go_wgpuRelease(api.commandBufferRelease, commandBuffer)
-	C.go_wgpuRelease(api.commandEncoderRelease, encoder)
-	C.go_wgpuRelease(api.textureViewRelease, textureView)
-	C.go_wgpuRelease(api.textureRelease, texturePtr)
-	return nil
+	_, err = core.WgpuSurfacePresentMainThread(context.Surface)
+	return err
 }
 
 func sendMazeFrame(snapshot mazeSnapshot, fps float64) {
@@ -1768,14 +1806,6 @@ func writeU64(bytes []byte, offset int, value uint64) {
 
 func writeF64(bytes []byte, offset int, value float64) {
 	writeU64(bytes, offset, math.Float64bits(value))
-}
-
-func readU32(bytes []byte, offset int) uint32 {
-	return binary.LittleEndian.Uint32(bytes[offset:])
-}
-
-func readU64(bytes []byte, offset int) uint64 {
-	return binary.LittleEndian.Uint64(bytes[offset:])
 }
 
 func clampInt(value, minValue, maxValue int) int {

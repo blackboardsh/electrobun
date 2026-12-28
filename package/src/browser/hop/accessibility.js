@@ -24,6 +24,15 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
   root.setAttribute('role', 'group')
   for (const canvas of root.querySelectorAll(':scope > canvas')) canvas.setAttribute('aria-hidden', 'true')
   let elements = new Map()
+  const priorTabStops = tabPanels && new Map()
+  let focusedControl = 0
+  function restoreControlFocus() {
+    // A pointer press focuses the surface first. Re-selecting the same tab
+    // (or returning to it within a frame) can leave the semantic bytes
+    // unchanged. Only move focus if the surface and guest still agree.
+    if (focusedControl && document.activeElement === root && ui.focusedNode() === focusedControl)
+      elements.get(focusedControl)?.focus({preventScroll:true})
+  }
   // Horizontal, automatic activation. Scope navigation to the current
   // list, excluding disabled tabs and any nested lists.
   function navigate(el, key) {
@@ -37,7 +46,12 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
       (i + (key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
     if (tabs[index] !== el) {
       // A following Tab or Shift+Tab can arrive before the next frame.
-      for (const tab of tabs) attr(tab, 'tabindex', tab === tabs[index] ? 0 : -1)
+      for (const tab of tabs) {
+        const stop = tab === tabs[index] ? 0 : -1
+        if (tab.tabIndex === stop) continue
+        if (!priorTabStops.has(tab)) priorTabStops.set(tab, tab.tabIndex)
+        tab.tabIndex = stop
+      }
       tabs[index].click()
     }
   }
@@ -110,7 +124,14 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
   }
   function update() {
     const ptr = ui.semantics()
-    if (!ptr) return
+    if (priorTabStops?.size) {
+      // Navigation may have moved the tab stop several times since paint.
+      // An unchanged snapshot still owns the original tab order. A new
+      // snapshot sets all tab stops below, including any disabled tabs.
+      if (!ptr) for (const [tab, stop] of priorTabStops) tab.tabIndex = stop
+      priorTabStops.clear()
+    }
+    if (!ptr) return restoreControlFocus()
     const data = new DataView(ui.memory.buffer)
     let off = ptr
     function uint() { off += 4; return data.getUint32(off - 4, true) }
@@ -123,7 +144,8 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
     }
     const next = new Map(), parents = [], count = uint()
     const rootParent = { el: mirror, x: 0, y: 0 }
-    let active, focused
+    let active
+    focusedControl = 0
     const lists = tabPanels && new Map()
     for (let i = 0; i < count; i++) {
       const id = uint(), parent = parents[uint()] ?? rootParent
@@ -184,7 +206,7 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
       if (tabPanels && (role === 'button' || (role === 'tab' && tabPanels.has(id)))) {
         if (bits & 2 || !(bits & 512)) attr(el, 'tabindex', null)
         else {
-          if (bits & 1) focused = el
+          if (bits & 1) focusedControl = id
           if (role === 'button') attr(el, 'tabindex', 0)
           else {
             const list = el.closest('[role=tablist]')
@@ -226,7 +248,7 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
     if (lists) for (const {tabs, selected = tabs[0]} of lists.values()) {
       for (const tab of tabs) attr(tab, 'tabindex', tab === selected ? 0 : -1)
     }
-    if (focused && document.activeElement === root) focused.focus({preventScroll:true})
+    restoreControlFocus()
   }
-  return { update, dispose: () => { elements.clear(); mirror.remove() } }
+  return { update, dispose: () => { priorTabStops?.clear(); elements.clear(); mirror.remove() } }
 }

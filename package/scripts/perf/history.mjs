@@ -123,7 +123,8 @@ function floor(name, seconds) {
   if (name.endsWith("_ms")) return .001;
   if (name.endsWith("_bytes")) return 1;
   if (seconds >= 60) {
-    if (name.endsWith(".interrupt_wakeups_per_s")) return 1 / seconds;
+    // One observed event in the interval. Keep each OS counter independent.
+    if (/\.(interrupt_wakeups|context_switches|voluntary_switches|involuntary_switches)_per_s$/.test(name)) return 1 / seconds;
     if (name.endsWith(".cpu_percent")) return .1 / seconds; // 1 ms of CPU
   }
   return null;
