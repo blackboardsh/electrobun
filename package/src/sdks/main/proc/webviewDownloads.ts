@@ -186,9 +186,8 @@ export function createDownloads(
 		const session = sessions.get(view);
 		if (!session || session.queued) return;
 		session.queued = true;
-		queueMicrotask(() => {
-			session.queued = false;
-			while (sessions.get(view) === session) {
+		const drain = () => {
+			for (let i = 0; i < 32 && sessions.get(view) === session; i++) {
 				const dst = bytes ??= new Uint8Array(4096);
 				used[0] = 0;
 				const code = session.api.electrobunReadWebviewDownload(view, dst, dst.length, used);
@@ -197,17 +196,21 @@ export function createDownloads(
 					bytes = new Uint8Array(size);
 					continue;
 				}
-				if (code !== 0) {
+				if (code !== 0 || !size || size > dst.length) {
+					session.queued = false;
 					if (statuses[code] === "invalid_handle" || statuses[code] === "closed") remove(view);
 					return;
 				}
-				if (!size || size > dst.length) return;
 				let event: WebviewDownloadEvent;
 				try { event = JSON.parse(decoder.decode(dst.subarray(0, size))); }
 				catch { continue; }
 				deliver(view, session, event);
 			}
-		});
+			// Core wakes only on empty-to-nonempty. Keep this session queued
+			// across the yield so a reentrant wake cannot bypass the turn limit.
+			if (sessions.get(view) === session) setImmediate(drain);
+		};
+		queueMicrotask(drain);
 	}
 
 	function configure(view: number, windowId: number, handler: WebviewDownloadHandler) {

@@ -13,10 +13,18 @@ const requested: WebviewDownloadEvent = {
 
 function fixture() {
 	const events: WebviewDownloadEvent[] = [];
-	const queue: string[] = [];
+	const queues = new Map<number, string[]>();
+	function queueFor(view: number) {
+		let queue = queues.get(view);
+		if (!queue) {
+			queue = [];
+			queues.set(view, queue);
+		}
+		return queue;
+	}
 	const controls: unknown[][] = [];
 	const prompts: SaveAsOptions[] = [];
-	const state = { install: 0, control: 0 };
+	const state = { install: 0, control: 0, reads: 0 };
 	let wake!: (view: number) => void;
 	let finish!: (result: SaveAsResult) => void;
 	const api = createDownloads(() => ({
@@ -24,7 +32,9 @@ function fixture() {
 			wake(view);
 			return state.install;
 		},
-		electrobunReadWebviewDownload(_view, bytes, capacity, used) {
+		electrobunReadWebviewDownload(view, bytes, capacity, used) {
+			state.reads++;
+			const queue = queueFor(view);
 			if (!queue.length) return 8;
 			const data = new TextEncoder().encode(queue[0]);
 			used[0] = data.length;
@@ -42,17 +52,98 @@ function fixture() {
 		return new Promise(resolve => { finish = resolve; });
 	});
 	return {
-		...api, controls, events, queue, prompts, state,
-		configure(handler: WebviewDownloadHandler = event => events.push(event)) {
-			api.configure(7, 10, handler);
+		...api, controls, events, queue: queueFor(7), prompts, state,
+		configure(handler: WebviewDownloadHandler = event => events.push(event), view = 7) {
+			api.configure(view, 10, handler);
 		},
 		emit(overrides: Partial<WebviewDownloadEvent> = {}) {
-			queue.push(JSON.stringify({ ...requested, ...overrides }));
-			wake(7);
+			const event = { ...requested, ...overrides };
+			queueFor(event.webviewId).push(JSON.stringify(event));
+			wake(event.webviewId);
 		},
 		finish(result: SaveAsResult) { finish(result); },
 	};
 }
+
+test("a continuously refilled download FIFO yields to another view and the JS turn without a second wake", async () => {
+	const f = fixture();
+	// Two transfers alternate so the FIFO never empties or needs more than
+	// one progress sample per transfer. Configuration supplies the only wake.
+	const append = (id: number, phase: WebviewDownloadEvent["phase"], receivedBytes = 0) => {
+		const destinationPath = phase === "requested" ? "" : path + id;
+		f.queue.push(JSON.stringify({ ...requested, downloadId: id, phase, receivedBytes, destinationPath }));
+	};
+	append(3, "requested");
+	append(4, "requested");
+	f.configure(event => {
+		f.events.push(event);
+		const { downloadId: id, phase, receivedBytes } = event;
+		if (phase === "requested") {
+			f.control(7, id, "accept", path + id);
+			append(id, "started");
+		} else if (phase === "started" || phase === "progress") {
+			if (receivedBytes === 20) append(id, "completed", receivedBytes);
+			else append(id, "progress", receivedBytes + 1);
+		}
+	});
+	let otherViewAt = 0;
+	f.configure(() => { otherViewAt = f.events.length; }, 8);
+	f.emit({ webviewId: 8 });
+	let nextTurnAt = 0;
+	setImmediate(() => { nextTurnAt = f.events.length; });
+	await Promise.resolve();
+	await new Promise<void>(resolve => setImmediate(resolve));
+	expect({ otherViewAt, nextTurnAt }).toEqual({ otherViewAt: 32, nextTurnAt: 32 });
+	for (const id of [3, 4]) {
+		expect(f.events.filter(e => e.downloadId === id).map(e => [e.phase, e.receivedBytes])).toEqual([
+			["requested", 0], ["started", 0],
+			...Array.from({ length: 20 }, (_, i) => ["progress", i + 1]),
+			["completed", 20],
+		]);
+		expect(f.control(7, id, "cancel")).toBe("invalid_handle");
+	}
+	f.emit({ downloadId: 5 });
+	await Promise.resolve();
+	expect(f.events.at(-1)?.downloadId).toBe(5);
+});
+
+test("a wake at the yield boundary stays with the original live download session", async () => {
+	for (const action of ["continue", "remove", "stop", "replace"] as const) {
+		const f = fixture();
+		f.configure(event => {
+			f.events.push(event);
+			// The final read empties Core's queue. A new request can wake us
+			// synchronously while the last handler of this turn is running.
+			if (f.events.length === 32) f.emit({ downloadId: 17 });
+		});
+		for (let id = 1; id <= 16; id++) {
+			f.emit({ downloadId: id });
+			f.emit({ downloadId: id, phase: "cancelled" });
+		}
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(f.events).toHaveLength(32);
+		if (action === "continue") {
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(f.events).toHaveLength(33);
+			expect(f.events.at(-1)?.downloadId).toBe(17);
+			expect(f.state.reads).toBe(34); // 33 records and a single empty read.
+			continue;
+		}
+		if (action === "stop") f.stop();
+		else f.remove(7);
+		if (action === "replace") {
+			f.queue.length = 0; // The old native queue was discarded on removal.
+			f.configure();
+			f.emit({ downloadId: 1 });
+			await Promise.resolve();
+			expect(f.events).toHaveLength(33);
+		}
+		const reads = f.state.reads;
+		await new Promise<void>(resolve => setImmediate(resolve));
+		expect(f.state.reads).toBe(reads);
+	}
+});
 
 test("consume only native events for this view, including resized records and coalesced wakes", async () => {
 	const f = fixture();
