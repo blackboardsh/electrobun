@@ -227,6 +227,7 @@ const linuxKitchenCef = "kitchen/src/tests/macos-cef.test.ts";
 const vmRunner = "package/scripts/test-vm.ts";
 const checkRelease = "package/scripts/check-release.ts";
 const macFocus = "package/scripts/test-macos-webview-focus.mjs";
+const macLaunch = "package/scripts/test-macos-launch-events.sh";
 const macResources = "package/scripts/test-macos-webview-resources.sh";
 const winDll = native + "win/nativeWrapper.cpp";
 const winDllTasks = new Map(["sessions", "webview-focus", "menus", "cef-lifecycle", "browser-behavior"]
@@ -246,7 +247,7 @@ const launcherWorkflow = ".github/workflows/launcher-stdio.yml";
 const cefAction = ".github/actions/cef-wrapper/action.yml";
 const cefKey = ".github/actions/cef-wrapper/key.mjs";
 const cefCacheTest = ".github/actions/cef-wrapper/cache.test.mjs";
-const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
+const nativeReleaseProbes = new Set([macLaunch, macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
 	macSparkUpdates, linuxSpark, metalPresenters, sparkFuel, sparkTemplates, ...sceneTemplates.keys(), ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
@@ -472,6 +473,10 @@ featureEdges.push(
 	[src + "shared/build-dependencies.ts", cefFlags],
 	// The subprocess executable and vendor libraries are copied or linked
 	// into a temporary app. Neither fixture imports the helper's source.
+	// LaunchServices opens the staged launcher, Core and wrapper as a bundle.
+	...[native + "macos/launch_events.test.mm", native + "macos/nativeWrapper.mm",
+		src + "launcher/main.zig", src + "core/main.zig", src + "core/launch.zig",
+		"package/scripts/macos-release.js", wrapperManifest, wrapperFlags].map(input => [input, macLaunch]),
 	[native + "macos/cef_process_helper_mac.cc", macResources],
 	["package/scripts/macos-release.js", macResources],
 	[native + "win/cef_process_helper_win.cpp", winCef],
@@ -1618,6 +1623,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				if (file.startsWith("templates/")) probe("test:templates", platforms);
 				if (file.startsWith(src + "shared/") && file.endsWith(".test.ts")) probe("test:unit");
 				if (winDllTasks.has(file)) probe(winDllTasks.get(file), ["win"]);
+				if (file === macLaunch && graph.consumers.get(releaseWorkflow)?.has(file)) probe("macos-launch-events", ["macos"]);
 				if (file === macResources) probe("macos-cef-resources", ["macos"]);
 				if (file === macRunner) {
 					// The macOS symbols check is nested in the native unit command,

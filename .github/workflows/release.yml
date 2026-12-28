@@ -519,6 +519,11 @@ jobs:
         timeout-minutes: 4
         run: node package/scripts/test-wgpu-cube.mjs
 
+      - name: Verify macOS launch events
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-macos-launch-events.sh') != '')
+        timeout-minutes: 2
+        run: bash package/scripts/test-macos-launch-events.sh package/dist
+
       - name: Verify macOS text measurement and rasterization
         if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/macos/ui_text_test.cpp') != '')
         working-directory: package/src/native/macos

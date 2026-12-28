@@ -216,6 +216,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Test CEF remote debugging policy", "linux/test:cef-debug"],
 		[win, "Test CEF remote debugging policy", "win/test:cef-debug"],
 		[mac, "Test CEF remote debugging policy", "macos/test:cef-debug"],
+		[mac, "Verify macOS launch events", "macos/macos-launch-events"],
 		[mac, "Verify macOS CEF resource ownership", "macos/macos-cef-resources"],
 		[mac, "Verify macOS text measurement and rasterization", "macos/macos-text"],
 		[mac, "Verify shared WebGPU resource ownership", "macos/wgpu-cube"],

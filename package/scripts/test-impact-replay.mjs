@@ -52,6 +52,7 @@ const mappings = [
 	["build (", "cef-isolated", /^Verify isolated Linux CEF resources and viewport output$/, ["linux"]],
 	["build (", "cef-find-session", /^Test portable CEF find behavior$/],
 	["build (", "test:cef-debug", /^Test CEF remote debugging policy$/],
+	["build (", "macos-launch-events", /^Verify macOS launch events$/, ["macos"]],
 	["build (", "macos-cef-resources", /^Verify macOS CEF resource ownership$/, ["macos"]],
 	["build (", "test:windows-sessions", /^Verify Windows sessions and UI reattachment$/, ["win"]],
 	["build (", "test:windows-menus", /^Verify Windows menu command routing$/, ["win"]],

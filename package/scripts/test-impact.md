@@ -91,6 +91,9 @@ steps. They do not imply that a job already runs in release CI.
   records fallback. `spark-native-build` also records
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
+- `macos/macos-launch-events` runs a signed scratch app through LaunchServices
+  against the staged devkit on both Mac architectures. It checks one cold URL,
+  a warm URL and a file open after a delayed subscription in the same process.
 - `test:desktop-contracts` checks the SDK mocks and desktop entry points
   without building native binaries. Preflight runs this subset before a
   release. Each primary VM covers it within the regular `test:unit` command.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opt-in smoke test against a staged devkit on an interactive macOS desktop.
+# Release smoke test against a staged devkit on an interactive macOS desktop.
 set -euo pipefail
 if [[ "$(uname -s)" != Darwin ]]; then
   echo "SKIP: LaunchServices requires Darwin"

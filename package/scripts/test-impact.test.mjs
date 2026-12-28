@@ -2988,3 +2988,22 @@ test("the shared WebView mock reaches every subprocess and the live desktop pref
 	removed.files.delete(config);
 	assert.deepEqual(targets(analyze(removed, removed, [shared]), "test:desktop-contracts"), []);
 });
+
+test("macOS launch delivery follows the actual staged launcher, Core and wrapper", () => {
+	const workflow = ".github/workflows/release.yml";
+	const runner = "package/scripts/test-macos-launch-events.sh";
+	const tree = trackedFiles(workflow, runner);
+	const inputs = ["launcher/main.zig", "core/launch.zig", "core/main.zig", "native/macos/nativeWrapper.mm",
+		"native/macos/launch_events.test.mm"].map(name => src + name);
+	for (const input of inputs) tree.files.set(input, "");
+	const old = { revision: "manual", files: new Map(tree.files) };
+	old.files.delete(workflow);
+	for (const input of [workflow, runner, ...inputs]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "macos-launch-events"), [], input);
+		const report = analyze(old, tree, [input]);
+		assert.deepEqual(targets(report, "macos-launch-events"), ["macos"], input);
+		const check = report.recommendations.find(r => r.suite === "macos-launch-events");
+		assert.equal(check.revision, tree.revision);
+		assert.equal(check.chain.at(-1), runner);
+	}
+});
