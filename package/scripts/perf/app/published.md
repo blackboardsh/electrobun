@@ -40,9 +40,13 @@ gh workflow run performance.yml --ref main \
 Choose `studio_samples=4+controls` with a `studio_baseline` for five fresh
 four-round A/A invocations followed by the requested four-round comparison.
 Each workload runs its own controls. With two modes and two apps per mode,
-that is 96 measured launches per workload, plus warmups. The 60-second
-`idle` workload would exceed the job timeout and is unavailable in this
-mode. Use individual workloads for quicker feedback.
+that is 96 measured launches and 24 warmups per workload. For calibrated
+idle CPU rates, select `studio_workload=idle`. This also measures macOS
+interrupt wakeups or Linux context switches, which are separate counters.
+Budget about two hours per host for 96 minutes of idle sampling plus
+compilation, warmups and settling. Only this combination gets a 150-minute
+job limit. The five-second samples in `startup` and `all` do not qualify
+for idle rate alerts.
 
 ```sh
 gh workflow run performance.yml --ref main \

@@ -182,6 +182,19 @@ test("idle CPU and wakeup alerts require long intervals and an absolute effect",
   }
 });
 
+test("idle switch counters each require more than one event over the sample interval", () => {
+  const row = trial();
+  const history = controls([0, 0, 0, 0, 0]);
+  const names = ["voluntary", "involuntary", "context"].map(kind => "releaseSmall.cpu." + kind + "_switches_per_s");
+  row.balancedDeltas = Object.fromEntries(names.map((name, i) => [name, change(i / 60, 0)]));
+  for (const record of history) {
+    record.balancedDeltas = Object.fromEntries(names.map(name => [name, change(0, 0)]));
+  }
+  const report = comparePaired(row, history);
+  assert.deepEqual(report.alerts, [names[2]]);
+  for (const name of names) assert.equal(report.metrics[name].threshold, 1 / 60);
+});
+
 test("opening the wrong history family or an incomplete report preserves the file", t => {
   const folder = mkdtempSync(join(tmpdir(), "perf history "));
   t.after(() => rmSync(folder, {force: true, recursive: true}));

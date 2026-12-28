@@ -14,11 +14,13 @@ const hash = "e".repeat(64);
 const machine = {platform: "linux", arch: "x64", cpu: "test", kernel: "test", runner: "linux-x64-local-test"};
 const write = (file, data) => writeFileSync(file, JSON.stringify(data));
 
-function fixture(t, index, {candidate = baseline, runner = machine.runner, controls = false} = {}) {
+function fixture(t, index, {candidate = baseline, runner = machine.runner, controls = false,
+    workload = "startup", counter = "mount_ms"} = {}) {
+  const keyName = "releaseSmall.cpu." + counter;
   const dir = mkdtempSync(join(tmpdir(), "studio-replay-"));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const config = plan({STUDIO_TARGET: "linux-x64", STUDIO_VERSION: candidate, STUDIO_BASELINE: baseline,
-    STUDIO_CPU: "true", STUDIO_SAMPLES: controls ? "4+controls" : "4", STUDIO_WORKLOAD: "startup"}, "linux", "x64");
+    STUDIO_CPU: "true", STUDIO_SAMPLES: controls ? "4+controls" : "4", STUDIO_WORKLOAD: workload}, "linux", "x64");
   const releases = [...new Set([candidate, baseline])].map(version => ({version, size: 1, sha256: hash,
     indexSha256: hash, ...releaseUrls(version, "linux", "x64")}));
   write(join(dir, "releases.json"), {...config, releases});
@@ -29,17 +31,18 @@ function fixture(t, index, {candidate = baseline, runner = machine.runner, contr
     const app = (devkitVersion, role) => ({
       devkitVersion, binarySha256: {releaseSmall: files, releaseFast: {...files, "spark-guest.so": hash}},
       samples: Array.from({length: 8}, (_, k) => ({launchIndex: 2*k + (role ^ ((k >> 1) & 1)),
-        mode: modes[(k ^ (k >> 1)) & 1], values: {mount_ms: 100 + n + role*delta}})),
+        mode: modes[(k ^ (k >> 1)) & 1], values: {[counter]: 100 + n + role*delta}})),
     });
     const report = {...app(version, 1), baseline: app(baseline, 0), date: new Date(1000*n).toISOString(),
       revision: "a".repeat(40), suite: "spark-studio", schemaVersion: 1, platform: "linux", osVersion: "test",
-      arch: "x64", warmups: 1, order: "abba", seed: null, idleSeconds: 5, settleSeconds: 1.5, requestedRenderer: "cpu",
+      arch: "x64", warmups: 1, order: "abba", seed: null, idleSeconds: workload === "idle" ? 60 : 5,
+      settleSeconds: 1.5, requestedRenderer: "cpu",
       workloadSha256: {"main.wasm": hash, "style.css": hash, "view.html": hash},
-      metrics: {[metric]: 100 + n + delta}, pairedComparison: {alerts: ["stale"]},
-      balancedDeltas: {[metric]: {median: delta, mad: 0, reference: 100+n, blocks: 2, missingPairs: 0, unmatchedPairs: 0}},
+      metrics: {[keyName]: 100 + n + delta}, pairedComparison: {alerts: ["stale"]},
+      balancedDeltas: {[keyName]: {median: delta, mad: 0, reference: 100+n, blocks: 2, missingPairs: 0, unmatchedPairs: 0}},
     };
     const {kind, id, key, profile, control} = pairedRecord(report, {...machine, runner});
-    const file = i ? "startup-control-" + (6-i) + ".json" : "startup.json";
+    const file = workload + (i ? "-control-" + (6-i) : "") + ".json";
     write(join(dir, file), {...report, key, pairing: {kind, id, profile, control}});
   }
   return dir;
@@ -67,6 +70,18 @@ test("chronology, control-only matching and unique hosted runs survive archive r
   assert.equal(result[4].priorControls, 4);
   assert.deepEqual(result[6].alerts, [metric]);
   assert.equal(result[7].priorControls, 0);
+});
+
+test("only long idle controls qualify Linux switch rates and stay separate from short startup runs", t => {
+  const options = {candidate: changed, controls: true, counter: "context_switches_per_s"};
+  const short = fixture(t, 6, options);
+  const idle = fixture(t, 12, {...options, workload: "idle"});
+  const reports = summarize(collect([idle, short])).filter(row => !row.control);
+  const name = "releaseSmall.cpu.context_switches_per_s";
+  assert.deepEqual(reports.map(row => [row.idleSeconds, row.priorControls, row.alerts]),
+    [[5, 5, []], [60, 5, [name]]]);
+  assert.equal(reports[0].metrics[name].threshold, undefined);
+  assert.ok(reports[1].metrics[name].threshold > 0);
 });
 
 test("reject damaged samples, inconsistent receipts and missing calibration launches", t => {
