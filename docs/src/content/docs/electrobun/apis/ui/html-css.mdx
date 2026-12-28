@@ -123,8 +123,9 @@ on the fonts installed on the system.
 
 Native GPU UI views follow the system’s reduced motion preference on macOS,
 Windows and Linux. Turning it on finishes active CSS transitions on the next
-update and skips new transitions. Explicit keyframe animations and springs
-remain under app control. Use a media query for decorative animations.
+update and skips new transitions. Built-in spinners and skeletons stop, and
+dialogs, popovers and toasts appear immediately. Your own keyframe animations
+and springs remain under app control. Use a media query for decorative animations.
 
 ```css
 @keyframes spin {

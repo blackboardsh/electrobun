@@ -1013,6 +1013,38 @@ test "a class change after idle starts CSS at the current tick without freezing 
     try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, b).opacity, 0.01);
 }
 
+test "built-in components settle on reduced motion without replaying old entrances" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<div class="eb-spinner"></div>
+        \\<div id="skeleton" class="eb-skeleton"></div>
+        \\<div id="toast" class="eb-toast"></div>
+        \\<div class="eb-popover"><div id="pop"></div></div>
+        \\<div id="overlay" class="eb-overlay"><div id="dialog" class="eb-dialog"></div></div>
+    );
+    defer ui.destroy();
+    try ui.useComponents();
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    ui.tick(1.05);
+    _ = try ui.update();
+    try t.expect(style_mod.of(ui.doc, ui.doc.elementById("toast")).opacity < 1);
+    try t.expect(ui.setReducedMotion(true));
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    for ([_][]const u8{ "skeleton", "toast", "pop", "overlay", "dialog" }) |id| {
+        try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, ui.doc.elementById(id)).opacity);
+    }
+    ui.tick(20);
+    try t.expect(ui.setReducedMotion(false));
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    for ([_][]const u8{ "toast", "pop", "overlay", "dialog" }) |id| {
+        try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, ui.doc.elementById(id)).opacity);
+    }
+}
+
 test "reduced motion preserves authored keyframes, springs and caret deadlines" {
     const t = std.testing;
     const ui = try testUi(
