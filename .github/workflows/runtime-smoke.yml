@@ -46,9 +46,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         working-directory: package
-        env:
-          ZIG_BINARY: zig
         run: |
           set -euo pipefail
           hutch -p 'JSON.stringify([process.arch,process.versions.bun])'
-          node --test scripts/core-host-transport.test.mjs
+          ZIG_BINARY="$ZIG" node --test scripts/core-host-transport.test.mjs
