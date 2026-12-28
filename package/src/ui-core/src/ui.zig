@@ -381,6 +381,8 @@ pub const Ui = struct {
         ui.styles.setEnv(.{ .width = ui.width, .height = ui.height, .dark = ui.dark, .reduced_motion = ui.reduced_motion, .resolution = ui.scale });
         ui.animator.now = if (ui.animator.now == 0) ui.now else ui.animator.now;
         ui.animator.reduced_motion = ui.reduced_motion;
+        ui.animator.style_time = ui.now;
+        defer ui.animator.style_time = null;
         const restyled = try ui.styles.update(ui.doc);
         const clean = allow_composite and !restyled and !ui.doc.needs_paint and !ui.ix.caret_moved and ui.animator.running.items.len == 0;
         const epoch = ui.doc.layout_epoch;
@@ -956,6 +958,59 @@ test "reduced motion settles in-flight CSS transitions and suppresses new ones u
     _ = try ui.update();
     try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, b).opacity, 0.01);
     try t.expect(ui.wantsFrames());
+}
+
+test "restoring motion after idle starts new transitions and media keyframes at the current tick" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }
+        \\ #b { width: 30px; height: 10px; transition: width 2s linear }
+        \\ @media (prefers-reduced-motion: no-preference) {
+        \\   #b { width: 130px; animation: reveal 2s linear forwards }
+        \\ }</style><div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try t.expect(ui.setReducedMotion(true));
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    try t.expectEqual(@as(f32, 30), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expect(ui.setReducedMotion(false));
+    for ([_]f64{ 100, 101, 102 }, [_]f32{ 0, 0.5, 1 }) |now, phase| {
+        ui.tick(now);
+        _ = try ui.update();
+        try t.expectApproxEqAbs(phase, style_mod.of(ui.doc, b).opacity, 0.01);
+        try t.expectApproxEqAbs(30 + 100 * phase, layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+        try t.expectEqual(phase < 1, ui.wantsFrames());
+    }
+}
+
+test "a class change after idle starts CSS at the current tick without freezing a spring" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ #b { width: 20px; height: 10px; transition: width 2s linear }
+        \\ #b.on { width: 60px; animation: fade 2s linear }</style>
+        \\<div id="b"></div><div id="spring"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    const spring = ui.doc.elementById("spring");
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    try ui.animator.springTo(spring, .opacity, .{ .num = 0 }, .{});
+    try ui.doc.setAttribute(b, "class", "on");
+    ui.tick(100);
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 20), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, b).opacity);
+    try t.expect(style_mod.of(ui.doc, spring).opacity < 1);
+    ui.tick(101);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 40), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, b).opacity, 0.01);
 }
 
 test "reduced motion preserves authored keyframes, springs and caret deadlines" {

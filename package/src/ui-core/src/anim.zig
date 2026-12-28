@@ -501,7 +501,10 @@ pub const Animator = struct {
     keyframes: std.ArrayList(*KeyframeRun) = .empty,
     /// values allocated for the current frame's interpolations
     frame_arena: std.heap.ArenaAllocator,
+    /// Existing runs and spring integration use the last sampled time.
+    /// New CSS runs start on the style pass that creates them, even after idle.
     now: f64 = 0,
+    style_time: ?f64 = null,
     reduced_motion: bool = false,
 
     pub fn init(gpa: Allocator, doc: *Document, engine: *style_mod.Engine) Animator {
@@ -569,7 +572,7 @@ pub const Animator = struct {
                 .prop = p,
                 .from = try a.persist(start),
                 .to = try a.persist(end),
-                .start = a.now,
+                .start = a.style_time orelse a.now,
                 .duration = duration,
                 .delay = tr.delay,
                 .timing = tr.timing,
@@ -700,7 +703,7 @@ pub const Animator = struct {
 
     fn startKeyframes(a: *Animator, id: NodeId, an: props.Animation, kf: *const sheet_mod.Keyframes, base: *const Style) !void {
         const run = try a.gpa.create(KeyframeRun);
-        run.* = .{ .node = id, .name = undefined, .anim = an, .start = a.now, .frames = &.{}, .props_used = &.{}, .arena = std.heap.ArenaAllocator.init(a.gpa) };
+        run.* = .{ .node = id, .name = undefined, .anim = an, .start = a.style_time orelse a.now, .frames = &.{}, .props_used = &.{}, .arena = std.heap.ArenaAllocator.init(a.gpa) };
         if (an.play_state == .paused) run.paused_since = run.start;
         errdefer {
             run.arena.deinit();
