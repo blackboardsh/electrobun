@@ -58,7 +58,14 @@ struct WindowsAppearance {
         if (SUCCEEDED(apartment.result) || apartment.result == RPC_E_CHANGED_MODE) {
             try {
                 using namespace winrt::Windows::UI::ViewManagement;
-                sample.rgba = pack(UISettings().GetColorValue(UIColorType::Accent));
+                // This apartment can end after each read. The projected default
+                // constructor may reuse a cached factory from a prior apartment.
+                // Keep activation and every reference local to this sample.
+                const winrt::hstring name{winrt::name_of<UISettings>()};
+                winrt::com_ptr<::IInspectable> instance;
+                winrt::check_hresult(RoActivateInstance(
+                    static_cast<HSTRING>(winrt::get_abi(name)), instance.put()));
+                sample.rgba = pack(instance.as<UISettings>().GetColorValue(UIColorType::Accent));
                 sample.available |= accent;
             } catch (...) {
                 // Keep the independent Win32 preferences.
