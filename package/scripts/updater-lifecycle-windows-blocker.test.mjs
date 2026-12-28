@@ -54,6 +54,36 @@ for (const kind of ["directory", "file"]) {
   });
 }
 
+test("a locked standalone Windows manager permits both bundle moves but rejects manager replacement", {
+  skip: process.platform !== "win32", timeout: 45_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "electrobun-rollback-blocker-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const app = join(root, "app");
+  const stage = join(root, "stage");
+  const previous = join(root, "app.previous");
+  const manager = join(root, "uninstall.exe");
+  const replacement = join(root, "replacement.exe");
+  await mkdir(app);
+  await mkdir(stage);
+  await writeFile(manager, "old");
+  await writeFile(replacement, "new");
+  const blocker = await startWindowsUpdateBlocker({
+    path: manager, signalDirectory: join(root, "signals"), timeoutMs: 30_000,
+  });
+  try {
+    await rename(app, previous);
+    await rename(stage, app);
+    await assert.rejects(rename(replacement, manager), error =>
+      error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY");
+    assert.equal(await readFile(manager, "utf8"), "old");
+    await rename(app, stage);
+    await rename(previous, app);
+  } finally { await blocker.release(); }
+  await rename(replacement, manager);
+  assert.equal(await readFile(manager, "utf8"), "new");
+});
+
 test("a missing Windows blocker target reports startup failure instead of readiness", {
   skip: process.platform !== "win32", timeout: 45_000,
 }, async t => {

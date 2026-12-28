@@ -445,8 +445,9 @@ function eventWasRecorded(event, version) {
 
 // The witness stays alive for two minutes after EOF. Observe its death as
 // soon as the app exits, independently of slow installation or relaunch.
-async function verifyHelperShutdown(eventStart, version, vetoedHash) {
-	const event = vetoedHash === undefined ? "target-helper-ready" : "source-helper-survived-veto";
+async function verifyHelperShutdown(eventStart, version, vetoedHash, rollbackTransaction) {
+	const event = rollbackTransaction ? "rollback-helper-ready" :
+		vetoedHash === undefined ? "target-helper-ready" : "source-helper-survived-veto";
 	const witness = await waitFor(`${event} in ${version}`, () =>
 		recordedEvents().slice(eventStart).find(entry => entry.event === event), relaunchTimeoutMs);
 	assert.equal(witness.version, version);
@@ -461,6 +462,13 @@ async function verifyHelperShutdown(eventStart, version, vetoedHash) {
 	}
 	await waitFor(`${version} app exit after ${event}`, () => exited(witness.pid), relaunchTimeoutMs);
 	await waitFor(`${version} sidecar ${pid} cleanup after ${event}`, () => exited(pid), 5_000);
+	if (rollbackTransaction) {
+		const { transactionId, launcherPid } = witness.details;
+		assert.equal(transactionId, rollbackTransaction);
+		assert.ok(Number.isSafeInteger(launcherPid) && launcherPid > 0 && launcherPid !== witness.pid);
+		await waitFor("restored Windows launcher exit", () => exited(launcherPid), 15_000);
+	}
+	return witness;
 }
 
 function createFixtureProject(projectRoot, builtVersion) {
@@ -1023,9 +1031,9 @@ function resultFiles() {
 		.map((name) => join(channelRoot, name));
 }
 
-async function createWindowsBlocker(label) {
+async function createWindowsBlocker(label, path = join(appBundlePath, "bin")) {
 	const blocker = await startWindowsUpdateBlocker({
-		path: join(appBundlePath, "bin"), signalDirectory, label,
+		path, signalDirectory, label,
 		environment: profile.environment, timeoutMs: 2 * timeoutMs + 120_000,
 	});
 	windowsBlockers.add(blocker);
@@ -1037,7 +1045,7 @@ async function releaseWindowsBlocker(blocker) {
 	finally { windowsBlockers.delete(blocker); }
 }
 
-async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
+async function waitForWindowsApplyPlan(launcher, target) {
 	const plan = await waitFor("one Windows apply plan", () => {
 		const paths = readdirSync(channelRoot).filter(name => PLAN_PATTERN.test(name));
 		if (!paths.length) return false;
@@ -1048,6 +1056,11 @@ async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
 	assert.equal(plan.hash, target.metadata.hash);
 	assert.equal(plan.parent_pid, launcher.pid, "apply must wait for the fixture's real launcher");
 	cleanupTransactionIds.add(plan.transaction_id);
+	return plan;
+}
+
+async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
+	const plan = await waitForWindowsApplyPlan(launcher, target);
 	// The source fixture has already read activation before publishing a plan.
 	// Configure recovery before slow process inspection can consume retry time.
 	onPlan(plan);
@@ -1109,6 +1122,59 @@ async function verifyTransientWindowsBlocker(blocker, launcher, source, target, 
 			...handoff, blocker: blocker.ready, releasedAt: new Date().toISOString(),
 		}));
 	} finally { await releaseWindowsBlocker(blocker); }
+}
+
+// The standalone manager is outside the application tree. Holding it lets
+// both app renames succeed, then prevents the integration step from replacing
+// the manager. The separate directory handle gates the swap until the real
+// plan has supplied a transaction ID and recovery has been configured.
+async function verifyWindowsIntegrationRollback(source, target) {
+	const eventStart = recordedEvents().length;
+	const gate = await createWindowsBlocker("rollback-directory");
+	let manager;
+	try {
+		manager = await createWindowsBlocker("rollback-manager", platform.uninstallerPath(channelRoot));
+		const launcher = launchInstalledApp(target.metadata.version);
+		// Release the gate as soon as the activation is armed. A slow process
+		// snapshot here could outlast the bounded directory rename retries.
+		const plan = await waitForWindowsApplyPlan(launcher, target);
+		const transactionId = plan.transaction_id;
+		writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
+			blockedRecovery: { phase: "integrating", transactionId,
+				sourceHash: source.metadata.hash, targetHash: target.metadata.hash } });
+		const resultPath = join(channelRoot, `.electrobun-update-${transactionId}.result.json`);
+		assert.equal(pathExists(resultPath), false, "rollback must not start with a failed directory swap");
+		const recoveryStart = recordedEvents().length;
+		await releaseWindowsBlocker(gate);
+		await verifyHelperShutdown(eventStart, source.metadata.version, target.metadata.hash);
+		await waitFor("Windows rollback source launcher exit", () => launcher.exitCode !== null);
+		assert.equal(launcher.exitCode, 0);
+		await waitFor("Windows integration rollback result", () => pathExists(resultPath), 45_000);
+		const result = readJson(resultPath);
+		assert.equal(result.transaction_id, transactionId);
+		assert.equal(result.success, false);
+		assert.equal(result.phase, "integrating");
+		assert.equal(result.message, "WindowsManagerCopyFailed");
+		assert.equal(result.hash, target.metadata.hash);
+		assert.equal(readJson(platform.versionPath(appBundlePath)).hash, source.metadata.hash);
+		assert.equal(pathExists(`${appBundlePath}.previous`), false, "rollback must restore the previous tree");
+		completedUpdateResults.push(result);
+		await releaseWindowsBlocker(manager);
+
+		const restored = await verifyHelperShutdown(recoveryStart, source.metadata.version, undefined, transactionId);
+		const recovery = recordedEvents().slice(recoveryStart);
+		const launch = exactlyOne(recovery.filter(e => e.event === "launched"), "automatic post-rollback launch");
+		assert.equal(launch.pid, restored.pid);
+		assert.equal(launch.details.hash, source.metadata.hash);
+		const observed = exactlyOne(recovery.filter(e => e.event === "expected-update-failure"), "rollback report");
+		assert.equal(observed.details.transactionId, transactionId);
+		assert.equal(observed.pid, restored.pid);
+		writeSignalJson(join(signalDirectory, "windows-integration-rollback.json"), {
+			plan, gate: gate.ready, manager: manager.ready, result, restored,
+		});
+	} finally {
+		await Promise.all([gate, manager].filter(blocker => windowsBlockers.has(blocker)).map(releaseWindowsBlocker));
+	}
 }
 
 async function verifyWindowsExtraInstance(source, target) {
@@ -2196,6 +2262,7 @@ async function main() {
 	let secondEventStart = recordedEvents().length;
 	let secondPriorResults = new Set(resultFiles());
 	if (windowsBlockerCoverage) {
+		await verifyWindowsIntegrationRollback(v3, v4);
 		const extraInstanceFailure = await verifyWindowsExtraInstance(v3, v4);
 		const recovered = await verifyPersistentWindowsBlocker(v3, v4, extraInstanceFailure);
 		secondRequestStart = recovered.requestStart;

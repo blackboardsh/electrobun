@@ -105,6 +105,65 @@ test("live updater helper cleanup checks the current process and child independe
 	assert.deepEqual(probes, [82, 83, 82, 83]);
 });
 
+test("Windows rollback requires a post-swap failure and the original helper from the restored launch", async () => {
+	const runner = [
+		lifecycleFunction("function exactlyOne(", "\nfunction commandText("),
+		lifecycleFunction("async function verifyHelperShutdown(", "\nfunction createFixtureProject("),
+		lifecycleFunction("async function verifyWindowsIntegrationRollback(", "\nasync function verifyWindowsExtraInstance("),
+		"verifyWindowsIntegrationRollback",
+	].join("\n");
+	for (const fault of [null, "before swap", "wrong helper", "old transaction", "leaked process"]) {
+		const transactionId = "1".repeat(32);
+		const windowsBlockers = new Set();
+		const events = [];
+		let activation;
+		let result;
+		const verify = runInNewContext(runner, {
+			assert, join, windowsBlockers, completedUpdateResults: [], relaunchTimeoutMs: 500,
+			appBundlePath: "app", signalDirectory: "signals", channelRoot: "channel", token: "run",
+			updateActivationPath: "activate", recordedEvents: () => events,
+			platform: { uninstallerPath: () => "uninstall.exe", versionPath: () => "version.json" },
+			pathExists: path => path.endsWith(".result.json") && Boolean(result),
+			readJson: path => path === "version.json" ? { hash: "old" } : result,
+			waitFor(label, check) { const value = check(); if (!value) throw new Error(label); return value; },
+			process: { kill(pid) {
+				if (fault === "leaked process" && pid === 14) return true;
+				throw Object.assign(new Error(), { code: "ESRCH" });
+			} },
+			createWindowsBlocker(label, path) {
+				const blocker = { label, path };
+				windowsBlockers.add(blocker);
+				return blocker;
+			},
+			launchInstalledApp() {
+				events.push({ event: "source-helper-survived-veto", version: "3.0.0", pid: 10,
+					details: { version: "3.0.0", pid: 11, vetoedHash: "next" } });
+				return { exitCode: 0 };
+			},
+			waitForWindowsApplyPlan: () => ({ transaction_id: transactionId }),
+			writeSignalJson(path, value) { if (path === "activate") activation = value.blockedRecovery; },
+			releaseWindowsBlocker(blocker) {
+				windowsBlockers.delete(blocker);
+				if (blocker.label !== "rollback-directory") return;
+				assert.equal([...windowsBlockers][0].path, "uninstall.exe", "keep the manager locked through the swap");
+				assert.equal(activation.phase, "integrating");
+				result = { transaction_id: activation.transactionId, success: false, hash: "next",
+					phase: fault === "before swap" ? "swapping" : "integrating", message: "WindowsManagerCopyFailed" };
+				events.push({ event: "launched", pid: 13, details: { hash: "old" } },
+					{ event: "expected-update-failure", pid: 13, details: { transactionId } },
+					{ event: "rollback-helper-ready", pid: 13, version: "3.0.0", details: {
+						transactionId: fault === "old transaction" ? "stale" : transactionId, launcherPid: 12,
+						version: fault === "wrong helper" ? "4.0.0" : "3.0.0", pid: 14,
+					} });
+			},
+		});
+		const checked = verify({ metadata: { version: "3.0.0", hash: "old" } }, { metadata: { version: "4.0.0", hash: "next" } });
+		if (fault) await assert.rejects(checked, /swapping|own release|stale|sidecar 14 cleanup/, fault);
+		else await checked;
+		assert.equal(windowsBlockers.size, 0, "both fixture handles must close on failure too");
+	}
+});
+
 test("install-uninstall focus rejects JavaScript fixtures without a direct-host probe", () => {
 	for (const backend of ["bun", "cottontail", "zig"]) {
 		for (const fromEnvironment of [false, true]) {
