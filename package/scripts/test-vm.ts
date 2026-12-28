@@ -105,7 +105,7 @@ type VmFailureReporter = (failure: VmTestFailure) => void;
 
 type WindowsPair = { lifecycle: VmTestCommand; stress: VmTestCommand };
 
-// A/B only. Full Core stress owns its own scratch directory and child
+// Full Core stress owns its own scratch directory and child
 // watchdogs. Run it beside a single app fixture on large x64 workers.
 // The installer fixtures still serialize all desktop and signing operations.
 export function planWindowsVmOverlap(commands: VmTestCommand[], {

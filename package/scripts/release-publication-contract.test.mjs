@@ -989,6 +989,20 @@ test("release keeps six artifact builds and six published desktop acceptance tar
 		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
 });
 
+test("only the Windows x64 release VM can overlap Core stress with one updater lifecycle", () => {
+	const vm = job(windowDiagnosticWorkflow, "test");
+	const condition = vm.match(/^      ELECTROBUN_WINDOWS_VM_OVERLAP: (.+)$/m)?.[1];
+	const matrix = vm.match(/^        include: (.+)$/m)?.[1];
+	assert.ok(condition);
+	assert.ok(matrix);
+	for (const inputs of [{}, { release_validation: false }, { release_validation: true }]) {
+		const enabled = Array.from(evaluateWorkflowExpression(matrix, { inputs }))
+			.filter(target => evaluateWorkflowExpression(condition, { inputs, matrix: target }) === "1")
+			.map(({ runner, arch }) => [runner, arch]);
+		assert.deepEqual(enabled, inputs.release_validation ? [["windows-2022", "x64"]] : []);
+	}
+});
+
 test("only paired release VMs delegate callback fixtures to all six mandatory release builds", () => {
 	assert.match(job(workflow, "test-vm"), /^      callback_tests_in_build: true$/m);
 	assert.match(windowDiagnosticWorkflow,
