@@ -67,6 +67,7 @@ test("Cottontail uses its own readiness stream despite a Bun compatibility versi
   assert.equal(state.drains, 2);
   state.socket.emit("error", { code: "EAGAIN" });
   state.socket.emit("close");
+  state.socket.emit("data"); // A late stream event must not race the fallback.
   assert.equal(state.destroyed, true);
   assert.equal(state.intervals, 1, "A failed stream must start exactly one fallback");
   state.tick();

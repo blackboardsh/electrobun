@@ -44,7 +44,7 @@ export function watchHostMessages(
 	core: Descriptors,
 	drain: () => void,
 	attach: Attach,
-	open = (options: {fd: number; readable: boolean; writable: boolean}) => new Socket(options),
+	open = (options: { fd: number; readable: boolean; writable: boolean }) => new Socket(options),
 ): Stop {
 	let stopped = false;
 	let detach: Stop | undefined;
@@ -75,7 +75,7 @@ export function watchHostMessages(
 				closeSync(fd);
 				throw error;
 			}
-			stream.on("data", drain);
+			stream.on("data", () => { if (!stopped && poll === undefined) drain(); });
 			stream.on("error", fallback);
 			stream.on("end", () => fallback());
 			stream.on("close", () => fallback());
@@ -84,8 +84,10 @@ export function watchHostMessages(
 		fallback(error);
 	}
 	// Drain messages that arrived before the listener was installed.
-	if (detach || stream) drain();
-	else fallback();
+	if (poll === undefined) {
+		if (detach || stream) drain();
+		else fallback();
+	}
 	return () => {
 		if (stopped) return;
 		stopped = true;

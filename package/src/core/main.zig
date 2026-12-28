@@ -638,29 +638,41 @@ fn dispatchHostMessageWakeLocked(io: std.Io) void {
     }
 }
 
-// The runtime owns the callback and any work it queues after returning. A
-// foreign unregister waits for the native call to finish before returning.
-fn updateHostMessageWake(handler: ?operation_wake.Plain, shutdown: bool) api.Status {
+// The runtime owns the callback and any work it queues after returning.
+// Only shutdown (null owner) may detach another worker's handler.
+fn updateHostMessageWake(handler: ?operation_wake.Plain, enabled: bool) api.Status {
     const io = coreIo();
     pending_host_messages_mutex.lockUncancelable(io);
     defer pending_host_messages_mutex.unlock(io);
     const wake = &host_message_wakeup_state;
-    if (shutdown) wake.closed = true;
-    if (wake.closed and handler != null) return .closed;
-    if (wake.handler != handler) wake.notified = false;
-    wake.handler = handler;
-    while (wake.active != null and wake.active != handler and wake.dispatch_thread != std.Thread.getCurrentId())
+    if (handler == null) wake.closed = true;
+    if (enabled) {
+        if (wake.closed) return .closed;
+        if (wake.handler != handler) wake.notified = false;
+        wake.handler = handler;
+    } else if (handler == null or wake.handler == handler) {
+        wake.handler = null;
+        wake.notified = false;
+    }
+
+    // A replaced owner may still be executing. Its unregister must join that
+    // call, but must neither wait for nor disturb the new owner's dispatch.
+    while (wake.active) |active| {
+        if (wake.dispatch_thread == std.Thread.getCurrentId()) break;
+        if (enabled and active == handler) break;
+        if (!enabled and handler != null and active != handler) break;
         wake.changed.waitUncancelable(io, &pending_host_messages_mutex);
-    dispatchHostMessageWakeLocked(io);
+    }
+    if (enabled) dispatchHostMessageWakeLocked(io);
     return .ok;
 }
 
-export fn setHostMessageWakeHandler(handler: ?operation_wake.Plain) api.Status {
-    return updateHostMessageWake(handler, false);
+export fn setHostMessageWakeHandler(handler: operation_wake.Plain, enabled: bool) api.Status {
+    return updateHostMessageWake(handler, enabled);
 }
 
 fn shutdownHostMessageWake() void {
-    _ = updateHostMessageWake(null, true);
+    _ = updateHostMessageWake(null, false);
 }
 
 fn enqueuePendingHostMessage(entry: PendingHostMessage) void {
@@ -884,15 +896,15 @@ test "host wake coalesces bursts, handles replacement and rearms after either fi
         }
     };
     hostBridgeQueueTrampoline(1, "queued");
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake));
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, true));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, true));
     hostBridgeQueueTrampoline(1, "second");
     var len: u32 = 0;
     try t.expect(popQueuedHostMessageBatch(0, &len) == null);
     freeCoreString(popQueuedHostMessageBatch(1, &len) orelse return error.EmptyBatch);
     hostBridgeQueueTrampoline(1, "third");
     try t.expectEqual(1, Probe.first);
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.replacement));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.replacement, true));
     try t.expectEqual(1, Probe.second);
     freeCoreString(popQueuedHostMessageBatch(2, &len) orelse return error.EmptyBatch);
     hostBridgeQueueTrampoline(1, "fourth");
@@ -904,9 +916,36 @@ test "host wake coalesces bursts, handles replacement and rearms after either fi
     shutdownHostMessageWake();
     freeCoreString(popNextQueuedHostMessage(&id) orelse return error.EmptyQueue);
     hostBridgeQueueTrampoline(1, "after stop");
-    try t.expectEqual(api.Status.closed, setHostMessageWakeHandler(Probe.wake));
+    try t.expectEqual(api.Status.closed, setHostMessageWakeHandler(Probe.wake, true));
     try t.expectEqual(1, Probe.first);
     try t.expectEqual(3, Probe.second);
+}
+
+test "host wake stale worker detach preserves the replacement and its pending notification" {
+    const t = std.testing;
+    const fixture = try HostQueueFixture.init();
+    defer fixture.deinit();
+    const Probe = struct {
+        var previous_calls: usize = 0;
+        var current_calls: usize = 0;
+        fn previous() callconv(.c) void {
+            previous_calls += 1;
+        }
+        fn current() callconv(.c) void {
+            current_calls += 1;
+        }
+    };
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.previous, true));
+    hostBridgeQueueTrampoline(1, "pending");
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.current, true));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.previous, false));
+    hostBridgeQueueTrampoline(1, "same burst");
+    try t.expectEqual(1, Probe.current_calls);
+    var len: u32 = 0;
+    freeCoreString(popQueuedHostMessageBatch(2, &len) orelse return error.EmptyBatch);
+    hostBridgeQueueTrampoline(1, "next burst");
+    try t.expectEqual(1, Probe.previous_calls);
+    try t.expectEqual(2, Probe.current_calls);
 }
 
 test "host wake dispatches a reentrant edge without recursion and allows self-detach" {
@@ -928,17 +967,17 @@ test "host wake dispatches a reentrant edge without recursion and allows self-de
             if (calls == 1) {
                 hostBridgeQueueTrampoline(2, "during dispatch");
             } else {
-                detached = setHostMessageWakeHandler(null);
+                detached = setHostMessageWakeHandler(wake, false);
             }
         }
     };
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, true));
     hostBridgeQueueTrampoline(1, "first");
     try t.expectEqual(api.Status.ok, Probe.detached);
     try t.expect(!Probe.recursive);
     hostBridgeQueueTrampoline(3, "detached");
     try t.expectEqual(2, Probe.calls);
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, true));
     try t.expectEqual(3, Probe.calls);
 }
 
@@ -965,11 +1004,11 @@ test "host wake unregister joins a foreign native dispatch" {
             hostBridgeQueueTrampoline(1, "from worker");
         }
     };
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, true));
     const producer = try std.Thread.spawn(.{}, Probe.produce, .{});
     defer producer.join();
     while (!Probe.entered.load(.acquire)) std.atomic.spinLoopHint();
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(null));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, false));
     try t.expect(Probe.exited.load(.acquire));
 }
 
@@ -984,7 +1023,7 @@ test "host wake keeps callback-only bursts pipe-free and preserves late descript
             calls += 1;
         }
     };
-    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake));
+    try t.expectEqual(api.Status.ok, setHostMessageWakeHandler(Probe.wake, true));
     hostBridgeQueueTrampoline(1, "queued");
     try t.expect(!host_message_wakeup_state.initialized);
     const fd = duplicateHostMessageWakeupReadFD();

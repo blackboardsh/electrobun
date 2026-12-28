@@ -1560,7 +1560,7 @@ const drainQueuedHostMessages = () => {
 };
 
 const hostWakeSymbols = optionalSymbols(coreFileName, {
-	setHostMessageWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+	setHostMessageWakeHandler: { args: [FFIType.ptr, FFIType.bool], returns: FFIType.u32 },
 });
 
 // Keep the callback rooted through worker teardown. A native invocation
@@ -1571,13 +1571,13 @@ function attachHostWake(wake: () => void) {
 	const api = hasFFI && !isCarrotWorker ? hostWakeSymbols() : undefined;
 	if (!api) return;
 	const callback = new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
-	if (api.setHostMessageWakeHandler(callback.ptr) !== 0) {
+	if (!callback.ptr || api.setHostMessageWakeHandler(callback.ptr, true) !== 0) {
 		callback.close();
 		return;
 	}
 	hostWake = callback;
 	return () => {
-		if (hostWake) api.setHostMessageWakeHandler(null);
+		if (hostWake?.ptr) api.setHostMessageWakeHandler(hostWake.ptr, false);
 	};
 }
 
