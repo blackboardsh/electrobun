@@ -5,6 +5,7 @@
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <cstdint>
+#include <optional>
 
 namespace electrobun {
 
@@ -18,6 +19,29 @@ inline bool readAppsUseDarkTheme(BOOL* dark) {
     *dark = !light;
     return true;
 }
+
+// The UI host needs only this preference. Avoid activating WinRT to read
+// the accent when attaching a view or receiving a settings broadcast.
+inline std::optional<bool> readReducedMotion() {
+    BOOL animate;
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0))
+        return std::nullopt;
+    return !animate;
+}
+
+struct UIMotionSubscription {
+    using Callback = void (*)(void*, bool);
+    Callback callback = nullptr;
+    std::optional<bool> last;
+
+    // Claim a change before releasing the handler lock. A callback may
+    // reenter the window procedure or replace its own attachment.
+    Callback update(std::optional<bool> reduced) {
+        if (!callback || !reduced || reduced == last) return nullptr;
+        last = reduced;
+        return callback;
+    }
+};
 
 struct WindowsAppearance {
     static constexpr uint32_t scheme = 1, accent = 2, contrast = 4, motion = 8;
@@ -43,10 +67,9 @@ struct WindowsAppearance {
             sample.available |= contrast;
             if (high.dwFlags & HCF_HIGHCONTRASTON) sample.flags |= contrast;
         }
-        BOOL animate;
-        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0)) {
+        if (auto reduced = readReducedMotion()) {
             sample.available |= motion;
-            if (!animate) sample.flags |= motion;
+            if (*reduced) sample.flags |= motion;
         }
 
         // UISettings returns the system accent, unlike DWM frame tint or a

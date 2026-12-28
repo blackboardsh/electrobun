@@ -4951,6 +4951,7 @@ struct UIHostState {
     // handlers are set from the app thread; everything else is main-thread only
     std::mutex mutex;
     UIViewHandlers handlers;
+    UIMotionSubscription motion;
     void* destroyCtx = nullptr;
     UIViewDestroyCallback destroy = nullptr;
     bool installed = false;
@@ -6054,6 +6055,21 @@ void handleApplicationMenuSelection(UINT menuId, std::shared_ptr<NativeMenuResou
 }
 
 
+static void uiPublishMotion(WGPUView* view, std::optional<bool> reduced) {
+    UIMotionSubscription::Callback callback;
+    void* ctx;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (view->retired) return;
+        callback = view->ui.motion.update(reduced);
+        ctx = view->ui.handlers.ctx;
+    }
+    if (callback) {
+        WGPUView::Activity active(view);
+        callback(ctx, *reduced);
+    }
+}
+
 // Window procedure that will handle events and call your handlers
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Get our custom data
@@ -6122,12 +6138,28 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        case WM_SETTINGCHANGE:
+        case WM_SETTINGCHANGE: {
             // Windows broadcasts ImmersiveColorSet when the app color mode
             // changes. Re-reading for every settings broadcast is cheap and
             // also covers shell versions that use a different lParam string.
             updateWindowTheme(hwnd);
+            auto container = g_containerViews.find(hwnd);
+            if (container == g_containerViews.end()) break;
+            // WM_SETTINGCHANGE goes to top-level windows. Pin each child
+            // before notifying it, even if a sibling closes the window.
+            bool sampled = false;
+            std::optional<bool> reduced;
+            container->second->VisitLayoutViews([&](const auto& child) {
+                auto* view = dynamic_cast<WGPUView*>(child.get());
+                if (!view || view->retired) return;
+                if (!sampled) {
+                    reduced = readReducedMotion();
+                    sampled = true;
+                }
+                uiPublishMotion(view, reduced);
+            });
             break;
+        }
 
         case WM_NCCALCSIZE:
             if (wParam == TRUE && data && data->chromeStyle == ChromeStyle::HiddenInset) {
@@ -11343,6 +11375,7 @@ static void uiHostViewRemoved(WGPUView* view) {
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
         view->ui.handlers = {};
+        view->ui.motion = {};
     }
     wgpuViewCompositionRelease(view);
     uiUninstallInput(view);
@@ -11382,6 +11415,7 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         if (view->retired) return;
         auto it = g_uiFrames.find(id);
         if (it != g_uiFrames.end()) retired = it->second.retire();
+        view->ui.motion = {};
         view->ui.handlers.attachment = change.attachment;
         view->ui.handlers.fileDrop = nullptr;
         view->ui.handlers.ctx = ctx;
@@ -11407,6 +11441,21 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
             uiUninstallInput(view, &change);
         }
     });
+}
+
+// Called on the UI thread after the main handlers have been published.
+// Their asynchronous input installation does not gate the initial sample.
+ELECTROBUN_EXPORT void wgpuViewSetUIMotionHandler(AbstractView* abstractView, void* ctx,
+                                                   UIMotionSubscription::Callback callback) {
+    auto view = liveWGPUView(abstractView);
+    if (!view || !view->hwnd || GetWindowThreadProcessId(view->hwnd, nullptr) != GetCurrentThreadId()) return;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        const auto& h = view->ui.handlers;
+        if (view->retired || ctx != h.ctx || !(h.pointer || h.key || h.text || h.frame)) return;
+        if (view->ui.motion.callback != callback) view->ui.motion = {callback};
+    }
+    if (callback) uiPublishMotion(view.get(), readReducedMotion());
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
