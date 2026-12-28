@@ -4556,6 +4556,44 @@ runUtilsClipboardRoundTripTest :: proc(state: ^AppState) -> string {
 	if read_text != test_text {
 		return "ClipboardRoundTripMismatch"
 	}
+
+	// Opaque red and blue pixels. The OS can re-encode the PNG.
+	png := []u8{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+		0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := electrobun.clipboardWritePNG(state.core, png); err != .None {
+		return errName(err)
+	}
+	read_png, png_err := electrobun.clipboardReadPNG(state.core)
+	if png_err != .None { return errName(png_err) }
+	if read_png == nil { return "MissingClipboardPNG" }
+	defer delete(read_png, state.core.allocator)
+	// Check the signature, IHDR length and tag, and 2x1 dimensions.
+	if !strings.has_prefix(string(read_png), string(png[:24])) { return "InvalidClipboardPNGHeader" }
+	digits := "0123456789abcdef"
+	hex, alloc_err := make([]u8, 2*len(read_png), state.allocator)
+	if alloc_err != nil { return "AllocationFailed" }
+	defer delete(hex, state.allocator)
+	for value, i in read_png {
+		hex[2*i] = digits[value >> 4]
+		hex[2*i+1] = digits[value & 15]
+	}
+	fmt.eprintf("EB_PNG odin %s\n", string(hex))
+
+	sync.mutex_lock(&state.mutex)
+	window_id := state.test_runner_window_id
+	sync.mutex_unlock(&state.mutex)
+	if window_id == 0 { return "MissingTestRunnerWindow" }
+	bounds, bounds_err := electrobun.getWindowContentBounds(state.core, window_id)
+	if bounds_err != .None { return errName(bounds_err) }
+	if !(bounds.width > 0 && bounds.height > 0) || math.is_inf(bounds.width) || math.is_inf(bounds.height) {
+		return "InvalidWindowContentBounds"
+	}
 	return ""
 }
 

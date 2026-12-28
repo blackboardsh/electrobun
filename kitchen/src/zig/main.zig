@@ -3902,6 +3902,31 @@ fn runUtilsClipboardRoundTripTest(state: *AppState) !void {
     if (!std.mem.eql(u8, read_text.?, test_text)) {
         return error.ClipboardRoundTripMismatch;
     }
+
+    // Opaque red and blue pixels. The OS can re-encode the PNG.
+    const png = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+        0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    try state.core.clipboardWritePNG(&png);
+    const read_png = (try state.core.clipboardReadPNG()) orelse return error.MissingClipboardPNG;
+    defer state.core.allocator.free(read_png);
+    // Check the signature, IHDR length and tag, and 2x1 dimensions.
+    if (!std.mem.startsWith(u8, read_png, png[0..24])) return error.InvalidClipboardPNGHeader;
+    std.debug.print("EB_PNG zig {x}\n", .{read_png});
+
+    state.mutex.lock();
+    const window_id = state.test_runner_window_id;
+    state.mutex.unlock();
+    if (window_id == 0) return error.MissingTestRunnerWindow;
+    const bounds = try state.core.getWindowContentBounds(window_id);
+    if (!(bounds.width > 0 and bounds.height > 0) or
+        !std.math.isFinite(bounds.width) or !std.math.isFinite(bounds.height))
+        return error.InvalidWindowContentBounds;
 }
 
 fn runUtilsClipboardAvailableFormatsTest(state: *AppState) !void {
