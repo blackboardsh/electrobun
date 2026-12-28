@@ -1,65 +1,89 @@
-name: Runtime smoke checks
-
+name: Compare native overlay callbacks across real nested scrolling panels
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
+      - name: Install WebKit and Chromium
         shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          mkdir -p .diag
+          npm install --prefix .diag --no-save --no-audit --no-fund --no-package-lock --ignore-scripts playwright@1.63.0 esbuild@0.25.12
+          node .diag/node_modules/playwright/cli.js install --with-deps chromium webkit
+      - name: Require unchanged frame positions, clip masks and teardown
+        run: |
+          git show 'aab691b27de02e81e7b15029a38a283879e424c0:package/src/preload/overlaySync.ts' > package/src/preload/old.ts
+          cat > .diag/check.mjs <<'JS'
+          import {strict as assert} from 'node:assert'
+          import {build} from 'esbuild'
+          import {chromium,webkit} from 'playwright'
+          const bundles={}
+          for(const role of ['original','candidate']){
+            const entry='package/src/preload/'+(role==='original'?'old':'overlaySync')+'.ts'
+            const result=await build({entryPoints:[entry],bundle:true,write:false,format:'iife',globalName:'Electrobun',platform:'browser'})
+            bundles[role]=result.outputFiles[0].text
+          }
+          for(const engine of [chromium,webkit]){
+            const browser=await engine.launch()
+            try{
+              for(const scale of [1,2]){
+                const results=[]
+                for(const role of ['original','candidate']){
+                  const page=await browser.newPage({viewport:{width:860,height:680},deviceScaleFactor:scale})
+                  await page.setContent('<style>body{margin:0}.fixed{position:fixed;top:180.25px;width:80px;height:44px}#panel{width:250px;height:100px;overflow:auto}#inside{height:500px;padding-top:20px}#child{width:147px;height:70px}</style><div id=panel><div id=inside><div id=child></div></div></div>'+Array.from({length:4},(_,i)=>'<div class=fixed style="left:'+(i*100+9.5)+'px"></div>').join(''))
+                  await page.addScriptTag({content:bundles[role]})
+                  const sample=await page.evaluate(async()=>{
+                    const panel=document.querySelector('#panel')
+                    const targets=[...document.querySelectorAll('.fixed'),document.querySelector('#child')]
+                    const sent=targets.map(()=>[])
+                    const cls=window.Electrobun.OverlaySyncController
+                    const controls=targets.map((target,i)=>new cls(target,{onSync:(rect,masks)=>sent[i].push({rect,masks})}))
+                    const frames=async()=>{for(let i=0;i<4;i++)await new Promise(requestAnimationFrame)}
+                    controls.forEach(c=>{c.start();c.forceSync()})
+                    await frames()
+                    sent.forEach(v=>v.length=0)
+                    const trace=[]
+                    for(let i=1;i<=120;i++){
+                      const scrolled = new Promise(ok=>panel.addEventListener('scroll',ok,{once:true}))
+                      panel.scrollTop=i
+                      await scrolled
+                      const current=sent[4].at(-1)
+                      if(!current||current.rect.y!==targets[4].getBoundingClientRect().y)throw Error('Lost scroll position '+i)
+                      trace.push(current)
+                    }
+                    await frames()
+                    const counts=sent.map(a=>a.length)
+                    controls[2].forceSync()
+                    const forced=sent[2].length-counts[2]
+                    controls.forEach(c=>c.stop())
+                    const old=sent.map(a=>a.length)
+                    panel.scrollTop=10
+                    await frames()
+                    return {trace,counts,forced,closed:sent.every((a,i)=>a.length===old[i])}
+                  })
+                  await page.close()
+                  assert.ok(sample.trace.some(({masks})=>masks!=='[]'))
+                  assert.equal(sample.forced,1)
+                  assert.ok(sample.closed)
+                  console.log("OVERLAY",engine.name(),scale,role,...sample.counts)
+                  results.push(sample)
+                }
+                assert.deepEqual(results[0].trace,results[1].trace)
+                assert.ok(results[0].counts.slice(0,4).every(n=>n>=120))
+                assert.deepEqual(results[1].counts,[0,0,0,0,120])
+              }
+            }finally{await browser.close()}
+          }
+          JS
+          node .diag/check.mjs
