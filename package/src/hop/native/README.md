@@ -206,19 +206,21 @@ Open **Updates…** from the following locations.
 - On macOS use the application menu, above **Quit**.
 - On Windows use the primary window's system menu via Alt+Space or a
   right-click on the title bar.
-- On Linux focus the main Spark surface and press F10. Embedded web views
-  may handle the key themselves. Wayland desktops currently use XWayland.
+- On Linux focus the main Spark window and press F10. The matching GTK
+  wrapper also handles F10 while an embedded WebKit page has focus. Older
+  wrappers require focus on the Spark surface. Wayland uses XWayland.
 - A tray-only app or a transparent app using the built-in `tray()` gets
   the action above **Quit** in its tray instead. Linux also keeps F10 for
-  transparent windows because some desktops hide tray indicators.
+  transparent windows because some desktops hide tray indicators. On Windows
+  a managed borderless window with no tray gets a host tray with **Show Window**,
+  **Updates…** and **Quit**. A guest-provided tray takes precedence.
 
 The host leaves independent low-level tray handles and guest callbacks
 alone. Guests importing `hop.updater` or `hop.onQuitRequested` own their
 own flow. On macOS and Linux the same applies to `hop.setApplicationMenu`.
 Close secondary windows through the app before approving a restart so
 their close guards can run. Apps relying solely on child windows or a
-custom tray, or a borderless Windows window without a system menu or
-built-in tray, should supply their own update UI.
+custom low-level tray should supply their own update UI.
 
 Copying the installation ID requires separate confirmation. Share it only
 with the developer and clear the clipboard afterwards. **Check for Updates**

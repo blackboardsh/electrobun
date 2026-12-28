@@ -4021,6 +4021,7 @@ public:
     std::shared_ptr<X11Connection> connection; // empty for GDK-owned displays
     std::weak_ptr<ContainerView> container; // GTK owns the view, never the reverse
     gulong focusHandler = 0;
+    WebKitFocus::MenuKey webKitMenuKey;
     unsigned cubeSessions = 0;
     bool pendingSurfaceDestroy = false;
     Display* xDisplay = nullptr;
@@ -6068,6 +6069,7 @@ static void retireWGPUView(const std::shared_ptr<WGPUViewImpl>& view) {
     if (auto container = view->container.lock()) {
         if (container->activeWebView == view.get()) container->activeWebView = nullptr;
         std::erase(container->abstractViews, view);
+        view->webKitMenuKey.set(container->window, nullptr);
         if (view->focusHandler && g_signal_handler_is_connected(container->window, view->focusHandler)) {
             g_signal_handler_disconnect(container->window, view->focusHandler);
             view->focusHandler = 0;
@@ -9219,6 +9221,17 @@ static void uiHostViewRemoved(WGPUViewImpl* view) {
 ELECTROBUN_EXPORT void uiRunOnMainThread(void (*callback)(void*), void* ctx) {
     if (!callback) return;
     dispatch_sync_main_void([callback, ctx]() { callback(ctx); });
+}
+
+// Only a GTK parent has embedded WebKit pages. The standalone X11 path
+// continues to use the presenter's key callback.
+ELECTROBUN_EXPORT void wgpuViewSetWebKitMenuKeyHandler(AbstractView* abstractView,
+                                                      WebKitFocus::MenuKey::Handler callback) {
+    if (!isEventLoopThread()) return;
+    auto view = liveWGPUView(lookupWGPUView(abstractView));
+    if (!view) return;
+    if (auto container = view->container.lock())
+        view->webKitMenuKey.set(container->window, callback);
 }
 
 // Called on the native event thread by the UI host, outside the UI core lock.

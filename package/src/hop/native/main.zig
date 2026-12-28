@@ -1342,11 +1342,22 @@ fn read(name: []const u8) ![]u8 {
 }
 
 fn installTray() !void {
-    if (show.len > 0) {
-        if (title.len > 0) try items.insert(a, 0, .{ .label = show, .action = "@show" });
+    const os = @import("builtin").os.tag;
+    const label = managed_updates.trayLabel(os, managed_controls, title.len != 0 and translucent, show, trays.hasTrays());
+    if (label.len > 0) {
+        if (title.len > 0) try items.insert(a, 0, .{ .label = label, .action = "@show" });
         try items.append(a, .{ .label = "Quit", .action = "@quit" });
-        const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
-        tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
+        const icon = try resource(if (os == .windows) "icon.ico" else "icon.png");
+        defer a.free(icon);
+        var icon_present = true;
+        if (os == .macos and managed_controls) {
+            std.Io.Dir.cwd().access(eb.defaultIo(), icon, .{}) catch {
+                icon_present = false;
+            };
+        }
+        const tooltip = try a.dupeSentinel(u8, managed_updates.trayTitle(os, managed_controls, icon_present, app_info.name), 0);
+        defer a.free(tooltip);
+        tray_id = core.symbols.create_tray(tooltip.ptr, icon.ptr, false, 22, 22, onTray);
         if (tray_id == 0 and (title.len == 0 or @import("builtin").os.tag == .macos)) return error.NoTray;
         managed_tray = managed_controls and tray_id != 0 and (title.len == 0 or translucent);
         dirty = true;
