@@ -71,6 +71,9 @@ pub fn stats(self: *Queue, io: std.Io) Stats {
 pub fn enqueue(self: *Queue, io: std.Io, entry: Message) void {
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
+    // Reuse a substantial consumed prefix before growing a busy queue.
+    // Compacting for every free slot would copy the backlog on every push.
+    if (self.entries.items.len == self.entries.capacity and self.head >= 1024) self.compactLocked();
     self.entries.append(self.allocator, entry) catch {
         self.allocator.free(entry.message);
         return;
@@ -128,8 +131,13 @@ fn consumeLocked(self: *Queue, count: usize) void {
         self.drainPipeLocked();
         return;
     }
-    if (self.head < 1024 and self.head * 2 < len) return;
-    const remaining = len - self.head;
+    // During a drain, move at most as many entries as we just consumed.
+    // Moving the entire suffix every 1024 messages made a large burst quadratic.
+    if (self.head >= len - self.head) self.compactLocked();
+}
+
+fn compactLocked(self: *Queue) void {
+    const remaining = self.entries.items.len - self.head;
     std.mem.copyForwards(Message, self.entries.items[0..remaining], self.entries.items[self.head..]);
     self.entries.shrinkRetainingCapacity(remaining);
     self.head = 0;
@@ -469,4 +477,50 @@ test "host queue counts accepted messages and retries a failed batch without dro
     , batch);
     try t.expectEqual(1, q.stats(t.io).enqueued);
     try t.expectEqual(0, q.stats(t.io).pending);
+}
+
+test "draining a burst preserves FIFO and moves at most one burst worth of entries" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var q: Queue = .{ .allocator = arena.allocator() };
+    defer q.deinit();
+
+    const count = 8192;
+    for (0..count) |i| q.pushTest(@intCast(i), "payload");
+    var moved: usize = 0;
+    for (0..count) |i| {
+        const entry = q.pop(t.io).?;
+        defer q.allocator.free(entry.message);
+        try t.expectEqual(i, entry.webviewId);
+        try t.expectEqualStrings("payload", entry.message);
+        if (q.head == 0) moved += q.entries.items.len;
+    }
+    try t.expect(moved <= count);
+    try t.expect(q.pop(t.io) == null);
+}
+
+test "a producer reuses a consumed prefix before growing a full queue" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var q: Queue = .{ .allocator = arena.allocator() };
+    defer q.deinit();
+
+    try q.entries.ensureTotalCapacityPrecise(q.allocator, 4096);
+    const capacity = q.entries.capacity;
+    for (0..capacity) |i| q.pushTest(@intCast(i), "first");
+    for (0..4) |_| {
+        const batch = (try q.popBatch(t.io, 256)).?;
+        q.allocator.free(batch);
+    }
+    for (capacity..capacity + 1024) |i| q.pushTest(@intCast(i), "second");
+    try t.expectEqual(capacity, q.entries.capacity);
+    for (1024..capacity + 1024) |i| {
+        const entry = q.pop(t.io).?;
+        defer q.allocator.free(entry.message);
+        try t.expectEqual(i, entry.webviewId);
+        try t.expectEqualStrings(if (i < capacity) "first" else "second", entry.message);
+    }
+    try t.expect(q.pop(t.io) == null);
 }
