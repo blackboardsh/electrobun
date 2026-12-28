@@ -7,8 +7,7 @@ import { createSessionNetwork } from "./sessionNetwork";
 import { createSecrets } from "./secrets";
 import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
-import { closeSync } from "node:fs";
-import { Socket } from "node:net";
+import { watchHostMessages } from "./hostMessageWake";
 import electrobunEventEmitter from "../events/eventEmitter";
 import ElectrobunEvent from "../events/event";
 import {
@@ -1477,10 +1476,11 @@ const readOwnedRuntimeCallbackPayload = (messagePointer: Pointer): string => {
 	}
 };
 
+let hostMessagesStopped = false;
 let scheduledHostMessageDrain: ReturnType<typeof setTimeout> | undefined;
 
 const scheduleHostMessageDrain = (delay: number) => {
-	if (scheduledHostMessageDrain !== undefined) {
+	if (hostMessagesStopped || scheduledHostMessageDrain !== undefined) {
 		return;
 	}
 
@@ -1491,7 +1491,7 @@ const scheduleHostMessageDrain = (delay: number) => {
 };
 
 const drainQueuedHostMessages = () => {
-	if (!core) {
+	if (!core || hostMessagesStopped) {
 		return;
 	}
 
@@ -1559,58 +1559,38 @@ const drainQueuedHostMessages = () => {
 	scheduleHostMessageDrain(0);
 };
 
-let hostMessagePollingStarted = false;
-const startHostMessagePolling = (error?: unknown) => {
-	if (hostMessagePollingStarted) {
+const hostWakeSymbols = optionalSymbols(coreFileName, {
+	setHostMessageWakeHandler: { args: [FFIType.ptr, FFIType.bool], returns: FFIType.u32 },
+});
+
+// Keep the callback rooted through worker teardown. A native invocation
+// queued before unregistering can still reach the stopped observer.
+let hostWake: JSCallback | undefined;
+let stopHostObserver: (() => void) | undefined;
+function attachHostWake(wake: () => void) {
+	const api = hasFFI && !isCarrotWorker ? hostWakeSymbols() : undefined;
+	if (!api) return;
+	const callback = new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	if (!callback.ptr || api.setHostMessageWakeHandler(callback.ptr, true) !== 0) {
+		callback.close();
 		return;
 	}
-	hostMessagePollingStarted = true;
-	const code =
-		error && typeof error === "object" && "code" in error
-			? String((error as { code?: unknown }).code)
-			: "";
-	if (error && code !== "EAGAIN") {
-		console.error("host message wakeup stream failed, falling back to polling:", error);
-	}
-	setInterval(drainQueuedHostMessages, 16);
-	drainQueuedHostMessages();
-};
+	hostWake = callback;
+	return () => {
+		if (hostWake?.ptr) api.setHostMessageWakeHandler(hostWake.ptr, false);
+	};
+}
+
+function stopHostMessages() {
+	if (hostMessagesStopped) return;
+	hostMessagesStopped = true;
+	if (scheduledHostMessageDrain !== undefined) clearTimeout(scheduledHostMessageDrain);
+	stopHostObserver?.();
+}
 
 if (core) {
-	const wakeupReadFd = core_.symbols.getHostMessageWakeupReadFD();
-	// Cottontail exposes a Bun compatibility version as well as its own identity.
-	const isRealBunRuntime = typeof process.versions?.["cottontail"] !== "string"
-		&& typeof process.versions?.bun === "string";
-
-	if (isRealBunRuntime) {
-		startHostMessagePolling();
-	} else if (typeof wakeupReadFd === "number" && wakeupReadFd >= 0) {
-		const ownedFd = core_.symbols.duplicateHostMessageWakeupReadFD();
-		let wakeupStream: Socket | undefined;
-		try {
-			if (ownedFd < 0) throw new Error("could not duplicate host message readiness descriptor");
-			// A pipe needs readiness-based reads: fs.ReadStream can report EAGAIN
-			// on an idle pipe, or interpret a short notification read as EOF.
-			wakeupStream = new Socket({ fd: ownedFd, readable: true, writable: false });
-			wakeupStream.on("data", () => {
-				drainQueuedHostMessages();
-			});
-			wakeupStream.on("error", (error) => {
-				wakeupStream?.destroy();
-				startHostMessagePolling(error);
-			});
-			wakeupStream.on("end", () => startHostMessagePolling());
-			wakeupStream.on("close", () => startHostMessagePolling());
-		} catch (error) {
-			if (wakeupStream) wakeupStream.destroy();
-			else if (ownedFd >= 0) { try { closeSync(ownedFd); } catch {} }
-			startHostMessagePolling(error);
-		}
-	} else {
-		startHostMessagePolling();
-	}
-
-	drainQueuedHostMessages();
+	stopHostObserver = watchHostMessages(process.versions, core_.symbols, drainQueuedHostMessages, attachHostWake);
+	process.once("exit", stopHostMessages);
 }
 
 const _ffiImpl = {
@@ -2422,6 +2402,7 @@ const _ffiImpl = {
 			trayControls.stop();
 			stopViewLifecycle();
 			stopLaunchEvents();
+			stopHostMessages();
 			shutdownUpdater();
 			core_.symbols.quitGracefully(params.code, params.timeoutMs);
 		},
@@ -2982,6 +2963,7 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	stopHostMessages();
 	// NativeWrapper.forceExit bypasses Core and can race sidecar cleanup.
 	forceExitWithSidecars();
 	fileDrag.stop();

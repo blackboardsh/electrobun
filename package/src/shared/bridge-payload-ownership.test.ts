@@ -27,16 +27,13 @@ describe("bridge callback payload ownership", () => {
 
 	it("drains host messages across the runtime boundary in bounded batches", () => {
 		const core = read("core/main.zig");
+		const queue = read("core/host_queue.zig");
 		const runtime = read("sdks/main/proc/native.ts");
 
 		expect(core).toContain("export fn popQueuedHostMessageBatch(");
-		expect(core).toContain("host_message_batch_count_limit: usize = 256");
-		expect(core).toContain(
-			"host_message_batch_raw_byte_limit: usize = 1024 * 1024",
-		);
-		expect(core).toContain(
-			"host_message_batch_error_length: u32 = std.math.maxInt(u32)",
-		);
+		expect(queue).toContain("batch_count_limit: usize = 256");
+		expect(queue).toContain("batch_raw_byte_limit: usize = 1024 * 1024");
+		expect(queue).toContain("batch_error_length: u32 = std.math.maxInt(u32)");
 		expect(runtime).toContain("popQueuedHostMessageBatch(");
 		expect(runtime).toContain("HOST_MESSAGE_BATCHES_PER_TURN = 4");
 		expect(runtime).toContain(
