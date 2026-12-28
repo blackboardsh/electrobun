@@ -1,6 +1,8 @@
 #pragma once
 
 #include "windows_osr_dpi_probe.h"
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 
 // Disposable Windows CI diagnostic. No display reconfiguration, global DPI
 // changes, explicit CEF resize or synthetic paint. Both test HWNDs are ours.
@@ -29,33 +31,48 @@ static void navigation(uint32_t id, uint32_t phase, const char* page, int32_t st
 }
 
 struct Screen {
+    bool stacked = false;
+    COLORREF below = CLR_INVALID;
     COLORREF control = CLR_INVALID, clear = CLR_INVALID, opaque = CLR_INVALID, half = CLR_INVALID;
 };
 
-// Read four isolated pixels including a control just outside the layered
-// window. CAPTUREBLT includes the alpha-composited foreground, unlike
-// PrintWindow or looking only at the CEF DIB.
+// Read only the fixture's pixels after DWM has composed the new frame.
+// Check the exposed matte both to the left and directly below the blend.
 static Screen sample(HWND owner, HWND matte, int width, int height) {
     Screen result;
+    const HRESULT flush = DwmFlush();
+    const bool adjacent = GetWindow(owner, GW_HWNDNEXT) == matte;
+    if (FAILED(flush) || !adjacent) {
+        std::fprintf(stderr, "OSR composition flush=%08lx adjacent=%d\n", static_cast<DWORD>(flush), int(adjacent));
+        return result;
+    }
     const int y = origin + height / 2;
-    const auto belongs = [&](int x, HWND target) {
-        return GetAncestor(WindowFromPoint({x, y}), GA_ROOT) == target;
-    };
-    if (!belongs(origin - 8, matte) || !belongs(origin + width / 2, owner)) return result;
+    const POINT control{origin - 8, y}, below{origin + 3 * width / 4, origin + height + 8};
+    const POINT clear{origin + width / 4, y}, opaque{origin + width / 2, y}, half{origin + 3 * width / 4, y};
+    const auto root = [](POINT p) { return GetAncestor(WindowFromPoint(p), GA_ROOT); };
+    const HWND through = root(clear);
+    const bool covered = root(control) != matte || root(below) != matte || root(opaque) != owner ||
+        root(half) != owner || (through != matte && through != owner);
+    if (covered) {
+        std::fprintf(stderr, "OSR composition sample obscured, skipped pixel reads\n");
+        return result;
+    }
+    result.stacked = true;
     HDC desktop = GetDC(nullptr);
     if (!desktop) return result;
     HDC copy = CreateCompatibleDC(desktop);
     HBITMAP pixel = CreateCompatibleBitmap(desktop, 1, 1);
     HGDIOBJ previous = copy && pixel ? SelectObject(copy, pixel) : nullptr;
     if (previous) {
-        const auto read = [&](int offset) -> COLORREF {
-            return BitBlt(copy, 0, 0, 1, 1, desktop, origin + offset, y, SRCCOPY | CAPTUREBLT)
+        const auto read = [&](POINT p) -> COLORREF {
+            return BitBlt(copy, 0, 0, 1, 1, desktop, p.x, p.y, SRCCOPY | CAPTUREBLT)
                 ? GetPixel(copy, 0, 0) : CLR_INVALID;
         };
-        result.control = read(-8);
-        result.clear = read(width / 4);
-        result.opaque = read(width / 2);
-        result.half = read(3 * width / 4);
+        result.control = read(control);
+        result.below = read(below);
+        result.clear = read(clear);
+        result.opaque = read(opaque);
+        result.half = read(half);
         SelectObject(copy, previous);
     }
     if (pixel) DeleteObject(pixel);
@@ -89,19 +106,27 @@ static void check(HMODULE module, Init init, State state, Drained drained) {
         if (!background.hbrBackground || !RegisterClassW(&background)) return;
         matte = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, background.lpszClassName, L"",
             WS_POPUP, origin - 16, origin - 16, 672, 416, nullptr, nullptr, background.hInstance, nullptr);
-        if (matte) {
-            ShowWindow(matte, SW_SHOWNOACTIVATE);
-            UpdateWindow(matte);
-        }
     });
-    require(matte && IsWindowVisible(matte), "Show OSR test backing window");
+    require(matte != nullptr, "Create OSR test backing window");
     unsigned failures = 0;
     for (bool full : {false, true}) {
         const uint32_t id = full ? 82 : 81;
         HWND owner = create(id, origin, origin, 320, 192, 0, "hidden", true, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-        require(owner && SetWindowPos(owner, HWND_TOP, origin, origin, 320, 192,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE), "Show borderless transparent Electrobun owner");
+        require(owner != nullptr, "Create borderless transparent Electrobun owner");
+        // Keep these two temporary popups adjacent without activating either.
+        // An unrelated window between them would show through transparent pixels.
+        bool stacked = false;
+        outputTest::onUI(module, [&] {
+            constexpr UINT flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if (!SetWindowPos(matte, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE)) return;
+            UpdateWindow(matte);
+            GdiFlush();
+            stacked = SetWindowPos(owner, HWND_TOPMOST, origin, origin, 320, 192, flags) &&
+                SetWindowPos(matte, owner, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE) &&
+                IsWindowVisible(matte) && GetWindow(owner, GW_HWNDNEXT) == matte;
+        });
+        require(stacked, "Place the private matte immediately behind the OSR window");
         // CEF already bootstraps about:blank. Request the fixture once through
         // the normal initial URL path and await its own navigation events.
         subscribe(navigation);
@@ -131,33 +156,33 @@ static void check(HMODULE module, Init init, State state, Drained drained) {
             first = false;
             Screen screen{};
             RECT bounds{};
-            bool frame = false, composition = false;
+            bool frame = false;
             do {
                 Sleep(32);
                 outputTest::onUI(module, [&] {
                     ok = probe(id, 0, &now) && GetWindowRect(owner, &bounds);
-                    if (ok && now.frame > before.frame && now.width == width && now.height == height)
-                        screen = sample(owner, matte, width, height);
                 });
                 require(ok, "Observe real OSR paint and window dimensions");
                 frame = now.frame > before.frame && now.dipWidth == 320 && now.dipHeight == 192 &&
                     now.width == width && now.height == height && now.uploaded && EqualRect(&bounds, &suggested) &&
                     now.clear == 0 && now.opaque == (0xff002040u | (dpi << 16)) &&
                     (now.half == 0x80808080u || now.half == 0x7f7f7f7fu);
-                composition = nearColor(screen.control, matteColor) && nearColor(screen.clear, matteColor) &&
-                    nearColor(screen.opaque, RGB(dpi, 32, 64)) && nearColor(screen.half, RGB(144, 160, 176));
-            } while (!(frame && composition) && GetTickCount64() < deadline);
+            } while (!frame && GetTickCount64() < deadline);
+            if (frame) outputTest::onUI(module, [&] { screen = sample(owner, matte, width, height); });
+            const bool composition = screen.stacked && nearColor(screen.below, matteColor) &&
+                nearColor(screen.control, matteColor) && nearColor(screen.clear, matteColor) &&
+                nearColor(screen.opaque, RGB(dpi, 32, 64)) && nearColor(screen.half, RGB(144, 160, 176));
             std::fprintf(stderr,
                 "OSR DPI mode=%s actual=%u injected=%u css=%u screenQueries=%u->%u seq=%u->%u "
                 "viewport=%dx%d paint=%dx%d owner=(%ld,%ld) %ldx%ld "
                 "upload=%d error=%lu DIB_ARGB=%08x/%08x/%08x screen_BGR=%08lx/%08lx/%08lx/%08lx "
-                "frame=%d composition=%d\n",
+                "stacked=%d below_BGR=%08lx frame=%d composition=%d\n",
                 full ? "auto" : "fixed", GetDpiForWindow(owner), dpi,
                 (now.opaque & 0xff00ffffu) == 0xff002040u ? (now.opaque >> 16) & 255u : 0u,
                 before.screenQueries, now.screenQueries, before.frame, now.frame, now.dipWidth, now.dipHeight,
                 now.width, now.height, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
                 now.uploaded, now.error, now.clear, now.opaque, now.half, screen.control, screen.clear, screen.opaque,
-                screen.half, int(frame), int(composition));
+                screen.half, int(screen.stacked), screen.below, int(frame), int(composition));
             if (!frame || !composition) ++failures;
         }
         outputTest::onUI(module, [&] { SendMessageW(owner, WM_CLOSE, 0, 0); });
