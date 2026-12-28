@@ -1473,6 +1473,102 @@ test("impact and sidecar contracts require the actual Node step in a matching wo
 	}
 });
 
+test("managed Zig restore follows only its active release, VM and hosted smoke jobs", () => {
+	const dir = ".github/actions/managed-compiler/";
+	const action = dir + "action.yml";
+	const pin = dir + "electrobun.config.ts";
+	const cache = dir + "cache.mjs";
+	const workflow = name => ".github/workflows/" + name + ".yml";
+	const flows = ["release", "test-vm", "desktop-smoke", "source-desktop-smoke", "packaged-sidecars"].map(workflow);
+	const current = trackedFiles(...flows, pin, cache, action, "scripts/desktop-smoke/run.mjs", "scripts/desktop-smoke/source-run.mjs",
+		"package/hutch.config.ts", "package/scripts/test-vm.ts", src + "hop/native/test-sidecars.mjs",
+		src + "hop/native/test-sidecars.test.mjs", "package/scripts/packaged-sidecars/parents.mjs");
+	// The standalone workflow initially used setup-zig, even though it
+	// imported the same test-sidecars module as the release build.
+	const invocation = "uses: ./.github/actions/managed-compiler";
+	current.files.set(flows[4], current.files.get(flows[4]).replace(invocation, "uses: mlugg/setup-zig@v2"));
+	const old = { revision: "commented", files: new Map(current.files) };
+	for (const flow of flows) old.files.set(flow, current.files.get(flow).replaceAll(invocation, "# " + invocation));
+	const all = ["linux", "macos", "win"];
+	for (const input of [pin, cache, action]) {
+		assert.deepEqual(analyze(old, old, [input]).recommendations, [], input);
+		for (const [a, b] of [[old, current], [current, old]]) {
+			const r = analyze(a, b, [input]);
+			for (const suite of ["test:vm", "architecture-checks", "spark-sidecars", "desktop-smoke"]) {
+				assert.deepEqual(targets(r, suite), suite === "desktop-smoke" ? ["macos", "win"] : all, input);
+				const hit = r.recommendations.find(item => item.suite === suite);
+				assert.equal(hit.revision, current.revision);
+				assert.deepEqual(hit.chain, [pin, cache, action].slice([pin, cache, action].indexOf(input)));
+			}
+			for (const suite of ["source-desktop-smoke", "spark-kitchen", "packaged-parents", "zig-cache"])
+				assert.deepEqual(targets(r, suite), [], input);
+			assert.ok(r.fallback.includes("Unknown, build or policy input: " + input));
+		}
+	}
+	const withoutPlan = { ...current, files: new Map(current.files).set(action, "# node \"$GITHUB_ACTION_PATH/cache.mjs\" plan") };
+	assert.deepEqual(targets(analyze(old, withoutPlan, [pin]), "test:vm"), []);
+	const ungated = { ...current, files: new Map(current.files)
+		.set(flows[2], current.files.get(flows[2]).replaceAll("if: runner.environment == 'github-hosted'", "")) };
+	assert.deepEqual(targets(analyze(ungated, ungated, [cache]), "desktop-smoke"), all);
+});
+
+test("managed Zig separates warming contracts, generated lock checks and packaged cold starts", () => {
+	const dir = ".github/actions/managed-compiler/";
+	const action = dir + "action.yml";
+	const cache = dir + "cache.mjs";
+	const contract = dir + "cache.test.mjs";
+	const lock = dir + ".hutch/dependencies.lock";
+	const warm = ".github/workflows/zig-cache.yml";
+	const packaged = ".github/workflows/packaged-sidecars.yml";
+	const parent = "package/scripts/packaged-sidecars/parents.mjs";
+	const helper = "package/scripts/packaged-sidecars/helpers.mjs";
+	const hutch = dir + "hutch.config.ts";
+	const build = dir + "build.zig";
+	const uses = "uses: ./.github/actions/managed-compiler";
+	const all = ["linux", "macos", "win"];
+	const current = trackedFiles(warm, action, cache, contract, hutch, build, parent, helper, packaged);
+	current.inputPaths = new Set([lock, "unrelated/hutch.lock"]);
+	// Also exercise the new call shape when testing the planner on older
+	// revisions that only ship the warm-job form of the action.
+	if (!current.files.get(action).includes("inputs.add-to-path")) {
+		current.files.set(packaged, "- " + uses + "\n  with:\n    add-to-path: 'true'\n" + current.files.get(packaged));
+		current.files.set(action, current.files.get(action).replace("inputs.seed == 'true'",
+			"(inputs.seed == 'true' || inputs.add-to-path == 'true')"));
+	}
+	const restore = { ...current, revision: "restore", files: new Map(current.files)
+		.set(packaged, current.files.get(packaged).replace("add-to-path: 'true'", "add-to-path: 'false'")) };
+	const inactive = { ...current, revision: "removed", files: new Map(current.files) };
+	inactive.files.delete(packaged);
+	inactive.files.delete(warm);
+	for (const input of [action, cache, hutch, build, lock, contract]) {
+		assert.deepEqual(targets(analyze(inactive, inactive, [input]), "zig-cache"), []);
+		for (const [a, b] of [[inactive, current], [current, inactive]]) {
+			const r = analyze(a, b, [input]);
+			assert.deepEqual(targets(r, "zig-cache"), all, input);
+			assert.deepEqual(targets(r, "test:vm"), []);
+			for (const suite of ["packaged-parents", "packaged-helpers"]) {
+				assert.deepEqual(targets(r, suite), input === contract ? [] : all, input);
+				if (input === hutch || input === build)
+					assert.deepEqual(r.recommendations.find(hit => hit.suite === suite).chain, [input, lock, suite === "packaged-parents" ? parent : helper]);
+				assert.deepEqual(targets(analyze(restore, restore, [input]), suite), [action, cache].includes(input) ? all : [], input);
+			}
+			assert.equal(r.requiredCoverage, "full");
+		}
+	}
+	const noTests = { ...current, files: new Map(current.files).set(warm, current.files.get(warm).replace("node --test", "# node --test")) };
+	assert.deepEqual(targets(analyze(noTests, noTests, [contract]), "zig-cache"), []);
+	assert.deepEqual(analyze(current, current, ["unrelated/hutch.lock"]).recommendations, []);
+});
+
+test("the managed Hutch pin reaches the real release pin contract without aliasing other manifests", () => {
+	const pin = ".github/actions/managed-compiler/hutch.config.ts";
+	const contract = "package/scripts/verify-release-toolchain.test.mjs";
+	const tree = trackedFiles(pin, contract, "package/hutch.config.ts", "package/scripts/dev.test.ts");
+	const r = analyze(tree, tree, [pin]);
+	assert.deepEqual(r.recommendations.find(s => s.suite === "test:version-bump").chain, [pin, contract]);
+	assert.equal(r.testFiles.includes("package/scripts/dev.test.ts"), false);
+});
+
 test("Namespace contracts follow cache preparation separately from VM and architecture checks", () => {
 	const action = ".github/actions/namespace-build-cache/action.yml";
 	const shared = "package/scripts/namespace-build-cache.test.mjs";
