@@ -40,6 +40,56 @@ pub fn encodeBatch(a: Allocator, entries: []const Message, raw_bytes: usize) ![:
     return output.toOwnedSliceSentinel(0);
 }
 
+// All three variable fields are standard Base64. Its alphabet and padding
+// never need JSON escaping. Write into the final queue allocation directly.
+// The transport bounds its input to 32 MiB before building a packet.
+pub fn encodePacket(a: Allocator, data: []const u8, iv: []const u8, tag: []const u8) ![]u8 {
+    const encoder = std.base64.standard.Encoder;
+    const prefixes = .{ "{\"encryptedData\":\"", "\",\"iv\":\"", "\",\"tag\":\"" };
+    const fields = .{ data, iv, tag };
+    const end = "\"}";
+    var size: usize = end.len;
+    inline for (prefixes, fields) |prefix, bytes| size += prefix.len + encoder.calcSize(bytes.len);
+    const output = try a.alloc(u8, size);
+    var rest = output;
+    inline for (prefixes, fields) |prefix, bytes| {
+        @memcpy(rest[0..prefix.len], prefix);
+        rest = rest[prefix.len..];
+        const encoded = encoder.encode(rest, bytes);
+        rest = rest[encoded.len..];
+    }
+    @memcpy(rest, end);
+    return output;
+}
+
+test "outgoing packet matches standard JSON with a single exact allocation" {
+    const t = std.testing;
+    const enc = std.base64.standard.Encoder;
+    var input: [4097]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @truncate(i + 251);
+    const iv = input[10..22];
+    const tag = input[54..70];
+    var data_text: [enc.calcSize(input.len)]u8 = undefined;
+    var iv_text: [enc.calcSize(iv.len)]u8 = undefined;
+    var tag_text: [enc.calcSize(tag.len)]u8 = undefined;
+    for ([_]usize{ 0, 1, 2, 3, 4, 15, 16, 17, 255, 4096, 4097 }) |n| {
+        const expected = try std.json.Stringify.valueAlloc(t.allocator, .{
+            .encryptedData = enc.encode(&data_text, input[0..n]),
+            .iv = enc.encode(&iv_text, iv),
+            .tag = enc.encode(&tag_text, tag),
+        }, .{});
+        defer t.allocator.free(expected);
+        var storage = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+        const output = try encodePacket(storage.allocator(), input[0..n], iv, tag);
+        defer storage.allocator().free(output);
+        try t.expectEqualStrings(expected, output);
+        try t.expectEqual(1, storage.allocations);
+        try t.expectEqual(expected.len, storage.allocated_bytes);
+    }
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, encodePacket(failing.allocator(), &input, iv, tag));
+}
+
 test "queued messages outlive borrowed frames and consume owned frames without a second allocation" {
     const t = std.testing;
     const a = t.allocator;

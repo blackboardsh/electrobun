@@ -1436,13 +1436,6 @@ fn decodeBase64Alloc(input: []const u8) ![]u8 {
     return decoded;
 }
 
-fn encodeBase64Alloc(input: []const u8) ![]u8 {
-    const encoded_len = std.base64.standard.Encoder.calcSize(input.len);
-    const encoded = try allocator.alloc(u8, encoded_len);
-    _ = std.base64.standard.Encoder.encode(encoded, input);
-    return encoded;
-}
-
 fn parseRequestHeaderValue(headers: []const u8, header_name: []const u8) ?[]const u8 {
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
     _ = lines.next();
@@ -1794,18 +1787,7 @@ fn encryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     var tag: [Aes256Gcm.tag_length]u8 = undefined;
     Aes256Gcm.encrypt(ciphertext, &tag, message_json, "", nonce, secret_key);
 
-    const encrypted_data_b64 = try encodeBase64Alloc(ciphertext);
-    defer allocator.free(encrypted_data_b64);
-    const nonce_b64 = try encodeBase64Alloc(&nonce);
-    defer allocator.free(nonce_b64);
-    const tag_b64 = try encodeBase64Alloc(&tag);
-    defer allocator.free(tag_b64);
-
-    return try std.json.Stringify.valueAlloc(allocator, .{
-        .encryptedData = encrypted_data_b64,
-        .iv = nonce_b64,
-        .tag = tag_b64,
-    }, .{});
+    return PendingHostMessage.encodePacket(allocator, ciphertext, &nonce, &tag);
 }
 
 fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![:0]u8 {
