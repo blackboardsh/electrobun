@@ -484,6 +484,8 @@ const KeyframeRun = struct {
     name: []const u8,
     anim: props.Animation,
     start: f64,
+    paused_since: ?f64 = null,
+    restyled: bool = true,
     /// computed style at each keyframe (allocated in `arena`)
     frames: []const struct { offset: f32, style: Style, timing: ?props.Timing },
     props_used: []const PropId,
@@ -682,6 +684,7 @@ pub const Animator = struct {
             for (a.keyframes.items) |k| if (k.node == id and std.mem.eql(u8, k.name, an.name)) {
                 exists = true;
                 k.anim = an; // duration/iteration changes apply live
+                k.restyled = true;
             };
             if (exists and listed(old_anims, an.name)) continue;
             if (exists) continue;
@@ -698,6 +701,7 @@ pub const Animator = struct {
     fn startKeyframes(a: *Animator, id: NodeId, an: props.Animation, kf: *const sheet_mod.Keyframes, base: *const Style) !void {
         const run = try a.gpa.create(KeyframeRun);
         run.* = .{ .node = id, .name = undefined, .anim = an, .start = a.now, .frames = &.{}, .props_used = &.{}, .arena = std.heap.ArenaAllocator.init(a.gpa) };
+        if (an.play_state == .paused) run.paused_since = run.start;
         errdefer {
             run.arena.deinit();
             a.gpa.destroy(run);
@@ -749,7 +753,7 @@ pub const Animator = struct {
     /// Whether anything is animating (the host should keep producing frames).
     pub fn active(a: *const Animator) bool {
         for (a.running.items) |r| if (!r.done and !r.resting) return true;
-        for (a.keyframes.items) |k| if (!k.finished) return true;
+        for (a.keyframes.items) |k| if (!k.finished and k.anim.play_state == .running and k.anim.duration > 0) return true;
         return false;
     }
 
@@ -842,10 +846,17 @@ pub const Animator = struct {
         const node = a.doc.get(k.node) orelse return;
         const ns = style_mod.get(node) orelse return;
         const an = k.anim;
+        // A paused run can go arbitrarily long without a host tick. Freeze
+        // its sample time and move the origin once when playback resumes.
         if (an.play_state == .paused) {
-            k.start += now - a.now;
+            if (k.paused_since == null) k.paused_since = now;
+        } else if (k.paused_since) |since| {
+            k.start += now - since;
+            k.paused_since = null;
         }
-        const elapsed: f32 = @floatCast(now - k.start - an.delay);
+        const elapsed: f32 = @floatCast((k.paused_since orelse now) - k.start - an.delay);
+        const invalidate = k.restyled or k.paused_since == null;
+        k.restyled = false;
         if (an.duration <= 0) return;
         var iter = elapsed / an.duration;
         if (elapsed < 0) {
@@ -890,8 +901,10 @@ pub const Animator = struct {
         for (k.props_used) |prop| {
             const va = read(&f0.style, prop) orelse continue;
             const vb = read(&f1.style, prop) orelse continue;
+            // Rebuild any slices borrowed from the reset frame arena even
+            // for a held sample. Its pixels only change on a restyle.
             write(&ns.s, prop, Value.lerp(va, vb, eased, fa));
-            a.markDirty(k.node, prop);
+            if (invalidate) a.markDirty(k.node, prop);
         }
     }
 };

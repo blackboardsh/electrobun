@@ -991,6 +991,108 @@ test "reduced motion preserves authored keyframes, springs and caret deadlines" 
     try t.expect(ui.wantsFrames());
 }
 
+test "paused CSS keyframes hold their sample without frames and resume through the finite end" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes grow {
+        \\   from { width: 100px; transform: translateX(0px) }
+        \\   to { width: 200px; transform: translateX(40px) }
+        \\ }
+        \\ #b { height: 10px; animation: grow 4s linear forwards }
+        \\ #b.held { animation: grow 4s linear forwards paused }</style>
+        \\<div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    try t.expectApproxEqAbs(@as(f32, 125), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try ui.doc.setAttribute(b, "class", "held");
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    // Other host updates can reset the frame arena while the run is paused.
+    for ([_]f64{ 2, 8, 64 }) |now| {
+        ui.tick(now);
+        try t.expect(!try ui.update());
+        try t.expectApproxEqAbs(@as(f32, 125), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+        try t.expectApproxEqAbs(@as(f32, 10), style_mod.of(ui.doc, b).transform[0].translate.x.px, 0.01);
+        try t.expect(!ui.wantsFrames());
+    }
+    // No ticks at all between the last paused frame and resuming.
+    try ui.doc.setAttribute(b, "class", "");
+    ui.tick(100);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    try t.expectApproxEqAbs(@as(f32, 125), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    ui.tick(102);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 175), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    ui.tick(103);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(!ui.wantsFrames());
+}
+
+test "a paused animation leaves its sibling running and stays asleep when the sibling finishes" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ @keyframes grow { from { width: 100px } to { width: 200px } }
+        \\ #b { height: 10px; animation: fade 4s linear infinite, grow 2s linear forwards }
+        \\ @media (prefers-reduced-motion: reduce) {
+        \\   #b { animation: fade 4s linear infinite paused, grow 2s linear forwards }
+        \\ }</style><div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    ui.tick(0.5);
+    _ = try ui.update();
+    try t.expect(ui.setReducedMotion(true));
+    _ = try ui.update();
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.875), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 150), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(ui.wantsFrames());
+    ui.tick(2);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.875), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(!ui.wantsFrames());
+    try t.expect(ui.setReducedMotion(false));
+    ui.tick(10);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    ui.tick(10.5);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.75), style_mod.of(ui.doc, b).opacity, 0.01);
+}
+
+test "an initially paused animation retains its delay and zero-duration runs never request frames" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ #b { animation: fade 4s linear 2s backwards paused }
+        \\ #b.play { animation: fade 4s linear 2s backwards }
+        \\ #zero { animation: fade 0s infinite }</style>
+        \\<div id="b"></div><div id="zero"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try t.expect(!ui.wantsFrames());
+    try ui.doc.setAttribute(b, "class", "play");
+    ui.tick(100);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    ui.tick(101);
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, b).opacity);
+    ui.tick(103);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.75), style_mod.of(ui.doc, b).opacity, 0.01);
+}
+
 test "finished animations restore cascaded values without a restyle trigger" {
     const ui = try testUi(
         \\<style>body { margin: 0 }
