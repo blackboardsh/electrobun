@@ -25,20 +25,42 @@ ROLES = ("baseline", "candidate")
 MODE = "bun"
 BACKEND = "webkitgtk-native"
 MARKER = b"BUNVIEW "
+GAPS = (42, 50, 58)
+# All permutations. On this cycle every ordered transition, including a
+# repeat, occurs twice. Rotate the starting triplet between paired launches.
+CYCLE = (42, 50, 58, 58, 42, 50, 50, 42, 58, 58, 50, 42, 42, 58, 50, 50, 58, 42)
+GAP_FIELDS = ("actualGapMs", "dispatchToReceiptMs", "receiptIntervalMs", "eventToDomMs", "bunAdvanceToReportMs")
+
+
+def schedule(multigap, index):
+    if not multigap:
+        return (50,) * 20
+    offset = (index // 2 * 3) % len(CYCLE)
+    return CYCLE[offset:] + CYCLE[:offset]
+
+
+def valid_time(ms):
+    return type(ms) in (int, float) and math.isfinite(ms) and ms >= 0
 
 
 def validate(message, expected, pid=None):
     data = message["packet"]
     check(data["kind"] != "error", f"Page reported {data}")
-    check(message["sequence"] == expected, f"Unexpected Bun sequence: {message}")
+    check(type(message["sequence"]) is int and message["sequence"] == expected, f"Unexpected Bun sequence: {message}")
     if expected == 0:
         check(data["kind"] == "ready" and "AppleWebKit/" in data["userAgent"], "No WebKit readiness")
         check(type(message["pid"]) is int and message["pid"] > 1, "Missing Bun PID")
         return
-    check(message["pid"] == pid and data["kind"] == "click" and data["id"] == expected
+    check(message["pid"] == pid and data["kind"] == "click" and type(data["id"]) is int and data["id"] == expected
           and data["text"] == f"Value {17 * expected + 3}", f"Unexpected button response: {message}")
-    duration = data["eventToDomMs"]
-    check(type(duration) in (int, float) and math.isfinite(duration) and duration >= 0, "Invalid DOM time")
+    check(all(valid_time(data.get(key)) for key in ("eventAtMs", "domAtMs", "eventToDomMs")) and
+          data["domAtMs"] >= data["eventAtMs"] and
+          math.isclose(data["domAtMs"] - data["eventAtMs"], data["eventToDomMs"], abs_tol=1e-6),
+          "Invalid DOM time")
+    host = message.get("host")
+    check(isinstance(host, dict) and type(host.get("id")) is int and host["id"] == expected and
+          valid_time(host.get("advanceMs")) and valid_time(host.get("reportMs")) and
+          host["reportMs"] >= host["advanceMs"], "Missing or invalid Bun handler timing")
 
 
 class Receipts:
@@ -87,31 +109,43 @@ def target(display, pid):
     check(root.query_pointer().child == window, "Button window does not own the target point")
 
 
-def measure_clicks(display, receipts, pid, start):
+def measure_clicks(display, receipts, pid, start, ready, gaps):
     from Xlib import X
     from Xlib.ext import xtest
     raw = []
-    for n in studio.INPUT_SEQUENCE:
-        if n > 1:
-            time.sleep(0.05)
+    previous = ready
+    for n, gap in enumerate((None, *gaps), 1):
+        if gap is not None:
+            time.sleep(gap / 1000)
         sent = time.monotonic()
         xtest.fake_input(display, X.ButtonPress, 1)
         xtest.fake_input(display, X.ButtonRelease, 1)
         display.flush()
         received, message = receipts.read(10)
         validate(message, n, pid)
-        if n == 1:
-            first = (received - start) * 1000
-        raw.append(dict(dispatchToReceiptMs=(received - sent) * 1000, **message["packet"]))
-    values = {"launch_to_first_receipt_ms": first, "first_dispatch_to_receipt_ms": raw[0]["dispatchToReceiptMs"]}
-    for metric, field in [("dispatch_to_receipt", "dispatchToReceiptMs"), ("event_to_dom", "eventToDomMs")]:
-        durations = [click[field] for click in raw[1:]]
-        values[metric + "_p50_ms"] = statistics.median(durations)
-        values[metric + "_p95_ms"] = sorted(durations)[math.ceil(0.95 * len(durations)) - 1]
+        host = message["host"]
+        check(all(valid_time(stamp) for stamp in (start, previous, sent, received))
+              and start <= previous <= sent <= received,
+              "Invalid driver clock order")
+        check(not raw or host["advanceMs"] >= raw[-1]["bunReportMs"], "Overlapping Bun receipts")
+        check(not raw or message["packet"]["eventAtMs"] >= raw[-1]["domAtMs"], "Overlapping page receipts")
+        raw.append(dict(requestedGapMs=gap, actualGapMs=(sent - previous) * 1000,
+                        dispatchAtMs=(sent - start) * 1000, receiptAtMs=(received - start) * 1000,
+                        dispatchToReceiptMs=(received - sent) * 1000, receiptIntervalMs=(received - previous) * 1000,
+                        bunAdvanceMs=host["advanceMs"], bunReportMs=host["reportMs"],
+                        bunAdvanceToReportMs=host["reportMs"] - host["advanceMs"], **message["packet"]))
+        previous = received
+    values = {"launch_to_first_receipt_ms": raw[0]["receiptAtMs"],
+              "first_dispatch_to_receipt_ms": raw[0]["dispatchToReceiptMs"]}
+    if len(set(gaps)) == 1:
+        for metric, field in [("dispatch_to_receipt", "dispatchToReceiptMs"), ("event_to_dom", "eventToDomMs")]:
+            durations = [click[field] for click in raw[1:]]
+            values[metric + "_p50_ms"] = statistics.median(durations)
+            values[metric + "_p95_ms"] = sorted(durations)[math.ceil(0.95 * len(durations)) - 1]
     return values, raw
 
 
-def run(desktop, app, home, seconds):
+def run(desktop, app, home, seconds, gaps):
     check(desktop.server.poll() is None, "Private display exited")
     home.mkdir(mode=0o700)
     env = dict(desktop.env, HOME=str(home), XDG_RUNTIME_DIR=str(home),
@@ -128,7 +162,7 @@ def run(desktop, app, home, seconds):
         pid = message["pid"]
         stamp = linux.verify_child(process, pid, folder / "bun")
         target(desktop.display, pid)
-        values, clicks = measure_clicks(desktop.display, receipts, pid, start)
+        values, clicks = measure_clicks(desktop.display, receipts, pid, start, ready, gaps)
         values["launch_to_ready_message_ms"] = (ready - start) * 1000
         idle = None
         if seconds:
@@ -143,16 +177,61 @@ def run(desktop, app, home, seconds):
         studio.stop_group(process)
 
 
-def comparison(samples):
+def paired_values(samples):
+    groups = [[row for row in samples if row["role"] == role] for role in ROLES]
+    balanced = {}
+    pairs = studio.paired_deltas(groups[1], groups[0], BACKEND, balanced=balanced)
+    return dict(candidateMinusBaseline=pairs, balancedBlocks=balanced)
+
+
+def distribution(values):
+    center = statistics.median(values)
+    return dict(count=len(values), median=center,
+                mad=statistics.median(abs(value - center) for value in values),
+                p95=sorted(values)[math.ceil(0.95 * len(values)) - 1])
+
+
+def by_gap(samples, gap):
+    observed = {role: {field: [] for field in GAP_FIELDS} for role in ROLES}
+    launches = []
+    for row in samples:
+        group = [click for click in row["clicks"] if click["requestedGapMs"] == gap]
+        medians = {}
+        for field in GAP_FIELDS:
+            values = [click[field] for click in group]
+            check(all(valid_time(value) for value in values), f"Invalid {field} for {gap} ms")
+            observed[row["role"]][field].extend(values)
+            medians[field] = statistics.median(values)
+        launches.append(dict(row, values=medians))
+    result = {role: {key: distribution(values) for key, values in fields.items()}
+              for role, fields in observed.items()}
+    result["launchMedians"] = paired_values(launches)
+    return result
+
+
+def comparison(samples, multigap=False):
     expected = list(ROLES + ROLES[::-1]) * (len(samples) // 4)
     check([row["role"] for row in samples] == expected and
           [row["launchIndex"] for row in samples] == list(range(len(samples))) and
           len({row["userAgent"] for row in samples}) == 1,
           "Invalid ABBA order or changed WebKit")
-    groups = [[row for row in samples if row["role"] == role] for role in ROLES]
-    balanced = {}
-    pairs = studio.paired_deltas(groups[1], groups[0], BACKEND, balanced=balanced)
-    return dict(candidateMinusBaseline=pairs, balancedBlocks=balanced)
+    for row in samples:
+        gaps = schedule(multigap, row["launchIndex"])
+        check(row["mode"] == MODE and [click["requestedGapMs"] for click in row["clicks"]] == [None, *gaps],
+              "Unmatched input schedule")
+    result = paired_values(samples)
+    if multigap:
+        result["byGapMs"] = {str(gap): by_gap(samples, gap) for gap in GAPS}
+    return result
+
+
+def verify_controls(report):
+    kits = [report["artifacts"][role] for role in ROLES]
+    check(kits[0]["bunSha256"] == kits[1]["bunSha256"], "Different packaged Bun runtimes")
+    check(all(kit["workloadSha256"] == report["workloadSha256"] for kit in kits),
+          "Different fixture inputs")
+    if report["multigap"]:
+        check(kits[0]["hutchSha256"] == kits[1]["hutchSha256"], "Use one Hutch binary for the gap probe")
 
 
 def main():
@@ -165,6 +244,7 @@ def main():
     parser.add_argument("--version", default="2.0.9-beta.62")
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=5)
+    parser.add_argument("--multigap", action="store_true", help="Counterbalance 42, 50 and 58 ms click gaps")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
@@ -174,7 +254,8 @@ def main():
                   runId=os.environ.get("GITHUB_RUN_ID"), revision=os.environ.get("GITHUB_SHA"),
                   order="ABBA", blocks=args.blocks, settleSeconds=studio.SETTLE_SECONDS,
                   idleSeconds=args.idle_seconds, display="Xvfb", renderer="native", rpcTransport="native",
-                  workloadSha256={p.name: bundles.digest(p) for p in sorted(bundles.FIXTURE.iterdir())},
+                  workloadSha256=bundles.workload_hashes(bundles.FIXTURE), multigap=args.multigap,
+                  gapCycleMs=schedule(args.multigap, 0),
                   artifacts={}, warmups=[], samples=[], status="running")
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -192,19 +273,19 @@ def main():
                 apps[role], report["artifacts"][role] = bundles.prepare(
                     work / role, kit.resolve(), version, arch, hutch.resolve(strict=True))
                 save()
-            kits = list(report["artifacts"].values())
-            check(kits[0]["bunSha256"] == kits[1]["bunSha256"], "Different packaged Bun runtimes")
+            verify_controls(report)
             with linux.Runner(work, None) as desktop:
                 for role in ROLES:
-                    report["warmups"].append(dict(role=role, **run(desktop, apps[role], work / role / "warm", 0)))
+                    warm = run(desktop, apps[role], work / role / "warm", 0, schedule(args.multigap, 0))
+                    report["warmups"].append(dict(role=role, **warm))
                     save()
                 order = studio.schedule([MODE], ROLES, args.blocks * 2, "abba", None)
                 for index, (role, _) in enumerate(order):
                     print(f"Launch {index + 1}/{args.blocks * 4} ({role})", file=sys.stderr, flush=True)
-                    row = run(desktop, apps[role], work / str(index), args.idle_seconds)
+                    row = run(desktop, apps[role], work / str(index), args.idle_seconds, schedule(args.multigap, index))
                     report["samples"].append(dict(launchIndex=index, role=role, **row))
                     save()
-            report.update(comparison(report["samples"]), status="passed")
+            report.update(comparison(report["samples"], args.multigap), status="passed")
     except Exception as error:
         report.update(status="failed", error=str(error))
         raise

@@ -24,6 +24,10 @@ def json_at(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def workload_hashes(root):
+    return {p.name: digest(root / p.name) for p in sorted(FIXTURE.iterdir()) if p.is_file()}
+
+
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
@@ -72,6 +76,7 @@ def prepare(work, kit, version, arch, hutch):
     receipt = release(kit, version, arch)
     project = work / "project"
     shutil.copytree(FIXTURE, project)
+    receipt["workloadSha256"] = workload_hashes(project)
     (project / "hutch.config.ts").write_text(
         "export default " + json.dumps({"electrobun": {"version": version}}) + "\n")
     env = dict(os.environ, HUTCH_ELECTROBUN_DEVKIT_ROOT=str(kit), HUTCH_ELECTROBUN_TARGET_ARCH=arch,
