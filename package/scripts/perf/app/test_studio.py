@@ -34,10 +34,13 @@ class TestStudio(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("HUTCH_ELECTROBUN_DEVKIT_ROOT"), "requires a trusted Hop compiler")
     def test_editor_guest_acknowledges_only_valid_edits(self):
         kit = Path(os.environ["HUTCH_ELECTROBUN_DEVKIT_ROOT"]).resolve()
-        with tempfile.TemporaryDirectory() as folder:
-            resources = studio.compile_fixture(kit, Path(folder), studio.EDITOR, os.environ.copy())
-            subprocess.run(["node", studio.EDITOR / "check.mjs", resources / "main.wasm"],
-                           input=studio.editor_document(), text=True, timeout=30, check=True)
+        for auto in (False, True):
+            with self.subTest(windows_hit_test=auto), tempfile.TemporaryDirectory() as folder:
+                resources = studio.compile_fixture(kit, Path(folder), studio.EDITOR, os.environ.copy(),
+                                                   windows_hit_test=auto)
+                options = ["--windows-hit-test"] if auto else []
+                subprocess.run(["node", studio.EDITOR / "check.mjs", resources / "main.wasm", *options],
+                               input=studio.editor_document(), text=True, timeout=30, check=True)
 
     def test_order_is_balanced_for_each_mode(self):
         roles = ("baseline", "candidate")

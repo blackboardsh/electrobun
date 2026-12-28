@@ -32,7 +32,8 @@ gh workflow run performance.yml --ref main \
 - `studio_cpu=true` forces software. Automatic rendering can fall back.
   The Linux probe uses its own Xvfb software display. The [Windows](windows.md)
   automatic probe checks the same visible view for both kits even when
-  renderer logs are unavailable. History separates these measurements
+  renderer logs are unavailable. For input it also waits for the guest
+  to confirm a hit on the control. History separates these measurements
   from earlier probes that waited for renderer evidence. A driver API
   alone cannot identify physical hardware.
 

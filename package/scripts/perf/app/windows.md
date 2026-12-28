@@ -36,6 +36,15 @@ sampling. App shutdown performance is outside this trial.
   by the readiness check. `evidence.lateRenderers` lists backends first
   observed when draining the log after the workload. Late markers have
   no reliable submission timestamp.
+- A visible window can precede the first layout. In automatic input and
+  editor runs, the driver sends pointer moves over the real button or text
+  area at nominal 4 ms intervals until the guest confirms a hit via its
+  title. `hit_ready_ms` measures launch to that reply, including polling
+  and title dispatch. The same guest runs on both kits. It responds to
+  the pointer once and never changes the click or edit sequence. The
+  driver fails after 3 s without a hit. It sends each click or edit once.
+  The software probe retains its existing bitmap readiness check and
+  uses the original guest. Compare results within one mode and workload.
 - Studio samples kernel plus user time of the child after settling. 100% is one
   busy core. Extend idle intervals for the coarse Windows process-time counters.
   `rss_bytes` is the working set, `private_commit_bytes` includes private pages
