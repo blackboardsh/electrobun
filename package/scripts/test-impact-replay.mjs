@@ -68,6 +68,10 @@ const mappings = [
 export function groupFor(job, step) {
 	if (job === "Managed SDK and native core (linux-x64)" && step === "Test Spark shader generation and stage SPIR-V")
 		return "linux/spark-shader-generation";
+	// The older mixed build step also compiled and packaged the browser kit.
+	// Only the standalone starter check identifies a template test failure.
+	if (step === "Test portable Spark starter apps")
+		return linuxX64Builds.has(job) ? "linux/spark-templates" : null;
 	if (step === "Verify Linux Spark scene idle and input")
 		return linuxX64Builds.has(job) ? "linux/spark-scene-idle" : null;
 	if (step === "Verify Linux X11 window resize handles")

@@ -767,6 +767,8 @@ test("Studio styles reach the portable test before and after the template prefli
 		assert.deepEqual(targets(result, "spark-bindings"), ["linux"], input);
 		const chain = result.recommendations.find(r => r.suite === "spark-bindings").chain;
 		assert.deepEqual(chain, input === generator ? [input, style, runner] : [input, runner]);
+		assert.deepEqual(targets(result, "spark-templates"), ["linux"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === "spark-templates").chain, chain);
 		assert.equal(result.testFiles.includes(layout), input === shared, input);
 		if ([shared, style, generator].includes(input)) assert.ok(result.testFiles.includes(manifest), input);
 	}

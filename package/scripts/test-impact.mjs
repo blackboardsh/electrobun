@@ -1795,6 +1795,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					file === webkitLifecycle || file === webkitPartitions || file === linuxSpark) {
 					probe("spark-host", ["linux"]);
 				}
+				if (file === sparkTemplates) probe("spark-templates", ["linux"]);
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner || file === sparkTemplates ||
 					(sceneTemplates.has(file) && file !== cursorBunny) ||
 					file === sparkSurface) probe("spark-bindings", ["linux"]);

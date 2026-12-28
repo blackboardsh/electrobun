@@ -714,7 +714,14 @@ jobs:
           node package/src/browser/hop/test-indexed.mjs
           node package/src/browser/hop/test-thumper.mjs
           node package/src/browser/hop/test.mjs
-          node templates/test-hop.mjs
+
+      - name: Test portable Spark starter apps
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: node templates/test-hop.mjs
+
+      - name: Test Spark scenes and package the browser kit
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: |
           node templates/test-hop-3d.mjs
           node templates/test-tab-browser.mjs
           node templates/test-drift-belt.mjs
