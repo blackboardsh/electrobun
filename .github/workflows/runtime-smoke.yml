@@ -6,7 +6,7 @@ on:
       experiment:
         description: Run smoke checks or compare a Metal editor build against beta.62
         type: choice
-        options: [smoke, no-fold, candidate]
+        options: [smoke, no-fold, classic-rows, candidate]
         default: smoke
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   metal-editor:
-    if: inputs.experiment == 'no-fold' || inputs.experiment == 'candidate'
+    if: inputs.experiment == 'no-fold' || inputs.experiment == 'classic-rows' || inputs.experiment == 'candidate'
     runs-on: namespace-profile-macos-arm
     timeout-minutes: 60
     env:
@@ -69,6 +69,8 @@ jobs:
           export NAGA="$RUNNER_TEMP/naga/bin/naga"
           python3 -B package/scripts/perf/app/metal_probe.py
       - name: Interleave eight Metal editor launches per build and mode
+        env:
+          STUDIO_EDITOR_DELAY: '0'
         run: |
           node package/scripts/perf/run.mjs --suite app --editor --metal-timing \
             --samples 8 --mode both --order abba --runner "macos-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
