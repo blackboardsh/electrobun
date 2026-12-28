@@ -2,9 +2,12 @@
 #include "../../shared/webview_output_cef.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_parser.h"
 #include "include/wrapper/cef_stream_resource_handler.h"
-#include "cef_output_fixture.h"
+#include <chrono>
 #include <cstdlib>
+#include <string_view>
+#include "cef_output_fixture.h"
 
 namespace {
 using namespace fixture;
@@ -13,6 +16,19 @@ Output output;
 std::atomic_uint pages{0};
 constexpr const char abortedUrl[] = "views://fixture/abort";
 bool aborted = false;
+
+// The second load stays blue on screen. Only the print layout contains
+// text, with a different font and local link on each side of the page break.
+char printableBlue[] = R"html(<!doctype html><title>CEF PDF fixture</title>
+    <style>
+      @media screen { html{background:#1e2398} body{height:2000px} section{display:none} }
+      @media print {
+        section { font: 18pt "DejaVu Sans" }
+        section + section { break-before:page; font-family:"DejaVu Serif" }
+      }
+    </style>
+    <section><a href="views://fixture/first-sheet">First sheet</a></section>
+    <section><a href="views://fixture/second-sheet">Second sheet</a></section>)html";
 
 class App final : public CefApp {
     void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
@@ -25,17 +41,91 @@ class Bundle final : public CefSchemeHandlerFactory {
     CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                         const CefString&, CefRefPtr<CefRequest> request) override {
         if (request->GetURL().ToString() != url) return nullptr;
-        auto* html = ++pages == 1 ? red : blue;
+        auto* html = ++pages == 1 ? red : printableBlue;
         return new CefStreamResourceHandler("text/html", CefStreamReader::CreateForData(html, std::strlen(html)));
     }
     IMPLEMENT_REFCOUNTING(Bundle);
 };
 
+// Diagnostic only. The production output path must still reject kind 2.
+constexpr int pdfId = 101, abandonedId = 102;
+bool pdfRejected = false;
+
+void requestPdf(CefRefPtr<CefBrowser> browser, uint64_t document, int id) {
+    auto host = browser->GetHost();
+    auto params = CefDictionaryValue::Create();
+    assert(params->SetDouble("paperWidth", 6) && params->SetDouble("paperHeight", 8));
+    uint64_t current = 0;
+    assert(!output.document(browser, &current) && current == document);
+    assert(browser->GetMainFrame()->GetURL() == url && pages == 2);
+    std::fprintf(stderr, "CEF fixture submitting Page.printToPDF id=%d\n", id);
+    assert(host->ExecuteDevToolsMethod(id, "Page.printToPDF", params) == id);
+}
+
+void checkPdf(const void* result, size_t length) {
+    constexpr size_t limit = 1u << 20;
+    assert(result && length && length <= ((limit + 2) / 3) * 4 + 128);
+    auto value = CefParseJSON(result, length, JSON_PARSER_RFC);
+    assert(value && value->GetType() == VTYPE_DICTIONARY);
+    auto bytes = CefBase64Decode(value->GetDictionary()->GetString("data"));
+    assert(bytes && bytes->GetSize() && bytes->GetSize() <= limit && bytes->GetRawData());
+    std::string_view pdf(static_cast<const char*>(bytes->GetRawData()), bytes->GetSize());
+    // Check the pinned Skia writer's page dictionaries and print-only
+    // content in memory. These checks are specific to this synthetic PDF.
+    auto contains = [&](std::string_view text) { return pdf.find(text) != pdf.npos; };
+    size_t boxes = 0;
+    for (size_t at = 0; (at = pdf.find("/MediaBox [0 0 432 576]", at)) != pdf.npos; ++at) ++boxes;
+    const bool links = contains("views://fixture/first-sheet") && contains("views://fixture/second-sheet");
+    const bool fonts = contains("DejaVuSans") && contains("DejaVuSerif");
+    std::fprintf(stderr, "CEF fixture PDF bytes=%zu matching boxes=%zu links=%d fonts=%d\n",
+                 pdf.size(), boxes, links, fonts);
+    const auto eof = pdf.rfind("%%EOF");
+    assert(pdf.starts_with("%PDF-") && eof != pdf.npos && pdf.size() - eof <= 8);
+    const auto media = pdf.find("/MediaBox");
+    if (boxes != 2 && media != pdf.npos) {
+        const auto field = pdf.substr(media, 48);
+        std::fprintf(stderr, "CEF first media box %.*s\n", int(field.size()), field.data());
+    }
+    assert(boxes == 2 && contains("/Type /Pages") && contains("/Count 2"));
+    assert(links || fonts);
+}
+
+class PdfObserver final : public CefDevToolsMessageObserver {
+    const int expected;
+    const uint64_t document;
+public:
+    bool received = false;
+    PdfObserver(int id, uint64_t ticket) : expected(id), document(ticket) {}
+    void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int id, bool success,
+                                const void* result, size_t length) override {
+        if (id != pdfId && id != abandonedId) return;
+        assert(CefCurrentlyOn(TID_UI) && id == expected && !received);
+        uint64_t current = 0;
+        assert(!output.document(browser, &current) && current == document);
+        if (!success) {
+            // Preserve the protocol error and still exercise normal shutdown.
+            pdfRejected = true;
+            if (result && length <= 1024)
+                std::fprintf(stderr, "CEF Page.printToPDF error %.*s\n",
+                             int(length), static_cast<const char*>(result));
+        } else {
+            checkPdf(result, length);
+        }
+        received = true;
+    }
+    IMPLEMENT_REFCOUNTING(PdfObserver);
+};
+
 class Step final : public CefTask {
     CefRefPtr<CefBrowser> browser;
+    CefRefPtr<PdfObserver> consumer, witness;
+    CefRefPtr<CefRegistration> registration, witnessRegistration;
+    std::chrono::steady_clock::time_point deadline;
+    uint64_t pdfDocument = 0;
     uint64_t first = 0, restored = 0;
     unsigned stage = 0;
     void Execute() override {
+        if (stage >= 5) assert(std::chrono::steady_clock::now() < deadline);
         uint64_t ticket = 0;
         auto capture = [&](uint64_t token, uint64_t document) {
             return output.start(browser, 4, nullptr, token, done, document, width, height);
@@ -104,6 +194,28 @@ class Step final : public CefTask {
             probe.loaded(browser, main, ERR_ABORTED);
             probe.settled(browser);
             assert(probe.document(browser, &ticket) == 8 && !ticket);
+            assert(!output.document(browser, &pdfDocument) && pdfDocument);
+            consumer = new PdfObserver(pdfId, pdfDocument);
+            registration = browser->GetHost()->AddDevToolsMessageObserver(consumer);
+            assert(registration);
+            deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            requestPdf(browser, pdfDocument, pdfId);
+            stage = 5;
+        } else if (stage == 5 && consumer->received && !pdfRejected) {
+            // Revoke the consumer on this UI turn. The second observer
+            // proves the renderer really completed the abandoned request.
+            witness = new PdfObserver(abandonedId, pdfDocument);
+            witnessRegistration = browser->GetHost()->AddDevToolsMessageObserver(witness);
+            assert(witnessRegistration);
+            deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            requestPdf(browser, pdfDocument, abandonedId);
+            assert(!witness->received);
+            registration = nullptr;
+            stage = 6;
+        } else if (pdfRejected || (stage == 6 && witness->received)) {
+            registration = nullptr;
+            witnessRegistration = nullptr;
+            assert(consumer->received && deliveries == 4);
             assert(capture(5, 0) == 0);
             std::thread teardown([] { output.retire(); });
             teardown.join();
@@ -195,4 +307,9 @@ int main(int argc, char** argv) {
     assert(aborted && fixture::deliveries == 5 && pages == 2);
     XCloseDisplay(fixture::display);
     std::puts("PASS CEF compositor PNG, cancellation, reload and retirement");
+    if (pdfRejected) {
+        std::fputs("FAIL CEF rejected Page.printToPDF\n", stderr);
+        return EXIT_FAILURE;
+    }
+    std::puts("PASS CEF Page.printToPDF two-page fixture and late reply after observer removal");
 }
