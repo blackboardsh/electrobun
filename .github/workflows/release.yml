@@ -531,6 +531,14 @@ jobs:
           ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-macos-presenters.sh \
             "$PWD/package/dist/$sdk/spark-native/shaders" "$PWD/package/dist/$dawn"
 
+      - name: Exercise installed Spark update choices, relaunch and saved state
+        if: runner.os == 'macOS' && matrix.arch == 'arm64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-spark-updates-macos.mjs') != '')
+        timeout-minutes: 10
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          ZIG="$PWD/package/vendors/zig/zig" node package/scripts/test-spark-updates-macos.mjs \
+            "$PWD/package/dist" "$PWD/package/dist/$sdk/spark-native/shaders"
+
       - name: Verify macOS CEF resource ownership
         if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
         timeout-minutes: 6
