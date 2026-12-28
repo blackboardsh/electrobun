@@ -13,7 +13,7 @@ export const utilsTests = [
     name: "clipboardWriteText and clipboardReadText",
     category: "Utils",
     description: "Test writing and reading text from clipboard",
-    async run({ log }) {
+    async run({ createWindow, log }) {
       const testText = `Test clipboard ${Date.now()}`;
 
       log("Writing to clipboard");
@@ -24,6 +24,31 @@ export const utilsTests = [
 
       expect(read).toBe(testText);
       log(`Clipboard round-trip successful: "${read}"`);
+
+      // Hosted diagnostic on a disposable desktop. Native clipboard providers
+      // may re-encode the pixels, so record the returned bytes for decoding.
+      const source = "89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a0000000e49444154789c63f8cfc00042ff010ff903fd851199760000000049454e44ae426082";
+      Utils.clipboardWriteImage(Uint8Array.from(source.match(/../g)!, byte => parseInt(byte, 16)));
+      const png = Utils.clipboardReadImage();
+      if (!png) throw new Error("Clipboard returned no PNG");
+      const hex = Array.from(png, byte => byte.toString(16).padStart(2, "0")).join("");
+      log(`EB_PNG ts ${hex}`);
+      expect(hex.startsWith("89504e470d0a1a0a0000000d49484452")).toBe(true);
+      const header = new DataView(png.buffer, png.byteOffset, png.byteLength);
+      expect(header.getUint32(16)).toBe(2);
+      expect(header.getUint32(20)).toBe(1);
+
+      const { window } = await createWindow({
+        renderer: "native", html: "<p>Content bounds</p>", activate: false,
+        width: 360, height: 240,
+      });
+      const bounds = window.getContentBounds();
+      log(`EB_BOUNDS ts ${JSON.stringify(bounds)}`);
+      if (!bounds) throw new Error("No content bounds for a live window");
+      expect(bounds.x).toBe(0);
+      expect(bounds.y).toBe(0);
+      expect(Number.isFinite(bounds.width) && bounds.width > 0).toBe(true);
+      expect(Number.isFinite(bounds.height) && bounds.height > 0).toBe(true);
     },
   }),
 
