@@ -11,7 +11,7 @@ import { verifyNativeSdkReleaseCore } from '../test-native-sdk-architecture.mjs'
 import { verifyNativeBinaries } from '../verify-architecture-devkit.mjs'
 import { bundlePaths, verifyBundle } from '../../src/hop/native/test-sidecars.mjs'
 import {
-  cleanup, devkit, exe, hash, hasOdin, json, mac, pkg, probe, projectPrefix, reader,
+  cleanup, devkit, excludeCottontail, exe, hash, hasOdin, json, mac, pkg, probe, projectPrefix, reader,
   runMatrix, source, target, win, writeConfig,
 } from './common.mjs'
 
@@ -19,12 +19,13 @@ const fixtures = import.meta.dirname
 const native = new Set(['zig', 'rust', 'go', 'odin'])
 const modes = { sparkSmall: 'releaseSmall', sparkFast: 'releaseFast' }
 
-export function selectParents(only, host = target) {
+export function selectParents(only, host = target, env = {}) {
   const supported = [...native].filter(sdk => sdk !== 'odin' || hasOdin(host))
   supported.push('bun', 'cottontail', ...Object.keys(modes))
-  const selected = only === undefined ? supported : only.split(',')
-  assert.ok(selected.every(name => supported.includes(name)) && new Set(selected).size === selected.length,
-    'Expected distinct supported SDKs from ' + supported.join(','))
+  const available = supported.filter(name => name !== 'cottontail' || !excludeCottontail(env))
+  const selected = only === undefined ? available : only.split(',')
+  assert.ok(selected.every(name => available.includes(name)) && new Set(selected).size === selected.length,
+    'Expected distinct supported SDKs from ' + available.join(','))
   return { supported, selected, fullMatrixForTarget: selected.length === supported.length, cases: [] }
 }
 
@@ -167,5 +168,5 @@ async function exercise({ root, manifest, version, goDirective, hutch, run, summ
 
 if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
   const { values } = parseArgs({ options: { only: { type: 'string' } } })
-  await runMatrix('parents', selectParents(values.only), exercise)
+  await runMatrix('parents', selectParents(values.only, target, process.env), exercise)
 }
