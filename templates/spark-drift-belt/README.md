@@ -12,6 +12,13 @@ Run `hutch run dev` to play or `hutch run build` to package the desktop app.
 
 ## Make it yours
 
-Start in `main.ts`. Tune `THRUST`, `TURN` and `FIRE_DELAY` to change how the ship handles. Edit `openingRock()` calls in `setup()` to rearrange the first wave, or change `nextWave()` to adjust the difficulty curve. The simulation advances at 120 steps per second with a cap on catch-up after stalls.
+Open `main.ts` and try either edit near the top. Run the game again to see the change.
+
+- **Add a rock.** Remove the `//` before `openingRock(0.90, 0.68, LARGE, 55)` in `firstWave()`. A seventh rock appears on the lower right before launch.
+- **Boost the engine.** Change `THRUST` from `365` to `730` to double acceleration. Lower `DRIFT_DRAG` for a longer glide, raise `TURN` for tighter turns or lower `FIRE_DELAY` for faster shots.
+
+Each `openingRock(x, y, size, speed, offset)` places a rock in the first wave. Coordinates run from 0 to 1 across and down the arena. Pick `SMALL`, `MEDIUM` or `LARGE` and a speed in world units per second. The short side of the arena spans 560 units. Omit the offset to send the rock toward the ship, or add a turn in radians. The ship starts facing the first rock.
+
+The first wave accepts up to 24 rocks. An empty layout advances to wave two after launch. Edit `nextWave()` to change how later waves grow. The simulation advances at 120 steps per second with a cap on catch-up after stalls.
 
 `artwork.ts` paints the sky, planets, ship, ore and lettering in AssemblyScript. Thunder keeps these textures and a single quad on the GPU. The desktop build spreads the heavier paintings over its first few frames to stay within the interpreter's instruction budget. The controls live in `view.html` and `style.css`.

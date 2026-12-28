@@ -10,10 +10,19 @@ const files = (root, names) => Object.fromEntries(names.map(name =>
 const sdk = files('../package/src/sdks/hop/', ['index.ts', 'thunder.ts'])
 const source = files('./spark-drift-belt/', ['main.ts', 'artwork.ts'])
 const RIGHT = 2, UP = 4, DOWN = 8, SPACE = 16
+const aspect = 1.7
 
-for (const native of [false, true]) {
-  const binary = await compile(source, sdk, undefined, { optimize: true, native })
-  const invoke = launch(await WebAssembly.compile(binary))
+async function play(project, native = false) {
+  const binary = await compile(project, sdk, undefined, { optimize: true, native })
+  const module = await WebAssembly.compile(binary)
+  // Remixes have no desktop snapshot, file access or network imports.
+  const imports = new Set(['env.abort', 'hop.input', 'hop.text', 'hop.window',
+    'hop.size', 'hop.resource', 'hop.indexed'])
+  for (const entry of WebAssembly.Module.imports(module)) {
+    const name = entry.module + '.' + entry.name
+    assert.ok(imports.has(name), 'unexpected Drift Belt import ' + name)
+  }
+  const invoke = launch(module)
   const signals = {}
   const ore = new Set()
   let skiff, frame
@@ -29,7 +38,6 @@ for (const native of [false, true]) {
       }
     }
   }
-  const aspect = 1.7
   function tick(keys = 0, pointer = null, dt = .05, ratio = aspect) {
     event('frame', dt, ratio, 0, 0, +!!pointer, pointer?.x ?? 0, pointer?.y ?? 0,
       keys, 560 * ratio, 560)
@@ -51,12 +59,19 @@ for (const native of [false, true]) {
   for (let i = 0; i < 25; i++) tick()
   assert.equal(signals.action, 'Play')
   assert.equal(ore.size, 6)
-  assert.equal(rocks().length, 6)
   assert.equal(frame.updates.length, 0)
+  return { event, tick, signals, ship, rocks, draws: () => frame.draws }
+}
+
+let defaultTravel
+for (const native of [false, true]) {
+  const { event, tick, signals, ship, rocks, draws } = await play(source, native)
+  assert.equal(rocks().length, 6)
   const initial = ship()
   for (let i = 0; i < 4; i++) tick(RIGHT | UP)
   const flying = ship()
   assert.ok(flying.angle > initial.angle + .6 && flying.x > initial.x)
+  if (!native) defaultTravel = flying.x - initial.x
   for (let i = 0; i < 6; i++) tick()
   const coast = ship()
   assert.ok(coast.x > flying.x)
@@ -65,9 +80,9 @@ for (const native of [false, true]) {
   event('toggle')
   tick()
   assert.equal(signals.action, 'Resume')
-  const still = frame.draws
+  const still = draws()
   tick(UP | RIGHT)
-  assert.deepEqual(frame.draws, still)
+  assert.deepEqual(draws(), still)
   event('toggle')
   assert.equal(signals.action, 'Pause')
 
@@ -117,3 +132,22 @@ for (const native of [false, true]) {
   console.log('Drift Belt', native ? 'desktop' : 'browser',
     'passed thrust, drift, brakes, pause, split, shield, replay, pointer, two waves and resize')
 }
+
+// Compile the two edits suggested in main.ts. Check the new rock on the title
+// screen, then apply the same controls as the original below the speed limit.
+const edited = source['main.ts']
+  .replace('THRUST: f32 = 365', 'THRUST: f32 = 730')
+  .replace('// openingRock(0.90, 0.68, LARGE, 55)', 'openingRock(0.90, 0.68, LARGE, 55)')
+const remix = await play({ ...source, 'main.ts': edited })
+const extraRock = () => remix.rocks().find(r =>
+  Math.abs(r.x - .8) < .0001 && Math.abs(r.y + .36) < .0001)
+assert.equal(remix.rocks().length, 7)
+assert.ok(extraRock(), 'seventh rock appears at 90% across and 68% down')
+const startX = remix.ship().x
+for (let i = 0; i < 4; i++) remix.tick(RIGHT | UP)
+const boostedTravel = remix.ship().x - startX
+assert.ok(Math.abs(boostedTravel / defaultTravel - 2) < .001, 'double thrust doubles early travel')
+remix.event('reset')
+remix.tick(0, null, 0)
+assert.ok(extraRock(), 'restart preserves the edited layout')
+console.log('Drift Belt Remix passed a seventh rock, doubled thrust and restart')

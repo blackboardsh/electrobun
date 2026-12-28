@@ -2,11 +2,30 @@ import { window, size as windowSize, text } from "electrobun"
 import { Key, keyDown, pointerX, pointerY, surfaceWidth, prefersReducedMotion, IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
 import * as art from "./artwork"
 
-// The short side of the arena is always 560 world units. Positive Y points
-// down. Speeds are in units per second, turns in radians per second.
+// Remix the flight. Set THRUST to 730 to double the acceleration.
+const THRUST: f32 = 365      // Acceleration in world units per second squared
+const TURN: f32 = 4.15       // Radians per second when turning with the keys
+const DRIFT_DRAG: f32 = 0.39 // Lower for a longer glide. Zero keeps momentum.
+const FIRE_DELAY: f32 = 0.14 // Seconds between shots while holding fire
+
+// Design wave one. Each line places one rock at (x, y) from 0 to 1,
+// measured from the top left, then sets its size and speed. The optional
+// final number turns its path away from the ship by that many radians.
+const SMALL = 0, MEDIUM = 1, LARGE = 2
+function firstWave(): void {
+  openingRock(0.84,  0.42, LARGE,  47) // The ship starts facing this rock.
+  openingRock(0.125, 0.38, LARGE,  39)
+  openingRock(0.16,  0.81, LARGE,  30)
+  openingRock(0.78,  0.84, MEDIUM, 42,  0.61)
+  openingRock(0.63,  0.71, SMALL,  51, -1.95)
+  openingRock(0.32,  0.50, SMALL,  47,  1.85)
+  // Uncomment the next line to add a seventh rock on the lower right.
+  // openingRock(0.90, 0.68, LARGE, 55)
+}
+
+// The short side of the arena is 560 world units. Speeds are in units per second.
 const STEP:f32=1.0/120
-const TURN:f32=4.15, THRUST:f32=365, TOP_SPEED:f32=305
-const FIRE_DELAY:f32=.14, SHOT_SPEED:f32=790
+const TOP_SPEED:f32=305, SHOT_SPEED:f32=790
 const READY=0, PLAY=1, PAUSED=2, OVER=3
 let width:f32=960, height:f32=560
 let mode=READY, score=0, best=0, wave=1, hull=3
@@ -67,9 +86,18 @@ function addRock(x:f32,y:f32,vx:f32,vy:f32,size:i32,variant:i32):void {
 }
 
 function openingRock(u:f32,v:f32,size:i32,speed:f32,offset:f32=0):void {
-  const x=u*width,y=v*height
+  // Reserve enough draw calls for every large rock to split twice.
+  if(rocks.length>=24)return
+  const x=Mathf.max(0,Mathf.min(1,u))*width
+  const y=Mathf.max(0,Mathf.min(1,v))*height
   const angle=Mathf.atan2(ship.y-y,ship.x-x)+offset
-  addRock(x,y,Mathf.cos(angle)*speed,Mathf.sin(angle)*speed,size,rocks.length)
+  speed=Mathf.max(0,Mathf.min(480,speed))
+  addRock(x,y,Mathf.cos(angle)*speed,Mathf.sin(angle)*speed,
+    max(SMALL,min(LARGE,size)),rocks.length%6)
+}
+
+function aimAtFirstRock():void {
+  ship.angle=rocks.length==0?0:Mathf.atan2(rocks[0].y-ship.y,rocks[0].x-ship.x)
 }
 
 function report():void {
@@ -84,17 +112,11 @@ function setup():void {
   nextShot=nextSpark=0
   thrusting=pendingShot=pendingAim=false
   ship.x=width*.50; ship.y=height*.56; ship.vx=ship.vy=0
-  ship.angle=Mathf.atan2(-height*.14,width*.34)
   rocks.length=0
   for(let i=0;i<shots.length;i++) shots[i].life=0
   for(let i=0;i<sparks.length;i++) sparks[i].life=0
-  // The first target flies toward the nose. Hold fire to split it.
-  openingRock(.84,.42,2,47)
-  openingRock(.125,.38,2,39)
-  openingRock(.16,.81,2,30)
-  openingRock(.78,.84,1,42,.61)
-  openingRock(.63,.71,0,51,-1.95)
-  openingRock(.32,.50,0,47,1.85)
+  firstWave()
+  aimAtFirstRock()
   report()
 }
 
@@ -170,7 +192,7 @@ function fire():void {
   shot.x=wrap(ship.x+c*24,width); shot.y=wrap(ship.y+s*24,height)
   shot.vx=c*SHOT_SPEED+ship.vx*.22; shot.vy=s*SHOT_SPEED+ship.vy*.22
   shot.life=1.18
-  cooldown=FIRE_DELAY
+  cooldown=Mathf.max(.04,FIRE_DELAY)
 }
 
 function steer(turn:i32,thrust:bool,brake:bool,aim:bool):void {
@@ -188,7 +210,7 @@ function steer(turn:i32,thrust:bool,brake:bool,aim:bool):void {
     ship.vy+=Mathf.sin(ship.angle)*THRUST*engine*STEP
   }
   const speed=Mathf.sqrt(ship.vx*ship.vx+ship.vy*ship.vy)
-  const drag:f32=brake?5.4:aim&&!thrust?1.42:.39
+  const drag:f32=brake?5.4:aim&&!thrust?1.42:Mathf.min(20,Mathf.max(0,DRIFT_DRAG))
   const scale:f32=(1-drag*STEP)*Mathf.min(1,TOP_SPEED/Mathf.max(1,speed))
   ship.vx*=scale; ship.vy*=scale
   ship.move()
@@ -380,12 +402,14 @@ function hud():void {
   }
 }
 
-const previewSize:f32[]=[136,115,145,80,43,58]
+// Give each ore texture its own title-screen zoom. Scaling by radius lets
+// edits to a rock's size show up before launch as well as during play.
+const previewZoom:f32[]=[2.776,2.347,2.959,2.667,2.529,3.412]
 function paint():void {
   backdrop()
   for(let i=0;i<rocks.length;i++) {
     const r=rocks[i]
-    const d=r.radius*2.58*(f32(1)-intro)+previewSize[r.variant]*intro
+    const d=r.radius*(2.58*(f32(1)-intro)+previewZoom[r.variant]*intro)
     wrapped(ore[r.variant<ore.length?r.variant:0],r.x,r.y,d,d,r.angle)
   }
   for(let i=0;i<shots.length;i++) {
@@ -425,7 +449,8 @@ export function start():void {
   ore.push(art.rock(0))
   if(!isDefined(SPARK_NATIVE))while(ore.length<6)prepare()
   for(let i=0;i<10;i++)digits.push(art.label(i.toString()))
-  for(let i=0;i<12;i++)shots.push(new Spark())
+  // A bolt lives 1.18 seconds, so even a 0.04 second delay fits 30 slots.
+  for(let i=0;i<30;i++)shots.push(new Spark())
   for(let i=0;i<180;i++)sparks.push(new Spark())
   setup()
   text("action","Play")
@@ -442,7 +467,7 @@ function fit(aspect:f32):void {
   for(let i=0;i<shots.length;i++)resize(shots[i],w,h)
   for(let i=0;i<sparks.length;i++)resize(sparks[i],w,h)
   width=w;height=h
-  if(mode==READY) ship.angle=Mathf.atan2(-height*.14,width*.34)
+  if(mode==READY)aimAtFirstRock()
 }
 
 export function frame(dt:f32,aspect:f32,dx:f32,dy:f32,pressed:i32):void {
