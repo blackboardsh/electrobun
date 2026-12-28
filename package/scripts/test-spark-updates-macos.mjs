@@ -1,5 +1,6 @@
 // Run from the checkout on a macOS desktop with native Node 24, Python 3,
-// Xcode Command Line Tools, Zig 0.17 and naga-cli 30.0.2.
+// Xcode Command Line Tools and Zig 0.17. Supply the staged SDK shader
+// directory as the second argument or generate locally with naga-cli 30.0.2.
 //
 // ZIG=/path/to/zig NAGA=/path/to/naga node package/scripts/test-spark-updates-macos.mjs /path/to/native/devkit
 //
@@ -24,6 +25,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { zstdCompressSync } from 'node:zlib'
 import { bundleSpark } from '../src/hop/native/spark-bundle.mjs'
+import { shaders, stageSparkShaders } from './stage-spark-shaders.mjs'
 
 assert.equal(process.platform, 'darwin')
 assert.ok(process.argv[2], 'Pass a local, trusted macOS devkit directory')
@@ -52,6 +54,23 @@ function copySources(dir, output) {
   mkdirSync(output, { recursive: true })
   for (const file of readdirSync(dir).filter(f => f.endsWith('.zig') || f === 'rpc.js'))
     copyFileSync(join(dir, file), join(output, file))
+}
+function prepareMetal(input) {
+  if (input === undefined) {
+    run('python3', ['shader.py', work], native)
+    return
+  }
+  // Revalidate the same-run SDK shaders against this checkout without
+  // regenerating them or writing to the release kit.
+  assert.ok(input, 'Expected a staged SDK shader directory')
+  const sdk = join(work, 'shader-check')
+  mkdirSync(join(sdk, 'ui/render'), { recursive: true })
+  mkdirSync(join(sdk, 'spark-native'))
+  copyFileSync(join(src, 'ui-core/src/render/ui.wgsl'), join(sdk, 'ui/render/ui.wgsl'))
+  for (const [script] of shaders)
+    copyFileSync(join(native, script), join(sdk, 'spark-native', script))
+  stageSparkShaders(sdk, realpathSync(input))
+  copyFileSync(join(sdk, 'spark-native/shaders/ui.inc'), join(work, 'ui.inc'))
 }
 function buildHelper() {
   const dir = join(work, 'helper')
@@ -83,7 +102,6 @@ function buildHost() {
   edit(join(host, 'main.zig'), 'try installTray();\n    desktop.didMount();',
     'try installTray();\n    desktop.didMount();\n    @import("driver.zig").start(&core);')
   edit(join(host, 'managed_updates.zig'), 'return core.showMessageBox(', 'return @import("driver.zig").answer(core, ')
-  run('python3', ['shader.py', work], native)
   for (const [source, object] of [[join(native, 'thunder.mm'), 'thunder.o'], [join(scripts, 'spark-updates-test.mm'), 'driver.o']])
     run('xcrun', ['clang++', '-std=c++20', '-fobjc-arc', '-fno-cxx-exceptions', '-O2', '-I', work, '-c', source, '-o', object])
   run(zig, ['build-exe', ...options,
@@ -237,6 +255,7 @@ async function verify() {
 }
 
 try {
+  prepareMetal(process.argv[3])
   buildHelper()
   buildHost()
   await verify()
