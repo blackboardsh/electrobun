@@ -188,6 +188,7 @@ class TestStudio(unittest.TestCase):
     def test_input_excludes_first_response(self):
         values, durations = self.input_report(range(1, 22))
         self.assertIn("first_interactive_ms", values)
+        self.assertFalse(any(k.startswith("edit_") for k in values))
         self.assertEqual(durations, list(range(2, 22)))
         self.assertEqual(values["input_p50_ms"], 11.5)
         self.assertEqual(values["input_p95_ms"], 20)
@@ -196,6 +197,47 @@ class TestStudio(unittest.TestCase):
         for sequence in (range(1, 21), [1] * 21):
             with self.assertRaises(RuntimeError):
                 self.input_report(sequence)
+
+    def test_appkit_edit_phases_preserve_end_to_end_acks_on_cpu_and_metal(self):
+        for cpu in (True, False):
+            with self.subTest(cpu=cpu):
+                chunks = [b"Child process spawned with PID 98\nHop ready\n"]
+                if cpu:
+                    chunks.append(b"Thunder CPU UI\n")
+                for i in range(1, 22):
+                    if not cpu:
+                        chunks.append(f"Studio dispatch {i} {i}.0\n".encode())
+                    insert_ms, total_ms = (700, 1000) if i == 1 else (i - 1, 21)
+                    chunks.extend([b"Studio ins", f"ert {i} {insert_ms}000000\nStudio input ".encode(),
+                                   f"{i} {total_ms}000000\n".encode()])
+                if not cpu:
+                    chunks.extend([b"Studio dispatch end 22.0\n",
+                                   b"[hop-metal] stream=1 frame=1 acquire_s=21.01 acquired_s=21.02 "
+                                   b"submit_s=21.03 completed=1\n", b""])
+                reader, writer = os.pipe()
+                os.close(writer)
+                edits, acks, nearby = {}, [], None if cpu else []
+                with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
+                    _, values = studio.await_mount(stream, time.monotonic(), cpu, input_ms=acks,
+                                                   input_frames=nearby, appkit_edits=edits)
+                self.assertEqual(acks, [21] * 20)
+                self.assertEqual(values["input_p95_ms"], 21)
+                self.assertEqual(edits["firstInsertTextMs"], 700)
+                self.assertEqual(edits["firstPostInsertAckMs"], 300)
+                self.assertEqual(edits["insertTextMs"], list(range(1, 21)))
+                self.assertEqual(edits["postInsertAckMs"], list(range(20, 0, -1)))
+                for name in ("edit_insert_text", "edit_post_insert_ack"):
+                    self.assertEqual(values[name + "_p50_ms"], 10.5)
+                    self.assertEqual(values[name + "_p95_ms"], 19)
+                if not cpu:
+                    self.assertEqual(nearby[-1]["dispatch_to_submit_ms"], 30)
+
+    def test_appkit_edits_reject_missing_duplicate_out_of_order_and_impossible_splits(self):
+        replies = [(i, 100) for i in studio.INPUT_SEQUENCE]
+        markers = [f"Studio insert {i} 70\n".encode() for i in studio.INPUT_SEQUENCE]
+        for replacement in ([], [markers[0]] * 2, [markers[1]], [b"Studio insert 1 101\n"]):
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(RuntimeError, "AppKit"):
+                studio.appkit_edit_metrics(b"".join(replacement + markers[1:]), replies, {})
 
     def test_metal_timing_collects_late_callbacks_after_final_input(self):
         reader, writer = os.pipe()
