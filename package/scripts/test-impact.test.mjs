@@ -777,6 +777,55 @@ test("UI workflow links the browser Wasm output, surface entry point and individ
 	assert.deepEqual(targets(analyze(old, old, [workflow]), "ui-core"), ["linux", "macos", "win"]);
 });
 
+test("the Linux GPU UI root glob is separate from the release component checks", () => {
+	const workflow = ".github/workflows/ui-core.yml";
+	const gpu = src + "browser/gpu-ui/";
+	const tests = ["cursor", "fonts", "overlays", "system-glyphs"].map(name => gpu + name + ".test.mjs");
+	const component = gpu + "components/surface-motion.test.mjs";
+	const current = trackedFiles(workflow, component, ...tests);
+	current.files.set(gpu + "nested/other.test.mjs", "");
+	const old = { revision: "components", files: new Map(current.files).set(workflow,
+		"  run: |\n    node --test ../browser/gpu-ui/components/*.test.mjs # ../browser/gpu-ui/*.test.mjs") };
+	assert.deepEqual(analyze(current, current, [workflow]).testFiles, tests);
+	assert.ok(!analyze(old, old, [workflow]).testFiles.some(file => tests.includes(file)));
+	assert.deepEqual(targets(analyze(current, current, [component]), "spark-sdk"), ["linux"]);
+	for (const file of tests) {
+		assert.deepEqual(analyze(old, old, [file]).recommendations, []);
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const r = analyze(base, head, [file]);
+			assert.deepEqual(r.recommendations, [{ suite: "ui-core", platform: "linux", revision: current.revision, chain: [file] }]);
+			assert.ok(r.fallback.length);
+			assert.equal(r.advisoryOnly, true);
+			assert.equal(r.requiredCoverage, "full");
+		}
+	}
+});
+
+test("GPU UI probes follow the Wasm and font reads and resolve the correct surface adapter", () => {
+	const gpu = src + "browser/gpu-ui/";
+	const [cursor, fonts, glyphs] = ["cursor", "fonts", "system-glyphs"].map(name => gpu + name + ".test.mjs");
+	const mono = gpu + "components/JetBrainsMono-Regular.ttf";
+	const roboto = src + "ui-core/testdata/fonts/Roboto-Subset.ttf";
+	const entry = src + "ui-core/src/browser.zig";
+	const surface = gpu + "surface.js";
+	const tree = trackedFiles(".github/workflows/ui-core.yml", cursor, fonts, glyphs, gpu + "overlays.test.mjs");
+	tree.inputPaths = new Set([mono, roboto]);
+	for (const file of [entry, surface, gpu + "components/surface.js", "unrelated/surface.js"]) tree.files.set(file, "");
+	for (const input of [entry, mono, surface]) {
+		assert.deepEqual(analyze(tree, tree, [input]).testFiles, [cursor, fonts, glyphs], input);
+	}
+	for (const input of [gpu + "components/surface.js", "unrelated/surface.js"]) {
+		assert.deepEqual(analyze(tree, tree, [input]).testFiles, [], input);
+	}
+	const font = analyze(tree, tree, [roboto]);
+	assert.deepEqual(font.testFiles, [glyphs]);
+	assert.deepEqual(targets(font, "ui-core"), ["linux"]);
+	assert.deepEqual(font.recommendations.find(r => r.suite === "ui-core").chain, [roboto, glyphs]);
+	tree.files.set(glyphs, 'import { systemGlyphs } from "./system-glyphs.js"; const kit = process.env.SPARK_BROWSER_OUT;');
+	assert.deepEqual(analyze(tree, tree, [roboto]).testFiles, []);
+	for (const input of [entry, mono, surface]) assert.deepEqual(analyze(tree, tree, [input]).testFiles, [cursor, fonts]);
+});
+
 test("the staged Roboto font reaches the window probe, with Linux coverage only after workflow registration", () => {
 	const workflow = ".github/workflows/ui-core.yml";
 	const window = src + "browser/hop/test-window.mjs";
