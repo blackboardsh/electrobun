@@ -97,7 +97,7 @@ test("a continuously refilled download FIFO yields to another view and the JS tu
 	for (const id of [3, 4]) {
 		expect(f.events.filter(e => e.downloadId === id).map(e => [e.phase, e.receivedBytes])).toEqual([
 			["requested", 0], ["started", 0],
-			...Array.from({ length: 20 }, (_, i) => ["progress", i + 1]),
+			...Array.from({ length: 20 }, (_, i) => ["progress" as const, i + 1]),
 			["completed", 20],
 		]);
 		expect(f.control(7, id, "cancel")).toBe("invalid_handle");
