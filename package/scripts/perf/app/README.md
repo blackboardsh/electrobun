@@ -254,6 +254,28 @@ the run. The driver never posts global input or uses the clipboard.
   costs. Even with `--cpu`, the initial bitmap marker only confirms startup
   submission and cannot identify a frame containing a particular edit.
 
+### AppKit editor timing
+
+On macOS, use the guest-verified `edit_ack_*` timings for the total.
+The CPU and automatic renderer runs also split each verified edit at
+the return from `insertText:replacementRange:`. The driver reads the same
+clock once at that point and writes both measurements after it observes
+the expected title.
+
+- `edit_insert_text_p50_ms` and `edit_insert_text_p95_ms` cover the
+  synchronous AppKit call, including work performed before it returns.
+- `edit_post_insert_ack_p50_ms` and `edit_post_insert_ack_p95_ms` cover
+  the remaining time through acknowledgement. This includes main queue
+  scheduling, the guest's response, the NSWindow title change and
+  observation of the updated title. It provides no screen timestamp.
+
+For each launch, `evidence.appKitEdits.insertTextMs` and
+`evidence.appKitEdits.postInsertAckMs` line up with the 20 entries in
+`editAckMs`. Add the two durations for the same edit to recover its total.
+Percentiles summarize each series independently. The initial caret insertion
+has separate `firstInsertTextMs` and `firstPostInsertAckMs` entries.
+Those begin at text dispatch, while `first_edit_ack_ms` begins at launch.
+
 ## Metal timing during input
 
 ```sh
