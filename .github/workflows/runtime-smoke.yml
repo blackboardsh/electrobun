@@ -1,65 +1,92 @@
-name: Runtime smoke checks
-
+name: Packaged Bun and WebKitGTK performance
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
+    inputs:
+      baseline:
+        description: Published baseline beta (for example 2.0.9-beta.59)
+        type: string
+        required: true
+      candidate:
+        description: Published candidate beta, or repeat baseline for a control
+        type: string
+        required: true
+      multigap:
+        description: Compare 42, 50 and 58 ms click intervals separately
+        type: boolean
+        default: true
+      arch:
+        type: choice
+        options: [both, x64, arm64]
+        default: both
 permissions:
   contents: read
-
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  BASELINE: ${{ inputs.baseline }}
+  CANDIDATE: ${{ inputs.candidate }}
 jobs:
-  native:
+  receipts:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["x64","arm64"]' || format('[{0}]',toJSON(inputs.arch))) }}
+    runs-on: ${{ matrix.arch == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+      - name: Install X11 and system WebView libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth zstd dbus-x11
+          python3 -m venv "$RUNNER_TEMP/webview-python"
+          export PATH="$RUNNER_TEMP/webview-python/bin:$PATH"
+          python3 -m pip install python-xlib==0.33
+          echo "$RUNNER_TEMP/webview-python/bin" >> "$GITHUB_PATH"
+      - name: Verify immutable kits and run the two packaged desktop apps
+        env:
+          MULTIGAP: ${{ inputs.multigap }}
+          ROOT: ${{ runner.temp }}/published-kits
+        run: |
+          set -euo pipefail
+          mkdir "$ROOT"
+          python3 -B package/scripts/perf/webview/test_paired.py
+          version=$(hutch --version)
+          cli=$(hutch self path "$version")
+          test "$("$cli" --version)" = "$version"
+          node --input-type=module <<'JS'
+          import { stage } from './package/scripts/perf/app/published.mjs'
+          const {arch,platform,env}=process;
+          for (const v of new Set([env.BASELINE,env.CANDIDATE])) {
+            const kit=await stage(env.ROOT,v,{arch,platform,target:"linux-"+arch})
+            console.log("RECEIPT",kit.receipt);
+          }
+          JS
+          flags=()
+          if [[ "$MULTIGAP" == true ]]; then flags+=(--multigap); fi
+          dbus-run-session -- python3 -B package/scripts/perf/webview/paired.py \
+            --baseline-devkit "$ROOT/$BASELINE/kit" --devkit "$ROOT/$CANDIDATE/kit" \
+            --baseline-version "$BASELINE" --version "$CANDIDATE" --hutch "$cli" \
+            --output "$RUNNER_TEMP/bun-webview.json" "${flags[@]}"
+          jq -e '.status=="passed" and (.samples|length)==16' "$RUNNER_TEMP/bun-webview.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          name: bun-webview-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bun-webview.json
+          if-no-files-found: error
