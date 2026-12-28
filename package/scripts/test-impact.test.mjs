@@ -2862,3 +2862,47 @@ test("cube fake exports reach only the Windows and Linux consumers while the fak
 		assert.ok(result.fallback.length);
 	}
 });
+
+test("version checks follow explicit metadata paths and the Rust helper in their own revision", () => {
+	const config = "package/hutch.config.ts";
+	const fixture = "package/scripts/version-config.test.mjs";
+	const helper = "package/scripts/version-config.mjs";
+	const tree = trackedFiles(config, fixture, helper);
+	const manifests = ["package/package.json", "package/package-lock.json", "npm/electrobun/package.json"];
+	const cargo = [src + "sdks/rust/Cargo.toml", src + "sdks/rust/Cargo.lock", "kitchen/Cargo.lock",
+		"templates/rust-bvh/Cargo.lock", "templates/rust-flock-wgpu/Cargo.lock"];
+	const other = "other/package.json";
+	tree.inputPaths = new Set([...tree.files.keys(), ...manifests, ...cargo, other]);
+	const suite = "test:version-bump";
+	for (const input of [...manifests, ...cargo]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, suite), ["linux", "macos", "win"], input);
+		assert.deepEqual(r.recommendations.find(x => x.suite === suite).chain,
+			cargo.includes(input) ? [input, helper, fixture] : [input, fixture]);
+		assert.equal(r.advisoryOnly, true);
+		assert.equal(r.requiredCoverage, "full");
+		assert.ok(r.fallback.length);
+	}
+	assert.deepEqual(targets(analyze(tree, tree, [other]), suite), []);
+	const old = { ...tree, revision: "old", files: new Map(tree.files) };
+	old.files.set(config, tree.files.get(config).replace("scripts/version-config.test.mjs", "scripts/unrelated.test.mjs"));
+	assert.deepEqual(targets(analyze(old, old, [manifests[0]]), suite), []);
+	const removed = analyze(tree, old, [manifests[0]]);
+	assert.equal(removed.recommendations.find(r => r.suite === suite).revision, tree.revision);
+});
+
+test("the Windows Spark dispatch compiles the native Updates menu fixture and its header", () => {
+	const header = src + "hop/native/managed_updates_windows.h";
+	const fixture = src + "hop/native/managed_updates_windows_test.cpp";
+	const driver = "scripts/test-spark-webview2.mjs";
+	const tree = trackedFiles(header, fixture, driver);
+	for (const input of [header, fixture]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "spark-host"), ["win"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === "spark-host").chain,
+			input === header ? [header, fixture, driver] : [fixture, driver]);
+	}
+	const previous = { revision: "old", files: new Map(tree.files) };
+	previous.files.set(driver, tree.files.get(driver).replace(fixture, "unrelated.cpp"));
+	assert.deepEqual(targets(analyze(previous, previous, [header]), "spark-host"), []);
+});

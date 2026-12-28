@@ -975,7 +975,7 @@ function scriptContracts(files, consumers) {
 	}
 	for (const [name, paths] of [
 		["test:template-publisher", ["../scripts/publish-templates.test.mjs"]],
-		["test:version-bump", ["scripts/release-publication-contract.test.mjs", "scripts/verify-release-toolchain.test.mjs"]],
+		["test:version-bump", ["scripts/version-config.test.mjs", "scripts/release-publication-contract.test.mjs", "scripts/verify-release-toolchain.test.mjs"]],
 		["test:updater-unit", ["scripts/test-wgpu-templates.test.mjs"]],
 	]) {
 		const command = config.match(new RegExp('^\\s*"' + name + '":\\s*"([^"]+)"', "m"))?.[1] ?? "";
@@ -1021,6 +1021,25 @@ function reverseGraph(files, inputPaths, includes) {
 	}
 	const contracts = scriptContracts(files, consumers);
 	const contractImports = new Map();
+	// The version check reads manifests and lockfiles assembled with join().
+	// Track paths from that revision, including Cargo files read by its helper,
+	// without treating every JSON or lockfile as executable source.
+	const identityTest = "package/scripts/version-config.test.mjs";
+	const identitySource = files.get(identityTest) ?? "";
+	function identityInputs(body, consumer) {
+		const joins = /\bjoin\(\s*repositoryRoot\s*,\s*((?:["'][\w.-]+["']\s*,?\s*)+)\)/g;
+		for (const [, args] of body.matchAll(joins)) {
+			const pieces = [...args.matchAll(/["']([\w.-]+)["']/g)].map(match => match[1]);
+			if (pieces.length < 2 || pieces.some(name => name === "." || name === "..")) continue;
+			const input = pieces.join("/");
+			if (files.has(input) || inputPaths?.has(input)) edge(input, consumer);
+		}
+	}
+	identityInputs(identitySource, identityTest);
+	const identityHelper = "package/scripts/version-config.mjs";
+	if (/\bcreateRustSdkVersionUpdates\(\s*repositoryRoot\s*,/.test(identitySource)) {
+		identityInputs(files.get(identityHelper) ?? "", identityHelper);
+	}
 	if (files.has(packagedParents)) {
 		for (const input of files.keys()) {
 			if (/^package\/src\/sdks\/go\/[^/]+\.go$/.test(input) && !input.endsWith("_test.go")) edge(input, packagedParents);
