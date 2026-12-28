@@ -180,6 +180,7 @@ function desktopBridge(file) {
 const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay|webkit_focus)\.sh$/;
 const linuxFrame = native + "linux/tests/run_ui_frame.sh";
 const linuxX11Source = native + "linux/tests/run_x11_event_source.sh";
+const linuxResize = "package/scripts/test-linux-window-resize-native.js";
 const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
 const cefTests = native + "linux/tests/";
 const cefIsolated = cefTests + "verify_cef_isolated.sh";
@@ -210,7 +211,7 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
-const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
+const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -659,7 +660,7 @@ function workflowProbeEdges(files, edge) {
 		for (const line of step.split("\n")) {
 			const command = line.trim().replace(/^run:\s*/, "").replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
 			if (command === "hutch test:cef-debug" && files.has(cefFlags)) edge(releaseWorkflow, cefFlags);
-			const match = /^(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
+			const match = /^(?:xvfb-run\s+-a\s+)?(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
 			if (!match) continue;
 			const runner = "package/" + match[1];
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;
@@ -1148,6 +1149,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
 				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
+				if (file === linuxResize) probe("test:linux-window-resize-native", ["linux"]);
 				if (file === cefIsolated) probe("cef-isolated", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
 				if (file === portableCef) probe("cef-find-session");

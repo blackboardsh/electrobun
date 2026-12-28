@@ -68,6 +68,8 @@ export function groupFor(job, step) {
 		return "linux/spark-shader-generation";
 	if (step === "Verify Linux Spark scene idle and input")
 		return linuxX64Builds.has(job) ? "linux/spark-scene-idle" : null;
+	if (step === "Verify Linux X11 window resize handles")
+		return linuxX64Builds.has(job) ? "linux/test:linux-window-resize-native" : null;
 	// The reusable producer has no matrix label. Only its Linux contract
 	// tests count here. Compilation, packaging and transfer remain unmapped.
 	if (job === "windows-core / build-core-tests" && step === "Test synchronization package contracts")

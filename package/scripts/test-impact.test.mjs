@@ -205,6 +205,28 @@ test("delayed UI frame fixtures follow native headers and their real launch comm
 	}
 });
 
+test("X11 resize handles follow the compiled GTK fixture and its Xvfb release step", () => {
+	const header = src + "native/linux/window_resize_handles.h";
+	const fixture = src + "native/linux/tests/window_resize_handles_test.cpp";
+	const runner = "package/scripts/test-linux-window-resize-native.js";
+	const release = ".github/workflows/release.yml";
+	const tree = trackedFiles(header, fixture, runner, release);
+	const suite = "test:linux-window-resize-native";
+	for (const input of [header, fixture, runner, release]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, suite), ["linux"], input);
+		assert.ok(result.testFiles.includes(runner));
+		assert.equal(result.requiredCoverage, "full");
+		if (input === header) {
+			assert.deepEqual(result.recommendations.find(r => r.suite === suite).chain, [header, fixture, runner]);
+		}
+	}
+	const old = { revision: "old", files: new Map(tree.files) };
+	old.files.set(release, "  # run: xvfb-run -a node " + runner);
+	assert.deepEqual(targets(analyze(old, old, [release]), suite), []);
+	assert.deepEqual(targets(analyze(tree, old, [release]), suite), ["linux"]);
+});
+
 test("the cross-platform resize queue is exercised by Linux CEF and the Windows native harness", () => {
 	const header = src + "native/shared/pending_resize_queue.h";
 	const fixture = src + "native/shared/pending_resize_queue_test.cpp";
