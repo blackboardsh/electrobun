@@ -467,6 +467,31 @@ test("the Linux Spark host follows nested application and RPC probes only when l
 	assert.deepEqual(software.chain, [headerFile, unitFile, host]);
 });
 
+test("Linux Spark follows native HTTP, AOT string and sidecar contract checks only when registered", () => {
+	const native = src + "hop/native/";
+	const host = native + "test-linux.sh";
+	const network = native + "network.zig";
+	const vm = native + "aot/component_vm.zig";
+	const guest = native + "aot/guest.zig";
+	const sidecars = native + "test-sidecars.mjs";
+	const contract = native + "test-sidecars.test.mjs";
+	const current = trackedFiles(host, network, vm, guest, sidecars, contract);
+	const old = { revision: "manual", files: new Map(current.files).set(host,
+		"# zig test network.zig\n# zig test aot/component_vm.zig\n# node --test test-sidecars.test.mjs") };
+	for (const chain of [[network, host], [vm, host], [guest, vm, host], [contract, host], [sidecars, contract, host]]) {
+		const input = chain[0];
+		assert.deepEqual(targets(analyze(old, old, [input]), "spark-host"), [], input);
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "spark-host"), ["linux"], input);
+			const probe = result.recommendations.find(r => r.suite === "spark-host");
+			assert.equal(probe.revision, current.revision);
+			assert.deepEqual(probe.chain, chain);
+			assert.ok(result.testFiles.includes(host));
+		}
+	}
+});
+
 test("Linux CPU ray and offline compiler checks follow actual host commands on either revision", () => {
 	const native = src + "hop/native/";
 	const host = native + "test-linux.sh";

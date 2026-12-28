@@ -1236,7 +1236,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === wgpuTemplates && (next === updaterBindings || next === wgpuTemplateTest)) ||
 								(file === sparkRays && next === sparkKitchen) ||
-								((file === sparkSockets || file === linuxRpc) && next === linuxSpark)) && !parents.has(next)) {
+								((file === sparkSockets || file === linuxRpc || file === sparkSidecarContract) && next === linuxSpark)) && !parents.has(next)) {
 								parents.set(next, file);
 							}
 						}

@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 export ZIG
 node test-rpc.mjs
 node test-sockets.mjs
-# Exercise the compiler's offline checks without fetching WABT or cross-building.
-DASH_RELEASE_OFFLINE=1 SPARK_AOT_CROSS=0 node --test aot/compile.test.mjs
+# Both the compiler checks and simulated sidecar bundles run offline.
+DASH_RELEASE_OFFLINE=1 SPARK_AOT_CROSS=0 node --test aot/compile.test.mjs test-sidecars.test.mjs
 sh test-applications.sh
 (
   work=$(mktemp -d)
@@ -21,6 +21,9 @@ sh test-applications.sh
   "$work/ray-batch" 1
 )
 "$ZIG" test guest_string.zig
+"$ZIG" test network.zig -lc
+# The AOT string tests need no WABT or compiled guest library.
+"$ZIG" test aot/component_vm.zig -lc
 "$ZIG" test -lc --dep electrobun_ui -Mroot=component_device_test.zig -Melectrobun_ui=../../ui-core/src/root.zig
 # Name each input explicitly so the impact planner can follow these tests.
 for module in timers.zig launch.zig lifecycle.zig windows.zig display_commands.zig \
