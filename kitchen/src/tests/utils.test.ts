@@ -1,7 +1,7 @@
 // Utils Tests - Tests for utility functions (clipboard, notifications, etc.)
 
 import { defineTest, expect, sleep } from "../test-framework/types";
-import { Utils } from "electrobun/main";
+import { NativeImage, Utils } from "electrobun/main";
 import { mkdir, mkdtemp, writeFile, access } from "fs/promises";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
@@ -24,6 +24,28 @@ export const utilsTests = [
 
       expect(read).toBe(testText);
       log(`Clipboard round-trip successful: "${read}"`);
+
+      if (process.env["ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD"] === "1") {
+        // The OS may re-encode this red/blue PNG. Compare pixels without logging clipboard data.
+        const source = "89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a0000000e49444154789c63f8cfc00042ff010ff903fd851199760000000049454e44ae426082";
+        Utils.clipboardWriteImage(Uint8Array.from(source.match(/../g)!, byte => parseInt(byte, 16)));
+        const png = Utils.clipboardReadImage();
+        if (!png) throw new Error("Clipboard returned no PNG");
+        const image = NativeImage.decode(png);
+        try {
+          const { width, height } = image.info();
+          expect(width).toBe(2);
+          expect(height).toBe(1);
+          const rgba = image.copy("rgba");
+          const expected = [255, 0, 0, 255, 0, 0, 255, 255];
+          if (rgba.length !== expected.length || !expected.every((value, i) => rgba[i] === value)) {
+            throw new Error("Clipboard PNG pixels changed");
+          }
+        } finally {
+          image.release();
+        }
+        log("Clipboard PNG round-trip passed");
+      }
     },
   }),
 

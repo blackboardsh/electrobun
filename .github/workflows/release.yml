@@ -684,6 +684,7 @@ jobs:
       - name: Test Spark Kitchen with the release devkit
         if: runner.os != 'Linux'
         env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         shell: node scripts/ci-desktop-shell.mjs {0} 780
         timeout-minutes: 14
@@ -692,6 +693,7 @@ jobs:
       - name: Test Spark Kitchen with the Linux release devkit
         if: runner.os == 'Linux'
         env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig
         timeout-minutes: 14
         run: |
@@ -1009,6 +1011,7 @@ jobs:
         working-directory: package
         shell: bash
         env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
           LIBGL_ALWAYS_SOFTWARE: '1'
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
         run: |
@@ -1038,6 +1041,7 @@ jobs:
         working-directory: package
         shell: node ../scripts/ci-desktop-shell.mjs {0} 3600
         env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
           ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: ${{ matrix.platform == 'win32' && '900000' || '300000' }}
           ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}
           # Only read-only signature queries opt in. Provisioning and cleanup

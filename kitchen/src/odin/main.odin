@@ -3168,7 +3168,16 @@ runWindowSetFrameTest :: proc(state: ^AppState) -> string {
 		return errName(err)
 	}
 
-	return waitForWindowSize(state, window_id, 640, 480, 0)
+	if err := waitForWindowSize(state, window_id, 640, 480, 0); err != "" {
+		return err
+	}
+	bounds, bounds_err := electrobun.getWindowContentBounds(state.core, window_id)
+	if bounds_err != .None { return errName(bounds_err) }
+	if bounds.x != 0 || bounds.y != 0 || !(bounds.width > 0 && bounds.height > 0) ||
+	   math.is_inf(bounds.width) || math.is_inf(bounds.height) {
+		return "InvalidWindowContentBounds"
+	}
+	return ""
 }
 
 runWindowGetFrameTest :: proc(state: ^AppState) -> string {
@@ -4555,6 +4564,41 @@ runUtilsClipboardRoundTripTest :: proc(state: ^AppState) -> string {
 	}
 	if read_text != test_text {
 		return "ClipboardRoundTripMismatch"
+	}
+
+	disposable, found := os.lookup_env("ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD", state.allocator)
+	if !found { return "" }
+	defer delete(disposable, state.allocator)
+	if disposable != "1" { return "" }
+
+	// The OS may re-encode the PNG. Check the two opaque pixels after decoding.
+	png := []u8{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+		0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := electrobun.clipboardWritePNG(state.core, png); err != .None {
+		return errName(err)
+	}
+	read_png, png_err := electrobun.clipboardReadPNG(state.core)
+	if png_err != .None { return errName(png_err) }
+	if read_png == nil { return "MissingClipboardPNG" }
+	defer delete(read_png, state.core.allocator)
+	api, loaded := electrobun.loadImageAPI(state.core)
+	if loaded != .Ok { return "ClipboardImageAPIUnavailable" }
+	image, decoded := electrobun.imageDecode(&api, read_png)
+	if decoded != .Ok { return "ClipboardPNGDecodeFailed" }
+	defer electrobun.imageRelease(&api, image)
+	info, inspected := electrobun.imageInfo(&api, image)
+	if inspected != .Ok || info.width != 2 || info.height != 1 { return "ClipboardPNGSizeMismatch" }
+	expected := [8]u8{255, 0, 0, 255, 0, 0, 255, 255}
+	pixels: [8]u8
+	n, copied := electrobun.imageCopy(&api, image, .RGBA, pixels[:])
+	if copied != .Ok || n != len(pixels) || pixels != expected {
+		return "ClipboardPNGPixelsMismatch"
 	}
 	return ""
 }
