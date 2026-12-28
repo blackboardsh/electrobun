@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { createConnection, createServer } from "node:net";
-import { runInNewContext } from "node:vm";
+import { EventEmitter } from "node:events";
+import { watchHostMessages } from "../src/sdks/main/proc/hostMessageWake.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test, { after, before } from "node:test";
@@ -27,50 +28,100 @@ test("core validates initial navigation policies before creating a view", () => 
   assert.equal(result.status, 0, `Core navigation policy regressions failed:\n${result.stdout}\n${result.stderr}`);
 });
 
-async function initializeSdkWakeup(versions, fd = 42) {
-  // Exercise the actual SDK initialization without loading the desktop GUI or
-  // its FFI library. A compatibility version must not select a polling loop.
-  const source = (await readFile(join(packageRoot, "src", "sdks", "main", "proc", "native.ts"), "utf8")).replace(/\r\n/g, "\n");
-  const start = source.indexOf("if (core) {\n\tconst wakeupReadFd");
-  const end = source.indexOf("\nconst _ffiImpl =", start);
-  assert.ok(start >= 0 && end > start, "SDK host message initialization must be present");
-  const state = { polling: 0, drains: 0, destroyed: false, streamOptions: null, duplicated: 0, listeners: new Map() };
-  const stream = {
-    on(event, callback) { state.listeners.set(event, callback); return stream; },
-    destroy() { state.destroyed = true; },
-  };
-  runInNewContext(source.slice(start, end).replace(": Socket | undefined", ""), {
-    core: true,
-    core_: { symbols: { getHostMessageWakeupReadFD: () => fd, duplicateHostMessageWakeupReadFD: () => { state.duplicated++; return fd + 1; } } },
-    process: { versions },
-    Socket: class { constructor(options) { state.streamOptions = { ...options }; return stream; } },
-    closeSync() { throw new Error("unexpected raw descriptor close"); },
-    startHostMessagePolling() { state.polling++; },
-    drainQueuedHostMessages() { state.drains++; },
+function initializeSdkWakeup(t, versions, { fd = 42, supported = true } = {}) {
+  const socket = new EventEmitter();
+  const state = { socket, drains: 0, intervals: 0, timers: 0, attempts: 0, detached: 0, lookups: 0, duplicated: 0 };
+  socket.destroy = () => { state.destroyed = true; };
+  t.mock.method(globalThis, "setInterval", (tick, ms) => {
+    state.intervals++;
+    state.timers++;
+    state.tick = tick;
+    assert.equal(ms, 16);
+    return 123;
   });
+  t.mock.method(globalThis, "clearInterval", id => {
+    assert.equal(id, 123);
+    state.timers--;
+  });
+  state.stop = watchHostMessages(versions, {
+    getHostMessageWakeupReadFD() { state.lookups++; return fd; },
+    duplicateHostMessageWakeupReadFD() { state.duplicated++; return fd + 1; },
+  }, () => { state.drains++; state.onDrain?.(); }, wake => {
+    state.attempts++;
+    if (!supported) return;
+    state.wake = wake;
+    return () => { state.detached++; };
+  }, options => { state.options = options; return socket; });
   return state;
 }
 
-test("Cottontail uses readiness notifications even when it exposes a Bun compatibility version", async () => {
-  const state = await initializeSdkWakeup({ cottontail: "0.7.0-canary.13", bun: "1.3.10" });
-  assert.equal(state.polling, 0, "An idle Cottontail host must not install the 16 ms polling fallback");
-  assert.deepEqual(state.streamOptions, { fd: 43, readable: true, writable: false });
+test("Cottontail uses its own readiness stream despite a Bun compatibility version", t => {
+  const state = initializeSdkWakeup(t, { cottontail: "0.7.9", bun: "1.4.4" });
+  t.after(state.stop);
+  assert.equal(state.attempts, 0);
+  assert.equal(state.intervals, 0);
+  assert.deepEqual(state.options, { fd: 43, readable: true, writable: false });
   assert.equal(state.duplicated, 1, "The stream must own a duplicate, not the core descriptor");
-  assert.equal(state.drains, 1, "Drain messages already queued before the readiness listener attached");
-  state.listeners.get("data")();
-  assert.equal(state.drains, 2, "Readiness must deliver subsequent messages without a timer");
-  state.listeners.get("error")(new Error("readiness stream unavailable"));
+  assert.equal(state.drains, 1, "Drain messages queued before the readiness listener attached");
+  state.socket.emit("data");
+  assert.equal(state.drains, 2);
+  state.socket.emit("error", { code: "EAGAIN" });
+  state.socket.emit("close");
   assert.equal(state.destroyed, true);
-  assert.equal(state.polling, 1, "A failed readiness stream must retain the existing polling fallback");
+  assert.equal(state.intervals, 1, "A failed stream must start exactly one fallback");
+  state.tick();
+  assert.equal(state.drains, 4);
+  state.stop();
+  assert.equal(state.timers, 0);
 });
 
-test("Bun and hosts without a readiness descriptor retain the polling fallback", async () => {
-  for (const [versions, fd] of [[{ bun: "1.3.10" }, 42], [{ cottontail: "0.7.0-canary.13", bun: "1.3.10" }, -1]]) {
-    const state = await initializeSdkWakeup(versions, fd);
-    assert.equal(state.polling, 1);
-    assert.equal(state.streamOptions, null);
+for (const [label, versions, options, attempts] of [
+  ["older Bun", { bun: "1.3.10" }, {}, 0],
+  ["Bun on an older Core", { bun: "1.4.4" }, { supported: false }, 1],
+  ["Cottontail without a descriptor", { cottontail: "0.7.9", bun: "1.3.10" }, { fd: -1 }, 0],
+]) {
+  test(label + " retains the polling fallback", t => {
+    const state = initializeSdkWakeup(t, versions, options);
+    t.after(state.stop);
+    assert.equal(state.attempts, attempts);
+    assert.equal(state.intervals, 1);
+    assert.equal(state.timers, 1);
     assert.equal(state.duplicated, 0);
-  }
+    assert.equal(state.options, undefined);
+    assert.equal(state.drains, 1);
+    state.tick();
+    assert.equal(state.drains, 2);
+    state.stop();
+    state.stop();
+    assert.equal(state.timers, 0);
+  });
+}
+
+test("current Bun defers and coalesces host wakes, ignoring pending and late delivery after stop", { timeout: 5000 }, async t => {
+  const state = initializeSdkWakeup(t, { bun: "1.4.4" });
+  t.after(state.stop);
+  assert.equal(state.lookups, 0);
+  assert.equal(state.intervals, 0);
+  assert.equal(state.attempts, 1);
+  assert.equal(state.drains, 1);
+  const nextDrain = () => new Promise(resolve => { state.onDrain = resolve; });
+  const initial = nextDrain();
+  for (let i = 0; i < 1025; i++) state.wake();
+  assert.equal(state.drains, 1, "Never enter Core synchronously from a wake callback");
+  await initial;
+  await delay(10);
+  assert.equal(state.drains, 2);
+  const next = nextDrain();
+  state.wake();
+  await next;
+  state.wake();
+  state.stop();
+  state.stop();
+  state.wake();
+  await delay(10);
+  assert.equal(state.drains, 3);
+  assert.equal(state.detached, 1);
+  assert.equal(state.intervals, 0);
 });
 
 const nativeFixture = `
