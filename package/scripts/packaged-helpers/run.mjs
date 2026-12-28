@@ -1,8 +1,8 @@
 // Diagnostic checkout only. Run with a paired beta.60 native devkit in package/dist.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { selectHutchBinary } from '../hutch-launcher.mjs'
@@ -40,7 +40,7 @@ const probes = [
   { name: 'gworker', runtime: 'go', code: 0, marker: 'Go helper' },
   ...(odin ? [{ name: 'oworker', runtime: 'odin', code: 0, marker: 'Odin helper' }] : []),
   { name: 'custom', runtime: 'binary', code: 17, echo: true, stderr: 'Binary echo 名' },
-]
+].filter(c => c.name === 'cotton')
 
 function probe(command, args) {
   return execFileSync(command, args, { encoding: 'utf8', timeout: 60_000 }).trim()
@@ -223,19 +223,33 @@ async function main() {
   delete env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL
   const root = mkdtempSync(join(tmpdir(), 'Helper matrix control '))
   try {
-    await run(zig, ['build-exe', join(pkg, 'src/core/sidecar_fixture.zig'), '-lc', '-OReleaseSmall',
-      ...(mac ? ['-target', macosZigTarget(process.arch)] : []), '-femit-bin=' + reader], root, env, 'reader', 300_000)
     makeProject(root, version)
     const build = await run(hutch, ['electrobun', 'build', '--env=dev'], root, env, 'build', 40 * 60_000)
     summary.incrementalBuildBytes = Object.fromEntries(Array.from(build.matchAll(
       /sidecar ([a-z]+): (\d+) bytes/g), match => [match[1], Number(match[2])]))
-    const launcher = verifyPackage(root, manifest)
-    save()
-    for (const phase of ['launch', 'restart']) {
-      const output = await run(launcher, [], dirname(launcher), env, phase, 180_000)
-      verifyResults(output, phase)
+    const results=[]
+    for (const name of ['plain', '雪', 'plain2']) {
+      const work=join(root, name+' run')
+      mkdirSync(work)
+      const paths=bundlePaths(work,manifest.target)
+      cpSync(join(root,'build'),join(work,'build'),{recursive:true})
+      const {executable,entrypoint}=json(join(paths.sidecars, 'sidecars.json')).sidecars.cotton
+      const guest=join(paths.sidecars,entrypoint), tool=join(paths.sidecars,executable)
+      const direct=spawnSync(tool,[guest],{cwd:dirname(guest),env:{},timeout:30000,encoding:'utf8'})
+      const system=spawnSync(tool,[guest],{cwd:dirname(guest),env:process.env,timeout:30000,encoding:'utf8'})
+      const parent=spawnSync(paths.launcher,[],{cwd:dirname(paths.launcher),env,timeout:45000,encoding:'utf8'})
+      function info(o) { return [o.status, o.signal,o.error?.message,(o.stdout||'').trim().slice(-480),(o.stderr||'').trim().slice(-560)] }
+      const test={name,hash:hash(tool),direct:info(direct),system:info(system),viaBun:info(parent)}
+      results.push(test)
+      console.log("CONTROL",JSON.stringify(test))
     }
-    console.log('Complete helper matrix passed twice', summary.sidecars)
+    summary.controls=results
+    save()
+    assert.equal(new Set(results.map(t=>t.hash)).size,1)
+    for(const row of results) {
+      for(const key of ['system','direct']){ assert.equal(row[key][0],0);assert.equal(row[key][3],'Cottontail helper') }
+      assert.equal(row.viaBun[0],0)
+    }
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
   }
@@ -253,3 +267,4 @@ try {
   summary.finishedAt = new Date().toISOString()
   save()
 }
+
