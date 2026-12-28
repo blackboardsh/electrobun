@@ -730,7 +730,7 @@ function workflowProbeEdges(files, edge) {
 				edge(releaseWorkflow, probe);
 				continue;
 			}
-			const match = /^(?:xvfb-run\s+-a\s+)?(?:node(?:\s+--test)?|bash|sh|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
+			const match = /^(?:dbus-run-session\s+--\s+)?(?:xvfb-run\s+-a\s+)?(?:node(?:\s+--test)?|bash|sh|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
 			if (!match) continue;
 			const runner = "package/" + match[1];
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;

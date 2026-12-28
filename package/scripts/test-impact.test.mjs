@@ -222,6 +222,10 @@ test("X11 resize handles follow the compiled GTK fixture and its Xvfb release st
 		}
 	}
 	const old = { revision: "old", files: new Map(tree.files) };
+	for (const prefix of ["xvfb-run -a", "dbus-run-session -- xvfb-run -a"]) {
+		old.files.set(release, "  run: " + prefix + " node " + runner);
+		assert.deepEqual(targets(analyze(old, old, [release]), suite), ["linux"]);
+	}
 	old.files.set(release, "  # run: xvfb-run -a node " + runner);
 	assert.deepEqual(targets(analyze(old, old, [release]), suite), []);
 	assert.deepEqual(targets(analyze(tree, old, [release]), suite), ["linux"]);
