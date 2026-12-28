@@ -2,6 +2,7 @@
 //! frames. There is no timer or advisory-lock polling while idle.
 const std = @import("std");
 const c = std.c;
+const wake_pipe = @import("wake_pipe.zig");
 const posix = std.posix;
 const Io = std.Io;
 const Status = @import("api.zig").Status;
@@ -29,13 +30,6 @@ fn peerPid(fd: c_int) ?c.pid_t {
     return peer.pid;
 }
 
-fn configure(fd: c_int) !void {
-    if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.ConfigureFailed;
-    const flags = c.fcntl(fd, c.F.GETFL);
-    const nonblocking: c_int = @bitCast(c.O{ .NONBLOCK = true });
-    if (flags < 0 or c.fcntl(fd, c.F.SETFL, flags | nonblocking) < 0) return error.ConfigureFailed;
-}
-
 // Linux can set these flags atomically with descriptor creation. A
 // concurrent spawn must not extend an abstract socket's lifetime.
 const socket_flags = if (is_mac) 0 else c.SOCK.CLOEXEC | c.SOCK.NONBLOCK;
@@ -44,7 +38,7 @@ fn socket() !c_int {
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | socket_flags, 0);
     if (fd < 0) return error.SocketFailed;
     errdefer _ = c.close(fd);
-    if (is_mac) try configure(fd);
+    if (is_mac) try wake_pipe.configure(fd);
     return fd;
 }
 
@@ -212,13 +206,10 @@ pub const Transport = struct {
         }
         errdefer addr.release();
         if (c.listen(fd, 32) != 0) return error.ListenFailed;
-        var wake: [2]c_int = undefined;
-        const result = if (is_mac) c.pipe(&wake) else c.pipe2(&wake, .{ .NONBLOCK = true, .CLOEXEC = true });
-        if (result != 0) return error.WakeupFailed;
+        const wake = try wake_pipe.create();
         errdefer for (wake) |end| {
             _ = c.close(end);
         };
-        if (is_mac) for (wake) |end| try configure(end);
         self.* = .{ .allocator = allocator, .io = io, .context = context, .receive = receive, .addr = addr, .fd = fd, .wake = wake };
         self.thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{self});
         return null;
@@ -234,7 +225,7 @@ pub const Transport = struct {
                 else => return,
             };
             defer _ = c.close(fd);
-            if (is_mac) configure(fd) catch continue;
+            if (is_mac) wake_pipe.configure(fd) catch continue;
             _ = peerPid(fd) orelse continue;
             const conn: Connection = .{ .io = self.io, .fd = fd, .wake = self.wake[0], .deadline = now(self.io) + 1500 };
             var header: [4]u8 = undefined;
@@ -253,7 +244,7 @@ pub const Transport = struct {
         // A fork may have duplicated the writer. Signal readiness directly
         // rather than waiting for every copy to close. The reader stays open
         // until join, and a full nonblocking pipe is already readable.
-        while (posix.errno(c.write(self.wake[1], "x", 1)) == .INTR) {}
+        _ = wake_pipe.notify(self.wake[1]);
         _ = c.close(self.wake[1]);
         self.thread.join();
         _ = c.close(self.wake[0]);
