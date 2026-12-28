@@ -139,7 +139,9 @@ const webkitDownloadTest = native + "linux/tests/webkit_download_session_test.cp
 const uiWorkflow = ".github/workflows/ui-core.yml";
 const uiData = src + "ui-core/testdata/";
 const uiDataModule = uiData + "testdata.zig";
-const uiComponents = src + "browser/gpu-ui/components/";
+const gpuUi = src + "browser/gpu-ui/";
+const gpuUiTest = file => file.startsWith(gpuUi) && /^[^/]+\.test\.mjs$/.test(file.slice(gpuUi.length));
+const uiComponents = gpuUi + "components/";
 const uiPanels = uiComponents + "panels.test.mjs";
 const browserHop = src + "browser/hop/";
 const browserBuild = browserHop + "build.mjs";
@@ -176,6 +178,7 @@ const skipBasenames = new Map([
 	[aotTest, ["compile.mjs"]],
 	[aotBridge, ["compile.mjs", "bridge-test.zig"]],
 	[browserHop + "test-window.mjs", ["surface.js"]],
+	...["cursor", "fonts", "system-glyphs"].map(name => [gpuUi + name + ".test.mjs", ["surface.js"]]),
 	[browserHop + "test-accessibility.mjs", ["runtime.js"]],
 	[browserHop + "test-accessibility-stream.mjs", ["accessibility.js"]],
 	["package/scripts/validate-native-devkit.test.mjs", ["build.ts", "cottontail-version.ts",
@@ -938,7 +941,14 @@ function workflowProbeEdges(files, edge) {
 			edge(sparkHostWorkflow, runner);
 		}
 	}
-	for (const [, name] of files.get(uiWorkflow)?.replace(/#.*/g, "").matchAll(/\bnode\s+(test-[\w-]+\.mjs)\b/g) ?? []) {
+	const uiCommands = (files.get(uiWorkflow) ?? "").replace(/#.*/g, "");
+	// The Linux browser job added the root glob separately. The components
+	// glob in older workflows and release.yml never runs these sibling files.
+	if (uiCommands.split("\n").some(line => /^\s*(?:run:\s*)?node\s+--test\b/.test(line) &&
+		line.split(/\s+/).includes("../browser/gpu-ui/*.test.mjs"))) {
+		for (const file of files.keys()) if (gpuUiTest(file)) edge(uiWorkflow, file);
+	}
+	for (const [, name] of uiCommands.matchAll(/\bnode\s+(test-[\w-]+\.mjs)\b/g)) {
 		const runner = browserHop + name;
 		if (browserProbes.has(runner) && files.has(runner)) edge(uiWorkflow, runner);
 	}
@@ -1313,6 +1323,17 @@ function reverseGraph(files, inputPaths, includes) {
 			// reads it through kit(), independently of the published browser SDK.
 			if (/\bkit\(\s*["']Roboto-Subset\.ttf["']\s*\)/.test(body)) local("../../ui-core/testdata/fonts/Roboto-Subset.ttf");
 		}
+		if (gpuUiTest(file)) {
+			// Root tests read the inputs directly. The kit environment alone
+			// doesn't mean a fixture consumes the Wasm module or either font.
+			if (body.includes("ui.wasm")) edge("@ui.wasm", file);
+			if (body.includes("./components/JetBrainsMono-Regular.ttf")) edge(uiComponents + "JetBrainsMono-Regular.ttf", file);
+		}
+		if (file === gpuUi + "system-glyphs.test.mjs") {
+			// esbuild resolves the adapter beside this test, not components/surface.js.
+			if (/\bresolve\(\s*import\.meta\.dirname\s*,\s*["']surface\.js["']/.test(body)) local("surface.js");
+			if (/\bresolve\(\s*kit\s*,\s*["']Roboto-Subset\.ttf["']/.test(body)) local("../../ui-core/testdata/fonts/Roboto-Subset.ttf");
+		}
 		if (file === browserHop + "test-accessibility.mjs") local("runtime.js");
 		// Follow local sources and nested shell/Node commands only when
 		// registered by that revision's host runner.
@@ -1612,7 +1633,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				if (file === uiWorkflow) probe("ui-core");
 				if (file === vulkanInclude) probe("spark-native-build", ["linux"]);
 				if (file === shaderTest || file === spirvTest) probe("spark-shader-generation", ["linux"]);
-				if (browserProbes.has(file)) {
+				if (browserProbes.has(file) || gpuUiTest(file)) {
 					tests.add(file);
 					if (graph.consumers.get(uiWorkflow)?.has(file)) probe("ui-core", ["linux"]);
 					continue;

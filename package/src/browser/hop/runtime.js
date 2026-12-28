@@ -348,10 +348,22 @@ export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
   const { ui } = view
   // Only app windows own a repaint loop. Advance the engine clock for
   // animations on either renderer and sleep between caret changes.
-  const motion = invalidate && window.matchMedia('(prefers-reduced-motion: reduce)')
-  let wake
-  function suspend() {
+  const motion = invalidate && ui.setFrameTime && window.matchMedia('(prefers-reduced-motion: reduce)')
+  let wake, reduced, watching = false
+  function motionChanged() {
+    // A tab can miss changes while hidden. Recheck on visibility without
+    // waking idle windows whose last painted preference is still current.
+    if (root.isConnected && !document.hidden && motion.matches !== reduced) invalidate()
+  }
+  function stopClock() {
     clearTimeout(wake)
+    if (!watching) return
+    motion.removeEventListener('change', motionChanged)
+    document.removeEventListener('visibilitychange', motionChanged)
+    watching = false
+  }
+  function suspend() {
+    stopClock()
     // Older engines cannot invalidate glyph coordinates after texture loss.
     presentedScale = undefined
     if (gpu && !ui.suspendRenderer) return
@@ -362,7 +374,10 @@ export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
   }
   function paint(w, h, scale) {
     clearTimeout(wake)
-    if (motion) ui.setFrameTime?.(performance.now() / 1000, motion.matches)
+    if (motion) {
+      reduced = motion.matches
+      ui.setFrameTime(performance.now() / 1000, reduced)
+    }
     if (graphics && state?.lost) {
       gpu?.dispose()
       gpu = graphics = null
@@ -413,6 +428,11 @@ export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
     syncCursor(root,ui)
     semantics?.update()
     if (invalidate && root.isConnected) {
+      if (!watching && motion?.addEventListener) {
+        motion.addEventListener('change', motionChanged)
+        document.addEventListener('visibilitychange', motionChanged)
+        watching = true
+      }
       const delay = ui.nextFrameDelay?.()
       if (delay === 0) invalidate()
       else if (delay > 0) wake = setTimeout(invalidate, delay)
@@ -429,7 +449,7 @@ export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
     suspend,
     enableAccessibility(repaint, fail, tabPanels) { semantics = accessibility(root, ui, view.copy, repaint, fail, tabPanels) },
     dispose() {
-      clearTimeout(wake)
+      stopClock()
       semantics?.dispose()
       gpu?.dispose()
       hardware.remove()

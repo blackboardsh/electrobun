@@ -484,11 +484,13 @@ const KeyframeRun = struct {
     name: []const u8,
     anim: props.Animation,
     start: f64,
+    paused_since: ?f64 = null,
+    restyled: bool = true,
     /// computed style at each keyframe (allocated in `arena`)
     frames: []const struct { offset: f32, style: Style, timing: ?props.Timing },
     props_used: []const PropId,
     arena: std.heap.ArenaAllocator,
-    finished: bool = false,
+    phase: enum { active, restore, finished } = .active,
 };
 
 pub const Animator = struct {
@@ -499,7 +501,10 @@ pub const Animator = struct {
     keyframes: std.ArrayList(*KeyframeRun) = .empty,
     /// values allocated for the current frame's interpolations
     frame_arena: std.heap.ArenaAllocator,
+    /// Existing runs and spring integration use the last sampled time.
+    /// New CSS runs start on the style pass that creates them, even after idle.
     now: f64 = 0,
+    style_time: ?f64 = null,
     reduced_motion: bool = false,
 
     pub fn init(gpa: Allocator, doc: *Document, engine: *style_mod.Engine) Animator {
@@ -532,6 +537,7 @@ pub const Animator = struct {
     fn styleChanged(a: *Animator, id: NodeId, old: ?*const Style, new: *const Style) !void {
         // keyframe animations: (re)start when the animation-name list changes
         try a.syncKeyframes(id, old, new);
+        if (a.reduced_motion) return;
         const o = old orelse return;
         if (new.transitions.len == 0 and !a.hasAny(id)) return;
         for (animatable) |p| {
@@ -560,14 +566,13 @@ pub const Animator = struct {
                 if (std.meta.activeTag(ov) != std.meta.activeTag(end)) continue;
                 start = ov;
             }
-            if (a.reduced_motion) continue;
             try a.running.append(a.gpa, .{
                 .kind = .transition,
                 .node = id,
                 .prop = p,
                 .from = try a.persist(start),
                 .to = try a.persist(end),
-                .start = a.now,
+                .start = a.style_time orelse a.now,
                 .duration = duration,
                 .delay = tr.delay,
                 .timing = tr.timing,
@@ -682,6 +687,8 @@ pub const Animator = struct {
             for (a.keyframes.items) |k| if (k.node == id and std.mem.eql(u8, k.name, an.name)) {
                 exists = true;
                 k.anim = an; // duration/iteration changes apply live
+                k.restyled = true;
+                if (k.phase == .restore) k.phase = .finished;
             };
             if (exists and listed(old_anims, an.name)) continue;
             if (exists) continue;
@@ -697,7 +704,8 @@ pub const Animator = struct {
 
     fn startKeyframes(a: *Animator, id: NodeId, an: props.Animation, kf: *const sheet_mod.Keyframes, base: *const Style) !void {
         const run = try a.gpa.create(KeyframeRun);
-        run.* = .{ .node = id, .name = undefined, .anim = an, .start = a.now, .frames = &.{}, .props_used = &.{}, .arena = std.heap.ArenaAllocator.init(a.gpa) };
+        run.* = .{ .node = id, .name = undefined, .anim = an, .start = a.style_time orelse a.now, .frames = &.{}, .props_used = &.{}, .arena = std.heap.ArenaAllocator.init(a.gpa) };
+        if (an.play_state == .paused) run.paused_since = run.start;
         errdefer {
             run.arena.deinit();
             a.gpa.destroy(run);
@@ -749,7 +757,10 @@ pub const Animator = struct {
     /// Whether anything is animating (the host should keep producing frames).
     pub fn active(a: *const Animator) bool {
         for (a.running.items) |r| if (!r.done and !r.resting) return true;
-        for (a.keyframes.items) |k| if (!k.finished) return true;
+        for (a.keyframes.items) |k| {
+            if (k.phase == .restore) return true;
+            if (k.phase == .active and k.anim.play_state == .running and k.anim.duration > 0) return true;
+        }
         return false;
     }
 
@@ -779,7 +790,9 @@ pub const Animator = struct {
         while (i < a.running.items.len) {
             const r = &a.running.items[i];
             const node = a.doc.get(r.node);
-            if (r.done or node == null or style_mod.get(node.?) == null) {
+            // A motion preference change just restored the cascaded style.
+            // Don't overwrite it with a previous frame's transition.
+            if (r.done or (r.kind == .transition and a.reduced_motion) or node == null or style_mod.get(node.?) == null) {
                 a.freeRunning(r.*);
                 _ = a.running.swapRemove(i);
                 continue;
@@ -827,7 +840,6 @@ pub const Animator = struct {
             a.markDirty(r.node, r.prop);
             i += 1;
         }
-        // finished keyframe runs with fill none are kept (cheap) but inactive
     }
 
     fn markDirty(a: *Animator, id: NodeId, p: PropId) void {
@@ -840,24 +852,33 @@ pub const Animator = struct {
         const node = a.doc.get(k.node) orelse return;
         const ns = style_mod.get(node) orelse return;
         const an = k.anim;
+        // A paused run can go arbitrarily long without a host tick. Freeze
+        // its sample time and move the origin once when playback resumes.
         if (an.play_state == .paused) {
-            k.start += now - a.now;
+            if (k.paused_since == null) k.paused_since = now;
+        } else if (k.paused_since) |since| {
+            k.start += now - since;
+            k.paused_since = null;
         }
-        const elapsed: f32 = @floatCast(now - k.start - an.delay);
+        const elapsed: f32 = @floatCast((k.paused_since orelse now) - k.start - an.delay);
         if (an.duration <= 0) return;
         var iter = elapsed / an.duration;
+        // A live timing change can put a completed animation back in range.
+        if (iter < an.iterations) k.phase = .active;
+        const invalidate = k.restyled or (k.paused_since == null and k.phase == .active);
+        k.restyled = false;
         if (elapsed < 0) {
             if (an.fill != .backwards and an.fill != .both) return;
             iter = 0;
         }
         if (iter >= an.iterations) {
             const holds = an.fill == .forwards or an.fill == .both;
-            if (k.finished and !holds) return;
-            if (!k.finished) {
-                k.finished = true;
-                // Without fill the cascaded values apply again: restyle next
-                // frame. This frame still writes the end values so the style
-                // never keeps list data from the frame arena being reset.
+            if (k.phase == .finished and !holds) return;
+            if (k.phase == .active) {
+                // A non-filling run still needs one style pass after its
+                // final sample. Keep the host awake until that node actually
+                // restyles, even when every other animation is paused.
+                k.phase = if (holds) .finished else .restore;
                 if (!holds) a.doc.markStyleDirty(k.node);
             }
             iter = an.iterations;
@@ -888,8 +909,10 @@ pub const Animator = struct {
         for (k.props_used) |prop| {
             const va = read(&f0.style, prop) orelse continue;
             const vb = read(&f1.style, prop) orelse continue;
+            // Rebuild any slices borrowed from the reset frame arena even
+            // for a held sample. Its pixels only change on a restyle.
             write(&ns.s, prop, Value.lerp(va, vb, eased, fa));
-            a.markDirty(k.node, prop);
+            if (invalidate) a.markDirty(k.node, prop);
         }
     }
 };

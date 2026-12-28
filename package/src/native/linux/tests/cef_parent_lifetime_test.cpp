@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
+#include <thread>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -59,6 +60,7 @@ void* wgpuViewGetNativeHandle(AbstractView*);
 void* wgpuViewGetNativeDisplay(AbstractView*);
 void* wgpuViewGetPresentationDisplay(AbstractView*);
 void wgpuViewSetUIHandlers(AbstractView*, void*, Pointer, Key, Text, void (*)(void*, double));
+void wgpuViewSetUIMotionHandler(AbstractView*, void*, void (*)(void*, bool));
 void wgpuViewSetUIDestroyHandler(AbstractView*, void*, void (*)(void*));
 void wgpuViewRequestFrame(AbstractView*);
 void wgpuViewSetFrame(AbstractView*, double, double, double, double);
@@ -93,6 +95,7 @@ void checkRetiredHandle() {
     assert(!wgpuViewGetNativeDisplay(handle) && !wgpuViewGetNativeHandle(handle));
     assert(!wgpuViewGetPresentationDisplay(handle));
     wgpuViewSetUIHandlers(handle, nullptr, nullptr, nullptr, nullptr, nullptr);
+    wgpuViewSetUIMotionHandler(handle, nullptr, nullptr);
     wgpuViewSetUIDestroyHandler(handle, nullptr, nullptr);
     wgpuViewRequestFrame(handle);
     wgpuViewRemove(handle);
@@ -150,6 +153,70 @@ void until(Predicate done) {
         assert(g_get_monotonic_time() < deadline);
         if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(200);
     }
+}
+
+void checkMotion(void* parent) {
+    assert(g_strcmp0(g_getenv("GSETTINGS_BACKEND"), "memory") == 0);
+    auto* desktop = g_settings_new("org.gnome.desktop.interface");
+    auto* gtk = gtk_settings_get_default();
+    assert(gtk && g_settings_get_boolean(desktop, "enable-animations"));
+    gboolean original = TRUE;
+    g_object_get(gtk, "gtk-enable-animations", &original, nullptr);
+    g_object_set(gtk, "gtk-enable-animations", TRUE, nullptr);
+
+    auto* view = initWGPUView(1003, parent, 0, 0, 48, 32, false, false, false);
+    assert(view);
+    struct Probe {
+        AbstractView* view;
+        unsigned calls = 0;
+        bool reduced = false, detach = false;
+    } first{view}, next{view};
+    auto changed = +[](void* raw, bool reduced) {
+        assert(g_main_context_is_owner(g_main_context_default()));
+        auto& p = *static_cast<Probe*>(raw);
+        ++p.calls;
+        p.reduced = reduced;
+        if (p.detach) wgpuViewSetUIHandlers(p.view, nullptr, nullptr, nullptr, nullptr, nullptr);
+    };
+    auto frame = +[](void*, double) {};
+    wgpuViewSetUIHandlers(view, &first, nullptr, nullptr, nullptr, frame);
+    wgpuViewSetUIMotionHandler(view, &next, changed);
+    assert(!next.calls);
+    wgpuViewSetUIMotionHandler(view, &first, changed);
+    assert(first.calls == 1 && !first.reduced);
+    g_object_notify(G_OBJECT(gtk), "gtk-enable-animations");
+    assert(first.calls == 1);
+
+    std::thread writer([&] { assert(g_settings_set_boolean(desktop, "enable-animations", FALSE)); });
+    writer.join();
+    until([&] { return first.calls == 2; });
+    assert(first.reduced);
+    // Re-enabling one source cannot override suppression by the other.
+    g_object_set(gtk, "gtk-enable-animations", FALSE, nullptr);
+    assert(g_settings_set_boolean(desktop, "enable-animations", TRUE));
+    assert(first.calls == 2);
+    first.detach = true;
+    g_object_set(gtk, "gtk-enable-animations", TRUE, nullptr);
+    assert(first.calls == 3 && !first.reduced);
+    g_object_set(gtk, "gtk-enable-animations", FALSE, nullptr);
+    assert(first.calls == 3);
+
+    wgpuViewSetUIHandlers(view, &next, nullptr, nullptr, nullptr, frame);
+    wgpuViewSetUIMotionHandler(view, &next, changed);
+    assert(next.calls == 1 && next.reduced);
+    wgpuViewSetUIMotionHandler(view, &first, nullptr);
+    g_object_set(gtk, "gtk-enable-animations", TRUE, nullptr);
+    assert(next.calls == 2 && !next.reduced);
+    wgpuViewSetUIMotionHandler(view, &next, nullptr);
+    g_object_set(gtk, "gtk-enable-animations", FALSE, nullptr);
+    assert(next.calls == 2);
+    wgpuViewSetUIMotionHandler(view, &next, changed);
+    assert(next.calls == 3 && next.reduced);
+    wgpuViewRemove(view);
+    g_object_set(gtk, "gtk-enable-animations", TRUE, nullptr);
+    g_object_set(gtk, "gtk-enable-animations", original, nullptr);
+    assert(first.calls == 3 && next.calls == 3);
+    g_object_unref(desktop);
 }
 
 std::set<Window> childWindows(Display* observer, Window parent) {
@@ -239,6 +306,7 @@ GtkWidget* makeGtkParent() {
 
 void checkGtkParent(Display* observer) {
     auto* parent = makeGtkParent();
+    checkMotion(parent);
     auto* native = gtk_widget_get_window(parent);
     assert(native);
     auto* display = gdk_x11_display_get_xdisplay(gdk_window_get_display(native));
@@ -479,6 +547,7 @@ int main(int argc, char** argv) {
     saveIcon("Resources/appIcon.png", 0x123456ff);
     saveIcon("second.png", 0xabcdefff);
     Parent sibling(1, false);
+    checkMotion(sibling.owner);
     checkPendingNativeChild(sibling.display);
     checkRetiredHandle();
     sibling.checkWindow();

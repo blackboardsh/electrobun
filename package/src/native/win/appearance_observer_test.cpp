@@ -7,6 +7,36 @@
 
 namespace electrobun {
 
+static void testUIMotion() {
+    struct Probe {
+        unsigned calls = 0;
+        UIMotionSubscription subscription;
+
+        static void changed(void* ctx, bool reduced) {
+            auto& self = *static_cast<Probe*>(ctx);
+            ++self.calls;
+            assert(!self.subscription.update(reduced)); // Reentrant broadcast.
+            if (reduced) self.subscription = {}; // Detach in a callback.
+        }
+        void publish(std::optional<bool> sample) {
+            if (auto fn = subscription.update(sample)) fn(this, *sample);
+        }
+    } probe;
+    probe.subscription = {Probe::changed};
+    probe.publish(std::nullopt);
+    assert(probe.calls == 0);
+    probe.publish(false);
+    probe.publish(std::nullopt);
+    probe.publish(false);
+    assert(probe.calls == 1);
+    probe.publish(true);
+    probe.publish(false);
+    assert(probe.calls == 2);
+    probe.subscription = {Probe::changed};
+    probe.publish(true); // Reattachment receives the same initial preference.
+    assert(probe.calls == 3);
+}
+
 struct AppearanceObserverTest {
     static inline WindowsAppearance sample;
     static inline unsigned calls, reads;
@@ -36,6 +66,7 @@ struct AppearanceObserverTest {
     }
 
     static void run() {
+        testUIMotion();
         thread = GetCurrentThreadId();
         const auto module = GetModuleHandleW(nullptr);
         assert(WindowsAppearance::pack({0x40, 0x80, 0x04, 0x24}) == 0x80042440);

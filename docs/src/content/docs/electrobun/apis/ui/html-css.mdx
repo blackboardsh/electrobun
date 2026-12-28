@@ -121,6 +121,27 @@ on the fonts installed on the system.
 
 ## Motion
 
+Native GPU UI views follow the system’s reduced motion preference on macOS,
+Windows and Linux. Turning it on finishes active CSS transitions on the next
+update and skips new transitions. Built-in spinners and skeletons stop, and
+dialogs, popovers and toasts appear immediately. Your own keyframe animations
+and springs remain under app control. Use a media query for decorative animations.
+
+```css
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .loading { animation: spin 1s linear infinite; }
+  .loading.paused { animation-play-state: paused; }
+}
+```
+
+Setting `animation-play-state: paused` holds the current position. The animation
+stops requesting frames until it resumes. For multiple animations, supply a
+comma-separated list of states. A short list repeats to cover every animation.
+
 | Feature | Support |
 | --- | --- |
 | `transition` (property, duration, delay, timing) — interruptible, reversals shorten like browsers | ✓ |

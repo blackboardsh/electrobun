@@ -22,6 +22,15 @@ esac
     "$work/libwebgpu_dawn.so" "$dist/libNativeWrapper_cef.so" -Wl,--allow-shlib-undefined \
     $(pkg-config --cflags --libs gtk+-3.0 x11) -o "$work/check"
 cd "$work"
+# Exercise desktop animation changes in memory even on minimal Xvfb hosts.
+cat > motion.gschema.xml <<'SCHEMA'
+<schemalist>
+  <schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/">
+    <key name="enable-animations" type="b"><default>true</default></key>
+  </schema>
+</schemalist>
+SCHEMA
+glib-compile-schemas --strict .
 # Exercise the real wrapper through a long installed path with a UTF-8 name.
 deep="$PWD"
 for ((i=0; i<11; i++)); do deep+="/$(printf '%0100d' "$i")"; done
@@ -31,4 +40,5 @@ env LD_LIBRARY_PATH="$dist:$dist/cef" LD_PRELOAD="$dist/cef/libcef.so" \
     "$deep/Unicode α host" --check-executable
 timeout 60s dbus-run-session -- xvfb-run -a -s '-screen 0 800x600x24 -noreset' \
     env G_DEBUG=fatal-warnings NO_AT_BRIDGE=1 GSETTINGS_BACKEND=memory XMODIFIERS=@im=none \
-    HOME="$work" LD_LIBRARY_PATH="$dist:$dist/cef" LD_PRELOAD="$dist/cef/libcef.so" ./check
+    HOME="$work" GSETTINGS_SCHEMA_DIR="$work" \
+    LD_LIBRARY_PATH="$dist:$dist/cef" LD_PRELOAD="$dist/cef/libcef.so" ./check

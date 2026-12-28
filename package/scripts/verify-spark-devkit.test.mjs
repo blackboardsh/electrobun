@@ -62,7 +62,7 @@ for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from ea
 	const records = {
 		core: "electrobun_core_run_main_thread setWebviewHostTransportEnabled createWindow createWGPUView setWGPUViewFrame getWindowContentSize resizeWebview webviewFocus webviewSetHidden webviewSetPassthrough " + operations,
 		[supervisor[os]]: operations,
-		wrapper: "initWGPUView initWebview uiRunOnMainThread wgpuViewSetUIDestroyHandler wgpuViewSetUIHandlers wgpuViewRequestFrame wgpuViewRequestFrameAfter wgpuViewSetImeRect wgpuViewGetMetrics wgpuViewGetNativeHandle wgpuViewBeginWindowDrag uiSetCursor",
+		wrapper: "initWGPUView initWebview uiRunOnMainThread wgpuViewSetUIDestroyHandler wgpuViewSetUIHandlers wgpuViewSetUIMotionHandler wgpuViewRequestFrame wgpuViewRequestFrameAfter wgpuViewSetImeRect wgpuViewGetMetrics wgpuViewGetNativeHandle wgpuViewBeginWindowDrag uiSetCursor",
 	};
 	if (os === "macos") records.wrapper += " setWGPUKeyHandler setWGPUPointerHandler resizeWebview setNextWebviewFlags";
 	if (os === "linux") {
@@ -94,6 +94,8 @@ for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from ea
 	}
 	assert.throws(() => verify("core/webviewFocus"), /core missing.*webviewFocus/);
 	assert.throws(() => verify("wrapper/wgpuViewSetUIHandlers"), /wrapper missing.*wgpuViewSetUIHandlers/);
+	assert.throws(() => verify("wrapper/wgpuViewSetUIMotionHandler"), /wrapper missing.*wgpuViewSetUIMotionHandler/);
+	if (os === "linux") assert.throws(() => verify("cef-wrapper/wgpuViewSetUIMotionHandler"), /cef-wrapper missing.*wgpuViewSetUIMotionHandler/);
 	assert.throws(() => verify("wrapper/wgpuViewRequestFrameAfter"), /wrapper missing.*wgpuViewRequestFrameAfter/);
 	if (os === "linux") assert.throws(() => verify("cef-wrapper/wgpuViewRequestFrameAfter"), /cef-wrapper missing.*wgpuViewRequestFrameAfter/);
 	if (os === "linux") assert.throws(() => verify("cef-wrapper/wgpuViewGetNativeDisplay"), /cef-wrapper missing/);
