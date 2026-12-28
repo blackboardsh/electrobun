@@ -2,6 +2,11 @@ name: Runtime smoke checks
 
 on:
   workflow_dispatch:
+    inputs:
+      windows_arm_python_cache:
+        description: Run only the Windows ARM64 x64 Python cache trial
+        type: boolean
+        default: false
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -13,6 +18,7 @@ permissions:
 
 jobs:
   native:
+    if: ${{ !inputs.windows_arm_python_cache }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,3 +69,177 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: package
         run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+
+  # Opt-in experiment only. A run-scoped key and two fresh GitHub VMs isolate
+  # the install from the restore, including registry and other installer state.
+  python-seed:
+    if: inputs.windows_arm_python_cache
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    outputs:
+      key: ${{ steps.start.outputs.key }}
+      digest: ${{ steps.pack.outputs.digest }}
+      prefix: ${{ steps.start.outputs.prefix }}
+    steps:
+      - &start-trial
+        name: Require a cold Windows ARM64 toolcache and start timing
+        id: start
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: |
+          if ($env:HOST_KIND -ne 'github-hosted' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
+            throw 'This trial requires disposable GitHub-hosted Windows ARM64 workers'
+          }
+          $root = if ($env:AGENT_TOOLSDIRECTORY) { $env:AGENT_TOOLSDIRECTORY } else { $env:RUNNER_TOOL_CACHE }
+          $prefix = Join-Path $root 'Python\3.12.10'
+          if ((Test-Path "$prefix\x64") -or (Test-Path "$prefix\x64.complete")) {
+            throw "Preinstalled x64 Python at $prefix would invalidate this trial"
+          }
+          Write-Host "Cold x64 toolcache at $prefix on $env:COMPUTERNAME"
+          "prefix=$prefix" >> $env:GITHUB_OUTPUT
+          "key=runtime-probe-win11arm-python-3.12.10-x64-v1-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
+          "TRIAL_PREFIX=$prefix" >> $env:GITHUB_ENV
+          # Record elapsed wall time between boundaries, including Actions step overhead.
+          $marker = Join-Path $env:RUNNER_TEMP 'mark-python-trial.ps1'
+          @'
+          param([string]$Phase)
+          $csv = Join-Path $PSScriptRoot 'python-trial.csv'
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          $last = Import-Csv $csv | Select-Object -Last 1
+          $ms = if ($last) { $now - [long]$last.utc_ms } else { 0 }
+          "$Phase,$now,$ms" >> $csv
+          Write-Host "$Phase took $ms ms"
+          "* $Phase $ms ms" >> $env:GITHUB_STEP_SUMMARY
+          '@ | Set-Content $marker
+          'phase,utc_ms,elapsed_ms' | Set-Content "$env:RUNNER_TEMP\python-trial.csv"
+          "TRIAL_MARK=$marker" >> $env:GITHUB_ENV
+          & $marker start
+      - &setup-python
+        uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+          check-latest: false
+      - name: Pack only the installed interpreter and its completion marker
+        id: pack
+        env:
+          PYTHON_EXE: ${{ steps.python.outputs.python-path }}
+        run: |
+          & $env:TRIAL_MARK setup-python
+          if ($env:PYTHON_EXE -ne "$env:TRIAL_PREFIX\x64\python.exe") { throw "Unexpected path $env:PYTHON_EXE" }
+          # The workspace and toolcache can be on different drives. Use relative tar entries.
+          & "$env:SystemRoot\System32\tar.exe" -cf python-trial.tar -C $env:TRIAL_PREFIX x64 x64.complete
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "digest=$((Get-FileHash python-trial.tar -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
+          & $env:TRIAL_MARK pack
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          key: ${{ steps.start.outputs.key }}
+          path: python-trial.tar
+      - run: '& $env:TRIAL_MARK cache-save'
+      - &failed-phase
+        if: failure()
+        run: |
+          if ($env:TRIAL_MARK) { & $env:TRIAL_MARK failed-after-last-boundary }
+      - &upload-timings
+        name: Save trial timings
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-arm-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/python-trial.csv
+          retention-days: 7
+
+  python-restore:
+    if: inputs.windows_arm_python_cache
+    needs: python-seed
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - *start-trial
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - run: '& $env:TRIAL_MARK checkout-and-node'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: restore
+        with:
+          key: ${{ needs.python-seed.outputs.key }}
+          path: python-trial.tar
+          fail-on-cache-miss: true
+      - name: Require the exact seed archive and restore to the original location
+        id: unpack
+        env:
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+          DIGEST: ${{ needs.python-seed.outputs.digest }}
+          SEED_PREFIX: ${{ needs.python-seed.outputs.prefix }}
+        run: |
+          & $env:TRIAL_MARK cache-restore
+          if ($env:HIT -ne 'true' -or $env:SEED_PREFIX -ne $env:TRIAL_PREFIX) { throw 'Expected exact cache and path match' }
+          if ((Get-FileHash python-trial.tar -Algorithm SHA256).Hash -ne $env:DIGEST) { throw 'Archive mismatch' }
+          New-Item -ItemType Directory -Force -Path $env:TRIAL_PREFIX | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf python-trial.tar -C $env:TRIAL_PREFIX
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "marker=$((Get-Item "$env:TRIAL_PREFIX\x64.complete").LastWriteTimeUtc.Ticks)" >> $env:GITHUB_OUTPUT
+          "binary=$((Get-Item "$env:TRIAL_PREFIX\x64\python.exe").CreationTimeUtc.Ticks)" >> $env:GITHUB_OUTPUT
+          & $env:TRIAL_MARK unpack
+      - *setup-python
+      - name: Confirm setup-python reused the restored files and Tk opens
+        env:
+          PYTHON_EXE: ${{ steps.python.outputs.python-path }}
+          MARKER_TIME: ${{ steps.unpack.outputs.marker }}
+          BINARY_TIME: ${{ steps.unpack.outputs.binary }}
+        run: |
+          & $env:TRIAL_MARK setup-python
+          if ($env:PYTHON_EXE -ne "$env:TRIAL_PREFIX\x64\python.exe" -or
+              (Get-Item "$env:TRIAL_PREFIX\x64.complete").LastWriteTimeUtc.Ticks -ne [long]$env:MARKER_TIME -or
+              (Get-Item $env:PYTHON_EXE).CreationTimeUtc.Ticks -ne [long]$env:BINARY_TIME) {
+            throw 'setup-python replaced or bypassed the restored interpreter'
+          }
+          Write-Host "Reused $env:PYTHON_EXE and x64.complete unchanged"
+          @'
+          import sys, sysconfig, tkinter as tk
+          assert sys.version_info[:3] == (3, 12, 10)
+          assert sysconfig.get_platform() == "win-amd64"
+          w = tk.Tk()
+          w.update()
+          print(sys.version, sysconfig.get_platform(), w.tk.call("package", "require", "Tk"))
+          w.destroy()
+          '@ | & $env:PYTHON_EXE -I -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:TRIAL_MARK verify-tk
+      - name: Install desktop driver
+        env:
+          DESKTOP_BASE_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          node scripts/desktop-smoke/setup-python-environment.mjs install
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:TRIAL_MARK driver-install
+      - name: Check desktop driver regressions
+        shell: bash
+        run: |
+          python -c 'from winpty import PtyProcess'
+          python scripts/desktop-smoke/test_preflight.py
+          python scripts/desktop-smoke/test_desktop.py
+          python scripts/desktop-smoke/test_windows_observer.py
+          python scripts/desktop-smoke/test_bunny_response.py
+          python scripts/desktop-smoke/test_picker.py
+          node --test scripts/desktop-smoke/scenarios.test.mjs scripts/desktop-smoke/bunny-diagnostics.test.mjs scripts/desktop-smoke/bunny-source-overlay.test.mjs scripts/desktop-smoke/toolchain-cache.test.mjs scripts/desktop-smoke/namespace-cache-paths.test.mjs scripts/bunny-spark.test.mjs
+      - name: Exercise Tk and desktop input from the job virtual environment
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && 'github' || 'unsupported' }}
+          ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: '0'
+        run: |
+          & $env:TRIAL_MARK driver-tests
+          & ./scripts/prepare-windows-desktop.ps1
+          & $env:TRIAL_MARK desktop-setup
+          python scripts/desktop-smoke/preflight.py "$env:RUNNER_TEMP\desktop-smoke-results"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $env:TRIAL_MARK desktop-preflight
+      - *failed-phase
+      - *upload-timings
