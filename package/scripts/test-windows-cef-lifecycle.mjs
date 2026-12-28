@@ -42,6 +42,20 @@ if (process.platform !== "win32") {
     const views = join(fixture, "Resources", "app", "views", "resource");
     mkdirSync(join(views, "__electrobun_resource"), { recursive: true });
     writeFileSync(join(views, "__electrobun_resource", "sample"), "unexpected bundle fallback");
+    // Center red channel encodes Chromium's observed DPI. The half-white
+    // patch exists only when the CSS viewport remains 320 x 192.
+    writeFileSync(join(views, "osr-dpi.html"), `<!doctype html><style>
+        html,body { margin:0; background:transparent; overflow:hidden }
+        div { position:fixed; width:20%; top:30%; bottom:30% }
+        #center { left:40%; background:magenta }
+        @media (resolution:1dppx)    { #center { background:rgb(96,32,64) } }
+        @media (resolution:1.25dppx) { #center { background:rgb(120,32,64) } }
+        @media (resolution:1.5dppx)  { #center { background:rgb(144,32,64) } }
+        @media (resolution:2dppx)    { #center { background:rgb(192,32,64) } }
+        @media (width:320px) and (height:192px) {
+          #half { left:65%; background:rgba(255,255,255,0.5) }
+        }
+      </style><div id="center"></div><div id="half"></div>`);
     // Keep a tall, solid viewport on screen. The print layout exposes both
     // page links checked by cef_output_pdf_fixture.h.
     writeFileSync(join(views, "output.html"), `<!doctype html><style>
@@ -103,6 +117,7 @@ if (process.platform !== "win32") {
     assert.match(output, /PASS: real OSR creation and resize preserve the owner region and non-client frame/);
     assert.match(output, /PASS: covered CEF viewport PNG, same-URL tickets and cancellation/);
     assert.match(output, /PASS: CEF two-page PDF, page settings and cancellation/);
+    assert.match(output, /PASS: Windows CEF OSR DPI transitions and composited alpha/);
     assert.match(output, /CefShutdown complete/);
     assert.doesNotMatch(output, /Timed out waiting/);
     assert.doesNotMatch(output, /Failed to load .*\.pak|Failed to parse extension manifest|Unable to load bitmap/);

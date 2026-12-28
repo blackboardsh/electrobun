@@ -58,6 +58,7 @@ static void testOSRBitmapResize() {
 
 #include "windows_navigation_test.h"
 #include "windows_cef_output_test.h"
+#include "windows_cef_osr_dpi_test.h"
 
 namespace resourceTest {
 struct Headers {
@@ -350,6 +351,7 @@ int wmain(int argc, wchar_t** argv) {
             std::puts("PASS: real CEF windowed, offscreen, and pending removal drain before application shutdown");
             std::puts("PASS: real hidden CEF child stays hidden during creation, resize, and sibling creation");
             std::puts("PASS: real OSR creation and resize preserve the owner region and non-client frame");
+            osrDpiTest::check(module, init, state, drained);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL: %s\n", error.what()); status = 1;
         } catch (const winrt::hresult_error& error) {

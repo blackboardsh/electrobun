@@ -101,6 +101,7 @@
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
+#include "../shared/windows_osr_dpi_probe.h"
 #include "../shared/windows_cef_pump.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
@@ -1680,6 +1681,8 @@ private:
 // Renders directly to the parent layered window
 class OSRWindow {
 public:
+    OSRDpiProbe probe;
+
     OSRWindow(HWND parent, int x, int y, int width, int height)
         : parent_(parent), browser_(nullptr) {}
 
@@ -1687,7 +1690,7 @@ public:
         browser_ = browser;
     }
 
-    void UpdateBuffer(const void* buffer, int width, int height) {
+    void UpdateBuffer(const void* buffer, int width, int height, bool viewPaint) {
         if (!parent_ || !buffer || width <= 0 || height <= 0) return;
 
         HDC hdc = GetDC(nullptr);
@@ -1698,7 +1701,24 @@ public:
             if (bitmap) {
                 HGDIOBJ previous = SelectObject(memDC, bitmap);
                 if (previous) {
-                    UpdateLayeredWindow(hdc, memDC, width, height);
+                    const BOOL uploaded = UpdateLayeredWindow(hdc, memDC, width, height);
+                    if (probe.dpi && viewPaint) {
+                        probe.error = uploaded ? 0 : GetLastError();
+                        probe.uploaded = uploaded;
+                        ++probe.frame;
+                        probe.width = width;
+                        probe.height = height;
+                        // Sample the actual DIB selected for ULW_ALPHA.
+                        BITMAP info{};
+                        probe.clear = probe.opaque = probe.half = 0;
+                        if (GetObjectW(bitmap, sizeof(info), &info) == sizeof(info) && info.bmBits &&
+                            info.bmWidth == width && info.bmHeight == height && info.bmWidthBytes == width * 4) {
+                            auto row = static_cast<const uint32_t*>(info.bmBits) + size_t(height / 2) * width;
+                            probe.clear = row[width / 4];
+                            probe.opaque = row[width / 2];
+                            probe.half = row[3 * width / 4];
+                        }
+                    }
                     SelectObject(memDC, previous);
                 }
                 DeleteObject(bitmap);
@@ -1708,9 +1728,9 @@ public:
         ReleaseDC(nullptr, hdc);
     }
 
-    void UpdateLayeredWindow(HDC hdc, HDC memDC, int width, int height) {
+    BOOL UpdateLayeredWindow(HDC hdc, HDC memDC, int width, int height) {
         RECT rect{};
-        if (!GetWindowRect(parent_, &rect)) return;
+        if (!GetWindowRect(parent_, &rect)) return FALSE;
         POINT ptSrc = {0, 0};
         POINT ptDest = {rect.left, rect.top};
         SIZE size = {width, height};
@@ -1723,12 +1743,13 @@ public:
             SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
         }
 
-        ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
+        return ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
     }
 
     HWND GetHWND() const { return parent_; }
 
     UINT GetDpi() const {
+        if (probe.dpi) return probe.dpi;
         return electrobun::windowsDpiForWindow(parent_);
     }
 
@@ -1867,6 +1888,10 @@ public:
             view_width_pixels_ > 0 ? view_width_pixels_ : 800, dpi));
         rect.height = std::max(1L, electrobun::physicalToLogicalSize(
             view_height_pixels_ > 0 ? view_height_pixels_ : 600, dpi));
+        if (osr_window_) {
+            osr_window_->probe.dipWidth = rect.width;
+            osr_window_->probe.dipHeight = rect.height;
+        }
     }
 
     bool GetRootScreenRect(
@@ -1924,6 +1949,10 @@ public:
         if (!display) return false;
 
         screenInfo.device_scale_factor = display->GetDeviceScaleFactor();
+        if (osr_window_->probe.dpi) {
+            ++osr_window_->probe.screenQueries;
+            screenInfo.device_scale_factor = osr_window_->GetDeviceScaleFactor();
+        }
         screenInfo.depth = 32;
         screenInfo.depth_per_component = 8;
         screenInfo.is_monochrome = false;
@@ -2638,7 +2667,7 @@ void ElectrobunRenderHandler::OnPaint(CefRefPtr<CefBrowser> browser,
                                        int width,
                                        int height) {
     if (osr_window_ && buffer && width > 0 && height > 0) {
-        osr_window_->UpdateBuffer(buffer, width, height);
+        osr_window_->UpdateBuffer(buffer, width, height, type == PET_VIEW);
     }
 }
 
@@ -4357,6 +4386,8 @@ public:
         osr_window = window;
         is_osr_mode = true;
     }
+
+    OSRWindow* testOSRWindow() { return osr_window; }
 
     bool isOSRMode() const {
         return is_osr_mode;
@@ -7542,6 +7573,21 @@ static bool webview2KitchenTestsEnabled() {
 static bool cefKitchenTestsEnabled() {
     return g_electrobunChannel == "dev" ||
         electrobun::getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_CEF_TEST") == L"1";
+}
+
+// Set only the selected fixture's two monitor inputs. The normal WindowProc,
+// resize notifications, CEF compositor and layered window perform the rest.
+extern "C" ELECTROBUN_EXPORT bool cefTestOSRDpi(uint32_t id, UINT dpi, OSRDpiProbe* result) {
+    if (!CefCurrentlyOn(TID_UI) || !cefKitchenTestsEnabled() || !result) return false;
+    const auto view = std::dynamic_pointer_cast<CEFView>(retainedWebviewById(id));
+    auto* window = view ? view->testOSRWindow() : nullptr;
+    if (!window) return false;
+    if (dpi) {
+        if (dpi != 96 && dpi != 120 && dpi != 144 && dpi != 192) return false;
+        window->probe.dpi = dpi;
+    }
+    *result = window->probe;
+    return true;
 }
 
 extern "C" ELECTROBUN_EXPORT bool cefTestHoldNextCreation() {
