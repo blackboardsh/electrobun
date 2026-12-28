@@ -17,6 +17,16 @@ struct Job {
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+static HMODULE probeLib;
+extern "C" int probeRoInitialize(){
+  probeLib=LoadLibraryW(L"combase.dll");
+  if(!probeLib)return -1;
+  auto fn=(HRESULT(WINAPI*)(int))GetProcAddress(probeLib,"RoInitialize");
+  return fn?fn(0):-1;
+}
+extern "C" void probeRoUninitialize(){
+  if(probeLib) ((void(WINAPI*)())GetProcAddress(probeLib,"RoUninitialize"))();
+}
 static void *symbol(const char *name) {
     return (void *)GetProcAddress(GetModuleHandleW(L"libNativeWrapper.dll"), name);
 }

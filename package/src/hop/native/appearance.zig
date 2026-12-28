@@ -39,13 +39,17 @@ pub fn Appearance(comptime Host: type) type {
             if (scene_observer) return;
             motion.store(0, .release);
             if (handler == null) {
-                Host.backend.setSystemAppearanceChangeHandler(wake) catch {
+                std.debug.print("setter begin\n", .{});
+                Host.backend.setSystemAppearanceChangeHandler(wake) catch |e| {
+                    std.debug.print("setter failed {}\n", .{e});
                     if (Host.backend.getSystemAppearance()) |value| motion.store(motionValue(value), .release) else |_| {}
                     return;
                 };
             }
+            std.debug.print("setter done, initial read begin\n", .{});
             scene_observer = true;
             const initial = Host.backend.getSystemAppearance() catch return;
+            std.debug.print("initial read done\n", .{});
             // A change delivered during the initial read is newer.
             _ = motion.cmpxchgStrong(0, motionValue(initial), .acq_rel, .acquire);
         }

@@ -74,26 +74,26 @@ jobs:
           for(const file of ['view.html','style.css']) copyFileSync(join(template,file),join(res,file))
           copyFileSync(join(template,'artwork.ts'),join(dir,'artwork.ts'))
           for(const page of ['left','right','detail']) writeFileSync(join(pageDir,page+'.html'), '<!doctype html><title>'+page+'</title><h1>'+page+'</h1><input>')
-          const roles={template:app,skip:app,static:app.replace('drawSunset(width, height, timeMs, paused)',''),noScene:app.replace('export function frame(', 'function spare(')}
+          const roles={original:app}
           const log=[], save=()=>writeFileSync('tabs-report.json',JSON.stringify(log,null,2))
           for(const [key,code] of Object.entries(roles)){
             writeFileSync(source,code+'\n'+checks)
             execFileSync(process.execPath,[join(kit,'hop-compiler.mjs'),source,join(res,'main.wasm')],{stdio:'inherit',timeout:120000})
-            for(let i=0;i<(key==='template'||key==='skip'?2:1);i++) {
+            for(let i of ['get','set','apartment','late','async','plain']) {
               const now=Date.now(), row={key,i,now,events:[],probes:[]};log.push(row)
-              const child=spawn(join(bin,'hop.exe'),['--kitchen-test',...(key==='skip'?['--no-observer']:[])],{cwd:bin,env:{...process.env,ELECTROBUN_SPARK_RENDERER_DIAGNOSTICS:'1'}})
+              const child=spawn(join(bin,'hop.exe'),['--kitchen-test',i],{cwd:bin,env:{...process.env,ELECTROBUN_SPARK_RENDERER_DIAGNOSTICS:'1'}})
               for(const pipe of ['stdout','stderr']) child[pipe].on('data',c=>row.events.push([Date.now()-now,pipe,c.toString().slice(0,550)]))
               const probe=setInterval(()=>{
                 try {row.probes.push([Date.now()-now,execFileSync('powershell.exe',['-NoProfile','-Command','Get-Process -Id '+child.pid+' | Select-Object Id,CPU,WorkingSet64,Responding,MainWindowTitle,HandleCount | ConvertTo-Json -Compress'],{timeout:3000,encoding:'utf8'}).trim()])}catch{}
                 save()
-              },3000)
-              const guard=setTimeout(()=>{row.timeout=true;child.kill('SIGKILL')},45000)
+              },12000)
+              const guard=setTimeout(()=>{row.timeout=true;child.kill('SIGKILL')},25000)
               const [exit,signal]=await once(child,'close');clearTimeout(guard);clearInterval(probe)
               const joined=row.events.map(e=>e[2]).join('')
               Object.assign(row,{ms:Date.now()-now,exit,signal,ok:exit===0&&joined.includes('Spark guest quit requested'),readyAt:row.events.find(e=>e[2].includes('Hop ready'))?.[0],quitAt:row.events.find(e=>e[2].includes('Spark guest quit requested'))?.[0]})
               save()
               console.log('TABS',process.arch,key,i,row.ok,row.ms,row.readyAt,row.quitAt,row.events.length,row.probes.at(-1))
-              if(!row.ok)console.log('DETAIL',row.events.slice(-12))
+              console.log('DETAIL',row.events.flatMap(e=>e[2].trim().split(/\r?\n/)).slice(5,22))
             }
           }
           rmSync(dir,{recursive:true,force:true})

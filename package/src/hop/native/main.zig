@@ -89,7 +89,36 @@ var dirty = false;
 var failed = false;
 var smoke = false;
 var kitchen_test = false;
-var skip_observer = false;
+var probe_mode: []const u8 = "";
+extern fn probeRoInitialize() i32;
+extern fn probeRoUninitialize() void;
+var probeRoActive = false;
+fn scenario(key: []const u8) bool {
+    return eq(probe_mode, key);
+}
+fn noopAppearance(_: eb.SystemAppearance) void {}
+fn probeObserve() !void {
+    checkpoint("start probe");
+    if (scenario("get")) {
+        _ = try core.getSystemAppearance();
+        checkpoint("got");
+    } else if (scenario("set")) {
+        try core.setSystemAppearanceChangeHandler(noopAppearance);
+        checkpoint("registered");
+    } else {
+        if (scenario("apartment")) {
+            const result = probeRoInitialize();
+            std.debug.print("outer apartment {d}\n", .{result});
+            probeRoActive = result >= 0;
+        }
+        appearance.watchMotion();
+    }
+    checkpoint("completed probe");
+}
+fn asyncProbe(_: ?*anyopaque) callconv(.c) void {
+    probeObserve() catch |e| fatal(e);
+    launch() catch |e| fatal(e);
+}
 fn checkpoint(comptime key: []const u8) void {
     if (kitchen_test) std.debug.print("checkpoint " ++ key ++ "\n", .{});
 }
@@ -1361,9 +1390,9 @@ fn installTray() !void {
 fn launch() !void {
     checkpoint("launch");
     try core.setExitOnLastWindowClosed(true);
-    if (uses_scene_input and animated and !skip_observer) {
+    if (uses_scene_input and animated and !scenario("async") and !scenario("late")) {
         checkpoint("observe");
-        appearance.watchMotion();
+        try probeObserve();
         checkpoint("observed");
     }
     surfaces.init(&core);
@@ -1386,6 +1415,7 @@ fn launch() !void {
     const frame = window_frame;
     checkpoint("window");
     window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .hidden = pointer_passthrough, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
+    if (scenario("late")) try probeObserve();
     checkpoint("primary");
     windows.attachPrimary(window_id);
     if (pointer_passthrough) {
@@ -1536,6 +1566,7 @@ fn pass() void {
 }
 
 fn begin(_: ?*anyopaque) callconv(.c) void {
+    if (scenario("async")) return loop.post(0, null, asyncProbe);
     launch() catch |e| fatal(e);
 }
 pub fn main(init: std.process.Init) !void {
@@ -1544,7 +1575,7 @@ pub fn main(init: std.process.Init) !void {
     const first: usize = if (launched) 2 else 1;
     smoke = args.len > first and eq(args[first], "--smoke");
     kitchen_test = !launched and args.len > first and eq(args[first], "--kitchen-test");
-    skip_observer = kitchen_test and args.len > 2 and eq(args[2], "--no-observer");
+    if (kitchen_test and args.len > 2) probe_mode = args[2];
     checkpoint("load");
     core = try eb.Core.load(a);
     // Core.load already configures from validated local bundle metadata.
@@ -1747,6 +1778,7 @@ pub fn main(init: std.process.Init) !void {
     defer display_changes.listen(null) catch {};
     defer images.shutdown();
     defer power.shutdown();
+    defer if (probeRoActive) probeRoUninitialize();
     defer appearance.shutdown();
     storage.configure(app_info);
     defer storage.shutdown();
