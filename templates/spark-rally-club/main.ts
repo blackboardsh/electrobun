@@ -2,10 +2,19 @@ import { window, size, text, signal } from "electrobun"
 import { Key, keyDown, pointerX, pointerY, prefersReducedMotion, IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
 import * as art from "./artwork"
 
-// Tune a match here. Positions are in court pixels, speeds in pixels/second.
-const WIN = 5
+// Remix the match. Try 164 for taller paddles, then 1 for sudden death.
+// Distances are in court pixels. Speeds are in pixels per second.
+const PADDLE_HEIGHT: f32 = 102   // 40–180. Changes both the artwork and the reach.
+const POINTS_TO_WIN = 5          // 1–9. The scoreboard has one digit per side.
+const PADDLE_SPEED: f32 = 680    // 200–1200. Human movement with keys or drag.
+const SERVE_SPEED: f32 = 490     // 250–850. Club speed. Easy is 55 slower, Pro 55 faster.
+const RETURN_BOOST: f32 = 1.055  // 1–1.5. Each hit multiplies speed by this, then adds 15.
+
+// Keep the game playable if you try numbers outside the ranges above.
+const WIN = i32(Mathf.round(clamp(f32(POINTS_TO_WIN), 1, 9)))
+const HALF_PADDLE: f32 = clamp(PADDLE_HEIGHT, 40, 180) * .5
 const STEP: f32 = 1.0 / 120
-const R: f32 = 13, HALF: f32 = 51
+const R: f32 = 13
 const TOP: f32 = f32(art.TOP) + R, BOTTOM: f32 = f32(art.BOTTOM) - R
 const MID: f32 = (TOP + BOTTOM) * .5
 const LEFT: f32 = f32(art.LEFT) + 37, RIGHT: f32 = f32(art.RIGHT) - 37
@@ -29,7 +38,7 @@ class Player {
   points: i32 = 0
   hit: f32 = 0
   move(v: f32): void {
-    const y = clamp(this.y + v * STEP, f32(art.TOP) + HALF, f32(art.BOTTOM) - HALF)
+    const y = clamp(this.y + v * STEP, f32(art.TOP) + HALF_PADDLE, f32(art.BOTTOM) - HALF_PADDLE)
     this.speed = (y - this.y) / STEP
     this.y = y
     this.hit = Mathf.max(0, this.hit - STEP)
@@ -81,7 +90,8 @@ function serve(): void {
   ballX = 500
   ballY = MID
   const angle = (roll() * .25 + .15) * (roll() < .5 ? 1 : -1)
-  const speed: f32 = duo ? 520 : 435 + f32(level) * 55
+  const base = clamp(SERVE_SPEED, 250, 850)
+  const speed: f32 = duo ? base + 30 : base + f32(level - 1) * 55
   vx = (leftScored ? -1 : 1) * speed * Mathf.cos(angle)
   vy = speed * Mathf.sin(angle)
   reaction = .08
@@ -125,9 +135,10 @@ function point(): void {
 function strike(player: Player, dir: f32): void {
   // Hit the ends for sharp cuts. A paddle moving into the ball adds
   // a little more angle. A centred, still paddle returns a flat shot.
-  const offset = clamp((ballY - player.y) / HALF, -1, 1)
+  const offset = clamp((ballY - player.y) / HALF_PADDLE, -1, 1)
   const angle = clamp(offset * .96 + player.speed * .00046, -1.15, 1.15)
-  const speed = Mathf.min(MAX_SPEED, Mathf.sqrt(vx * vx + vy * vy) * 1.055 + 15)
+  const boost = clamp(RETURN_BOOST, 1, 1.5)
+  const speed = Mathf.min(MAX_SPEED, Mathf.sqrt(vx * vx + vy * vy) * boost + 15)
   vx = dir * speed * Mathf.cos(angle)
   vy = speed * Mathf.sin(angle)
   rally++
@@ -145,7 +156,7 @@ function step(l: i32, r: i32, drag: bool, py: f32): void {
   advanceEffects()
   if (phase == Phase.Ready || phase == Phase.Over) return
 
-  const speed: f32 = 680
+  const speed = clamp(PADDLE_SPEED, 200, 1200)
   const pointerL = drag && !dragRight && l == 0, pointerR = drag && dragRight && r == 0
   left.move(pointerL ? clamp((py - left.y) * 28, -speed, speed) : f32(l) * speed)
   right.move(!duo ? opponent() : pointerR ? clamp((py - right.y) * 28, -speed, speed) : f32(r) * speed)
@@ -167,7 +178,7 @@ function step(l: i32, r: i32, drag: bool, py: f32): void {
   const goingLeft = vx < 0
   const x = goingLeft ? LEFT + FACE : RIGHT - FACE
   const p = goingLeft ? left : right
-  if ((goingLeft ? previous >= x && ballX < x : previous <= x && ballX > x) && Mathf.abs(ballY - p.y) <= HALF + R * .72) {
+  if ((goingLeft ? previous >= x && ballX < x : previous <= x && ballX > x) && Mathf.abs(ballY - p.y) <= HALF_PADDLE + R * .72) {
     ballX = 2 * x - ballX
     strike(p, goingLeft ? 1 : -1)
   }
@@ -297,8 +308,10 @@ function callout(label: Texture): void {
 function player(p: Player, x: f32, face: Texture): void {
   const y = phase == Phase.Ready ? MID + (x < 500 ? -1 : 1) * (52 + Mathf.sin(time * 2) * 14) : p.y
   const kick: f32 = reduced ? 0 : p.hit * 54
-  draw(face, x + 7, y + 9, 28 + kick, 112 - kick, 0, art.INK, .45)
-  draw(face, x, y, 28 + kick, 112 - kick)
+  // Include the sprite margin around the playable face.
+  const height = HALF_PADDLE * 2 + 10 - kick
+  draw(face, x + 7, y + 9, 28 + kick, height, 0, art.INK, .45)
+  draw(face, x, y, 28 + kick, height)
 }
 
 function flight(): void {
@@ -378,7 +391,7 @@ export function start(): void {
   }
   indices[0] = 0; indices[1] = 2; indices[2] = 1; indices[3] = 1; indices[4] = 2; indices[5] = 3
   m[10] = m[15] = 1; m[14] = .5
-  for (let i = 0; i <= WIN; i++)digits.push(art.label(i.toString(), 4))
+  for (let i = 0; i <= WIN; i++) digits.push(art.label(i.toString(), 4))
   for (let i = 0; i < 96; i++) bits.push(new Particle())
   reset()
 }

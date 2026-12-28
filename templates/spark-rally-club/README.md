@@ -25,9 +25,24 @@ sharper angles. Move through the hit to send the ball further up or down.
 
 ## Remix
 
-- In `main.ts`, try changing `WIN` from 5 to 7, changing `MAX_SPEED`,
-  or tuning the angle in `strike()`. The simulation runs at 120 Hz
-  with a limit on how much time a single frame can advance.
+Open `main.ts` and change `PADDLE_HEIGHT` from `102` to `164`. Run the game
+again. Both paddles are visibly taller on the title screen and can return
+shots that used to skim past their ends.
+
+Try one more change at a time. Values outside these ranges are clamped.
+
+| Setting | Range | Try |
+| --- | --- | --- |
+| `PADDLE_HEIGHT` | 40–180 | Set it to 60 for a tighter sweet spot. |
+| `POINTS_TO_WIN` | 1–9 | Set it to 1 for a sudden-death match. |
+| `PADDLE_SPEED` | 200–1200 | Set it to 900 for faster player movement. |
+| `SERVE_SPEED` | 250–850 | Set it to 320 for more time to line up the opening shot. |
+| `RETURN_BOOST` | 1–1.5 | Set it to 1.2 for faster rallies. Each hit multiplies speed by this value, adds 15 and caps the result at 1150. |
+
+## How it works
+
+- `step()` advances play at 120 Hz. `strike()` uses the hit position and
+  paddle movement to choose a return angle.
 - `opponent()` predicts where the ball will cross the paddle after
   bouncing off the sidelines. Adjust its speed and the reaction delay
   in `strike()` to change the challenge.

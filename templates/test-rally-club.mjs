@@ -9,13 +9,26 @@ const sources = (directory, names) => Object.fromEntries(names.map(name =>
   [name, readFileSync(new URL(directory + name, import.meta.url), 'utf8')]))
 const sdk = sources('../package/src/sdks/hop/', ['index.ts', 'thunder.ts', 'thumper.ts'])
 const source = sources('./spark-rally-club/', ['main.ts', 'artwork.ts'])
-const module = await WebAssembly.compile(await compile(source, sdk, undefined, { optimize: true }))
+// Remixes receive no desktop snapshot. Keep every variant on the same
+// small set of display, input and UI imports.
+const imports = new Set(['env.abort', 'hop.input', 'hop.text', 'hop.resource', 'hop.signal',
+  'hop.indexed', 'hop.window', 'hop.size'])
+async function build(main) {
+  const binary = await compile({ ...source, 'main.ts': main }, sdk, undefined, { optimize: true })
+  const program = await WebAssembly.compile(binary)
+  for (const entry of WebAssembly.Module.imports(program)) {
+    const name = entry.module + '.' + entry.name
+    assert.ok(entry.kind === 'function' && imports.has(name), 'Unexpected Remix import ' + name)
+  }
+  return program
+}
+const module = await build(source['main.ts'])
 
 const left = 1, right = 2, up = 4, down = 8, space = 16, w = 32, s = 128, reset = 32768
 const aspect = 1000 / 600
 
-function match() {
-  const guest = launch(module)
+function match(program = module) {
+  const guest = launch(program)
   const ui = {}
   function call(name, args) {
     const commands = guest(name, args)
@@ -29,7 +42,11 @@ function match() {
     for (let i = 0; i < d.length; i += 48) {
       const x = 500 + scaleX * d[i+12], y = 300 - scaleY * d[i+13]
       const width = Math.hypot(d[i] * scaleX, d[i+1] * scaleY)
-      if (d[i+39] === 28 && d[i+43] === 112 && d[i+31] === 1) view[x < 500 ? 'red' : 'blue'] = y
+      if (d[i+39] === 28 && d[i+43] === 112 && d[i+31] === 1) {
+        const side = x < 500 ? 'red' : 'blue'
+        view[side] = y
+        view[side + 'Height'] = Math.hypot(d[i+4] * scaleX, d[i+5] * scaleY)
+      }
       if (d[i+39] === 64 && Math.abs(width - 29) < .01) view.ball = { x, y }
     }
     return { ...frame, ...view }
@@ -75,8 +92,8 @@ assert.ok(frame({ keys: down, dt: .06 }).red > 317)
 
 // Read the opening shot and put the blue paddle above or below its intercept.
 // Identical serves should rebound in opposite directions at opposite ends.
-function returnShot(offset) {
-  const { call, frame } = match()
+function returnShot(offset, program = module) {
+  const { call, frame } = match(program)
   call('twoPlayers')
   const serve = frame({ keys: space }).ball
   const intercept = 317 + (850 - 500) * (serve.y - 317) / (serve.x - 500)
@@ -84,7 +101,7 @@ function returnShot(offset) {
   let previous = serve
   for (let i = 0; i < 60; ++i) {
     const { ball } = frame(aim)
-    assert.ok(ball, 'Paddle missed the predicted intercept')
+    if (!ball) return null
     if (ball.x < previous.x) {
       const after = frame(aim).ball
       assert.ok(after.x < ball.x)
@@ -121,4 +138,29 @@ function play(duo, follow) {
 play(false, false)
 play(false, true)
 play(true, true)
-console.log('Rally Club retained graphics, keyboard and pointer controls, pause, rebound angles, CPU, two players and replay passed')
+// Compile the exact first edit from the README. Its visible reach must
+// match its collision reach, even before either player moves.
+const tall = await build(source['main.ts'].replace('PADDLE_HEIGHT: f32 = 102', 'PADDLE_HEIGHT: f32 = 164'))
+const title = match().frame(), tallTitle = match(tall).frame()
+for (const key of ['redHeight', 'blueHeight']) {
+  assert.ok(Math.abs(tallTitle[key] - title[key] - 62) < .01)
+}
+assert.equal(returnShot(75), null, 'The stock paddle should miss the wide shot')
+assert.ok(returnShot(75, tall) < -3, 'The tall paddle should return the same shot upward')
+
+// A zero goal or speed should still start and finish a playable game.
+const limited = await build(source['main.ts']
+  .replace('POINTS_TO_WIN = 5', 'POINTS_TO_WIN = 0')
+  .replace('SERVE_SPEED: f32 = 490', 'SERVE_SPEED: f32 = 0')
+  .replace('PADDLE_HEIGHT: f32 = 102', 'PADDLE_HEIGHT: f32 = -10'))
+const quick = match(limited)
+assert.match(quick.ui.hint, /First to 1$/)
+quick.call('twoPlayers')
+const shot = quick.frame({ keys: space })
+assert.ok(Math.abs(shot.redHeight - 50) < .01)
+assert.ok(shot.ball.x > 500)
+for (let i = 0; i < 120 && quick.ui.action !== 'Replay'; i++) quick.frame()
+assert.equal(quick.ui.action, 'Replay')
+assert.match(quick.ui.hint, /P1 wins\s+1 – 0/)
+
+console.log('Rally Club Remix imports, compiled paddle edits, limits, keyboard, pointer, pause, CPU, two players and replay passed')
