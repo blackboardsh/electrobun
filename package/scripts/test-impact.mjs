@@ -258,6 +258,7 @@ const perf = "package/scripts/perf/";
 const perfWorkflow = ".github/workflows/performance.yml";
 const asarBench = perf + "windows/asar.py";
 const asarFixture = native + "shared/windows_asar_test.cpp";
+const namespaceAction = ".github/actions/namespace-build-cache/action.yml";
 const perfRunner = perf + "run.mjs";
 const appBench = perf + "app/";
 const studio = appBench + "studio.py";
@@ -687,7 +688,8 @@ function snapshot(cwd, commit) {
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
-		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction) && mode.startsWith("100"));
+		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction ||
+		file === namespaceAction) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -915,6 +917,84 @@ function fuelTemplates(body) {
 	return null;
 }
 
+// A Node fixture can be checked in before its task, or outlive the command
+// that ran it. Resolve these registrations independently in each Git tree.
+function scriptContracts(files, consumers) {
+	const result = new Map();
+	function register(file, suite, targets = platforms) {
+		if (!files.has(file)) return;
+		if (!result.has(file)) result.set(file, new Map());
+		result.get(file).set(suite, targets);
+	}
+	function nodeTests(source) {
+		const paths = new Set();
+		for (const line of source.split("\n")) {
+			const args = /^\s*(?:run:\s*)?node --test\s+([^#&]+)/.exec(line)?.[1];
+			if (args) for (const name of args.trim().split(/\s+/)) paths.add(name);
+		}
+		return paths;
+	}
+	const report = nodeTests(files.get(perfWorkflow) ?? "");
+	for (const file of files.keys()) {
+		if (/^package\/scripts\/test-impact[\w-]*\.test\.mjs$/.test(file) &&
+			(report.has("package/scripts/test-impact*.test.mjs") || report.has(file))) {
+			register(file, "performance-contracts", ["linux"]);
+		}
+	}
+	const matrix = packagedDirectory + "matrix.test.mjs";
+	const packaged = nodeTests(files.get(packagedWorkflow) ?? "");
+	if (packaged.has(packagedDirectory + "*.test.mjs") || packaged.has(matrix)) {
+		for (const [runner, suite] of packagedSidecars) {
+			if (consumers.get(packagedWorkflow)?.has(runner)) register(matrix, suite);
+		}
+	}
+	// These contracts run in the VM's cache preparation, outside Hutch.
+	const workflow = files.get(".github/workflows/test-vm.yml") ?? "";
+	if (/^\s*(?:- )?uses: \.\/\.github\/actions\/namespace-build-cache\s*$/m.test(workflow)) {
+		const cache = nodeTests(files.get(namespaceAction) ?? "");
+		for (const file of ["package/scripts/namespace-build-cache.test.mjs", "package/scripts/namespace-build-cache-desktop.test.mjs"]) {
+			if (cache.has(file)) register(file, "test:vm");
+		}
+	}
+
+	const config = files.get("package/hutch.config.ts") ?? "";
+	const checks = files.get(checkRelease) ?? "";
+	const vm = files.get(vmRunner) ?? "";
+	const release = checks.match(/const releaseCheckTasks\s*=\s*\[([\s\S]*?)\]\s*as const/)?.[1] ?? "";
+	const runsRelease = /\[\s*"scripts\/check-release\.ts"\s*,\s*"release-vm"\s*\]/.test(vm);
+	function task(file, name) {
+		register(file, name);
+		if (name === "test:updater-unit" ? /args:\s*\["test:updater-unit"\]/.test(vm) :
+			runsRelease && release.includes('"' + name + '"')) register(file, "test:vm");
+	}
+	if (/"dev:test":\s*\["hutch",\s*"scripts\/check-release\.ts",\s*"dev"\]/.test(config)) {
+		const dev = checks.match(/function createDevTestCommands\b[\s\S]*?^\}$/m)?.[0] ?? "";
+		for (const file of ["scripts/dev.test.ts", "scripts/dev-output.test.mjs"]) {
+			if (dev.includes('"' + file + '"')) task("package/" + file, "dev:test");
+		}
+	}
+	for (const [name, paths] of [
+		["test:template-publisher", ["../scripts/publish-templates.test.mjs"]],
+		["test:version-bump", ["scripts/release-publication-contract.test.mjs", "scripts/verify-release-toolchain.test.mjs"]],
+		["test:updater-unit", ["scripts/test-wgpu-templates.test.mjs"]],
+	]) {
+		const command = config.match(new RegExp('^\\s*"' + name + '":\\s*"([^"]+)"', "m"))?.[1] ?? "";
+		const tests = nodeTests(command.split("&&").join("\n"));
+		for (const file of paths) if (tests.has(file)) task(path.join("package", file), name);
+	}
+	const kitchen = files.get("kitchen/hutch.config.ts") ?? "";
+	const tooling = kitchen.match(/const tooling\s*=\s*\[([\s\S]*?)\]\.join/)?.[1] ?? "";
+	if (/^\s*"node --test [^"]*\bscripts\/zig-observations\.test\.mjs"/m.test(tooling)) {
+		const file = "kitchen/scripts/zig-observations.test.mjs";
+		for (const name of ["test:tooling", "test:tooling:release-vm"]) {
+			if (!new RegExp('^\\s*"' + name + '":\\s*`\\$\\{tooling\\}', "m").test(kitchen)) continue;
+			register(file, name);
+			if (vm.includes('"' + name + '"')) register(file, "test:vm");
+		}
+	}
+	return result;
+}
+
 // Limit candidate edges before de-duplication. Reading a fixture by basename
 // can fan out to many files, even when very few unique edges would survive.
 const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
@@ -939,6 +1019,8 @@ function reverseGraph(files, inputPaths, includes) {
 		const runner = /\bnode\s+(package\/scripts\/packaged-sidecars\/\w+\.mjs)\b/.exec(line.split("#", 1)[0])?.[1];
 		if (packagedSidecars.has(runner) && files.has(runner)) edge(packagedWorkflow, runner);
 	}
+	const contracts = scriptContracts(files, consumers);
+	const contractImports = new Map();
 	if (files.has(packagedParents)) {
 		for (const input of files.keys()) {
 			if (/^package\/src\/sdks\/go\/[^/]+\.go$/.test(input) && !input.endsWith("_test.go")) edge(input, packagedParents);
@@ -1055,6 +1137,12 @@ function reverseGraph(files, inputPaths, includes) {
 			if (files.has(candidate) || candidate === preload ||
 				((candidate === vmGuest || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) {
 				edge(candidate, file);
+				// The planner itself names other fixtures in its policy. Do not
+				// propagate those basename guesses as nested contract imports.
+				if (contracts.has(file)) {
+					if (!contractImports.has(candidate)) contractImports.set(candidate, new Set());
+					contractImports.get(candidate).add(file);
+				}
 				return candidate;
 			}
 		}
@@ -1206,7 +1294,7 @@ function reverseGraph(files, inputPaths, includes) {
 		for (const binary of binaries) edge(binary, module);
 		for (const check of checks) if (files.has(check)) edge(module, check);
 	}
-	return { consumers, stages, knownWrappers, fuel, checks };
+	return { consumers, stages, knownWrappers, fuel, checks, contracts, contractImports };
 }
 
 function report() {
@@ -1389,6 +1477,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					continue;
 				}
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
+				for (const [suite, targets] of graph.contracts.get(file) ?? []) probe(suite, targets);
 				if (file === syncBuilder || (syncContracts.includes(file) && tree.files.has(syncBuilder))) {
 					probe("windows-core-fixtures", ["linux"]);
 				}
@@ -1516,7 +1605,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 						// Follow explicit aggregate test commands, never production code.
 						for (const next of consumers ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === sparkComponentTests || next === macRunner ||
-								packagedSidecars.has(next) ||
+								packagedSidecars.has(next) || graph.contractImports.get(file)?.has(next) ||
 								(file === linuxKitchenCef && next === linuxCefLifecycle) ||
 								(file === linuxCefLifecycle && next === linuxCefUnit) ||
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||

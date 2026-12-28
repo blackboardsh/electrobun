@@ -1386,6 +1386,111 @@ test("lifecycle and Save As changes reach SDKs and native platform checks", () =
 	assert.ok(native.fallback.length);
 });
 
+test("Hutch script contracts follow their registered task and the primary VM command independently", () => {
+	const config = "package/hutch.config.ts";
+	const runner = "package/scripts/test-vm.ts";
+	const checks = "package/scripts/check-release.ts";
+	const kitchen = "kitchen/hutch.config.ts";
+	const hosts = ["linux", "macos", "win"];
+	const cases = [
+		["dev:test", "package/scripts/dev.test.ts"],
+		["dev:test", "package/scripts/dev-output.test.mjs", "package/scripts/dev.ts"],
+		["test:version-bump", "package/scripts/release-publication-contract.test.mjs"],
+		["test:version-bump", "package/scripts/verify-release-toolchain.test.mjs", "package/scripts/verify-release-toolchain.mjs"],
+		["test:template-publisher", "scripts/publish-templates.test.mjs", "scripts/publish-templates.mjs"],
+		["test:tooling", "kitchen/scripts/zig-observations.test.mjs", "kitchen/scripts/test-zig-webview-observations.mjs"],
+		["test:tooling:release-vm", "kitchen/scripts/zig-observations.test.mjs"],
+	];
+	for (const [suite, fixture, dependency] of cases) {
+		const tree = trackedFiles(config, runner, checks, kitchen, fixture, ...(dependency ? [dependency] : []));
+		const local = { revision: "local", files: new Map(tree.files) };
+		local.files.delete(runner);
+		const old = { revision: "absent", files: new Map(local.files) };
+		old.files.delete(config);
+		old.files.delete(kitchen);
+		for (const input of new Set([fixture, dependency ?? fixture])) {
+			assert.deepEqual(targets(analyze(old, old, [input]), suite), [], input);
+			assert.deepEqual(targets(analyze(local, local, [input]), suite), hosts, input);
+			assert.deepEqual(targets(analyze(local, local, [input]), "test:vm"), [], input);
+			for (const [before, after] of [[tree, old], [old, tree]]) {
+				const result = analyze(before, after, [input]);
+				assert.deepEqual(targets(result, "test:vm"), hosts, input);
+				const hit = result.recommendations.find(r => r.suite === suite);
+				assert.equal(hit.revision, tree.revision);
+				assert.deepEqual(hit.chain, input === fixture ? [fixture] : [input, fixture]);
+				assert.ok(result.fallback.includes("Unknown, build or policy input: " + input));
+			}
+		}
+	}
+});
+
+test("a WebGPU helper launch alone does not execute the separate Node contract", () => {
+	const fixture = "package/scripts/test-wgpu-templates.test.mjs";
+	const config = "package/hutch.config.ts";
+	const before = trackedFiles(fixture, "package/scripts/test-wgpu-templates.mjs",
+		"package/scripts/test-updater-bindings.mjs", "package/scripts/test-vm.ts");
+	const command = '"test:updater-unit": "node --test scripts/other.test.mjs && node scripts/test-updater-bindings.mjs"';
+	before.files.set(config, command);
+	const after = { revision: "registered", files: new Map(before.files) };
+	after.files.set(config, command.replace(" &&", " scripts/test-wgpu-templates.test.mjs &&"));
+	for (const suite of ["test:updater-unit", "test:vm"]) {
+		assert.deepEqual(targets(analyze(before, before, [fixture]), suite), []);
+		const result = analyze(before, after, [fixture]);
+		assert.deepEqual(targets(result, suite), ["linux", "macos", "win"]);
+		assert.equal(result.recommendations.find(r => r.suite === suite).revision, after.revision);
+	}
+});
+
+test("impact, Namespace and sidecar contracts require the actual Node step in a matching workflow", () => {
+	const report = ".github/workflows/performance.yml";
+	const cache = ".github/actions/namespace-build-cache/action.yml";
+	const vm = ".github/workflows/test-vm.yml";
+	const manual = ".github/workflows/packaged-sidecars.yml";
+	const dir = "package/scripts/packaged-sidecars/";
+	const cases = [
+		...["", "-forecast", "-history", "-native", "-replay"].map(suffix => [
+			[report], "package/scripts/test-impact" + suffix, ["performance-contracts"], ["linux"]]),
+		[[vm, cache], "package/scripts/namespace-build-cache-desktop", ["test:vm"], ["linux", "macos", "win"]],
+		[[manual, dir + "parents.mjs", dir + "helpers.mjs"], dir + "matrix",
+			["packaged-parents", "packaged-helpers"], ["linux", "macos", "win"]],
+	];
+	for (const [commands, stem, suites, platforms] of cases) {
+		const fixture = stem + ".test.mjs";
+		const input = stem.replace(/-desktop$/, "") + ".mjs";
+		const paths = stem === dir + "matrix" ? [fixture] : [fixture, input];
+		const tree = trackedFiles(...commands, ...paths);
+		const old = { revision: "absent", files: new Map(tree.files) };
+		const workflow = commands.includes(cache) ? cache : commands[0];
+		old.files.set(workflow, tree.files.get(workflow).replaceAll("node --test ", "# node --test "));
+		for (const path of paths) for (const suite of suites) {
+			assert.deepEqual(targets(analyze(old, old, [path]), suite), [], path);
+			for (const [before, after] of [[tree, old], [old, tree]]) {
+				const result = analyze(before, after, [path]);
+				assert.deepEqual(targets(result, suite), platforms, path);
+				const hit = result.recommendations.find(r => r.suite === suite);
+				assert.equal(hit.revision, tree.revision);
+				assert.equal(hit.chain.at(-1), fixture);
+				assert.ok(result.fallback.length);
+			}
+		}
+	}
+});
+
+test("only real nested imports can promote an indirect script to a contract", () => {
+	const input = "package/scripts/source.mjs";
+	const script = "package/scripts/test-impact.mjs";
+	const fixture = "package/scripts/test-impact.test.mjs";
+	const tree = { revision: "contracts", files: new Map([
+		[".github/workflows/performance.yml", "run: node --test package/scripts/test-impact*.test.mjs"],
+		[input, ""], [script, 'import "./source.mjs";'], [fixture, 'const example = "test-impact.mjs";'],
+	]) };
+	assert.deepEqual(targets(analyze(tree, tree, [input]), "performance-contracts"), []);
+	tree.files.set(fixture, 'import "./test-impact.mjs";');
+	const result = analyze(tree, tree, [input]);
+	assert.deepEqual(result.recommendations.find(item => item.suite === "performance-contracts").chain, [input, script, fixture]);
+	assert.ok(result.fallback.includes("Fixture-only coverage: " + input));
+});
+
 test("manual packaged hosts and helpers follow separate input sets on either revision", () => {
 	const workflow = ".github/workflows/packaged-sidecars.yml";
 	const dir = "package/scripts/packaged-sidecars/";
