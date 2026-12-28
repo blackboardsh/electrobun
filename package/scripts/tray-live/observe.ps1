@@ -32,6 +32,27 @@ public static class SparkTrayProbe {
     [DllImport("shell32.dll", ExactSpelling=true)]
     static extern int Shell_NotifyIconGetRect(ref NotifyID id, out Rect rect);
 
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint GetProcessId(SafeHandle process);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeHandle process, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetExitCodeProcess(SafeHandle process, out uint code);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetProcessTimes(SafeHandle process, out long created, out long exited,
+                                      out long kernel, out long user);
+
+    public static long[] ChildExit(SafeHandle process, uint pid) {
+        if (GetProcessId(process) != pid) throw new InvalidOperationException("Spark PID mismatch");
+        uint wait = WaitForSingleObject(process, 3000);
+        if (wait == 258) throw new TimeoutException("Spark did not exit after the launcher");
+        if (wait != 0 || !GetExitCodeProcess(process, out uint code) ||
+            !GetProcessTimes(process, out long created, out long exited, out _, out _))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        if (created <= 0 || exited < created) throw new InvalidOperationException("Invalid Spark process times");
+        return new long[] { code, created, exited };
+    }
+
     static bool Owns(IntPtr h, uint pid) {
         return h != IntPtr.Zero && GetWindowThreadProcessId(h, out uint owner) != 0 && owner == pid;
     }
@@ -70,6 +91,10 @@ $evidence = [ordered]@{
     session = $session
     launcherPid = $null
     sparkPid = $null
+    sparkExitCode = $null
+    sparkCreatedFiletime = $null
+    sparkExitedFiletime = $null
+    sparkElapsedMs = $null
     frameless = $false
     trayWindow = $null
     trayId = 1
@@ -80,6 +105,7 @@ $evidence = [ordered]@{
 }
 $launcher = $null
 $spark = $null
+$sparkHandle = $null
 try {
     if ($session -eq 0 -or [SparkTrayProbe]::GetShellWindow() -eq [IntPtr]::Zero) {
         $evidence.status = 'inconclusive-no-interactive-shell'
@@ -104,7 +130,16 @@ try {
             if ($children.Count -eq 1) {
                 if ($children[0].ExecutablePath -ne $sparkPath) { throw 'Wrong child path' }
                 $candidate = [Diagnostics.Process]::GetProcessById($children[0].ProcessId)
-                if ($candidate.SessionId -ne $session -or $candidate.MainModule.FileName -ne $sparkPath) { throw 'Wrong process identity' }
+                # GetProcessById alone need not retain an OS handle. Open it while
+                # Spark is alive so its exit record survives the launcher's exit.
+                # The Process object owns this handle until Dispose in finally.
+                try {
+                    $sparkHandle = $candidate.SafeHandle
+                    if ($candidate.SessionId -ne $session -or $candidate.MainModule.FileName -ne $sparkPath) { throw 'Wrong process identity' }
+                } catch {
+                    $candidate.Dispose()
+                    throw
+                }
                 $spark = $candidate
                 $evidence.sparkPid = $spark.Id
             }
@@ -135,8 +170,15 @@ try {
     # The guest requests a normal quit itself. No interaction with the icon.
     if (!$launcher.WaitForExit(20000)) { throw 'Timed out waiting for guest-initiated exit' }
     $evidence.exitCode = $launcher.ExitCode
+    if ($null -eq $spark) { throw 'No Spark child observed' }
+    $result = [SparkTrayProbe]::ChildExit($sparkHandle, $spark.Id)
+    $evidence.sparkExitCode = $result[0]
+    # Keep the launcher's FILETIME precision across the JSON round trip.
+    $evidence.sparkCreatedFiletime = $result[1].ToString()
+    $evidence.sparkExitedFiletime = $result[2].ToString()
+    $evidence.sparkElapsedMs = ($result[2] - $result[1]) / 10000
     if ($launcher.ExitCode -ne 0) { throw "Launcher exited $($launcher.ExitCode)" }
-    if ($null -eq $spark -or !$spark.WaitForExit(3000) -or $spark.ExitCode -ne 0) { throw 'Missing clean Spark exit' }
+    if ($evidence.sparkExitCode -ne 0) { throw "Spark exited $($evidence.sparkExitCode)" }
     if (!$evidence.frameless) { throw 'No visible frameless Hello Spark window' }
     if ($null -eq $evidence.trayWindow) { throw 'No fallback tray window for this Spark PID' }
     if ($evidence.samples -lt 3) {
