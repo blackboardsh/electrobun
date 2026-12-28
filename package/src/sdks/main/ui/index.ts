@@ -86,27 +86,36 @@ export class UI {
 	private wakeup: JSCallback | null = null;
 	private poll: ReturnType<typeof setInterval> | null = null;
 	private sheets: number[] = [];
+	private unsubscribeOwner?: () => void;
+	private readonly mounts = new Set<() => void>();
 
 	constructor(target: ViewLike, options: UIOptions = {}) {
+		const view = viewPointer(target);
+		if (!view) throw new Error("electrobun UI: target has no WGPU view");
 		const lib = uiLib();
 		this.id = lib.ebui_create();
 		if (!this.id) throw new Error("electrobun UI: failed to create instance");
 		// before attaching: the host picks how to present from it at the first frame
 		if (options.transparent) lib.ebui_set_transparent(this.id, true);
 		this.document = new NativeDocument(this.id);
-		const view = viewPointer(target);
-		if (!view) throw new Error("electrobun UI: target has no WGPU view");
 		const dawn = wgpuNative.path ? enc.encode(wgpuNative.path + "\0") : null;
 		const ok = lib.ebui_attach_wgpu_view(this.id, view as any, dawn ? ptr(dawn) : null);
-		if (!ok) throw new Error("electrobun UI: could not attach to the WGPU view (is bundleWGPU enabled?)");
+		if (!ok) {
+			this.document.dispose();
+			lib.ebui_destroy(this.id);
+			throw new Error("electrobun UI: could not attach to the WGPU view (is bundleWGPU enabled?)");
+		}
 		if (options.components) lib.ebui_use_components(this.id);
 		for (const css of ([] as string[]).concat(options.css ?? [])) this.addStylesheet(css);
 		if (options.dark !== undefined) lib.ebui_set_dark(this.id, options.dark);
 		this.startEventPump();
-		// Dispose app-side state when the close event arrives. Native removal
-		// already detaches the renderer synchronously before freeing its view.
-		const owner = target as { on?: (name: string, fn: () => void) => unknown };
-		if (typeof owner.on === "function") owner.on("close", () => this.destroy());
+		// Window and view IDs are independent. A view's on() listens to
+		// frame events, so a window close must never be keyed by a view ID.
+		if (target instanceof WGPUView) {
+			this.unsubscribeOwner = target.onBeforeRemove(() => this.destroy());
+		} else if (target instanceof GpuWindow) {
+			this.unsubscribeOwner = target.on("close", () => this.destroy());
+		}
 	}
 
 	private startEventPump() {
@@ -139,7 +148,12 @@ export class UI {
 
 	/** Mount a warren app (JSX) into the native document body. */
 	render(app: () => unknown): () => void {
-		return domRender(app as any, this.document.body as unknown as Element);
+		const unmount = domRender(app as any, this.document.body as unknown as Element);
+		const stop = () => {
+			if (this.mounts.delete(stop)) unmount();
+		};
+		this.mounts.add(stop);
+		return stop;
 	}
 
 	get body(): NativeElement {
@@ -274,6 +288,17 @@ export class UI {
 	destroy(): void {
 		if (this.destroyed) return;
 		this.destroyed = true;
+		this.unsubscribeOwner?.();
+		delete this.unsubscribeOwner;
+		// App cleanup can throw. A failed unmount must not strand a timer,
+		// native UI or any of the other mounts on the same view.
+		for (const stop of this.mounts) {
+			try {
+				stop();
+			} catch (error) {
+				console.error("electrobun UI: unmount failed", error);
+			}
+		}
 		for (const stop of this.anchors) stop();
 		this.anchors.clear();
 		if (this.poll) clearInterval(this.poll);
@@ -358,12 +383,11 @@ export function createUIWindow(options: UIWindowOptions = {}, app?: UIApp): UIWi
 	if (options.alwaysOnTop) window.setAlwaysOnTop(true);
 	const css = [backgroundCss(options.background, transparent)].concat(options.css ?? []);
 	const ui = new UI(window, { ...options, css, transparent });
-	const unmount = app ? ui.render(app) : () => {};
+	if (app) ui.render(app);
 	return {
 		window,
 		ui,
 		dispose() {
-			unmount();
 			ui.destroy();
 			window.close();
 		},
@@ -380,12 +404,11 @@ export interface UIView {
 export function createUIView(view: WGPUView, options: UIOptions & { background?: string } = {}, app?: UIApp): UIView {
 	const css = [backgroundCss(options.background, !options.background)].concat(options.css ?? []);
 	const ui = new UI(view, { ...options, css, transparent: !options.background });
-	const unmount = app ? ui.render(app) : () => {};
+	if (app) ui.render(app);
 	return {
 		view,
 		ui,
 		dispose() {
-			unmount();
 			ui.destroy();
 		},
 	};
@@ -406,31 +429,21 @@ export function registerUIRoot(
 	options: UIOptions & { background?: string },
 	app: UIApp,
 ): UIRootRegistration {
-	const live = new Set<{ mounted: UIView; watch: ReturnType<typeof setInterval> }>();
+	const live = new Map<UIView, () => void>();
 	const onMount = (params: { id: number; name: string }) => {
 		if ((params?.name ?? "") !== name) return;
 		const view = WGPUView.getById(params.id);
 		if (!view || view.isRemoved) return;
 		const mounted = createUIView(view, options, app);
-		const entry = {
-			mounted,
-			watch: setInterval(() => {
-				if (view.isRemoved) {
-					clearInterval(entry.watch);
-					live.delete(entry);
-					mounted.dispose();
-				}
-			}, 250),
-		};
-		live.add(entry);
+		live.set(mounted, view.onBeforeRemove(() => live.delete(mounted)));
 	};
 	electrobunEventEmitter.on("ui-tag-mount", onMount);
 	return {
 		dispose() {
 			electrobunEventEmitter.off("ui-tag-mount", onMount);
-			for (const entry of live) {
-				clearInterval(entry.watch);
-				entry.mounted.dispose();
+			for (const [mounted, unsubscribe] of live) {
+				unsubscribe();
+				mounted.dispose();
 			}
 			live.clear();
 		},

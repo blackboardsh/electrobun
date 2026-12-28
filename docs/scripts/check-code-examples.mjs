@@ -399,7 +399,9 @@ if (sparkExamples.length) {
 	for (const { file, line, code } of sparkExamples) {
 		const result = await main(["example.ts", "--noEmit"], {
 			readFile(name) {
-				if (name === "example.ts") return code.replaceAll('from "electrobun"', 'from "./sdk/index"');
+				if (name === "example.ts") return code
+					.replaceAll('from "electrobun"', 'from "./sdk/index"')
+					.replaceAll('from "electrobun/thunder"', 'from "./sdk/thunder"');
 				if (/^sdk\/[a-z]+\.ts$/.test(name)) {
 					const source = join(packageSource, "sdks/hop", name.slice(4));
 					if (existsSync(source)) return readFileSync(source, "utf8");

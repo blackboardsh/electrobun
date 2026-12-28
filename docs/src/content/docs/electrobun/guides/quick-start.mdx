@@ -3,8 +3,14 @@ title: "Quick Start"
 description: "Create and run an Electrobun 2.x app with Hutch."
 ---
 
-To build online, [try Hello Spark in Dash Web](/electrobun/guides/hello-world-spark/#build-online).
-To build locally, use Hutch to create a project and run it on your desktop.
+For a first desktop app, start with [Hello Spark in Dash Web](/electrobun/guides/hello-world-spark/#build-online).
+You can edit and run it without installing tools. Try the
+[component gallery](/electrobun/guides/spark-gallery/) for a more complete app.
+
+For local development, install Hutch below. Spark is in preview. Use a
+Spark-enabled beta catalog for the examples here. Bun remains the default
+for JavaScript and TypeScript. [Compare the main processes](/electrobun/guides/native-main-process/)
+if your app needs existing packages or native libraries.
 
 ## Install Hutch
 
@@ -45,7 +51,7 @@ or Ctrl+C to cancel. Accept the suggested project name or enter your own.
 
 For [Hello Spark](/electrobun/guides/hello-world-spark/), choose **Spark**
 and then **Hello Spark** in a Spark-enabled catalog. To skip both menus,
-run `hutch electrobun init my-app --template=spark-hello-world`.
+run `hutch electrobun init my-app --beta --template=spark-hello-world`.
 
 For the original Hello World template, run
 
@@ -153,7 +159,9 @@ processes together into an app bundle. The full split is in
 
 ## Build a release
 
-When you're ready to share it:
+For a saved Spark project in Dash Canary, you can
+[publish from Dash](/electrobun/guides/hello-world-spark/#publish-from-dash).
+To build with Hutch on your computer, choose a release channel.
 
 ```bash
 hutch electrobun build --env=canary
@@ -180,6 +188,6 @@ cross-platform release.
   explains the config split, generated SDK projection, and external bundlers.
 - Bun is the default runtime; [Cottontail](/electrobun/guides/cottontail/) is an experimental alternative.
 - [Main Process Runtimes](/electrobun/guides/native-main-process/) covers
-  Cottontail, Bun, Zig, Rust, Go, and Odin.
+  Spark, Cottontail, Bun, Zig, Rust, Go and Odin.
 - [Bundling and Distribution](/electrobun/guides/bundling-and-distribution/)
   covers signed release artifacts and updates.

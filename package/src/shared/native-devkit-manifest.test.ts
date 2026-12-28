@@ -98,6 +98,15 @@ function manifestPaths(manifest: NativeDevkitManifest): string[] {
 }
 
 describe("native devkit manifest", () => {
+	it("declares the paired sidecar protocol only for matching POSIX builds", () => {
+		for (const { target } of targets) {
+			const options = { productVersion: "2.0.0", target };
+			expect(createNativeDevkitManifest(options)).not.toHaveProperty("sidecarOwnerVersion");
+			const paired = () => createNativeDevkitManifest({ ...options, sidecarOwnerVersion: 1 });
+			if (target.os === "win") expect(paired).toThrow(/POSIX/);
+			else expect(paired().sidecarOwnerVersion).toBe(1);
+		}
+	});
 	it.each([
 		"02.0.0",
 		"2.0.0-beta.01",

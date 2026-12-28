@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 // calling conventions, queued ownership and contended message ordering while
 // the primary architecture runs the complete updater/Insights integration suite.
 export const CORE_ARCHITECTURE_TESTS = Object.freeze([
+  "window list ABI returns complete ordered snapshots and excludes closed or pending windows",
   "notification callback owns metadata until runtime releases it",
   "menu callback owns action bytes across menu removal and delayed consumption",
   "menu callback mode switches preserve the in-flight payload ownership",
@@ -28,16 +29,22 @@ export function coreArchitectureFilterArgs(source) {
   return CORE_ARCHITECTURE_TESTS.flatMap(name => ["--test-filter", name]);
 }
 
-export function assertCoreArchitectureResults(stderr) {
+export function assertCoreArchitectureResults(stderr, target = "native") {
   const lines = stderr.trimEnd().split(/\r?\n/);
-  const count = CORE_ARCHITECTURE_TESTS.length;
+  const inventory = CORE_ARCHITECTURE_TESTS.map(name => `main.test.${name}`);
+  // Zig 0.17 also runs anonymous declaration checks in imported modules
+  // under --test-filter. Only Windows imports login_windows in this build.
+  if (target === "aarch64-windows-gnu" || target === "x86_64-windows-gnu") {
+    inventory.push("login_windows.test_0");
+  }
+  const count = inventory.length;
   assert.ok(lines.at(-1) === `All ${count} tests passed.` ||
     lines.at(-1) === `${count} passed; 0 skipped; 0 failed.`,
-  "Architecture Core tests require an exact passing summary with no skips or trailing errors");
+  `Architecture Core tests require an exact passing summary for ${count} tests on ${target} with no skips or trailing errors, got ${lines.at(-1)}`);
   const results = lines.filter(line => /^\d+\/\d+ /.test(line));
   assert.equal(results.length, count, "Architecture Core results must contain every selected test exactly once");
-  for (const [index, expected] of CORE_ARCHITECTURE_TESTS.entries()) {
-    assert.equal(results[index], `${index + 1}/${count} main.test.${expected}...OK`,
+  for (const [index, expected] of inventory.entries()) {
+    assert.equal(results[index], `${index + 1}/${count} ${expected}...OK`,
       `Architecture Core result is missing, duplicated, skipped or unexpected: ${expected}`);
   }
 }

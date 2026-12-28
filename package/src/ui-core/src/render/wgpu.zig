@@ -81,7 +81,9 @@ pub const alpha_mode_premultiplied: u32 = 0x02;
 pub const present_mode_fifo: u32 = 0x01;
 pub const surface_status_optimal: u32 = 0x01;
 pub const surface_status_suboptimal: u32 = 0x02;
+pub const surface_status_timeout: u32 = 0x03;
 pub const request_status_success: u32 = 0x01;
+const request_status_cancelled: u32 = 0x02;
 pub const status_success: u32 = 0x01;
 pub const feature_level_core: u32 = 0x02;
 /// Dawn: import DXGI shared textures and fences (Windows composition, see
@@ -562,6 +564,9 @@ pub const Api = struct {
     textureDestroy: *const fn (Texture) callconv(.c) void,
     textureViewRelease: *const fn (TextureView) callconv(.c) void,
     bindGroupRelease: *const fn (BindGroup) callconv(.c) void,
+    bindGroupLayoutRelease: *const fn (BindGroupLayout) callconv(.c) void,
+    pipelineLayoutRelease: *const fn (PipelineLayout) callconv(.c) void,
+    renderPipelineRelease: *const fn (RenderPipeline) callconv(.c) void,
     samplerRelease: *const fn (Sampler) callconv(.c) void,
     shaderModuleRelease: *const fn (ShaderModule) callconv(.c) void,
     deviceRelease: *const fn (Device) callconv(.c) void,
@@ -624,6 +629,9 @@ pub const Api = struct {
             .{ "textureDestroy", "wgpuTextureDestroy" },
             .{ "textureViewRelease", "wgpuTextureViewRelease" },
             .{ "bindGroupRelease", "wgpuBindGroupRelease" },
+            .{ "bindGroupLayoutRelease", "wgpuBindGroupLayoutRelease" },
+            .{ "pipelineLayoutRelease", "wgpuPipelineLayoutRelease" },
+            .{ "renderPipelineRelease", "wgpuRenderPipelineRelease" },
             .{ "samplerRelease", "wgpuSamplerRelease" },
             .{ "shaderModuleRelease", "wgpuShaderModuleRelease" },
             .{ "deviceRelease", "wgpuDeviceRelease" },
@@ -644,6 +652,95 @@ pub const Api = struct {
     }
 };
 
+// SwapChainMTL in electrobun-dawn 0.2.7 calls [drawable present] directly. Only
+// *scheduled* writes participate in that call, even with asynchronous
+// presentation. See #662. Use the Metal interop hook in dawn/native/MetalBackend.h
+// instead of waiting for GPU completion on the event thread.
+const Metal = struct {
+    const supported = builtin.os.tag == .macos and (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64);
+    const backend = 0x05; // WGPUBackendType_Metal
+
+    // Exported C++ free function void dawn::native::metal::WaitForCommandsToBeScheduled(WGPUDevice).
+    // Both supported Darwin ABIs pass this single opaque pointer as in C.
+    const Wait = *const fn (Device) callconv(.c) void;
+    const symbol = "_ZN4dawn6native5metal28WaitForCommandsToBeScheduledEP14WGPUDeviceImpl";
+
+    fn isMetal(api: *const Api, adapter: Adapter) bool {
+        var info = AdapterInfo{};
+        if (api.adapterGetInfo(adapter, &info) != status_success) return false;
+        defer api.adapterInfoFreeMembers(info);
+        return info.backend_type == backend;
+    }
+
+    fn lookup(api: *const Api) ?Wait {
+        // dlsym can also search dependencies. Never pass a device from a
+        // wrapper or another WebGPU implementation to Dawn's backend cast.
+        const wait = api.lib.lookup(Wait, symbol) orelse return null;
+        var image: std.c.dl_info = undefined;
+        if (std.c.dladdr(@ptrCast(wait), &image) == 0 or
+            !std.mem.eql(u8, std.fs.path.basename(std.mem.span(image.fname)), defaultLibraryPath())) return null;
+        inline for (.{
+            api.createInstance,        api.instanceRequestAdapter,   api.adapterGetInfo,
+            api.adapterRequestDevice,  api.deviceGetQueue,           api.queueSubmit,
+            api.instanceCreateSurface, api.surfaceGetCurrentTexture, api.surfacePresent,
+        }) |entry| {
+            var owner: std.c.dl_info = undefined;
+            if (std.c.dladdr(@ptrCast(entry), &owner) == 0 or owner.fbase != image.fbase) return null;
+        }
+        return wait;
+    }
+};
+
+// AllowProcessEvents callbacks can arrive on another polling thread or at
+// instance shutdown, even after our bounded wait returned. The waiter and
+// callback own one reference each. A late handle belongs to the last owner.
+// Copy just its release function so no callback borrows the Api or Context.
+fn Pending(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const Release = if (T == void) void else *const fn (T) callconv(.c) void;
+        const allocator = if (builtin.is_test) std.testing.allocator else std.heap.c_allocator;
+
+        refs: std.atomic.Value(u8) = .init(2),
+        done: std.atomic.Value(bool) = .init(false),
+        success: bool = false,
+        value: ?T = null,
+        release: Release,
+
+        fn create(release: Release) !*Self {
+            const self = try allocator.create(Self);
+            self.* = .{ .release = release };
+            return self;
+        }
+
+        fn unref(self: *Self) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (T != void) {
+                if (self.value) |handle| self.release(handle);
+            }
+            allocator.destroy(self);
+        }
+
+        fn finish(self: *Self, status: u32, value: ?T) void {
+            self.value = value;
+            self.success = status == request_status_success;
+            self.done.store(true, .release);
+            self.unref();
+        }
+
+        fn wait(self: *Self, api: *const Api, instance: Instance, limit: usize) error{Timeout}!?T {
+            defer self.unref();
+            var polls: usize = 0;
+            while (!self.done.load(.acquire) and polls < limit) : (polls += 1) api.instanceProcessEvents(instance);
+            if (!self.done.load(.acquire)) return error.Timeout;
+            if (!self.success) return null;
+            const result = self.value;
+            self.value = null;
+            return result;
+        }
+    };
+}
+
 /// A device + queue, created synchronously.
 pub const Context = struct {
     api: *const Api,
@@ -651,30 +748,41 @@ pub const Context = struct {
     adapter: Adapter,
     device: Device,
     queue: Queue,
+    metal_wait: if (Metal.supported) ?Metal.Wait else void = if (Metal.supported) null else {},
 
-    const Req = struct {
-        adapter: ?Adapter = null,
-        device: ?Device = null,
-        done: bool = false,
-        status: u32 = 0,
-    };
-
-    fn onAdapter(status: u32, adapter: ?Adapter, message: StringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
-        _ = ud2;
-        const r: *Req = @ptrCast(@alignCast(ud1.?));
-        r.status = status;
-        r.adapter = adapter;
-        r.done = true;
-        if (status != request_status_success) logMessage("adapter request failed", message);
+    /// After the last submission writing the drawable, before handing it to
+    /// Core Animation. Never wait on an idle frame or an offscreen render.
+    pub fn presentSurface(ctx: *const Context, surface: Surface) u32 {
+        if (Metal.supported) {
+            if (ctx.metal_wait) |wait| wait(ctx.device);
+        }
+        return ctx.api.surfacePresent(surface);
     }
 
-    fn onDevice(status: u32, device: ?Device, message: StringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
-        _ = ud2;
-        const r: *Req = @ptrCast(@alignCast(ud1.?));
-        r.status = status;
-        r.device = device;
-        r.done = true;
-        if (status != request_status_success) logMessage("device request failed", message);
+    fn onAdapter(status: u32, adapter: ?Adapter, message: StringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+        const req: *Pending(Adapter) = @ptrCast(@alignCast(ud1.?));
+        if (status != request_status_success and status != request_status_cancelled) logMessage("adapter request failed", message);
+        req.finish(status, adapter);
+    }
+
+    fn onDevice(status: u32, device: ?Device, message: StringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+        const req: *Pending(Device) = @ptrCast(@alignCast(ud1.?));
+        if (status != request_status_success and status != request_status_cancelled) logMessage("device request failed", message);
+        req.finish(status, device);
+    }
+
+    fn onMap(status: u32, _: StringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+        const req: *Pending(void) = @ptrCast(@alignCast(ud1.?));
+        req.finish(status, {});
+    }
+
+    /// Unmap after reading. A timeout leaves the asynchronous request alive,
+    /// so the caller must unmap or destroy that buffer before reuse.
+    pub fn mapRead(ctx: *const Context, buffer: Buffer, size: usize) !void {
+        const req = try Pending(void).create({});
+        _ = ctx.api.bufferMapAsync(buffer, map_mode_read, 0, size, .{ .callback = onMap, .userdata1 = req });
+        const mapped = req.wait(ctx.api, ctx.instance, 1_000_000) catch return error.MapTimeout;
+        if (mapped == null) return error.Map;
     }
 
     fn onError(device: *const ?Device, kind: u32, message: StringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
@@ -687,6 +795,7 @@ pub const Context = struct {
 
     pub fn create(api: *const Api, compatible: ?Surface) !Context {
         const instance = api.createInstance(null) orelse return error.NoInstance;
+        errdefer api.instanceRelease(instance);
         return createWithInstance(api, instance, compatible);
     }
 
@@ -700,15 +809,13 @@ pub const Context = struct {
         std.log.info("webgpu adapter: {s} ({s}) backend={s} type={d}", .{ viewString(info.device), viewString(info.description), backend, info.adapter_type });
     }
 
-    /// Context for a surface; the instance must be the one that created it.
+    /// The caller keeps ownership of the instance that created this surface.
     pub fn createWithInstance(api: *const Api, instance: Instance, surface: ?Surface) !Context {
-        var req = Req{};
+        const adapter_req = try Pending(Adapter).create(api.adapterRelease);
         const opts = RequestAdapterOptions{ .power_preference = power_low, .compatible_surface = surface };
-        _ = api.instanceRequestAdapter(instance, &opts, .{ .callback = onAdapter, .userdata1 = &req });
-        var spins: usize = 0;
-        while (!req.done and spins < 100000) : (spins += 1) api.instanceProcessEvents(instance);
-        const adapter = req.adapter orelse return error.NoAdapter;
-        req = .{};
+        _ = api.instanceRequestAdapter(instance, &opts, .{ .callback = onAdapter, .userdata1 = adapter_req });
+        const adapter = (adapter_req.wait(api, instance, 100_000) catch null) orelse return error.NoAdapter;
+        errdefer api.adapterRelease(adapter);
         // optional features the host uses when the adapter has them
         var features: [windows_composition_features.len]u32 = undefined;
         var feature_count: usize = 0;
@@ -719,11 +826,12 @@ pub const Context = struct {
             };
         }
         const desc = DeviceDescriptor{ .uncaptured_error = .{ .callback = onError }, .required_feature_count = feature_count, .required_features = &features };
-        _ = api.adapterRequestDevice(adapter, &desc, .{ .callback = onDevice, .userdata1 = &req });
-        spins = 0;
-        while (!req.done and spins < 100000) : (spins += 1) api.instanceProcessEvents(instance);
-        const device = req.device orelse return error.NoDevice;
-        return .{ .api = api, .instance = instance, .adapter = adapter, .device = device, .queue = api.deviceGetQueue(device) };
+        const device_req = try Pending(Device).create(api.deviceRelease);
+        _ = api.adapterRequestDevice(adapter, &desc, .{ .callback = onDevice, .userdata1 = device_req });
+        const device = (device_req.wait(api, instance, 100_000) catch null) orelse return error.NoDevice;
+        var ctx = Context{ .api = api, .instance = instance, .adapter = adapter, .device = device, .queue = api.deviceGetQueue(device) };
+        if (Metal.supported and surface != null and Metal.isMetal(api, adapter)) ctx.metal_wait = Metal.lookup(api);
+        return ctx;
     }
 };
 
@@ -746,4 +854,192 @@ pub fn defaultLibraryPath() []const u8 {
         .windows => "webgpu_dawn.dll",
         else => "libwebgpu_dawn.so",
     };
+}
+
+test "Dawn requests handle shutdown, late completion, borrowed instances and map failures" {
+    const Driver = struct {
+        var current: *@This() = undefined;
+        delay: enum { adapter, device, none } = .adapter,
+        pending_adapter: ?RequestAdapterCallbackInfo = null,
+        pending_device: ?RequestDeviceCallbackInfo = null,
+        pending_map: ?struct { buffer: Buffer, cb: BufferMapCallbackInfo } = null,
+        map_status: ?u32 = null,
+        instances_released: usize = 0,
+        adapters_released: usize = 0,
+        devices_released: usize = 0,
+
+        fn instance(_: ?*const InstanceDescriptor) callconv(.c) ?Instance {
+            return @ptrCast(current);
+        }
+        fn shutdown(_: Instance) callconv(.c) void {
+            current.instances_released += 1;
+            if (current.pending_adapter) |cb| {
+                current.pending_adapter = null;
+                cb.callback.?(request_status_cancelled, null, .{}, cb.userdata1, cb.userdata2);
+            }
+        }
+        fn requestAdapter(_: Instance, _: ?*const RequestAdapterOptions, cb: RequestAdapterCallbackInfo) callconv(.c) Future {
+            if (current.delay == .adapter) {
+                current.pending_adapter = cb;
+            } else cb.callback.?(request_status_success, @ptrCast(current), .{}, cb.userdata1, cb.userdata2);
+            return .{ .id = 1 };
+        }
+        fn requestDevice(_: Adapter, _: ?*const DeviceDescriptor, cb: RequestDeviceCallbackInfo) callconv(.c) Future {
+            if (current.delay == .device) {
+                current.pending_device = cb;
+            } else cb.callback.?(request_status_success, @ptrCast(current), .{}, cb.userdata1, cb.userdata2);
+            return .{ .id = 2 };
+        }
+        fn map(buffer: Buffer, _: Flags, _: usize, _: usize, cb: BufferMapCallbackInfo) callconv(.c) Future {
+            if (current.map_status) |status| {
+                // Complete the timed-out request while the new one is
+                // pending. Their opposite results must stay independent.
+                const old = current.pending_map.?;
+                current.pending_map = null;
+                std.debug.assert(old.buffer != buffer and old.cb.userdata1 != cb.userdata1);
+                const previous_status = if (status == map_status_success) request_status_cancelled else map_status_success;
+                old.cb.callback.?(previous_status, .{}, old.cb.userdata1, old.cb.userdata2);
+                cb.callback.?(status, .{}, cb.userdata1, cb.userdata2);
+            } else current.pending_map = .{ .buffer = buffer, .cb = cb };
+            return .{ .id = 3 };
+        }
+        fn releaseAdapter(_: Adapter) callconv(.c) void {
+            current.adapters_released += 1;
+        }
+        fn releaseDevice(_: Device) callconv(.c) void {
+            current.devices_released += 1;
+        }
+        fn poll(_: Instance) callconv(.c) void {}
+        fn hasFeature(_: Adapter, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn queue(_: Device) callconv(.c) Queue {
+            return @ptrCast(current);
+        }
+        fn finishAdapter(cb: RequestAdapterCallbackInfo) void {
+            cb.callback.?(request_status_success, @ptrCast(current), .{}, cb.userdata1, cb.userdata2);
+        }
+    };
+    const t = std.testing;
+    var h = Driver{};
+    Driver.current = &h;
+    defer Driver.current = undefined;
+    var api: Api = undefined;
+    api.createInstance = Driver.instance;
+    api.instanceRelease = Driver.shutdown;
+    api.instanceRequestAdapter = Driver.requestAdapter;
+    api.adapterRequestDevice = Driver.requestDevice;
+    api.adapterHasFeature = Driver.hasFeature;
+    api.adapterRelease = Driver.releaseAdapter;
+    api.deviceRelease = Driver.releaseDevice;
+    api.deviceGetQueue = Driver.queue;
+    api.instanceProcessEvents = Driver.poll;
+    api.bufferMapAsync = Driver.map;
+
+    // On timeout, an owned instance can cancel during release. A borrowed
+    // instance can still deliver the result on another thread.
+    try t.expectError(error.NoAdapter, Context.create(&api, null));
+    try t.expect(h.instances_released == 1 and h.pending_adapter == null);
+    const borrowed = api.createInstance(null).?;
+    try t.expectError(error.NoAdapter, Context.createWithInstance(&api, borrowed, null));
+    const worker = try std.Thread.spawn(.{}, Driver.finishAdapter, .{h.pending_adapter.?});
+    worker.join();
+    h.pending_adapter = null;
+    try t.expectEqual(1, h.adapters_released);
+    h.delay = .device;
+    try t.expectError(error.NoDevice, Context.createWithInstance(&api, borrowed, null));
+    try t.expectEqual(2, h.adapters_released);
+    const late = h.pending_device.?;
+    late.callback.?(request_status_success, @ptrCast(&h), .{}, late.userdata1, late.userdata2);
+    try t.expectEqual(1, h.devices_released);
+    h.delay = .none;
+    const ctx = try Context.createWithInstance(&api, borrowed, null);
+    try t.expect(h.instances_released == 1 and h.adapters_released == 2 and h.devices_released == 1);
+
+    var buffers: [4]u8 = undefined;
+    for ([_]u32{ map_status_success, request_status_cancelled }, 0..) |status, i| {
+        h.map_status = null;
+        try t.expectError(error.MapTimeout, ctx.mapRead(@ptrCast(&buffers[2 * i]), 256));
+        h.map_status = status;
+        const next: Buffer = @ptrCast(&buffers[2 * i + 1]);
+        if (status == map_status_success) {
+            try ctx.mapRead(next, 256);
+        } else try t.expectError(error.Map, ctx.mapRead(next, 256));
+        try t.expect(h.pending_map == null);
+    }
+}
+
+test "Dawn Metal schedules each drawable before present and preserves the ordinary surface path" {
+    const Trace = struct {
+        calls: u32 = 0,
+        fn schedule(device: Device) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(device));
+            self.calls = self.calls * 10 + 1;
+        }
+        fn present(surface: Surface) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(surface));
+            self.calls = self.calls * 10 + 2;
+            return 17;
+        }
+    };
+    var trace = Trace{};
+    var api: Api = undefined;
+    api.surfacePresent = Trace.present;
+    var ctx = Context{ .api = &api, .device = @ptrCast(&trace), .adapter = undefined, .instance = undefined, .queue = undefined };
+    try std.testing.expectEqual(17, ctx.presentSurface(@ptrCast(&trace)));
+    try std.testing.expectEqual(2, trace.calls);
+    if (Metal.supported) {
+        trace.calls = 0;
+        ctx.metal_wait = Trace.schedule;
+        for (0..2) |_| try std.testing.expectEqual(17, ctx.presentSurface(@ptrCast(&trace)));
+        try std.testing.expectEqual(1212, trace.calls);
+    }
+}
+
+test "Dawn Metal rejects failed adapter queries and non-Metal backends" {
+    const Probe = struct {
+        backend: u32 = 0,
+        status: u32 = status_success,
+        var freed: u32 = 0;
+        fn info(adapter: Adapter, out: *AdapterInfo) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(adapter));
+            out.backend_type = self.backend;
+            return self.status;
+        }
+        fn free(_: AdapterInfo) callconv(.c) void {
+            freed += 1;
+        }
+    };
+    var api: Api = undefined;
+    api.adapterGetInfo = Probe.info;
+    api.adapterInfoFreeMembers = Probe.free;
+    var probe = Probe{ .backend = 6 }; // Vulkan
+    try std.testing.expect(!Metal.isMetal(&api, @ptrCast(&probe)));
+    probe.backend = 5;
+    try std.testing.expect(Metal.isMetal(&api, @ptrCast(&probe)));
+    probe.status = 2;
+    try std.testing.expect(!Metal.isMetal(&api, @ptrCast(&probe)));
+    try std.testing.expectEqual(2, Probe.freed);
+}
+
+test "Dawn Metal permits libraries without the optional hook" {
+    if (!Metal.supported) return error.SkipZigTest;
+    var missing: Api = undefined;
+    missing.lib = try dynlib.DynLib.open("/usr/lib/libSystem.B.dylib");
+    defer missing.lib.close();
+    try std.testing.expect(Metal.lookup(&missing) == null);
+}
+
+test "Dawn Metal scheduling requires an export from the device's own library" {
+    if (!Metal.supported) return error.SkipZigTest;
+    const path = std.c.getenv("ELECTROBUN_UI_TEST_DAWN") orelse return error.SkipZigTest;
+    var api = try Api.load(std.mem.span(path));
+    defer api.lib.close();
+    try std.testing.expect(Metal.lookup(&api) != null);
+    api.adapterRequestDevice = struct {
+        fn other(_: Adapter, _: ?*const DeviceDescriptor, _: RequestDeviceCallbackInfo) callconv(.c) Future {
+            unreachable;
+        }
+    }.other;
+    try std.testing.expect(Metal.lookup(&api) == null);
 }

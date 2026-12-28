@@ -200,7 +200,7 @@ function observeCycleErrors(report: (error: Error) => void) {
 	return () => window.removeEventListener("error", listener);
 }
 
-function mountCooperativeRunaway(mode: "parallel" | "fresh" | "microtask" | "promise", workPlacement: "effect" | "callback" = "effect") {
+async function mountCooperativeRunaway(mode: "parallel" | "fresh" | "microtask" | "promise", workPlacement: "effect" | "callback" = "effect") {
 	const target = document.createElement("div");
 	target.id = "cooperative-fixture";
 	document.body.appendChild(target);
@@ -275,6 +275,9 @@ function mountCooperativeRunaway(mode: "parallel" | "fresh" | "microtask" | "pro
 		}
 		return dispose;
 	});
+	// Mounting can exhaust Warren's host-turn budget before the first
+	// producer subscribes. Start on a fresh turn after the initial UI runs.
+	const mounted = Promise.withResolvers<void>();
 	const disposeUI = render(() => {
 		const doubled = memo(() => clicks() * 2);
 		return jsx("section", { children: [
@@ -287,11 +290,13 @@ function mountCooperativeRunaway(mode: "parallel" | "fresh" | "microtask" | "pro
 			}),
 			jsx("output", { id: "cooperative-derived", children: live(() => {
 				const value = doubled();
+				if (!started) setTimeout(mounted.resolve, 0);
 				if (pending()) lifecycle.derivedDuring.push(value);
 				return value;
 			}) }),
 		] });
 	}, target);
+	await mounted.promise;
 	let disposeExternal = () => {};
 	let setExternal = (_next: number) => {};
 	const mountExternal = () => {

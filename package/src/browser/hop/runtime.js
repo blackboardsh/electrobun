@@ -82,8 +82,16 @@ export function prepare(runtime, compiled, files, onFault) {
   const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
   function ticker(id) {
     if (!animate) return null
+    let nextTick = 0
     return (...args) => {
       if (dead || frames.has(id)) return false
+      // A passive companion needs no high-refresh worker loop. Declining
+      // the tick lets Thunder accumulate elapsed time for the next frame.
+      if (!id && run.pointerPassthrough) {
+        const now = performance.now()
+        if (now < nextTick) return false
+        nextTick = now + 1000 / 30 - 1
+      }
       frames.add(id)
       send('frame', undefined, args, false, id)
       return true
@@ -191,7 +199,7 @@ export function prepare(runtime, compiled, files, onFault) {
       fields: event === 'frame' ? undefined : snapshot() })
   }
   function bind(commands) {
-    view = createSurface(runtime, root, (id) => send(handlers.get(id)))
+    view = createSurface(runtime, root, (id) => send(handlers.get(id)), repaint)
     ui = view.ui
     copy = view.copy
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
@@ -202,6 +210,9 @@ export function prepare(runtime, compiled, files, onFault) {
     const firstTray = commands.find(c => c.kind === 'sparkTray' && c.value.op === 0)
     run.trayOnly = !!(run.tray || firstTray || firstChild) && !commands.some(c => c.kind === 'window')
     if (run.trayOnly) run.title = run.tray || firstTray?.value.title || firstChild?.value.text || 'Spark'
+    // Launch option only. Later events cannot change window hit testing.
+    for (const command of commands)
+      if (command.kind === 'pointerPassthrough') run.pointerPassthrough = command.value
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
@@ -263,7 +274,7 @@ export function prepare(runtime, compiled, files, onFault) {
     layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
-    attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
+    if (!run.pointerPassthrough) attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
     repaint()
   }
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
@@ -292,7 +303,7 @@ export function prepare(runtime, compiled, files, onFault) {
       } else {
         update(data.commands, data.child)
         if (capture && !data.child && data.commands.some(c => c.kind === 'frame')) flushCapture()
-        if (data.commands.some(c => c.kind !== 'frame')) repaint()
+        if (data.commands.some(c => c.kind !== 'frame' && !(run.pointerPassthrough && c.kind === 'move'))) repaint()
       }
     } catch (e) {
       fail(e)
@@ -325,7 +336,7 @@ function blit(canvas, buffer, p, stride, x, y, width, height) {
 
 // A document surface has its own UI instance and a shared graphics device.
 // No application Worker or template bindings are needed for a static page.
-export function createSurface(runtime, root, dispatch = () => {}) {
+export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
   const hardware = document.createElement('canvas')
   const software = document.createElement('canvas')
   hardware.hidden = software.hidden = true
@@ -335,7 +346,24 @@ export function createSurface(runtime, root, dispatch = () => {}) {
   const state = deviceState(graphics?.device)
   const view = surface(runtime.module, runtime.font, dispatch, (...args) => gpu.upload(...args))
   const { ui } = view
+  // Only app windows own a repaint loop. Advance the engine clock for
+  // animations on either renderer and sleep between caret changes.
+  const motion = invalidate && ui.setFrameTime && window.matchMedia('(prefers-reduced-motion: reduce)')
+  let wake, reduced, watching = false
+  function motionChanged() {
+    // A tab can miss changes while hidden. Recheck on visibility without
+    // waking idle windows whose last painted preference is still current.
+    if (root.isConnected && !document.hidden && motion.matches !== reduced) invalidate()
+  }
+  function stopClock() {
+    clearTimeout(wake)
+    if (!watching) return
+    motion.removeEventListener('change', motionChanged)
+    document.removeEventListener('visibilitychange', motionChanged)
+    watching = false
+  }
   function suspend() {
+    stopClock()
     // Older engines cannot invalidate glyph coordinates after texture loss.
     presentedScale = undefined
     if (gpu && !ui.suspendRenderer) return
@@ -345,6 +373,11 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     hardware.width = hardware.height = software.width = software.height = 0
   }
   function paint(w, h, scale) {
+    clearTimeout(wake)
+    if (motion) {
+      reduced = motion.matches
+      ui.setFrameTime(performance.now() / 1000, reduced)
+    }
     if (graphics && state?.lost) {
       gpu?.dispose()
       gpu = graphics = null
@@ -394,6 +427,16 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     }
     syncCursor(root,ui)
     semantics?.update()
+    if (invalidate && root.isConnected) {
+      if (!watching && motion?.addEventListener) {
+        motion.addEventListener('change', motionChanged)
+        document.addEventListener('visibilitychange', motionChanged)
+        watching = true
+      }
+      const delay = ui.nextFrameDelay?.()
+      if (delay === 0) invalidate()
+      else if (delay > 0) wake = setTimeout(invalidate, delay)
+    }
     return n ? 'WebGPU' : 'CPU'
   }
 
@@ -406,6 +449,7 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     suspend,
     enableAccessibility(repaint, fail, tabPanels) { semantics = accessibility(root, ui, view.copy, repaint, fail, tabPanels) },
     dispose() {
+      stopClock()
       semantics?.dispose()
       gpu?.dispose()
       hardware.remove()
@@ -523,7 +567,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
   root.style.cssText = 'position:absolute;inset:0;overflow:hidden'
   const handlers = new Map()
   const signals = new Map()
-  const view = createSurface(runtime, root, id => invoke(handlers.get(id)))
+  const view = createSurface(runtime, root, id => invoke(handlers.get(id)), repaint)
   const { ui, copy } = view
   const fields = Array.from(html.matchAll(/<(?:input|textarea|select|file-tree|virtual-list)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   const decoder = new TextDecoder()

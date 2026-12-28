@@ -1,6 +1,13 @@
+import { createWebviewResources } from "./webviewResources";
+import { createDownloads } from "./webviewDownloads";
+import { createWebviewPolicies } from "./webviewPolicy";
+import { createFileDrag } from "./fileDrag";
+import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
+import { createSessionNetwork } from "./sessionNetwork";
+import { createSecrets } from "./secrets";
+import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
-import { closeSync } from "node:fs";
-import { Socket } from "node:net";
+import { watchHostMessages } from "./hostMessageWake";
 import electrobunEventEmitter from "../events/eventEmitter";
 import ElectrobunEvent from "../events/event";
 import {
@@ -13,7 +20,10 @@ import {
 	preloadScriptSandboxed,
 } from "../../../preload/.generated/compiled";
 
+import { createTrayControls } from "./trayControls";
 import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
+import { createWebviewOutput } from "./webviewOutput";
+import { createGlobalShortcuts } from "./globalShortcuts";
 
 // todo: set up FFI, this is already in the webworker.
 
@@ -24,7 +34,6 @@ import {
 	CString,
 	ptr,
 	FFIType,
-	toArrayBuffer,
 	type Pointer,
 } from "bun:ffi";
 import { parseWebviewEventBridgeMessage } from "./eventBridge";
@@ -34,7 +43,14 @@ import type { NormalizedNotificationOptions } from "../core/notificationOptions"
 import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
+import { forceExitWithSidecars } from "./sidecarExit";
 import { readRpcTransport } from "../core/RpcTransportConfig";
+import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { createClipboard } from "./clipboard";
+import { createPower } from "./power";
+import { createSystemAppearance } from "./systemAppearance";
+import { listWindowIds, readClipboardImage } from "./desktop";
+import { watchLaunchEvents, claimInstance, releaseInstance, type InstanceOptions } from "./launch";
 import { normalizeNavigationRules } from "./navigationRules";
 
 function getElectrobunLibraryPathCandidates(fileName: string) {
@@ -94,10 +110,10 @@ function getCoreLastError(): string | null {
 	return message.length > 0 ? message : null;
 }
 
-let webviewRuntimeConfigured = false;
+let configuredRpcTransport: ReturnType<typeof readRpcTransport> | undefined;
 
 function ensureWebviewRuntimeConfigured() {
-	if (webviewRuntimeConfigured) {
+	if (configuredRpcTransport !== undefined) {
 		return;
 	}
 
@@ -115,16 +131,14 @@ function ensureWebviewRuntimeConfigured() {
 		throw getCoreLastError() || "Failed to configure webview runtime";
 	}
 
-	webviewRuntimeConfigured = true;
+	configuredRpcTransport = transport;
 }
 
+const coreFileName =
+	process.platform === "win32" ? "ElectrobunCore.dll" : `libElectrobunCore.${suffix}`;
 let coreLoadError: unknown = null;
 const core = (() => {
 	try {
-		const coreFileName =
-			process.platform === "win32"
-				? "ElectrobunCore.dll"
-				: `libElectrobunCore.${suffix}`;
 		return tryDlopenCandidates(coreFileName, {
 			electrobun_core_last_error: {
 				args: [],
@@ -680,10 +694,6 @@ const core = (() => {
 				args: [FFIType.cstring],
 				returns: FFIType.void,
 			},
-			clipboardReadImage: {
-				args: [FFIType.ptr],
-				returns: FFIType.ptr,
-			},
 			clipboardWriteImage: {
 				args: [FFIType.ptr, FFIType.u64],
 				returns: FFIType.void,
@@ -736,6 +746,29 @@ const core = (() => {
 })();
 
 let nativeWrapperLoadError: unknown = null;
+const sessionDescriptors = {
+	sessionGetCookies: {
+		args: [FFIType.cstring, FFIType.cstring],
+		returns: FFIType.cstring,
+	},
+	sessionSetCookie: {
+		args: [FFIType.cstring, FFIType.cstring],
+		returns: FFIType.bool,
+	},
+	sessionRemoveCookie: {
+		args: [FFIType.cstring, FFIType.cstring, FFIType.cstring],
+		returns: FFIType.bool,
+	},
+	sessionClearCookies: {
+		args: [FFIType.cstring],
+		returns: FFIType.void,
+	},
+	sessionClearStorageData: {
+		args: [FFIType.cstring, FFIType.cstring],
+		returns: FFIType.void,
+	},
+} satisfies Record<string, { args: FFIType[]; returns: FFIType }>;
+
 export const native = (() => {
 	try {
 		const nativeWrapperFileName = `libNativeWrapper.${suffix}`;
@@ -1078,33 +1111,8 @@ export const native = (() => {
 				returns: FFIType.bool,
 			},
 
-			// Session/Cookie API
-			sessionGetCookies: {
-				args: [FFIType.cstring, FFIType.cstring],
-				returns: FFIType.cstring,
-			},
-			sessionSetCookie: {
-				args: [FFIType.cstring, FFIType.cstring],
-				returns: FFIType.bool,
-			},
-			sessionRemoveCookie: {
-				args: [FFIType.cstring, FFIType.cstring, FFIType.cstring],
-				returns: FFIType.bool,
-			},
-			sessionClearCookies: {
-				args: [FFIType.cstring],
-				returns: FFIType.void,
-			},
-			sessionClearStorageData: {
-				args: [FFIType.cstring, FFIType.cstring],
-				returns: FFIType.void,
-			},
+			...sessionDescriptors,
 
-			// URL scheme handler (macOS only)
-			setURLOpenHandler: {
-				args: [FFIType.function], // handler callback
-				returns: FFIType.void,
-			},
 			setAppReopenHandler: {
 				args: [FFIType.function],
 				returns: FFIType.void,
@@ -1160,6 +1168,112 @@ export const native = (() => {
 		return null;
 	}
 })();
+
+// Resolve additions lazily and independently. A missing symbol must never
+// disable the main library or select a different Core or wrapper on disk.
+function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FFIType }>>(
+	fileName: string,
+	symbols: T,
+) {
+	const open = (path: string) => dlopen(path, symbols);
+	let library: ReturnType<typeof open> | null | undefined;
+	return () => {
+		if (library === undefined) {
+			const path = loadedLibraryPaths.get(fileName);
+			try {
+				library = path ? open(path) : null;
+			} catch {
+				library = null;
+			}
+		}
+		return library?.symbols;
+	};
+}
+
+const imageSymbols = optionalSymbols(coreFileName, {
+	electrobunImageCreate: {
+		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunImageInfo: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunImageTransform: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunImageCopy: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunImageRelease: { args: [FFIType.u32], returns: FFIType.u32 },
+});
+const imageSink = optionalSymbols(coreFileName, {
+	electrobunImageCopyTo: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const imageDecoder = optionalSymbols(coreFileName, {
+	electrobunImageDecode: {
+		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const nativeTrayImage = optionalSymbols(coreFileName, {
+	electrobunSetTrayNativeImage: { args: [FFIType.u32, FFIType.u32], returns: FFIType.u32 },
+});
+const nativeClipboardImage = optionalSymbols(coreFileName, {
+	electrobunWriteClipboardImage: { args: [FFIType.u32], returns: FFIType.u32 },
+});
+const clipboardSymbols = optionalSymbols(coreFileName, {
+	electrobunWriteClipboard: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
+	},
+	electrobunReadClipboard: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const clipboardImageSymbols = {
+	clipboardReadImage: { args: [FFIType.ptr], returns: FFIType.ptr },
+	clipboardFreeImage: { args: [FFIType.ptr], returns: FFIType.void },
+} satisfies Record<string, { args: FFIType[]; returns: FFIType }>;
+const coreImage = optionalSymbols(coreFileName, clipboardImageSymbols);
+// Older Core builds did not forward the release operation. Bind both symbols
+// from one library to avoid mixing allocators across wrappers (Windows CRT).
+const wrapperImage = optionalSymbols(`libNativeWrapper.${suffix}`, clipboardImageSymbols);
+const windowIds = optionalSymbols(coreFileName, {
+	electrobunListWindowIds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const windowOps = optionalSymbols(coreFileName, {
+	electrobunSetWindowContentLimits: { args: [FFIType.u32, FFIType.f64, FFIType.f64, FFIType.f64, FFIType.f64], returns: FFIType.u32 },
+	electrobunSetWindowResizable: { args: [FFIType.u32, FFIType.bool], returns: FFIType.u32 },
+	electrobunSetWindowParent: { args: [FFIType.u32, FFIType.u32, FFIType.bool], returns: FFIType.u32 },
+});
+const displayCopy = optionalSymbols(coreFileName, {
+	electrobunCopyDisplayJSON: { args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const displayChange = optionalSymbols(coreFileName, {
+	electrobunSetDisplayChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+});
+const powerSnapshot = optionalSymbols(coreFileName, {
+	electrobunGetPowerState: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+});
+const powerEvents = optionalSymbols(coreFileName, {
+	electrobunSetPowerEventHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+});
+// Never allow acquisition without both per-token release and owner cleanup.
+const sleepInhibitors = optionalSymbols(coreFileName, {
+	electrobunAcquireSleepInhibitor: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReleaseSleepInhibitor: { args: [FFIType.u64], returns: FFIType.u32 },
+	electrobunReleaseAllSleepInhibitors: { args: [], returns: FFIType.u32 },
+});
+const appearanceSymbols = optionalSymbols(coreFileName, {
+	electrobunGetSystemAppearance: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunSetSystemAppearanceChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+});
+const displayGeometry = optionalSymbols(coreFileName, {
+	electrobunBestDisplay: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunLogicalToPhysical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunPhysicalToLogical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+});
+const viewFocus = optionalSymbols(coreFileName, {
+	webviewFocus: { args: [FFIType.u32], returns: FFIType.void },
+});
 
 // Load this newer macOS capability independently so an older native wrapper
 // can continue using the legacy drag path without disabling the rest of FFI.
@@ -1255,6 +1369,13 @@ class PostMessageBridge {
 }
 
 const isCarrotWorker = !!(globalThis as any).__bunnyCarrotBootstrap;
+
+// Optional privileged APIs must use the exact Core already loaded by this
+// process. Never route process control through ffi.request or the host bridge.
+export function trustedCorePath(): string | undefined {
+	return hasFFI && !isCarrotWorker ? loadedLibraryPaths.get(coreFileName) : undefined;
+}
+
 export const bridge: PostMessageBridge | null = isCarrotWorker ? new PostMessageBridge() : null;
 
 // Proxy wrapper: routes ffi.request calls through FFI when available,
@@ -1355,10 +1476,11 @@ const readOwnedRuntimeCallbackPayload = (messagePointer: Pointer): string => {
 	}
 };
 
+let hostMessagesStopped = false;
 let scheduledHostMessageDrain: ReturnType<typeof setTimeout> | undefined;
 
 const scheduleHostMessageDrain = (delay: number) => {
-	if (scheduledHostMessageDrain !== undefined) {
+	if (hostMessagesStopped || scheduledHostMessageDrain !== undefined) {
 		return;
 	}
 
@@ -1369,7 +1491,7 @@ const scheduleHostMessageDrain = (delay: number) => {
 };
 
 const drainQueuedHostMessages = () => {
-	if (!core) {
+	if (!core || hostMessagesStopped) {
 		return;
 	}
 
@@ -1437,58 +1559,38 @@ const drainQueuedHostMessages = () => {
 	scheduleHostMessageDrain(0);
 };
 
-let hostMessagePollingStarted = false;
-const startHostMessagePolling = (error?: unknown) => {
-	if (hostMessagePollingStarted) {
+const hostWakeSymbols = optionalSymbols(coreFileName, {
+	setHostMessageWakeHandler: { args: [FFIType.ptr, FFIType.bool], returns: FFIType.u32 },
+});
+
+// Keep the callback rooted through worker teardown. A native invocation
+// queued before unregistering can still reach the stopped observer.
+let hostWake: JSCallback | undefined;
+let stopHostObserver: (() => void) | undefined;
+function attachHostWake(wake: () => void) {
+	const api = hasFFI && !isCarrotWorker ? hostWakeSymbols() : undefined;
+	if (!api) return;
+	const callback = new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	if (!callback.ptr || api.setHostMessageWakeHandler(callback.ptr, true) !== 0) {
+		callback.close();
 		return;
 	}
-	hostMessagePollingStarted = true;
-	const code =
-		error && typeof error === "object" && "code" in error
-			? String((error as { code?: unknown }).code)
-			: "";
-	if (error && code !== "EAGAIN") {
-		console.error("host message wakeup stream failed, falling back to polling:", error);
-	}
-	setInterval(drainQueuedHostMessages, 16);
-	drainQueuedHostMessages();
-};
+	hostWake = callback;
+	return () => {
+		if (hostWake?.ptr) api.setHostMessageWakeHandler(hostWake.ptr, false);
+	};
+}
+
+function stopHostMessages() {
+	if (hostMessagesStopped) return;
+	hostMessagesStopped = true;
+	if (scheduledHostMessageDrain !== undefined) clearTimeout(scheduledHostMessageDrain);
+	stopHostObserver?.();
+}
 
 if (core) {
-	const wakeupReadFd = core_.symbols.getHostMessageWakeupReadFD();
-	// Cottontail exposes a Bun compatibility version as well as its own identity.
-	const isRealBunRuntime = typeof process.versions?.["cottontail"] !== "string"
-		&& typeof process.versions?.bun === "string";
-
-	if (isRealBunRuntime) {
-		startHostMessagePolling();
-	} else if (typeof wakeupReadFd === "number" && wakeupReadFd >= 0) {
-		const ownedFd = core_.symbols.duplicateHostMessageWakeupReadFD();
-		let wakeupStream: Socket | undefined;
-		try {
-			if (ownedFd < 0) throw new Error("could not duplicate host message readiness descriptor");
-			// A pipe needs readiness-based reads: fs.ReadStream can report EAGAIN
-			// on an idle pipe, or interpret a short notification read as EOF.
-			wakeupStream = new Socket({ fd: ownedFd, readable: true, writable: false });
-			wakeupStream.on("data", () => {
-				drainQueuedHostMessages();
-			});
-			wakeupStream.on("error", (error) => {
-				wakeupStream?.destroy();
-				startHostMessagePolling(error);
-			});
-			wakeupStream.on("end", () => startHostMessagePolling());
-			wakeupStream.on("close", () => startHostMessagePolling());
-		} catch (error) {
-			if (wakeupStream) wakeupStream.destroy();
-			else if (ownedFd >= 0) { try { closeSync(ownedFd); } catch {} }
-			startHostMessagePolling(error);
-		}
-	} else {
-		startHostMessagePolling();
-	}
-
-	drainQueuedHostMessages();
+	stopHostObserver = watchHostMessages(process.versions, core_.symbols, drainQueuedHostMessages, attachHostWake);
+	process.once("exit", stopHostMessages);
 }
 
 const _ffiImpl = {
@@ -1939,6 +2041,7 @@ const _ffiImpl = {
 
 			return { x: xBuf[0]!, y: yBuf[0]! };
 		},
+		listWindowIds: () => listWindowIds(windowIds()?.electrobunListWindowIds),
 		getWindowContentSize: (params: {
 			winId: number;
 		}): { width: number; height: number } => {
@@ -1993,6 +2096,14 @@ const _ffiImpl = {
 			} = params;
 			const navigationRules = normalizeNavigationRules(params.navigationRules);
 			ensureWebviewRuntimeConfigured();
+			// Finish fallible conversions before setting one-shot permissions.
+			const rendererBytes = toCString(renderer);
+			// Install initial restrictions before starting the first navigation.
+			const initialURLBytes = toCString(navigationRules === null ? url || "" : "");
+			const partitionBytes = toCString(partition || "persist:default");
+			const secretKeyBytes = toCString(secretKey);
+			const preloadBytes = toCString(preload || "");
+			const viewsRootBytes = toCString(viewsRoot || "");
 			core_.symbols.setNextWebviewAllowedProtocols(
 				allowedProtocols.views,
 				allowedProtocols.appData,
@@ -2001,23 +2112,22 @@ const _ffiImpl = {
 			const webviewId = core_.symbols.createWebview(
 				windowId,
 				hostWebviewId || 0,
-				toCString(renderer),
-				// Install initial restrictions before starting the first navigation.
-				toCString(navigationRules === null ? url || "" : ""),
+				rendererBytes,
+				initialURLBytes,
 				x,
 				y,
 				width,
 				height,
 				autoResize,
-				toCString(partition || "persist:default"),
+				partitionBytes,
 				webviewDecideNavigation,
 				webviewEventJSCallback,
 				eventBridgeHandler,
 				hostBridgePostmessageHandler,
 				internalBridgeHandler,
-				toCString(secretKey),
-				toCString(preload || ""),
-				toCString(viewsRoot || ""),
+				secretKeyBytes,
+				preloadBytes,
+				viewsRootBytes,
 				sandbox, // When true, hostBridge and internalBridge are not set up in native code
 				startTransparent,
 				startPassthrough,
@@ -2032,6 +2142,8 @@ const _ffiImpl = {
 				if (url) core_.symbols.loadURLInWebView(webviewId, toCString(url));
 			}
 
+			// A native wake may have fired before createWebview returned.
+			viewLifecycle?.schedule(webviewId);
 			return webviewId;
 		},
 		getWebviewPointer: (params: { id: number }): Pointer | null => {
@@ -2064,6 +2176,9 @@ const _ffiImpl = {
 				params.allFrames,
 			);
 		},
+		webviewFocus: (params: { id: number }) => {
+			viewFocus()?.webviewFocus(params.id);
+		},
 		webviewCanGoBack: (params: { id: number }) => {
 			return core_.symbols.webviewCanGoBack(params.id);
 		},
@@ -2080,6 +2195,7 @@ const _ffiImpl = {
 			core_.symbols.webviewReload(params.id);
 		},
 		webviewRemove: (params: { id: number }) => {
+			webviewOutput.close(params.id);
 			core_.symbols.webviewRemove(params.id);
 		},
 		setWebviewHTMLContent: (params: { id: number; html: string }) => {
@@ -2216,6 +2332,7 @@ const _ffiImpl = {
 		},
 
 		wgpuViewRemove: (params: { id: number }) => {
+			fileDrag.close(params.id);
 			core_.symbols.removeWGPUView(params.id);
 		},
 		wgpuViewGetNativeHandle: (params: { id: number }): Pointer | null => {
@@ -2276,6 +2393,16 @@ const _ffiImpl = {
 			core_.symbols.setExitOnLastWindowClosed(params.enabled);
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
+			fileDrag.stop();
+			webviewOutput.stop();
+			saveDialogs.stop();
+			displayEvents.stop();
+			power.stop();
+			appearance.stop();
+			trayControls.stop();
+			stopViewLifecycle();
+			stopLaunchEvents();
+			stopHostMessages();
 			shutdownUpdater();
 			core_.symbols.quitGracefully(params.code, params.timeoutMs);
 		},
@@ -2317,6 +2444,8 @@ const _ffiImpl = {
 		setTrayImage: (params: { id: number; image: string }): void => {
 			const { id, image } = params;
 			core_.symbols.setTrayImage(id, toCString(image));
+			const error = getCoreLastError();
+			if (error) throw new Error(error);
 		},
 		setTrayMenu: (params: {
 			id: number;
@@ -2325,9 +2454,12 @@ const _ffiImpl = {
 		}): void => {
 			const { id, menuConfig } = params;
 			core_.symbols.setTrayMenu(id, toCString(menuConfig));
+			const error = getCoreLastError();
+			if (error) throw new Error(error);
 		},
 
 		removeTray: (params: { id: number }): void => {
+			trayControls.remove(params.id);
 			core_.symbols.removeTray(params.id);
 		},
 		getTrayBounds: (params: { id: number }): Rectangle => {
@@ -2466,25 +2598,7 @@ const _ffiImpl = {
 			core_.symbols.clipboardWriteText(toCString(params.text));
 		},
 		clipboardReadImage: (): Uint8Array | null => {
-			// Allocate a buffer for the size output
-			const sizeBuffer = new BigUint64Array(1);
-			const dataPtr = core_.symbols.clipboardReadImage(ptr(sizeBuffer));
-
-			if (!dataPtr) return null;
-
-			const size = Number(sizeBuffer[0]);
-			if (size === 0) return null;
-
-			// Copy the data to a Uint8Array
-			const result = new Uint8Array(size);
-			const sourceView = new Uint8Array(toArrayBuffer(dataPtr, 0, size));
-			result.set(sourceView);
-
-			// Note: The native code allocated this memory with malloc
-			// We should free it, but Bun's FFI doesn't expose free directly
-			// The memory will be reclaimed when the process exits
-
-			return result;
+			return readClipboardImage(coreImage() ?? wrapperImage());
 		},
 		clipboardWriteImage: (params: { pngData: Uint8Array }): void => {
 			const { pngData } = params;
@@ -2511,17 +2625,209 @@ const _ffiImpl = {
 		//   );
 		// },
 	},
-	// Internal functions for menu data management
 	internal: {
+		getRpcTransport: () => configuredRpcTransport,
 		createMenuActionScope,
 		deserializeMenuAction,
 	},
 };
 
+const outputSymbols = optionalSymbols(coreFileName, {
+	electrobunWebviewOutputCapabilities: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunStartWebviewOutputWithWake: {
+		args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunReadWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+	electrobunCancelWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+	electrobunReleaseWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+// Resolve the capture/start pair atomically. An older Core can still print
+// or export directly, but cannot safely wait for a destination dialog.
+const outputDocumentSymbols = optionalSymbols(coreFileName, {
+	electrobunGetWebviewOutputDocument: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunStartWebviewOutputForDocumentWithWake: {
+		args: [FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+});
+// Never proxy output paths or print requests to a guest. Keep the zero-arg
+// callback rooted through shutdown, including any already queued wakes.
+const webviewOutput = createWebviewOutput(
+	() => trusted && supportsLifecycleWake(process.versions) ? outputSymbols() : undefined,
+	options => saveDialogs.saveAs(options),
+	wake => {
+		process.once("exit", webviewOutput.stop);
+		return new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	},
+	() => trusted && supportsLifecycleWake(process.versions) ? outputDocumentSymbols() : undefined,
+);
+// Resolve each tray extension separately. Partial native support must not
+// disable unrelated methods or make them available through ffi.request.
+function trayOperation(name: string, ...args: FFIType[]) {
+	const open = optionalSymbols(coreFileName, { [name]: { args, returns: FFIType.u32 } });
+	return (...values: (number | Pointer | Uint8Array | Float64Array | null)[]) =>
+		trusted ? open()?.[name]?.(...values) : undefined;
+}
+
+const trayControls = createTrayControls({
+	tooltip: trayOperation("electrobunSetTrayTooltip", FFIType.u32, FFIType.ptr),
+	click: trayOperation("electrobunSetTrayClickHandler", FFIType.u32, FFIType.ptr),
+	trigger: trayOperation("electrobunSetTrayMenuTrigger", FFIType.u32, FFIType.u32),
+	popup: trayOperation("electrobunPopupTrayMenu", FFIType.u32, FFIType.u32, FFIType.f64, FFIType.f64),
+	update: trayOperation("electrobunUpdateTrayMenu", FFIType.u32, FFIType.ptr),
+	bounds: trayOperation("electrobunGetTrayBounds", FFIType.u32, FFIType.ptr),
+	popupBounds: trayOperation("electrobunGetTrayPopupBounds", FFIType.u32, FFIType.f64, FFIType.f64, FFIType.f64, FFIType.ptr),
+}, dispatch => trusted && supportsLifecycleWake(process.versions)
+	? new JSCallback(dispatch, { args: [FFIType.u32, FFIType.ptr], returns: "void", threadsafe: true })
+	: undefined, readOwnedRuntimeCallbackPayload);
+
+const dragSymbols = optionalSymbols(coreFileName, {
+	electrobunSetFileDrop: { args: [FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadFileDrop: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunDragFilesWithWake: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunReadDragFiles: { args: [FFIType.u32, FFIType.u64, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReleaseDragFiles: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+const fileDrag = createFileDrag(
+	() => trusted ? dragSymbols() : undefined,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
+);
+
+const saveSymbols = optionalSymbols(coreFileName, {
+	electrobunSaveAsWithWake: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunReadSaveAs: {
+		args: [FFIType.u32, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunCancelSaveAs: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+	electrobunReleaseSaveAs: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+const saveDialogs = createSaveDialogs(
+	() => trusted ? saveSymbols() : undefined,
+	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
+);
+
+const downloadSymbols = optionalSymbols(coreFileName, {
+	electrobunConfigureWebviewDownloads: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewDownload: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunControlWebviewDownload: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const downloads = createDownloads(
+	() => trusted && supportsLifecycleWake(process.versions) ? downloadSymbols() : undefined,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+	saveDialogs.saveAs,
+);
+
+const resourceSymbols = optionalSymbols(coreFileName, {
+	electrobunInstallWebviewResources: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewResourceEvent: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunBeginWebviewResourceResponse: {
+		args: [FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunWriteWebviewResource: {
+		args: [FFIType.u32, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
+	},
+	electrobunCancelWebviewResource: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+const webviewResources = createWebviewResources(
+	() => trusted && supportsLifecycleWake(process.versions) ? resourceSymbols() : undefined,
+	onWebviewLifecycle,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+);
+
+const policySymbols = optionalSymbols(coreFileName, {
+	electrobunConfigureWebviewPolicy: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewRequest: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunReplyWebviewRequest: {
+		args: [FFIType.u32, FFIType.u64, FFIType.bool, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+// Policy configuration and replies are never forwarded over the host proxy.
+const webviewPolicy = createWebviewPolicies(
+	() => trusted && supportsLifecycleWake(process.versions) ? policySymbols() : undefined,
+	onWebviewLifecycle,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+);
+
+const windowRollback = optionalSymbols(coreFileName, {
+	electrobunRollbackWindow: { args: [FFIType.u32], returns: FFIType.void },
+});
+
 export const ffi = {
+	// Constructor rollback may suppress app quit. Keep it off the request proxy.
+	rollbackWindow(id: number): boolean {
+		const api = trusted ? windowRollback() : undefined;
+		if (!api) return false;
+		api.electrobunRollbackWindow(id);
+		return true;
+	},
+	webviewResources,
+	trayControls,
+	downloads,
+	webviewPolicy,
+	// Native image ownership stays local to the trusted host.
+	images: {
+		core: () => trusted ? imageSymbols() : undefined,
+		copyTo: () => trusted ? imageSink()?.electrobunImageCopyTo : undefined,
+		decoder: () => trusted ? imageDecoder()?.electrobunImageDecode : undefined,
+		tray: () => trusted ? nativeTrayImage()?.electrobunSetTrayNativeImage : undefined,
+		clipboard: () => trusted ? nativeClipboardImage()?.electrobunWriteClipboardImage : undefined,
+	},
+	// Keep multi-format clipboard access out of the worker request proxy.
+	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
+	fileDrag,
+	saveAs: saveDialogs.saveAs,
+	webviewOutput,
+	// Never route login settings or restart arguments over the worker bridge.
+	lifecycle: {
+		getLoginItem: (state: Uint32Array) =>
+			trusted ? loginSymbols()?.electrobunGetLoginItem(state) : undefined,
+		setLoginItem: (enabled: boolean, state: Uint32Array) =>
+			trusted ? loginSymbols()?.electrobunSetLoginItem(enabled, state) : undefined,
+		relaunchApproved: (bytes: Uint8Array) =>
+			trusted ? relaunchSymbols()?.electrobunRelaunchApproved(bytes, bytes.length) : undefined,
+	},
+	// Window ownership is process-local. Never forward it via the host proxy.
+	windowControls: createWindowControls(() => trusted ? windowOps() : undefined),
 	request: createFfiRequestProxy(_ffiImpl.request as unknown as Record<string, Function>) as typeof _ffiImpl.request,
 	internal: _ffiImpl.internal,
 };
+
+// Optional wrapper extensions are resolved from the same library the raw
+// WebGPU shims came from, and only when an adapter actually needs them.
+export const webgpuStatusSymbols = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	wgpuBufferMapStatusCallbackShim: { args: [], returns: FFIType.ptr },
+	wgpuQueueWorkDoneStatusCallbackShim: { args: [], returns: FFIType.ptr },
+});
+
+export const webgpuReadbackSymbols = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	wgpuBufferReadbackBeginCopyShim: {
+		args: [FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.ptr,
+	},
+	wgpuBufferReadbackCopyShim: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32,
+	},
+});
 
 export const WGPUBridge = {
 	available: !!native?.symbols?.wgpuInstanceCreateSurfaceMainThread,
@@ -2657,6 +2963,18 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	stopHostMessages();
+	// NativeWrapper.forceExit bypasses Core and can race sidecar cleanup.
+	forceExitWithSidecars();
+	fileDrag.stop();
+	webviewOutput.stop();
+	saveDialogs.stop();
+	displayEvents.stop();
+	power.stop();
+	appearance.stop();
+	trayControls.stop();
+	stopViewLifecycle();
+	stopLaunchEvents();
 	shutdownUpdater();
 	if (native) {
 		native_.symbols.stopEventLoop();
@@ -2698,6 +3016,7 @@ process.on("SIGTERM", () => {
 
 const windowCloseCallback = new JSCallback(
 	(id) => {
+		saveDialogs.close(id);
 		const handler = electrobunEventEmitter.events.window.close;
 		const event = handler({
 			id,
@@ -3039,24 +3358,116 @@ const getHTMLForWebviewSync = new JSCallback(
 
 if (native) native_.symbols.setJSUtils(getMimeType, getHTMLForWebviewSync);
 
-// Native-only init: URL scheme handlers, quit handler, global shortcuts.
-// Skipped when running without FFI (carrot mode).
-const globalShortcutHandlers = new Map<string, () => void>();
+const viewLifecycleSymbols = optionalSymbols(coreFileName, {
+	electrobunSetWebviewLifecycleWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewLifecycleEvent: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+
+// Older Core versions still support the event stream without snapshots.
+const viewStateSymbols = optionalSymbols(coreFileName, {
+	electrobunGetWebviewLifecycleState: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+
+let viewWake: JSCallback | undefined;
+let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
+let lifecycleStopped = false;
+
+function stopViewLifecycle() {
+	webviewResources.stop();
+	downloads.stop();
+	webviewPolicy.stop();
+	lifecycleStopped = true;
+	viewLifecycle?.stop();
+}
+
+export function onWebviewLifecycle(handler: WebviewLifecycleHandler): (() => void) | null {
+	if (!trusted || lifecycleStopped || !supportsLifecycleWake(process.versions)) return null;
+	const api = viewLifecycleSymbols();
+	if (!api) return null;
+	if (!viewLifecycle) {
+		process.once("exit", stopViewLifecycle);
+		viewLifecycle = webviewLifecycleObserver(wake => {
+			// Queued JS callbacks can outlive an unsubscribe. Keep the trampoline
+			// rooted and reuse it across subscriptions for this worker's lifetime.
+			viewWake ??= new JSCallback(wake, { args: ["u32"], returns: "void", threadsafe: true });
+			if (api.electrobunSetWebviewLifecycleWakeHandler(viewWake.ptr) !== 0) return;
+			return {
+				read: api.electrobunReadWebviewLifecycleEvent,
+				readState: (id, dst, capacity, used) =>
+					viewStateSymbols()?.electrobunGetWebviewLifecycleState(id, dst, capacity, used) ?? 1,
+				detach: () => api.electrobunSetWebviewLifecycleWakeHandler(null),
+			};
+		});
+	}
+	return viewLifecycle.subscribe(handler);
+}
+
+export function getWebviewLifecycleState(id: number) {
+	return viewLifecycle?.getState(id) ?? null;
+}
+
+const launchSymbols = optionalSymbols(coreFileName, {
+	electrobunSetLaunchWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadLaunchEvent: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const loginSymbols = optionalSymbols(coreFileName, {
+	electrobunGetLoginItem: { args: [FFIType.ptr], returns: FFIType.u32 },
+	electrobunSetLoginItem: { args: [FFIType.bool, FFIType.ptr], returns: FFIType.u32 },
+});
+const relaunchSymbols = optionalSymbols(coreFileName, {
+	electrobunRelaunchApproved: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
+});
+const instanceSymbols = optionalSymbols(coreFileName, {
+	electrobunClaimInstance: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReleaseInstance: { args: [], returns: FFIType.u32 },
+});
+
+// No proxy fallback. Neither launch payloads nor instance ownership belong in a
+// carrot or remote view. The old URL callback borrows a pointer only until it
+// returns, which is too early for a threadsafe JSCallback to read it.
+const trusted = hasFFI && !isCarrotWorker;
+
+const secretSymbols = optionalSymbols(coreFileName, {
+	electrobunSecret: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+});
+// Deliberately outside ffi.request. No bridge, renderer or native wrapper fallback.
+export const Secrets = createSecrets(() => trusted ? secretSymbols()?.electrobunSecret : undefined);
+
+export const launchAPI = {
+	get available() { return !!launchWatcher?.attach(); },
+	claim: (options: InstanceOptions) =>
+		claimInstance(launchWatcher?.attach() ? instanceSymbols() : undefined, options),
+	release: () => releaseInstance(trusted ? instanceSymbols() : undefined),
+};
+
+let launchWake: JSCallback | undefined;
+const launchWatcher = trusted ? watchLaunchEvents(electrobunEventEmitter, wake => {
+	const api = launchSymbols();
+	if (!api) return;
+	launchWake = new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	if (api.electrobunSetLaunchWakeHandler(launchWake.ptr) !== 0) {
+		launchWake.close();
+		launchWake = undefined;
+		return;
+	}
+	return api.electrobunReadLaunchEvent;
+}) : undefined;
+
+function stopLaunchEvents() {
+	launchWatcher?.stop();
+	// A wake may already be queued on this worker. Keep the callback rooted
+	// through worker teardown and make queued notifications harmless.
+	if (launchWake) launchSymbols()?.electrobunSetLaunchWakeHandler(null);
+}
 
 if (native) {
-	const urlOpenCallback = new JSCallback(
-		(urlPtr) => {
-			const url = ffiCStringToString(urlPtr);
-			const handler = electrobunEventEmitter.events.app.openUrl;
-			const event = handler({ url });
-			electrobunEventEmitter.emitEvent(event);
-		},
-		{ args: [FFIType.cstring], returns: "void", threadsafe: true },
-	);
-	if (process.platform === "darwin") {
-		native_.symbols.setURLOpenHandler(urlOpenCallback);
-	}
-
 	const appReopenCallback = new JSCallback(
 		() => {
 			if (process.platform === "darwin") {
@@ -3080,16 +3491,6 @@ if (native) {
 		{ args: [], returns: "void", threadsafe: true },
 	);
 	core_.symbols.setQuitRequestedHandler(quitRequestedCallback);
-
-	const globalShortcutCallback = new JSCallback(
-		(acceleratorPtr) => {
-			const accelerator = readOwnedRuntimeCallbackPayload(acceleratorPtr);
-			const handler = globalShortcutHandlers.get(accelerator);
-			if (handler) handler();
-		},
-		{ args: [FFIType.ptr], returns: "void", threadsafe: true },
-	);
-	core_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
 }
 
 // Keep this callback rooted for the process lifetime. Core owns its payload
@@ -3107,35 +3508,20 @@ export const hasNotificationCallbacks = Boolean(
 	native && core_.symbols.setNotificationHandler(notificationCallback),
 );
 
-// GlobalShortcut module for external use
-export const GlobalShortcut = {
-	/**
-	 * Register a global keyboard shortcut
-	 * @param accelerator - The shortcut string (e.g., "CommandOrControl+Shift+Space")
-	 * @param callback - Function to call when the shortcut is triggered
-	 * @returns true if registered successfully, false otherwise
-	 */
-	register: (accelerator: string, callback: () => void): boolean => {
-		if (!native || globalShortcutHandlers.has(accelerator)) return false;
-		const result = native_.symbols.registerGlobalShortcut(toCString(accelerator));
-		if (result) globalShortcutHandlers.set(accelerator, callback);
-		return result;
+export const GlobalShortcut = createGlobalShortcuts(native ? {
+	install(dispatch) {
+		const callback = new JSCallback(
+			(acceleratorPtr) => dispatch(readOwnedRuntimeCallbackPayload(acceleratorPtr)),
+			{ args: [FFIType.ptr], returns: "void", threadsafe: true },
+		);
+		core_.symbols.setGlobalShortcutCallback(callback);
+		return callback;
 	},
-	unregister: (accelerator: string): boolean => {
-		if (!native) return false;
-		const result = native_.symbols.unregisterGlobalShortcut(toCString(accelerator));
-		if (result) globalShortcutHandlers.delete(accelerator);
-		return result;
-	},
-	unregisterAll: (): void => {
-		if (native) native_.symbols.unregisterAllGlobalShortcuts();
-		globalShortcutHandlers.clear();
-	},
-	isRegistered: (accelerator: string): boolean => {
-		if (!native) return false;
-		return native_.symbols.isGlobalShortcutRegistered(toCString(accelerator));
-	},
-};
+	register: (key) => native_.symbols.registerGlobalShortcut(toCString(key)),
+	unregister: (key) => native_.symbols.unregisterGlobalShortcut(toCString(key)),
+	unregisterAll: () => native_.symbols.unregisterAllGlobalShortcuts(),
+	isRegistered: (key) => native_.symbols.isGlobalShortcutRegistered(toCString(key)),
+} : null);
 
 // Types for Screen API
 export interface Rectangle {
@@ -3158,51 +3544,122 @@ export interface Point {
 	y: number;
 }
 
-// Screen module for display and cursor information
-export const Screen = {
-	/**
-	 * Get the primary display
-	 * @returns Display object for the primary monitor
-	 */
-	getPrimaryDisplay: (): Display => {
-		const jsonStr = hasFFI ? core_.symbols.getPrimaryDisplay() : null;
-		if (!jsonStr) {
-			return {
-				id: 0,
-				bounds: { x: 0, y: 0, width: 0, height: 0 },
-				workArea: { x: 0, y: 0, width: 0, height: 0 },
-				scaleFactor: 1,
-				isPrimary: true,
-			};
-		}
-		try {
-			return JSON.parse(jsonStr.toString());
-		} catch {
-			return {
-				id: 0,
-				bounds: { x: 0, y: 0, width: 0, height: 0 },
-				workArea: { x: 0, y: 0, width: 0, height: 0 },
-				scaleFactor: 1,
-				isPrimary: true,
-			};
-		}
-	},
+// A wake may already be queued when the last subscriber detaches. Reuse
+// the same rooted callback on reattach, and ignore queued wakes at shutdown.
+let displayWake: JSCallback | undefined;
+const displayEvents = displayObserver(wake => {
+	const api = trusted ? displayChange() : undefined;
+	if (!api) return;
+	if (!wake) return api.electrobunSetDisplayChangeHandler(null);
+	displayWake ??= new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	return api.electrobunSetDisplayChangeHandler(displayWake.ptr);
+}, getAllDisplays);
 
-	/**
-	 * Get all connected displays
-	 * @returns Array of Display objects
-	 */
-	getAllDisplays: (): Display[] => {
-		const jsonStr = hasFFI ? core_.symbols.getAllDisplays() : null;
-		if (!jsonStr) {
-			return [];
-		}
-		try {
-			return JSON.parse(jsonStr.toString());
-		} catch {
-			return [];
-		}
+let powerCallback: JSCallback | undefined;
+let powerCleanup = false;
+function installPowerCleanup() {
+	if (powerCleanup) return;
+	powerCleanup = true;
+	process.once("exit", power.stop);
+}
+
+const power = createPower(
+	(available, flags, percent) => trusted ? powerSnapshot()?.electrobunGetPowerState(available, flags, percent) : undefined,
+	handler => {
+		if (!trusted || !powerSnapshot() || !supportsLifecycleWake(process.versions)) return;
+		const api = powerEvents();
+		if (!api) return;
+		if (!handler) return api.electrobunSetPowerEventHandler(null);
+		installPowerCleanup();
+		powerCallback ??= new JSCallback(handler, {
+			args: ["u32", "u32", "u32", "u32"], returns: "void", threadsafe: true,
+		});
+		return api.electrobunSetPowerEventHandler(powerCallback.ptr);
 	},
+	() => {
+		const api = trusted ? sleepInhibitors() : undefined;
+		if (api) installPowerCleanup();
+		return api;
+	},
+);
+
+export const Power = {
+	/** Unknown fields are null. Returns null when the system has no power data. */
+	getState: power.getState,
+	/** Register before reading the initial state. No initial event is emitted.
+	 * Returns unsubscribe or null when unavailable. Bun 1.4.4+ or Cottontail. */
+	onEvent: power.onEvent,
+	/** Prevent idle system sleep, or also display sleep with "display".
+	 * Explicit lock and sleep remain available. Call release() in a finally block. */
+	acquireSleepInhibitor: power.acquireSleepInhibitor,
+};
+
+let appearanceCallback: JSCallback | undefined;
+const appearance = createSystemAppearance(
+	(available, flags, accent) =>
+		trusted ? appearanceSymbols()?.electrobunGetSystemAppearance(available, flags, accent) : undefined,
+	handler => {
+		const api = trusted ? appearanceSymbols() : undefined;
+		if (!api) return;
+		if (!handler) return api.electrobunSetSystemAppearanceChangeHandler(null);
+		if (!supportsLifecycleWake(process.versions)) return;
+		// Native detach cannot cancel notifications already queued on the JS
+		// worker. Keep one rooted trampoline for the lifetime of this worker.
+		if (!appearanceCallback) {
+			appearanceCallback = new JSCallback(handler, {
+				args: ["u32", "u32", "u32"], returns: "void", threadsafe: true,
+			});
+			process.once("exit", appearance.stop);
+		}
+		return api.electrobunSetSystemAppearanceChangeHandler(appearanceCallback.ptr);
+	},
+);
+
+export const SystemAppearance = {
+	/** Read system preferences without applying an app theme. Null if unavailable. */
+	get: appearance.get,
+	/**
+	 * Subscribe before calling get(). No initial callback. Subsequent changes
+	 * may coalesce to the latest preferences. Requires Bun 1.4.4+ or Cottontail.
+	 * Returns an unsubscribe function or null when observation is unavailable.
+	 */
+	onChange: appearance.onChange,
+};
+
+function getAllDisplays(): Display[] {
+	if (!hasFFI) return [];
+	const value = displaySnapshot(displayCopy()?.electrobunCopyDisplayJSON, false, () => core_.symbols.getAllDisplays()?.toString());
+	return Array.isArray(value) ? value : [];
+}
+
+export const Screen = {
+	getPrimaryDisplay: (): Display => {
+		const value = hasFFI && displaySnapshot(displayCopy()?.electrobunCopyDisplayJSON, true, () => core_.symbols.getPrimaryDisplay()?.toString());
+		if (value && typeof value === "object" && !Array.isArray(value)) return value as Display;
+		return {
+			id: 0,
+			bounds: { x: 0, y: 0, width: 0, height: 0 },
+			workArea: { x: 0, y: 0, width: 0, height: 0 },
+			scaleFactor: 1,
+			isPrimary: true,
+		};
+	},
+	getAllDisplays,
+
+	/** Subscribe before taking the initial snapshot. Returns an unsubscribe function. */
+	onDisplaysChanged: displayEvents.subscribe,
+
+	/** Largest logical overlap or nearest display. Ties prefer the primary display. */
+	bestDisplay: (rect: Rectangle, displays: readonly Display[] = getAllDisplays()) =>
+		bestDisplay(displayGeometry()?.electrobunBestDisplay, rect, displays),
+
+	/** Global logical coordinates to backing pixels relative to this display. */
+	logicalToPhysical: (display: Display, rect: Rectangle) =>
+		convertRect(displayGeometry()?.electrobunLogicalToPhysical, display, rect),
+
+	/** Display-relative backing pixels to global logical coordinates. */
+	physicalToLogical: (display: Display, rect: Rectangle) =>
+		convertRect(displayGeometry()?.electrobunPhysicalToLogical, display, rect),
 
 	/**
 	 * Get the current cursor position in screen coordinates
@@ -3307,6 +3764,17 @@ export type StorageType =
 	| "cache"
 	| "all";
 
+// Bind the network service and the session operations as one feature. Core
+// must see every first use before it can allow an immutable configuration.
+const networkSymbols = optionalSymbols(coreFileName, {
+	...sessionDescriptors,
+	electrobunConfigureSessionNetwork: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadSessionNetwork: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const sessionOperations = () => networkSymbols() ?? native_.symbols;
+
 // Cookies API for a session
 class SessionCookies {
 	private partitionId: string;
@@ -3322,7 +3790,7 @@ class SessionCookies {
 	 */
 	get(filter?: CookieFilter): Cookie[] {
 		const filterJson = JSON.stringify(filter || {});
-		const result = native_.symbols.sessionGetCookies(
+		const result = sessionOperations().sessionGetCookies(
 			toCString(this.partitionId),
 			toCString(filterJson),
 		);
@@ -3341,7 +3809,7 @@ class SessionCookies {
 	 */
 	set(cookie: Cookie): boolean {
 		const cookieJson = JSON.stringify(cookie);
-		return native_.symbols.sessionSetCookie(
+		return sessionOperations().sessionSetCookie(
 			toCString(this.partitionId),
 			toCString(cookieJson),
 		);
@@ -3354,7 +3822,7 @@ class SessionCookies {
 	 * @returns true if the cookie was removed successfully
 	 */
 	remove(url: string, name: string): boolean {
-		return native_.symbols.sessionRemoveCookie(
+		return sessionOperations().sessionRemoveCookie(
 			toCString(this.partitionId),
 			toCString(url),
 			toCString(name),
@@ -3365,7 +3833,7 @@ class SessionCookies {
 	 * Clear all cookies for this session
 	 */
 	clear(): void {
-		native_.symbols.sessionClearCookies(toCString(this.partitionId));
+		sessionOperations().sessionClearCookies(toCString(this.partitionId));
 	}
 }
 
@@ -3387,7 +3855,7 @@ class SessionInstance {
 	 */
 	clearStorageData(types: StorageType[] | "all" = "all"): void {
 		const typesArray = types === "all" ? ["all"] : types;
-		native_.symbols.sessionClearStorageData(
+		sessionOperations().sessionClearStorageData(
 			toCString(this.partition),
 			toCString(JSON.stringify(typesArray)),
 		);
@@ -3399,6 +3867,7 @@ const sessionCache = new Map<string, SessionInstance>();
 
 // Session module for storage/cookie management
 export const Session = {
+	...createSessionNetwork(() => trusted ? networkSymbols() : undefined),
 	/**
 	 * Get or create a session for a given partition
 	 * @param partition - The partition identifier (e.g., "persist:myapp" or "ephemeral")

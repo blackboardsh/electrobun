@@ -8,7 +8,6 @@ const nativeRoot = join(import.meta.dirname, "../native");
 const sharedRoot = join(nativeRoot, "shared");
 const windowsSource = readFileSync(join(nativeRoot, "win/nativeWrapper.cpp"), "utf8");
 const linuxSource = readFileSync(join(nativeRoot, "linux/nativeWrapper.cpp"), "utf8");
-const behaviorSourcePath = join(sharedRoot, "cef_find_session_test.cpp");
 
 function removeTemporaryDirectory(directory: string) {
 	const delay = new Int32Array(new SharedArrayBuffer(4));
@@ -27,11 +26,12 @@ function removeTemporaryDirectory(directory: string) {
 	rmSync(directory, { recursive: true, force: true });
 }
 
-function compileAndRunBehaviorProgram() {
-	const directory = mkdtempSync(join(tmpdir(), "electrobun-cef-find-"));
+function compileAndRunBehaviorProgram(name: string, ...units: string[]) {
+	const sources = [`${name}.cpp`, ...units].map(file => join(sharedRoot, file));
+	const directory = mkdtempSync(join(tmpdir(), "electrobun-cef-"));
 	const executablePath = join(
 		directory,
-		process.platform === "win32" ? "cef_find_session_test.exe" : "cef_find_session_test",
+		process.platform === "win32" ? `${name}.exe` : name,
 	);
 
 	try {
@@ -52,7 +52,7 @@ function compileAndRunBehaviorProgram() {
 						"/std:c++17",
 						"/EHsc",
 						`/I${sharedRoot}`,
-						behaviorSourcePath,
+						...sources,
 						`/Fe${executablePath}`,
 					]
 			: [
@@ -61,7 +61,8 @@ function compileAndRunBehaviorProgram() {
 						"-Wall",
 						"-Wextra",
 						`-I${sharedRoot}`,
-						behaviorSourcePath,
+						...(units.length && process.platform === "linux" ? ["-pthread"] : []),
+						...sources,
 						"-o",
 						executablePath,
 					];
@@ -85,7 +86,7 @@ function compileAndRunBehaviorProgram() {
 		const runResult = spawnSync(runCommand, runArgs, { encoding: "utf8" });
 		expect(
 			runResult.status,
-			`CEF find session test failed:\n${runResult.stdout}\n${runResult.stderr}`,
+			`${name} failed:\n${runResult.stdout}\n${runResult.stderr}`,
 		).toBe(0);
 	} finally {
 		removeTemporaryDirectory(directory);
@@ -94,7 +95,7 @@ function compileAndRunBehaviorProgram() {
 
 describe("CEF find session", () => {
 	it("advances repeated searches and resets changed or stopped searches", () => {
-		compileAndRunBehaviorProgram();
+		compileAndRunBehaviorProgram("cef_find_session_test");
 	}, 120_000);
 
 	it("is used by the Windows and Linux CEF views", () => {
@@ -117,3 +118,11 @@ describe("CEF find session", () => {
 		}
 	});
 });
+
+it("rejects desktop capture before CEF device consent or cached grants", () => {
+	compileAndRunBehaviorProgram("cef_capture_consent_test");
+}, 120_000);
+
+it("retains immutable inline HTML during replacement and view retirement", () => {
+	compileAndRunBehaviorProgram("webview_html_test", "webview_html.cpp");
+}, 120_000);

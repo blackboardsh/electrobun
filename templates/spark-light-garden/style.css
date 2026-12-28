@@ -1,0 +1,46 @@
+body { margin:0; background:#13131d; font-family:Roboto, sans-serif; font-size:14px; color:#eeecfa; }
+header, footer, .studio, .sizes, .history { display:flex; align-items:center; }
+header { gap:6px; height:60px; padding:0 16px; }
+h1 { font-size:20px; font-weight:600; flex:1; margin:0 0 0 4px; }
+button { display:flex; align-items:center; justify-content:center; height:34px; padding:0 12px; color:#bcbacf; background:transparent; border:0; border-radius:8px; font-size:14px; }
+button:hover { color:white; background:#2d2c40; }
+button:active { background:#46445b; }
+button.chosen, button.selected { background:#333247; color:#fff; }
+.studio { align-items:stretch; background:#0a0b14; }
+gpuview { height:calc(100vh - 110px); flex:1; display:block; }
+.tools { display:flex; flex-direction:column; width:168px; padding:0 14px; background:#191924; }
+.tools > button { justify-content:flex-start; gap:13px; height:38px; }
+h2 { margin:21px 0 9px 10px; color:#8a899f; font-size:11px; font-weight:600; letter-spacing:1.6px; }
+.swatch { width:16px; height:16px; border-radius:9px; }
+.sun { background:#ffac43; }
+.pink { background:#fa6095; }
+.mint { background:#4ce8d2; }
+.blue { background:#8f7afe; }
+.stone { background:#4e5262; border-radius:3px; }
+.veil { background:#b2b9cb; }
+.empty { border:1px solid #7e7b94; }
+.rule { margin:10px 8px; height:1px; background:#2e2d40; }
+.sizes { gap:3px; background:#101019; padding:3px; border-radius:9px; }
+.sizes button, .history button { flex:1; padding:0 4px; }
+.point { background:#efeafd; width:11px; height:11px; border-radius:10px; }
+.small { width:6px; height:6px; }
+.big { width:17px; height:17px; }
+.space, footer span { flex:1; }
+.history { margin:8px 0 14px; gap:6px; }
+.history button { background:#272637; }
+.history button:hover { background:#39364e; }
+.muted { color:#646276; }
+footer { height:50px; padding:0 16px; color:#bdbbd1; }
+@media (max-height:625px) {
+  .tools > button { height:28px; }
+  h2 { margin:10px 0 6px 6px; }
+  .rule { margin:4px 6px; }
+  .history { margin:5px 0; }
+}
+@media (max-width:630px) {
+  .tools { width:138px; padding:0 5px; }
+  h1 { display:none; }
+  header { gap:2px; padding:0 6px; }
+  button { padding:0 6px; font-size:13px; }
+  footer { padding:0 6px; font-size:12px; }
+}

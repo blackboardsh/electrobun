@@ -1,63 +1,165 @@
-<div class="eb-app shell" class:eb-dark={dark}>
-  <header>
-    <h1 class="eb-title">Tasks</h1><span class="eb-badge">{remaining} left</span>
-    <div class="spacer"></div>
-    <label class="eb-check-row"><span class="eb-switch"><input type="checkbox" checked={dark} onchange={theme}><span></span></span>Dark</label>
-  </header>
-  <main>
-    <div class="add">
-      <label class="eb-field"><span class="eb-label">New task</span>
-        <input id="draft" class="eb-input" placeholder="What needs doing?">
-      </label>
-      <select id="priority" class="eb-select" style="width: 120px">
-        <option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option>
+<main class:night={dark} aria-label="Task tracker">
+  <div class="sheet">
+    <header>
+      <div class="heading">
+        <svg class="sunrise" width="45" height="45" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+          <path d="M11 30a13 13 0 0 1 26 0Z" fill="currentColor"/>
+          <path d="M24 4v7M11 8l4 6M37 8l-4 6M3 17l6 4M45 17l-6 4M3 30h42M9 36h30M16 42h16" stroke="currentColor" stroke-width="2.7" stroke-linecap="round"/>
+        </svg>
+        <h1>Today</h1>
+      </div>
+      <div class="progress" class:hidden={!total}>
+        <div class="score"><span>{remaining} left</span><span>{completed} / {total} done</span></div>
+        <progress value={completed} max={total} aria-label="Task progress"></progress>
+      </div>
+      <button class="theme" aria-label="{themeLabel}" title="{themeLabel}" onclick={theme}>
+        <svg class:hidden={dark} width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z"/>
+          <path d="M17 2v7M13.5 5.5h7" stroke-linecap="round"/>
+        </svg>
+        <svg class:hidden={!dark} width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4.4"/>
+          <path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2.4 2.4m11.2 11.2L20 20M4 20l2.4-2.4M17.6 6.4L20 4"/>
+        </svg>
+      </button>
+    </header>
+    <form onsubmit={add} class:editing={editing}>
+      <input id="draft" type="text" aria-label="Task name" placeholder="What needs doing?" maxlength="1024" autofocus>
+      <select id="priority" aria-label="Task priority" onchange={choosePriority}>
+        <option value="low" selected={priority == 'low'}>Low</option>
+        <option value="normal" selected={priority == 'normal'}>Normal</option>
+        <option value="high" selected={priority == 'high'}>High</option>
       </select>
-      <button class="eb-btn" onclick={add}>Add</button>
-    </div>
-    <div class="toolbar">
-      <div class="eb-tabs">
-        <button class="eb-tab" class:active={all} onclick={showAll}>All</button>
-        <button class="eb-tab" class:active={active} onclick={showActive}>Active</button>
-        <button class="eb-tab" class:active={finished} onclick={showFinished}>Done</button>
+      <button type="button" class="cancel" class:hidden={!editing} onclick={cancel}>Cancel</button>
+      <button type="button" class="add" onclick={add}>
+        <svg class:hidden={editing} width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 2v12M2 8h12"/>
+        </svg>
+        <span>{action}</span>
+      </button>
+    </form>
+    <div class="error" class:hidden={!error} role="alert">{error}</div>
+    <nav>
+      <button class:current={all} aria-pressed={all ? 'true' : 'false'} onclick={showAll}>All <span class:hidden={!total}>{activeCount + doneCount}</span></button>
+      <button class:current={active} aria-pressed={active ? 'true' : 'false'} onclick={showActive}>Active <span class:hidden={!total}>{activeCount}</span></button>
+      <button class:current={finished} aria-pressed={finished ? 'true' : 'false'} onclick={showFinished}>Done <span class:hidden={!total}>{doneCount}</span></button>
+      <div class="spacer"></div>
+      <div class="filter" class:filtered={level != 'all'}>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M1 4h14M3.5 8h9M6 12h4"/>
+        </svg>
+        <select id="level" aria-label="Filter by priority" onchange={filterPriority}>
+          <option value="all" selected={level == 'all'}>All priorities</option>
+          <option value="high" selected={level == 'high'}>High</option>
+          <option value="normal" selected={level == 'normal'}>Normal</option>
+          <option value="low" selected={level == 'low'}>Low</option>
+        </select>
       </div>
-      <button class="eb-btn outline sm" onclick={clear}>Clear completed</button>
-    </div>
-    <div class="eb-card tasks">
-      <div class="eb-list">
-        <div class="eb-list-item task" class:done={done0} class:hidden={hidden0}>
-          <input class="eb-checkbox" type="checkbox" checked={done0} onchange={toggle0}>
-          <span class="text">{title0}</span>
-          <span class="eb-badge" class:primary={normal0} class:danger={high0}>{priority0}</span>
-          <button class="eb-btn ghost sm" onclick={remove0}>×</button>
-        </div>
-        <div class="eb-list-item task" class:done={done1} class:hidden={hidden1}>
-          <input class="eb-checkbox" type="checkbox" checked={done1} onchange={toggle1}>
-          <span class="text">{title1}</span>
-          <span class="eb-badge" class:primary={normal1} class:danger={high1}>{priority1}</span>
-          <button class="eb-btn ghost sm" onclick={remove1}>×</button>
-        </div>
-        <div class="eb-list-item task" class:done={done2} class:hidden={hidden2}>
-          <input class="eb-checkbox" type="checkbox" checked={done2} onchange={toggle2}>
-          <span class="text">{title2}</span>
-          <span class="eb-badge" class:primary={normal2} class:danger={high2}>{priority2}</span>
-          <button class="eb-btn ghost sm" onclick={remove2}>×</button>
-        </div>
-        <div class="eb-list-item task" class:done={done3} class:hidden={hidden3}>
-          <input class="eb-checkbox" type="checkbox" checked={done3} onchange={toggle3}>
-          <span class="text">{title3}</span>
-          <span class="eb-badge" class:primary={normal3} class:danger={high3}>{priority3}</span>
-          <button class="eb-btn ghost sm" onclick={remove3}>×</button>
-        </div>
-        <div class="eb-list-item task" class:done={done4} class:hidden={hidden4}>
-          <input class="eb-checkbox" type="checkbox" checked={done4} onchange={toggle4}>
-          <span class="text">{title4}</span>
-          <span class="eb-badge" class:primary={normal4} class:danger={high4}>{priority4}</span>
-          <button class="eb-btn ghost sm" onclick={remove4}>×</button>
-        </div>
+    </nav>
+    <div class="list" class:hidden={!populated}>
+      <div class="task" class:done={done0} class:selected={selected0} class:hidden={hidden0}>
+        <input type="checkbox" bind:checked={done0} disabled={editing} aria-label="{title0}" onchange={toggle0}>
+        <label class="name" for="draft" role="button" tabindex="0" title="Edit {title0}" aria-disabled={editing ? 'true' : 'false'} onclick={edit0}>{title0}</label>
+        <span class="rank" class:high={priority0 == 'high'} class:low={priority0 == 'low'}>
+          <span class="bars"><i></i><i></i><i></i></span>{priority0}
+        </span>
+        <button class="remove" aria-label="Remove {title0}" title="Remove task" disabled={editing} onclick={remove0}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l10 10M13 3L3 13"/>
+          </svg>
+        </button>
       </div>
-      <div class="empty" class:hidden={populated}>Nothing here.</div>
+      <div class="task" class:done={done1} class:selected={selected1} class:hidden={hidden1}>
+        <input type="checkbox" bind:checked={done1} disabled={editing} aria-label="{title1}" onchange={toggle1}>
+        <label class="name" for="draft" role="button" tabindex="0" title="Edit {title1}" aria-disabled={editing ? 'true' : 'false'} onclick={edit1}>{title1}</label>
+        <span class="rank" class:high={priority1 == 'high'} class:low={priority1 == 'low'}>
+          <span class="bars"><i></i><i></i><i></i></span>{priority1}
+        </span>
+        <button class="remove" aria-label="Remove {title1}" title="Remove task" disabled={editing} onclick={remove1}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l10 10M13 3L3 13"/>
+          </svg>
+        </button>
+      </div>
+      <div class="task" class:done={done2} class:selected={selected2} class:hidden={hidden2}>
+        <input type="checkbox" bind:checked={done2} disabled={editing} aria-label="{title2}" onchange={toggle2}>
+        <label class="name" for="draft" role="button" tabindex="0" title="Edit {title2}" aria-disabled={editing ? 'true' : 'false'} onclick={edit2}>{title2}</label>
+        <span class="rank" class:high={priority2 == 'high'} class:low={priority2 == 'low'}>
+          <span class="bars"><i></i><i></i><i></i></span>{priority2}
+        </span>
+        <button class="remove" aria-label="Remove {title2}" title="Remove task" disabled={editing} onclick={remove2}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l10 10M13 3L3 13"/>
+          </svg>
+        </button>
+      </div>
+      <div class="task" class:done={done3} class:selected={selected3} class:hidden={hidden3}>
+        <input type="checkbox" bind:checked={done3} disabled={editing} aria-label="{title3}" onchange={toggle3}>
+        <label class="name" for="draft" role="button" tabindex="0" title="Edit {title3}" aria-disabled={editing ? 'true' : 'false'} onclick={edit3}>{title3}</label>
+        <span class="rank" class:high={priority3 == 'high'} class:low={priority3 == 'low'}>
+          <span class="bars"><i></i><i></i><i></i></span>{priority3}
+        </span>
+        <button class="remove" aria-label="Remove {title3}" title="Remove task" disabled={editing} onclick={remove3}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l10 10M13 3L3 13"/>
+          </svg>
+        </button>
+      </div>
+      <div class="task" class:done={done4} class:selected={selected4} class:hidden={hidden4}>
+        <input type="checkbox" bind:checked={done4} disabled={editing} aria-label="{title4}" onchange={toggle4}>
+        <label class="name" for="draft" role="button" tabindex="0" title="Edit {title4}" aria-disabled={editing ? 'true' : 'false'} onclick={edit4}>{title4}</label>
+        <span class="rank" class:high={priority4 == 'high'} class:low={priority4 == 'low'}>
+          <span class="bars"><i></i><i></i><i></i></span>{priority4}
+        </span>
+        <button class="remove" aria-label="Remove {title4}" title="Remove task" disabled={editing} onclick={remove4}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l10 10M13 3L3 13"/>
+          </svg>
+        </button>
+      </div>
     </div>
-    <div class="pages" class:hidden={single}><button onclick={previous}>Previous</button> {page} / {pages} <button onclick={next}>Next</button></div>
-  </main>
-  <footer>Rendered by Electrobun UI from a Spark main process.</footer>
-</div>
+    <div class="empty" class:hidden={populated}>
+      <svg class="coast" width="324" height="158" viewBox="0 0 324 158" fill="none" aria-hidden="true">
+        <circle cx="194" cy="65" r="48" fill={dark ? '#2b4b5b' : '#ffd19e'}/>
+        <circle cx="194" cy="65" r="36" fill={dark ? '#ffe6ac' : '#ffab73'}/>
+        <path d="M115 14v8m-4-4h8m145 7v10m-5-5h10m-24-17v6m-3-3h6m32 30v6m-3-3h6" stroke={dark ? '#ffeace' : 'none'} stroke-width="1.7" stroke-linecap="round"/>
+        <path d="M125 41h54m-38 7h24m54-9h39m-29-7h14" stroke="#fff3d8" stroke-width="3" stroke-linecap="round"/>
+        <path d="M32 100C54 98 70 62 91 69s31 24 49 16c19-7 28-26 46-20s25 10 39 4 24-23 37-13 11 23 31 44Z" fill={dark ? '#638797' : '#b5cebe'}/>
+        <path d="M91 69c22 7 31 24 49 16L118 97Zm91-5c13 3 25 13 43 5l-32 19Zm75-10c16-1 19 34 36 46h-87Z" fill={dark ? '#537482' : '#91b4a6'}/>
+        <path d="M23 101c25-4 36-18 53-17s35 15 56 11c18-3 26-14 41-15 22-1 33 12 50 8s25-16 43-14 21 22 38 27Z" fill={dark ? '#3d6671' : '#65948d'}/>
+        <path d="M33 100h259l-36 8 15 4-37 6 13 4-55 8-68-3-41-10 7-5-39-2 8-6Z" fill={dark ? '#57847f' : '#b1d7cc'}/>
+        <path d="M9 101h57l42 5M40 113h35m-5 11h40m134-15h39m-61 12h43m-60 11h29m-136 3h30m-11 8h69m-34 7h14" stroke="#7dafa9" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M179 103h37m-34 5h21m-25 4h18m-21 5h17m-20 5h12m-13 5h8" stroke="#ffedc0" stroke-width="3" stroke-linecap="round"/>
+        <path d="M212 102c29-2 31-16 50-15 16-1 23 12 51 15Z" fill="#24494e"/>
+        <path d="M242 96l6-18 6 18m-14-8 8-21 8 21m-6 3 10-26 10 26m-17-10 7-24 7 24m0 14 6-21 7 21m-10-10 3-18 5 18" fill="#24494e"/>
+        <path d="M52 101c15-2 20-12 35-11s28 8 39 11Z" fill="#325f60"/>
+        <g stroke="#24494e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M155 42v68M153 47l-15 5 15 3Z" fill="#ef714d"/>
+          <path d="M151 59c-9 19-23 34-39 44h39Z" fill="#fff8e5"/>
+          <path d="M160 53c8 7 24 27 29 50h-29Z" fill="#ef714d"/>
+          <path d="M160 84h22l4 8h-26Z" fill="#fff8e5" stroke="none"/>
+          <path d="M109 109h87l-13 11h-57Z" fill="#24494e"/>
+          <path d="M115 110h75" stroke="#fff8e5" stroke-width="1.4"/>
+          <path d="M57 47q7-1 12 5 2-6 10-8M93 30q10-1 15 6 3-7 11-8M83 53q4-1 8 3 3-5 8-6" stroke="currentColor"/>
+        </g>
+        <path d="M130 124h25m-17 5h26m-16 6h11" stroke="#559491" stroke-width="3" stroke-linecap="round"/>
+      </svg>
+      <h2>{emptyTitle}</h2>
+      <p>{emptyHint}</p>
+    </div>
+    <footer>
+      <button class="clear" class:hidden={!completed} disabled={editing} onclick={clear}>Clear completed</button>
+      <button class="undo" class:hidden={!canUndo} disabled={editing} onclick={undo}>Undo delete</button>
+      <div class="spacer"></div>
+      <div class="pages" class:hidden={pages == 1}>
+        <button aria-label="Previous page" disabled={page == 1} onclick={previous}>
+          <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>
+        </button>
+        <span>{page} / {pages}</span>
+        <button aria-label="Next page" disabled={page == pages} onclick={next}>
+          <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg>
+        </button>
+      </div>
+    </footer>
+  </div>
+</main>

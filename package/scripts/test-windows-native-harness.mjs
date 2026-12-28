@@ -12,10 +12,15 @@ export const nativeHarnessTests = [
   "src/shared/native-cpp-harness.test.ts",
   "src/shared/cef-response-filter.test.ts",
   "src/shared/menu-commands.test.ts",
+  "src/shared/ui-ime.test.ts",
+  "src/shared/windows-save-as.test.ts",
+  "src/shared/windows-secret.test.ts",
+  "src/shared/windows-power.test.ts",
+  "src/shared/windows-tray.test.ts",
 ];
 
 // Keep this diagnostic independent of the devkit, package installation, and
-// SDK caches: both native tests discover the runner's installed MSVC themselves.
+// SDK caches: native tests discover the runner's installed MSVC themselves.
 export function runWindowsNativeHarness({
   expectedArch = process.env.EXPECTED_ARCH,
   platform = process.platform,
@@ -51,7 +56,7 @@ export function runWindowsNativeHarness({
     throw new Error(`Expected native Windows ${expectedArch} Bun ${BUN_VERSION}, got ${JSON.stringify(identity)}`);
   }
   // Use the same pinned Bun selection as the full unit suite. The tests verify
-  // the emitted PE architecture before running either actual native executable.
+  // the emitted PE architecture before running each native executable.
   run("native-cpp-tests", process.execPath,
     ["scripts/run-bun-test.js", ...nativeHarnessTests], 600_000);
 }

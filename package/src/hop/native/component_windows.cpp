@@ -17,6 +17,8 @@ using namespace component_windows;
 #include "d3d12_backend.h"
 #undef HOP_COMPONENT_UI_ONLY
 
+// The Spark runner owns a single scheduler for all document slots.
+#ifndef HOP_SPARK_RUNNER
 // A worker cannot create a timer on the event thread. Keep the actual wake
 // records in process memory and post only a notification, never a pointer.
 struct Dispatcher {
@@ -106,6 +108,8 @@ LRESULT CALLBACK Dispatcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(hwnd, msg, w, l);
 }
+
+#endif
 
 static constexpr char source[] =
 #include "component_windows_shader.inc"
@@ -587,7 +591,9 @@ extern "C" WindowsUI *componentNativeCreate(unsigned slot, void *view) {
     HWND hwnd = handle ? static_cast<HWND>(handle(view)) : nullptr;
     if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) return nullptr;
     for (const auto &other : presenters) if (other.hwnd == hwnd) return nullptr;
+#ifndef HOP_SPARK_RUNNER
     if (!dispatcher.acquire()) return nullptr;
+#endif
     ui->hwnd = hwnd;
     ui->view = view;
     ui->takeExposure = (bool (*)(void *))GetProcAddress(wrapper, "wgpuViewTakeUIExposure");
@@ -600,7 +606,9 @@ extern "C" void componentNativeDestroy(WindowsUI *ui) {
     ui->disableGPU();
     ui->bitmap.close();
     *ui = {};
+#ifndef HOP_SPARK_RUNNER
     dispatcher.release();
+#endif
 }
 
 extern "C" bool componentNativeSoftware(WindowsUI *ui) {
@@ -675,6 +683,8 @@ extern "C" void componentNativeRepaint(WindowsUI *ui, unsigned w, unsigned h,
     ui->justPresented = false;
 }
 
+#ifndef HOP_SPARK_RUNNER
 extern "C" void componentWakeAfter(uint32_t ms, uint64_t ticket, void (*wake)(uint64_t)) {
     if (wake) dispatcher.enqueue({GetTickCount64()+ms, ticket, wake});
 }
+#endif

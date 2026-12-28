@@ -102,13 +102,18 @@ jobs:
       - name: Test component input in WebKit and Chromium
         if: matrix.platform == 'linux-x64'
         run: |
-          deps="$RUNNER_TEMP/electrobun-ui-browser"
-          npm install --prefix "$deps" --no-audit --no-fund --no-package-lock --ignore-scripts playwright@1.63.0 esbuild@0.25.12
+          # Share one install with the Spark browser tests, which import esbuild from hop/.
+          deps="$(cd ../browser && pwd)"
+          npm install --prefix "$deps" --no-save --no-audit --no-fund --no-package-lock --ignore-scripts playwright@1.63.0 esbuild@0.25.12
           node "$deps/node_modules/playwright/cli.js" install --with-deps chromium webkit
           export SPARK_BROWSER_OUT="$PWD/zig-out/browser"
           export ELECTROBUN_TEST_PLAYWRIGHT="$deps/node_modules/playwright"
           export SPARK_ESBUILD="$deps/node_modules/esbuild"
-          node --test --test-concurrency=2 ../browser/gpu-ui/components/*.test.mjs
+          node --test --test-concurrency=2 ../browser/gpu-ui/*.test.mjs ../browser/gpu-ui/components/*.test.mjs
+          cd ../browser/hop
+          node test-accessibility-stream.mjs
+          node test-accessibility.mjs
+          node test-window.mjs
 
       - name: Build release library
         run: node ../../../.github/actions/namespace-ui-cache/cache.mjs run library

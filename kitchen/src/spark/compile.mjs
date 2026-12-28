@@ -18,10 +18,21 @@ const sources = async (paths, prefix = '') => Object.fromEntries(
   await Promise.all(paths.map(async name => [name, await readFile(file(prefix + name), 'utf8')])),
 )
 const compiler = args.indexOf('--compiler')
+// Only the explicitly opted-in desktop CI fixture may replace the clipboard.
+const disposableClipboard = testing && compiler !== -1 && process.env.CI === 'true' &&
+  process.env.ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD === '1'
 const project = await sources(['main.ts', 'scene.ts', 'checks.ts', 'settings.ts'])
-if (testing) project['settings.ts'] = 'export const testURL = ' + JSON.stringify(url) + '\nexport const testViews = ' + views
+if (testing) project['settings.ts'] = [
+  'export const testURL = ' + JSON.stringify(url),
+  'export const testViews = ' + views,
+  'export const disposableClipboard = ' + disposableClipboard,
+].join('\n')
 
 await mkdir(join(dest, 'app/assets'), { recursive: true })
+if (disposableClipboard) {
+  const png = '89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a0000000e49444154789c63f8cfc00042ff010ff903fd851199760000000049454e44ae426082'
+  await writeFile(join(dest, 'app/assets/red-blue.png'), Buffer.from(png, 'hex'))
+}
 await mkdir(join(dest, 'app/views/mainview'), { recursive: true })
 for (const name of ['icon.png', 'icon.ico', 'view.html', 'style.css'])
   await copyFile(file(name), join(dest, name))

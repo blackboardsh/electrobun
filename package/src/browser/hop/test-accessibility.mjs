@@ -41,6 +41,25 @@ for (const engine of ['chromium','webkit']) {
         return new TextDecoder().decode(new Uint8Array(ui.memory.buffer,out,n))
       }
       window.teardown = () => surface.dispose()
+      window.testFade = () => {
+        const panel = document.createElement('div')
+        document.body.append(panel)
+        let frames = 0
+        const repaint = () => requestAnimationFrame(paintPanel)
+        const view = Spark.createSurface({module,font:bytes(font)}, panel, undefined, repaint)
+        const css = 'main{width:100px;height:100px;background:#008800;animation:enter .2s linear}@keyframes enter{from{opacity:0}}'
+        if (!view.ui.mount(...view.copy('<main></main>'), ...view.copy(css))) throw Error('animation mount')
+        function paintPanel() {
+          ++frames
+          view.paint(100,100,1)
+        }
+        paintPanel()
+        window.frameState = () => {
+          const canvas = panel.querySelector('canvas:not([hidden])')
+          const [,green,,alpha] = canvas.getContext('2d').getImageData(50,50,1,1).data
+          return {frames, green, alpha, delay:view.ui.nextFrameDelay()}
+        }
+      }
     }, [kit('ui.wasm'),kit('Roboto-Subset.ttf')])
     if (engine === 'chromium') {
       const client = await page.context().newCDPSession(page)
@@ -66,6 +85,12 @@ for (const engine of ['chromium','webkit']) {
     assert.equal(await page.evaluate(() => read()),'Ada')
     await page.evaluate(() => teardown())
     assert.equal(await page.getByRole('button').count(),0)
-    console.log(engine,'GPU UI accessibility passed')
+    await page.evaluate(() => testFade())
+    await page.waitForFunction(() => frameState().delay === -1)
+    const final = await page.evaluate(() => frameState())
+    assert.ok(final.frames > 1 && final.green === 136 && final.alpha === 255, JSON.stringify(final))
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal((await page.evaluate(() => frameState())).frames,final.frames)
+    console.log(engine,'GPU UI accessibility and animation clock passed')
   } finally { await browser.close() }
 }

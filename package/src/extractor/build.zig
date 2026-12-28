@@ -159,6 +159,17 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
+        const login = b.createModule(.{
+            .root_source_file = b.path(if (target.result.os.tag == .windows) "../core/login_windows.zig" else "../core/login_linux.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        for ([_]*std.Build.Step.Compile{ exe, unit_tests, headless }) |artifact| {
+            artifact.root_module.addImport("login_item", login);
+            if (target.result.os.tag == .windows) artifact.root_module.linkSystemLibrary("advapi32", .{});
+        }
+    }
     if (target.result.os.tag == .macos) {
         unit_tests.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ macos_sdk.?, "usr", "lib" }) });
         unit_tests.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{

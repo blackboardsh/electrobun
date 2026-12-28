@@ -21,6 +21,22 @@ static inline NSMutableDictionary<NSString *, WKWebsiteDataStore *> * __strong &
   return stores;
 }
 
+// Keep configured stores pinned across registry teardown. A configured
+// partition must never be recreated as an ordinary, unproxied store.
+static inline NSMutableDictionary<NSString *, WKWebsiteDataStore *> *macOSConfiguredStores() {
+  static NSMutableDictionary *stores = [NSMutableDictionary dictionary];
+  return stores;
+}
+
+static inline WKWebsiteDataStore *macOSNewPartitionStore(NSString *key) {
+  if (![key hasPrefix:@"persist:"]) return [WKWebsiteDataStore nonPersistentDataStore];
+  if (@available(macOS 14.0, *)) {
+    return [WKWebsiteDataStore dataStoreForIdentifier:
+        macOSPersistentPartitionUUID([key substringFromIndex:8])];
+  }
+  return [WKWebsiteDataStore defaultDataStore];
+}
+
 // A named session owns one strong store for its process lifetime, including
 // when no view exists. A weak cache or a fresh nonPersistentDataStore per call
 // loses cookies between Session.set/get and isolates views of the same session.
@@ -30,18 +46,9 @@ static inline WKWebsiteDataStore *macOSDataStoreForPartition(const char *partiti
   runMacOSMainThread(^{
     auto &stores = macOSPartitionStores();
     if (!stores) stores = [NSMutableDictionary dictionary];
-    result = stores[key];
+    result = stores[key] ?: macOSConfiguredStores()[key];
     if (result) return;
-    if ([key hasPrefix:@"persist:"]) {
-      if (@available(macOS 14.0, *)) {
-        result = [WKWebsiteDataStore dataStoreForIdentifier:
-            macOSPersistentPartitionUUID([key substringFromIndex:8])];
-      } else {
-        result = [WKWebsiteDataStore defaultDataStore];
-      }
-    } else {
-      result = [WKWebsiteDataStore nonPersistentDataStore];
-    }
+    result = macOSNewPartitionStore(key);
     stores[key] = result;
   });
   return result;

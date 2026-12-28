@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <functional>
 #include "window_geometry.h"
+#include "window_controls.h"
 #include "window_input.h"
 #include "mirror_geometry.h"
 
@@ -158,12 +159,95 @@ static void testMirrorGeometry()
     [window close];
 }
 
+static void testWindowControls()
+{
+    using namespace electrobun;
+    auto make = []() {
+        NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 120, 270, 210)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:YES];
+        w.releasedWhenClosed = NO;
+        return w;
+    };
+    NSWindow *parent = make(), *child = make();
+    auto identify = [](NSWindow *) -> uint32_t { return 7; };
+    CHECK(liveWindow((__bridge void *)child, 7, identify) == child, "hidden windows resolve by pointer and ID");
+    CHECK(!liveWindow((__bridge void *)child, 8, identify), "a mismatched window ID is stale");
+    CHECK(!liveWindow(reinterpret_cast<void *>(1), 7, identify), "stale pointer is never dereferenced");
+
+    NSRect before = child.frame;
+    CHECK(setContentLimits(child, 320, 240, 420, 300) == 0, "apply content limits");
+    CHECK(NSEqualSizes(child.contentView.bounds.size, NSMakeSize(320, 240)), "minimum excludes titlebar");
+    CHECK(NSMaxY(child.frame) == NSMaxY(before), "changing limits preserves top edge");
+    NSRect large = NSMakeRect(50, 60, 800, 700);
+    NSRect bounded = constrainWindowFrame(child, large);
+    CHECK(NSMaxY(bounded) == NSMaxY(large) &&
+        NSEqualSizes([child contentRectForFrameRect:bounded].size, NSMakeSize(420, 300)),
+        "programmatic resize respects maximum and keeps top edge");
+    CHECK(setContentLimits(child, 200, 0, 110, 150) == 5 && child.contentMaxSize.width == 420,
+        "invalid range preserves last valid limits");
+    CHECK(setContentLimits(child, 0, 0, 200, 0) == 0 && child.contentView.bounds.size.width == 200,
+        "limits can move below a previous minimum");
+    CHECK(setContentLimits(child, 0, 0, 0, 0) == 0 && NSEqualRects(constrainWindowFrame(child, large), large),
+        "reset clears constraints");
+    NSView *content = child.contentView;
+    [child standardWindowButton:NSWindowCloseButton].hidden = YES;
+    const auto initial = child.styleMask;
+    CHECK(setResizable(child, false) == 0 && child.styleMask == (initial & ~NSWindowStyleMaskResizable),
+        "only the resizable bit changes");
+    CHECK(setResizable(child, true) == 0 && child.styleMask == initial && child.contentView == content &&
+        [child standardWindowButton:NSWindowCloseButton].hidden, "retain native view and hidden controls");
+
+    [parent makeKeyAndOrderFront:nil];
+    CHECK(setOwner(child, parent, true) == 0 && !child.visible && !parent.attachedSheet,
+        "hidden modal does not show or disable its owner");
+    CHECK(setOwner(parent, child, false) == 5, "hidden relationships still reject cycles");
+    [child orderFront:nil];
+    windowShown(child);
+    CHECK(parent.attachedSheet == child, "visible modal is a native AppKit sheet");
+    suspendOwnership(child);
+    [child orderOut:nil];
+    CHECK(!parent.attachedSheet && !child.visible, "hide dismisses sheet");
+    [child orderFront:nil];
+    windowShown(child);
+    CHECK(parent.attachedSheet == child, "show restores sheet modality");
+    CHECK(setOwner(child, nil, false) == 0 && !parent.attachedSheet && child.visible,
+        "detach keeps sheet visible as a standalone window");
+    CHECK(setOwner(child, parent, false) == 0 && child.parentWindow == parent,
+        "modeless child uses native parent ordering");
+    id closeToken = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowWillCloseNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { windowClosing(note.object); }];
+    NSWindow *sheet = make();
+    [NSApp activateIgnoringOtherApps:YES];
+    [sheet makeKeyAndOrderFront:nil];
+    CHECK(setOwner(sheet, parent, true) == 0 && parent.attachedSheet == sheet,
+        "attach already visible modal");
+    pumpApplication(0.1);
+    const bool focused = sheet.keyWindow;
+    [sheet close];
+    CHECK(!parent.attachedSheet && !owner(sheet), "closing a sheet resumes owner interaction");
+    if (focused)
+        CHECK(waitUntil([&] { return parent.keyWindow; }, 2.0), "focused modal returns focus to owner");
+    NSWindow *survivor = make();
+    [survivor orderFront:nil];
+    CHECK(setOwner(survivor, parent, true) == 0 && parent.attachedSheet == survivor,
+        "owner can present another sheet after close");
+    [parent close];
+    CHECK(child.visible && !child.parentWindow && !owner(child), "modeless child survives owner close");
+    CHECK(survivor.visible && !survivor.sheetParent && !owner(survivor), "modal child survives owner close");
+    [NSNotificationCenter.defaultCenter removeObserver:closeToken];
+    [survivor close];
+    [child close];
+}
+
 int main(void)
 {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
+        testWindowControls();
         testMirrorGeometry();
         GeometryWindow *window = [[GeometryWindow alloc]
             initWithContentRect:NSMakeRect(80, 80, 720, 520)

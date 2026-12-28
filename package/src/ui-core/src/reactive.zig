@@ -173,6 +173,9 @@ pub const Runtime = struct {
             rt.nodes.items[i] = n;
             return i;
         }
+        // init is infallible. Retry a failed sentinel allocation before
+        // publishing any handle, including the first one after an OOM.
+        if (rt.nodes.items.len == 0) try rt.nodes.append(rt.gpa, .{ .kind = .signal, .disposed = true });
         try rt.nodes.append(rt.gpa, n);
         return @intCast(rt.nodes.items.len - 1);
     }
@@ -186,7 +189,9 @@ pub const Runtime = struct {
     // ------------------------------------------------------------------
 
     pub fn signal(rt: *Runtime, initial: Value) !NodeId {
-        return rt.newNode(.{ .kind = .signal, .value = try rt.own(initial), .version = 1 });
+        const value = try rt.own(initial);
+        errdefer rt.freeValue(value);
+        return rt.newNode(.{ .kind = .signal, .value = value, .version = 1 });
     }
 
     /// Read a signal or computed (tracked when inside a computed/effect).
@@ -257,8 +262,8 @@ pub const Runtime = struct {
                     rt.notify(o);
                 },
                 .effect => if (!on.scheduled) {
+                    rt.pending.append(rt.gpa, o) catch continue;
                     on.scheduled = true;
-                    rt.pending.append(rt.gpa, o) catch {};
                 },
                 .signal => {},
             }
@@ -370,7 +375,12 @@ pub const Runtime = struct {
         nn.dirty = false;
         nn.checked_at = rt.global_version;
         if (!nn.value.eql(v) or nn.version == 0) {
-            const owned = rt.own(v) catch v;
+            // Computations can return borrowed strings. Keep the previous
+            // value and retry on the next read if copying fails.
+            const owned = rt.own(v) catch {
+                nn.dirty = true;
+                return;
+            };
             rt.freeValue(nn.value);
             nn.value = owned;
             nn.version += 1;
@@ -379,12 +389,16 @@ pub const Runtime = struct {
 
     pub fn dispose(rt: *Runtime, id: NodeId) void {
         if (id == none) return;
-        const n = rt.node(id);
-        if (n.disposed) return;
-        if (n.cleanup) |c| c(n.ctx);
+        const before = rt.node(id);
+        if (before.disposed) return;
+        if (before.cleanup) |c| c(before.ctx);
         rt.unsubscribe(id);
+        // Cleanup can create nodes and relocate the backing array.
+        const n = rt.node(id);
         rt.freeValue(n.value);
         n.value = .nil;
+        n.sources.deinit(rt.gpa);
+        n.sources = .empty;
         n.observers.deinit(rt.gpa);
         n.observers = .empty;
         n.disposed = true;
@@ -404,8 +418,10 @@ pub const Runtime = struct {
     // ------------------------------------------------------------------
 
     pub fn list(rt: *Runtime) !ListId {
+        if (rt.lists.items.len == 0) try rt.lists.append(rt.gpa, null);
+        try rt.lists.ensureUnusedCapacity(rt.gpa, 1);
         const sig = try rt.signal(.{ .number = 0 });
-        try rt.lists.append(rt.gpa, .{ .sig = sig });
+        rt.lists.appendAssumeCapacity(.{ .sig = sig });
         return @intCast(rt.lists.items.len - 1);
     }
 
@@ -427,13 +443,17 @@ pub const Runtime = struct {
 
     pub fn listPush(rt: *Runtime, id: ListId, v: Value) !void {
         const l = &(rt.lists.items[id] orelse return);
-        try l.items.append(rt.gpa, try rt.own(v));
+        const value = try rt.own(v);
+        errdefer rt.freeValue(value);
+        try l.items.append(rt.gpa, value);
         rt.listChanged(l);
     }
 
     pub fn listInsert(rt: *Runtime, id: ListId, index: usize, v: Value) !void {
         const l = &(rt.lists.items[id] orelse return);
-        try l.items.insert(rt.gpa, @min(index, l.items.items.len), try rt.own(v));
+        const value = try rt.own(v);
+        errdefer rt.freeValue(value);
+        try l.items.insert(rt.gpa, @min(index, l.items.items.len), value);
         rt.listChanged(l);
     }
 
@@ -465,6 +485,7 @@ pub const Runtime = struct {
     // ------------------------------------------------------------------
 
     pub fn scope(rt: *Runtime, parent: ScopeId) !ScopeId {
+        if (rt.scopes.items.len == 0) try rt.scopes.append(rt.gpa, null);
         try rt.scopes.append(rt.gpa, .{ .parent = parent });
         return @intCast(rt.scopes.items.len - 1);
     }
@@ -484,28 +505,52 @@ pub const Runtime = struct {
         return null;
     }
 
+    fn writableScope(rt: *Runtime, sid: ScopeId) !*Scope {
+        if (sid < rt.scopes.items.len) {
+            if (rt.scopes.items[sid]) |*sc| return sc;
+        }
+        return error.NoScope;
+    }
+
+    // Allocate both columns before changing either length. Once the signal
+    // or handler is ready, publishing the pair cannot fail.
+    fn prepareSlot(rt: *Runtime, sc: *Scope, name: []const u8) ![]const u8 {
+        try sc.names.ensureUnusedCapacity(rt.gpa, 1);
+        try sc.slots.ensureUnusedCapacity(rt.gpa, 1);
+        return try rt.gpa.dupe(u8, name);
+    }
+
+    fn appendSlot(sc: *Scope, owned_name: []const u8, slot: Slot) void {
+        sc.names.appendAssumeCapacity(owned_name);
+        sc.slots.appendAssumeCapacity(slot);
+    }
+
     pub fn defineSlot(rt: *Runtime, sid: ScopeId, name: []const u8, slot: Slot) !void {
-        const sc = &(rt.scopes.items[sid] orelse return error.NoScope);
+        const sc = try rt.writableScope(sid);
         if (slotIndex(sc, name)) |i| {
             sc.slots.items[i] = slot;
             return;
         }
-        try sc.names.append(rt.gpa, try rt.gpa.dupe(u8, name));
-        try sc.slots.append(rt.gpa, slot);
+        appendSlot(sc, try rt.prepareSlot(sc, name), slot);
     }
 
     /// Define (or update) a named signal in a scope; returns its node.
     pub fn defineValue(rt: *Runtime, sid: ScopeId, name: []const u8, v: Value) !NodeId {
-        if (rt.scopes.items[sid]) |*sc| {
-            if (slotIndex(sc, name)) |i| {
-                if (sc.slots.items[i] == .node) {
-                    try rt.set(sc.slots.items[i].node, v);
-                    return sc.slots.items[i].node;
-                }
+        const sc = try rt.writableScope(sid);
+        if (slotIndex(sc, name)) |i| {
+            if (sc.slots.items[i] == .node) {
+                const id = sc.slots.items[i].node;
+                try rt.set(id, v);
+                return id;
             }
+            const id = try rt.signal(v);
+            sc.slots.items[i] = .{ .node = id };
+            return id;
         }
+        const owned_name = try rt.prepareSlot(sc, name);
+        errdefer rt.gpa.free(owned_name);
         const sig = try rt.signal(v);
-        try rt.defineSlot(sid, name, .{ .node = sig });
+        appendSlot(sc, owned_name, .{ .node = sig });
         return sig;
     }
 
@@ -595,4 +640,171 @@ test "scopes and lists" {
     try std.testing.expectEqual(@as(usize, 2), rt.listLen(l));
     rt.listRemove(l, 0);
     try std.testing.expectEqual(@as(f64, 2), rt.listItems(l)[0].number);
+}
+
+test "failed scope and list allocations leave the graph usable for retry" {
+    const t = std.testing;
+    const Operation = enum {
+        slot,
+        value,
+        list,
+        push,
+        insert,
+
+        fn run(op: @This(), rt: *Runtime, sid: ScopeId, existing: NodeId, lid: ListId) !void {
+            const v: Value = .{ .string = "owned" };
+            switch (op) {
+                .slot => try rt.defineSlot(sid, "field", .{ .node = existing }),
+                .value => _ = try rt.defineValue(sid, "field", v),
+                .list => _ = try rt.list(),
+                .push => try rt.listPush(lid, v),
+                .insert => try rt.listInsert(lid, 0, v),
+            }
+        }
+    };
+
+    for (std.enums.values(Operation)) |op| {
+        var offset: usize = 0;
+        while (true) : (offset += 1) {
+            // Force growth through allocation rather than in-place resizing.
+            var failing = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+            var rt = Runtime.init(failing.allocator());
+            defer rt.deinit();
+            const parent = try rt.scope(0);
+            const existing = try rt.defineValue(parent, "field", .{ .string = "original" });
+            const child = try rt.scope(parent);
+            const lid = try rt.list();
+            while (rt.lists.items.len < rt.lists.capacity) _ = try rt.list();
+            while (rt.nodes.items.len < rt.nodes.capacity) _ = try rt.signal(.nil);
+            const nodes = rt.nodes.items.len;
+            const lists = rt.lists.items.len;
+
+            failing.fail_index = failing.alloc_index + offset;
+            const attempt = op.run(&rt, child, existing, lid);
+            failing.fail_index = std.math.maxInt(usize);
+            if (failing.has_induced_failure) {
+                try t.expectError(error.OutOfMemory, attempt);
+                try t.expectEqual(nodes, rt.nodes.items.len);
+                try t.expectEqual(lists, rt.lists.items.len);
+                try t.expectEqual(0, rt.listLen(lid));
+                try t.expectEqual(parent, rt.lookup(child, "field").?.scope);
+                try op.run(&rt, child, existing, lid);
+            } else try attempt;
+
+            try t.expectEqualStrings("original", rt.scopeValue(parent, "field").string);
+            switch (op) {
+                .slot, .value => {
+                    const field = rt.lookup(child, "field").?;
+                    try t.expectEqual(child, field.scope);
+                    try t.expectEqualStrings(if (op == .slot) "original" else "owned", rt.get(field.slot.node).string);
+                    try t.expectEqual(nodes + @as(usize, @intFromBool(op == .value)), rt.nodes.items.len);
+                },
+                .list => {
+                    try t.expectEqual(lists + 1, rt.lists.items.len);
+                    try t.expectEqual(nodes + 1, rt.nodes.items.len);
+                },
+                .push, .insert => {
+                    try t.expectEqual(1, rt.listLen(lid));
+                    try t.expectEqualStrings("owned", rt.listItems(lid)[0].string);
+                },
+            }
+            if (!failing.has_induced_failure) break;
+        }
+    }
+}
+
+test "failed slot replacement preserves a handler or existing signal" {
+    const t = std.testing;
+    const Noop = struct {
+        fn handler(_: ?*anyopaque, _: *Runtime, _: ScopeId, _: ?*anyopaque) void {}
+    };
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var rt = Runtime.init(failing.allocator());
+    defer rt.deinit();
+    const sid = try rt.scope(0);
+    try rt.defineHandler(sid, "field", .{ .func = Noop.handler, .ctx = null });
+    const initial: Value = .{ .string = "initial" };
+    const updated: Value = .{ .string = "updated" };
+
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, rt.defineValue(sid, "field", initial));
+    try t.expect(rt.lookup(sid, "field").?.slot == .handler);
+    failing.fail_index = std.math.maxInt(usize);
+    const id = try rt.defineValue(sid, "field", initial);
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, rt.defineValue(sid, "field", updated));
+    try t.expectEqualStrings("initial", rt.scopeValue(sid, "field").string);
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(id, try rt.defineValue(sid, "field", updated));
+    try t.expectEqualStrings("updated", rt.get(id).string);
+
+    rt.freeScope(sid);
+    const count = rt.nodes.items.len;
+    try t.expectError(error.NoScope, rt.defineValue(sid, "field", initial));
+    try t.expectEqual(count, rt.nodes.items.len);
+}
+
+test "failed initialization never publishes reserved handles after recovery" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var rt = Runtime.init(failing.allocator());
+    defer rt.deinit();
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(1, try rt.signal(.nil));
+    try t.expectEqual(1, try rt.list());
+    try t.expectEqual(1, try rt.scope(0));
+}
+
+test "computed string copy failure retains the old value and retries without aliasing" {
+    const t = std.testing;
+    const SourceValue = struct {
+        fn read(ctx: ?*anyopaque, rt: *Runtime) Value {
+            const id: *const NodeId = @ptrCast(@alignCast(ctx.?));
+            return rt.get(id.*);
+        }
+    };
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var rt = Runtime.init(failing.allocator());
+    defer rt.deinit();
+    var source = try rt.signal(.{ .string = "first" });
+    const id = try rt.computed(SourceValue.read, &source);
+    try t.expectEqualStrings("first", rt.get(id).string);
+    try rt.set(source, .{ .string = "second" });
+    failing.fail_index = failing.alloc_index;
+    try t.expectEqualStrings("first", rt.get(id).string);
+    try t.expect(failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqualStrings("second", rt.get(id).string);
+    rt.dispose(id);
+    try t.expectEqual(id, try rt.signal(.nil));
+}
+
+test "an effect can be scheduled again after pending queue growth fails" {
+    const t = std.testing;
+    const Counter = struct {
+        source: NodeId,
+        runs: usize = 0,
+        seen: f64 = 0,
+
+        fn observe(ctx: ?*anyopaque, rt: *Runtime) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.runs += 1;
+            self.seen = rt.get(self.source).number;
+        }
+    };
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var rt = Runtime.init(failing.allocator());
+    defer rt.deinit();
+    var counter = Counter{ .source = try rt.signal(.{ .number = 0 }) };
+    _ = try rt.effect(Counter.observe, &counter);
+    try t.expectEqual(1, counter.runs);
+
+    failing.fail_index = failing.alloc_index;
+    try rt.set(counter.source, .{ .number = 1 });
+    try t.expect(failing.has_induced_failure);
+    try t.expectEqual(1, counter.runs);
+    failing.fail_index = std.math.maxInt(usize);
+    try rt.set(counter.source, .{ .number = 2 });
+    try t.expectEqual(2, counter.runs);
+    try t.expectEqual(2, counter.seen);
 }

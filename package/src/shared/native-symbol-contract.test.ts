@@ -16,7 +16,10 @@ const sources = {
 	go: readSource("sdks/go/electrobun.go"),
 	odin: readSource("sdks/odin/electrobun.odin"),
 	wrappers: {
-		darwin: readSource("native/macos/nativeWrapper.mm"),
+		darwin: [
+			readSource("native/macos/nativeWrapper.mm"),
+			readSource("native/macos/ui_text.cpp"),
+		].join("\n"),
 		linux: readSource("native/linux/nativeWrapper.cpp"),
 		win32: readSource("native/win/nativeWrapper.cpp"),
 	},
@@ -160,7 +163,13 @@ const allCoreWrapperSymbols = uniqueSorted([
 	...coreBootstrapWrapperSymbols,
 	...coreLazyWrapperSymbols,
 ]);
-const coreDarwinOnlyWrapperSymbols = ["runNativeEventLoopTick"];
+// Windows and Linux implement login settings in Core using their own
+// per-user installation records. Only macOS requires an AppKit bridge.
+const coreDarwinOnlyWrapperSymbols = [
+	"electrobunNativeGetLoginItem",
+	"electrobunNativeSetLoginItem",
+	"runNativeEventLoopTick",
+];
 
 const coreExports = requireContract(
 	"ElectrobunCore exports",

@@ -23,12 +23,12 @@ export class OverlaySyncController {
 	private options: Required<OverlaySyncOptions>;
 	private lastRect: Rect = { x: 0, y: 0, width: 0, height: 0 };
 	private lastMasksJson = "[]";
+	private lastDevicePixelRatio?: number;
 	private resizeObserver: ResizeObserver | null = null;
 	private intersectionObserver: IntersectionObserver | null = null;
 	private mutationObserver: MutationObserver | null = null;
 	private layoutAncestors: Element[] = [];
 	private positionLoop: ReturnType<typeof setTimeout> | null = null;
-	private activityHandler: (() => void) | null = null;
 	private burstUntil = 0;
 	private running = false;
 
@@ -53,7 +53,7 @@ export class OverlaySyncController {
 		});
 		if (typeof IntersectionObserver !== "undefined") {
 			this.intersectionObserver = new IntersectionObserver(() => {
-				if (this.running) this.forceSync();
+				this.activityHandler();
 			});
 			this.intersectionObserver.observe(this.element);
 		}
@@ -61,11 +61,10 @@ export class OverlaySyncController {
 			this.mutationObserver = new MutationObserver(() => {
 				if (!this.running) return;
 				this.observeLayoutAncestors();
-				this.forceSync();
+				this.activityHandler();
 			});
 		}
 		this.observeLayoutAncestors();
-		this.activityHandler = () => this.forceSync();
 		window.addEventListener("resize", this.activityHandler);
 		// Scroll does not bubble. Capture also observes nested scrolling panels.
 		window.addEventListener("scroll", this.activityHandler, true);
@@ -75,27 +74,33 @@ export class OverlaySyncController {
 	}
 
 	stop() {
+		if (!this.running) return;
 		this.running = false;
 		if (this.resizeObserver) this.resizeObserver.disconnect();
 		if (this.intersectionObserver) this.intersectionObserver.disconnect();
 		if (this.mutationObserver) this.mutationObserver.disconnect();
 		if (this.positionLoop !== null) clearTimeout(this.positionLoop);
-		if (this.activityHandler) {
-			window.removeEventListener("resize", this.activityHandler);
-			window.removeEventListener("scroll", this.activityHandler, true);
-			window.removeEventListener("transitionrun", this.activityHandler, true);
-			window.removeEventListener("animationstart", this.activityHandler, true);
-		}
+		window.removeEventListener("resize", this.activityHandler);
+		window.removeEventListener("scroll", this.activityHandler, true);
+		window.removeEventListener("transitionrun", this.activityHandler, true);
+		window.removeEventListener("animationstart", this.activityHandler, true);
 		this.resizeObserver = null;
 		this.intersectionObserver = null;
 		this.mutationObserver = null;
 		this.layoutAncestors = [];
 		this.positionLoop = null;
-		this.activityHandler = null;
 	}
 
+	private activityHandler = (event?: Event) => {
+		if (!this.running) return;
+		// A window resize can change the native coordinate space even when
+		// this overlay's CSS box stays put. Unrelated scrolls cannot.
+		this.sync(event?.type === "resize" ? "force" : "activity");
+		this.scheduleNext();
+	};
+
 	forceSync() {
-		this.sync(true);
+		this.sync("force");
 		this.scheduleNext();
 	}
 
@@ -135,9 +140,10 @@ export class OverlaySyncController {
 
 	setLastRect(rect: Rect) {
 		this.lastRect = rect;
+		this.lastDevicePixelRatio = window.devicePixelRatio;
 	}
 
-	private sync(force = false) {
+	private sync(reason: "poll" | "activity" | "force" = "poll") {
 		const rect = this.element.getBoundingClientRect();
 		const newRect: Rect = {
 			x: rect.x,
@@ -151,19 +157,19 @@ export class OverlaySyncController {
 		}
 		const masksJson = JSON.stringify(overlayClipMasks(this.element, newRect, this.options.getMasks()));
 
-		if (
-			!force &&
+		const unchanged =
+			window.devicePixelRatio === this.lastDevicePixelRatio &&
 			newRect.x === this.lastRect.x &&
 			newRect.y === this.lastRect.y &&
 			newRect.width === this.lastRect.width &&
 			newRect.height === this.lastRect.height &&
-			masksJson === this.lastMasksJson
-		) {
-			return;
-		}
-
+			masksJson === this.lastMasksJson;
+		if (unchanged && reason === "poll") return;
+		// CSS transforms may start moving after the first notification.
+		// Keep sampling quickly without sending duplicate resize messages.
 		this.burstUntil = performance.now() + this.options.burstDurationMs;
-		this.lastRect = newRect;
+		if (unchanged && reason !== "force") return;
+		this.setLastRect(newRect);
 		this.lastMasksJson = masksJson;
 
 		// DOM CSS pixels are Electrobun DIPs. Native wrappers own the single

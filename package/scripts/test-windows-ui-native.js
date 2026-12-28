@@ -6,12 +6,12 @@ import {
 	mkdtempSync,
 	realpathSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
+import { resolveWindowsUiWrapper } from "./windows-ui-wrapper.mjs";
 import { msvcEnvironment } from "./windows-msvc-environment.mjs";
 
 if (process.platform !== "win32") {
@@ -67,55 +67,6 @@ function removeTemporaryDirectory(directory) {
 	}
 }
 
-function resolveNativeWrapper() {
-	const explicitPath = process.env["ELECTROBUN_NATIVE_WRAPPER_DLL"];
-	if (explicitPath) {
-		const resolved = resolve(packageRoot, explicitPath);
-		if (!existsSync(resolved)) {
-			throw new Error(
-				`ELECTROBUN_NATIVE_WRAPPER_DLL does not exist: ${resolved}`,
-			);
-		}
-		return resolved;
-	}
-
-	const distWrapper = join(packageRoot, "dist", "libNativeWrapper.dll");
-	const buildWrapper = join(
-		packageRoot,
-		"src",
-		"native",
-		"win",
-		"build",
-		"libNativeWrapper.dll",
-	);
-	const webView2Loader = join(packageRoot, "dist", "WebView2Loader.dll");
-	if (!existsSync(webView2Loader)) return undefined;
-	const nativeInputs = [
-		join(packageRoot, "src", "native", "win", "nativeWrapper.cpp"),
-		...[
-			"retained_view_callback.h",
-			"windows_dialog_options.h",
-			"windows_notifications.h",
-			"windows_dpi.h",
-			"windows_resource_paths.h",
-			"windows_ui_frame_schedule.h",
-			"windows_utf.h",
-		].map((name) => join(packageRoot, "src", "native", "shared", name)),
-	];
-	const sourceModified = Math.max(
-		...nativeInputs.map((input) => statSync(input).mtimeMs),
-	);
-	for (const candidate of [distWrapper, buildWrapper]) {
-		if (
-			existsSync(candidate) &&
-			statSync(candidate).mtimeMs >= sourceModified
-		) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
 function createUnicodeAsar(directory) {
 	const zigAsar = join(
 		packageRoot,
@@ -167,8 +118,12 @@ try {
 			"/UNDEBUG",
 			source,
 			frameScheduleSource,
+			join(packageRoot, "src", "native", "shared", "windows_asar_test.cpp"),
+			join(packageRoot, "src", "native", "shared", "pending_resize_queue_test.cpp"),
+			join(packageRoot, "src", "native", "shared", "windows_hotkeys_test.cpp"),
 			`/Fo${temporaryDirectory}${sep}`,
 			`/Fe${binary}`,
+			"ole32.lib",
 			"user32.lib",
 			"comctl32.lib",
 		],
@@ -185,14 +140,14 @@ try {
 	}
 	assertWindowsBinaryArchitecture(binary, process.arch);
 
-	const nativeWrapper = resolveNativeWrapper();
+	const nativeWrapper = resolveWindowsUiWrapper(packageRoot, process.env["ELECTROBUN_NATIVE_WRAPPER_DLL"]);
 	if (nativeWrapper) assertWindowsBinaryArchitecture(nativeWrapper, process.arch);
 	const testArguments = nativeWrapper ? [nativeWrapper] : [];
 	if (frameSchedulingDesktop) testArguments.push("--frame-scheduling-desktop");
 	if (!nativeWrapper) {
 		if (requireNativeWrapper) {
 			throw new Error(
-				"A current built native wrapper is required for integration coverage",
+				"A current libNativeWrapper.dll is required for integration coverage",
 			);
 		}
 		console.log(

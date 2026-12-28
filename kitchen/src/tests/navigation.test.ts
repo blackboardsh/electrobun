@@ -1,6 +1,8 @@
 // Navigation Tests - Tests for BrowserView navigation and events
 
+import { BrowserView, type WebviewLifecycleEvent, type WebviewLifecycleState } from "electrobun/main";
 import { defineTest, expect, sleep } from "../test-framework/types";
+import { waitForWindowObservation } from "../test-framework/window-observation";
 import { createTestHarnessRPC } from "./rpc.test";
 import { assertBlockedNavigation } from "./navigation-observations";
 
@@ -50,6 +52,102 @@ async function assertViewsUrlWithSuffixLoads(
 }
 
 export const navigationTests = [
+  defineTest({
+    name: "BrowserView lifecycle snapshots stay independent across navigation and removal",
+    category: "Navigation",
+    timeout: 45000,
+    async run({ createWindow, log }) {
+      const page = "views://playgrounds/webviewtag/host-message-test.html?lifecycle=";
+      const events: WebviewLifecycleEvent[] = [];
+      const snapshots = new Map<WebviewLifecycleEvent, WebviewLifecycleState | null>();
+      // Creation can finish before createWindow returns. Read during delivery so
+      // a queued finish must survive a snapshot taken from its commit callback.
+      const unsubscribe = BrowserView.onLifecycle((event) => {
+        events.push(event);
+        if (event.phase === "committed" && event.url.startsWith(page)) {
+          snapshots.set(event, BrowserView.getById(event.webviewId)?.getLifecycleState() ?? null);
+        }
+      });
+      if (!unsubscribe) throw new Error("Native BrowserView lifecycle observation unavailable");
+
+      const waitFor = async (view: BrowserView, phase: "finished" | "destroyed", url?: string) => {
+        const history = await waitForWindowObservation(
+          `View ${view.id} ${phase} ${url ?? ""}`,
+          () => events.filter((event) => event.webviewId === view.id),
+          (history) => {
+            const last = history.at(-1);
+            return last?.phase === phase && (url === undefined || last.url === url);
+          },
+          { timeoutMs: process.platform === "win32" ? 24000 : 8000 },
+        );
+        history.forEach((event, index) => {
+          expect(event.sequence, `view ${view.id} event sequence`).toBe(index + 1);
+        });
+        return history;
+      };
+
+      const checkDocument = async (view: BrowserView, url: string, previous?: WebviewLifecycleState) => {
+        const history = await waitFor(view, "finished", url);
+        const finish = history.at(-1)!;
+        const commit = history.find((event) =>
+          event.phase === "committed" && event.navigationId === finish.navigationId && event.url === url);
+        const atCommit = commit && snapshots.get(commit);
+        if (!commit || !atCommit) throw new Error(`Missing commit snapshot for view ${view.id} at ${url}`);
+
+        // Native state may already include the finish while JS drains the commit.
+        expect(atCommit.webviewId).toBe(view.id);
+        expect(atCommit.sequence).toBeGreaterThanOrEqual(commit.sequence);
+        expect(atCommit.sequence).toBeLessThanOrEqual(finish.sequence);
+        expect(atCommit.loading).toBe(atCommit.sequence < finish.sequence);
+        expect(atCommit.navigationId).toBe(atCommit.loading ? commit.navigationId : 0);
+        expect(atCommit.committedURL).toBe(url);
+        expect(atCommit.documentEpoch).toBe(commit.documentEpoch);
+        expect(finish.documentEpoch).toBe(commit.documentEpoch);
+
+        const state = view.getLifecycleState();
+        if (!state) throw new Error(`Missing finished snapshot for view ${view.id} at ${url}`);
+        expect(state.webviewId).toBe(view.id);
+        expect(state.committedURL).toBe(url);
+        expect(state.sequence).toBe(finish.sequence);
+        expect(state.documentEpoch).toBe(finish.documentEpoch);
+        expect(state.documentEpoch).toBe(history.filter((event) => event.phase === "committed").length);
+        expect(state.loading).toBe(false);
+        expect(state.navigationId).toBe(0);
+        expect(state.rendererGone).toBe(false);
+        expect(view.getLifecycleState(), "repeat read").toEqual(state);
+        if (previous) {
+          expect(state.sequence).toBeGreaterThan(previous.sequence);
+          expect(state.documentEpoch).toBe(previous.documentEpoch + 1);
+        }
+        log(`View ${view.id} finished ${url} at sequence ${state.sequence}, epoch ${state.documentEpoch}`);
+        return state;
+      };
+
+      try {
+        const firstWindow = await createWindow({ url: page + "first", activate: false });
+        const first: BrowserView = firstWindow.webview;
+        const second: BrowserView = (await createWindow({ url: page + "second", activate: false })).webview;
+        expect(first.id === second.id, "distinct views").toBe(false);
+        const firstState = await checkDocument(first, page + "first");
+        const secondState = await checkDocument(second, page + "second");
+
+        first.loadURL(page + "next");
+        const next = await checkDocument(first, page + "next", firstState);
+        expect(second.getLifecycleState(), "sibling after navigation").toEqual(secondState);
+
+        firstWindow.close();
+        const closed = await waitFor(first, "destroyed");
+        expect(closed.at(-1)!.sequence).toBeGreaterThan(next.sequence);
+        expect(first.getLifecycleState()).toBeNull();
+        expect(second.getLifecycleState(), "sibling after removal").toEqual(secondState);
+        second.loadURL(page + "survivor");
+        await checkDocument(second, page + "survivor", secondState);
+      } finally {
+        unsubscribe();
+      }
+    },
+  }),
+
   defineTest({
     name: "loadURL",
     category: "Navigation",

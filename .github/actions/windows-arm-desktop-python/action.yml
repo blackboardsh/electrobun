@@ -1,0 +1,46 @@
+name: Cache desktop Python for Windows ARM64
+description: Reuse the x64 interpreter needed by pywinpty on hosted Windows ARM64
+inputs:
+  seed:
+    description: Populate the default branch cache from actions/setup-python
+    default: 'false'
+outputs:
+  version:
+    description: Exact version for the caller's standard setup-python step
+    value: ${{ steps.plan.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      if: runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'ARM64'
+      shell: pwsh
+      run: node "$env:GITHUB_ACTION_PATH/cache.mjs" plan
+    - id: cache
+      if: steps.plan.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        key: ${{ steps.plan.outputs.key }}
+        path: ${{ steps.plan.outputs.archive }}
+        lookup-only: ${{ inputs.seed == 'true' }}
+    # The caller always runs setup-python, which installs normally on a miss.
+    - if: inputs.seed != 'true' && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit == 'true'
+      shell: pwsh
+      run: node "$env:GITHUB_ACTION_PATH/cache.mjs" restore
+    - id: python
+      if: inputs.seed == 'true' && github.ref == 'refs/heads/main' && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ steps.plan.outputs.version }}
+        architecture: x64
+    - id: pack
+      if: steps.python.outcome == 'success'
+      shell: pwsh
+      env:
+        PYTHON_EXE: ${{ steps.python.outputs.python-path }}
+      run: node "$env:GITHUB_ACTION_PATH/cache.mjs" pack
+    - if: inputs.seed == 'true' && github.ref == 'refs/heads/main' && steps.pack.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        key: ${{ steps.plan.outputs.key }}
+        path: ${{ steps.plan.outputs.archive }}

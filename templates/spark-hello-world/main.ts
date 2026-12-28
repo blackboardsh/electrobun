@@ -1,6 +1,6 @@
 import { setup } from "./cube"
 export { frame } from "./cube"
-import { window, size as windowSize, tray, trayItem, trayCheckbox, signal } from "electrobun"
+import { window, size as windowSize, tray, trayItem, trayCheckbox, signal, text } from "electrobun"
 
 let count: i32 = 0
 let dark = false
@@ -18,6 +18,7 @@ export function start(): void {
 function updateTheme(): void {
   trayCheckbox("Dark Mode", "toggleDark", dark)
   signal("dark", dark ? 1 : 0)
+  text("theme", dark ? "Light mode" : "Dark mode")
 }
 
 export function toggleDark(): void {

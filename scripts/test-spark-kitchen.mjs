@@ -108,6 +108,7 @@ try {
       const checks = readFileSync(source, 'utf8')
       source = join(temp, 'tabs.ts')
       writeFileSync(source, app.replace('export function start()', 'function interactiveStart()') + '\n' + checks)
+      copyFileSync(new URL('artwork.ts', template), join(temp, 'artwork.ts'))
       for (const file of ['view.html', 'style.css']) copyFileSync(new URL(file, template), join(resources, file))
       for (const page of ['left', 'right', 'detail']) writeFileSync(
         join(resources, 'app/views/mainview', page + '.html'),
@@ -132,6 +133,7 @@ try {
       env.DYLD_INSERT_LIBRARIES = dylib
     }
     const executable = webOnly ? join(bin, 'hop-ui' + suffix) : runner
+    console.log('Spark Kitchen starting', fixture)
     const { stderr } = await promisify(execFile)(executable, ['--kitchen-test'], {
       cwd: bin, env,
       timeout: 45000, killSignal: 'SIGKILL',
@@ -148,6 +150,12 @@ try {
       assert.ok(stderr.includes('Spark hit test passed: Web chrome: ' + state + '\n'), stderr)
     }
     console.log(fixture, 'passed')
+  }
+  if (process.argv.includes('--relaunch-check')) {
+    const relaunch = fileURLToPath(new URL('../package/src/hop/native/test-relaunch.mjs', import.meta.url))
+    for (const mode of process.argv.includes('--release-fast') ? [[], ['--release-fast']] : [[]]) {
+      execFileSync(process.execPath, [relaunch, kit, ...mode], { stdio: 'inherit', timeout: 120000 })
+    }
   }
   await testSparkRays({ temp, kit, resources, bin, suffix })
   console.log('Spark Kitchen passed')

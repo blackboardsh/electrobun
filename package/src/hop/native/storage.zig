@@ -9,16 +9,52 @@ const permissions: Dir.Permissions = if (os == .windows) .default_dir else .from
 var identity: ?eb.AppInfo = null;
 var grants: std.StringHashMapUnmanaged(bool) = .empty;
 
+// The SDK requests the byte count (4), allocates guest memory, then copies
+// the names (5). Keep at most one result on the guest event thread. Copy
+// the path as well: guest allocations can move memory between the calls.
+const Listing = struct {
+    path: []const u8,
+    names: []const u8,
+};
+var pending_listing: ?Listing = null;
+
+pub fn discardListing() void {
+    const snapshot = pending_listing orelse return;
+    pending_listing = null;
+    a.free(snapshot.path);
+    a.free(snapshot.names);
+}
+
 pub fn configure(info: eb.AppInfo) void {
+    discardListing();
     identity = info;
 }
 pub fn grant(path: []const u8, is_directory: bool) !void {
+    discardListing();
     if (!std.fs.path.isAbsolute(path)) return error.InvalidFile;
     const entry = try grants.getOrPut(a, path);
     if (!entry.found_existing) {
         errdefer _ = grants.remove(path);
         entry.key_ptr.* = try a.dupe(u8, path);
         entry.value_ptr.* = is_directory;
+    }
+}
+
+// A failed multi-selection must never grant a subset of the paths. Preserve
+// earlier grants, including duplicates that appear in the same selection.
+pub fn grantSelection(paths: []const []const u8, folders: bool) !void {
+    var added: [256]u8 = undefined;
+    if (paths.len > added.len) return error.TooManyFiles;
+    var count: usize = 0;
+    errdefer for (added[0..count]) |index| {
+        const entry = grants.fetchRemove(paths[index]).?;
+        a.free(entry.key);
+    };
+    for (paths, 0..) |path, i| {
+        if (grants.contains(path)) continue;
+        try grant(path, folders);
+        added[count] = @intCast(i);
+        count += 1;
     }
 }
 
@@ -131,6 +167,10 @@ pub fn resolveShellFile(alloc: std.mem.Allocator, path: []const u8, trash: bool)
 }
 
 pub fn access(op: i32, path: []const u8, bytes: []u8) !i32 {
+    // Any intervening file operation, including another size request,
+    // supersedes the last snapshot. A malformed copy consumes it too.
+    if (op != 5) discardListing();
+    defer if (op == 5) discardListing();
     if (op < 0 or op > 5 or bytes.len > max_bytes) return error.InvalidRequest;
     const io = eb.defaultIo();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -143,19 +183,36 @@ pub fn access(op: i32, path: []const u8, bytes: []u8) !i32 {
     var dir = try parent(loc, listing, op == 2);
     defer dir.close(io);
     if (listing) {
+        // Always recheck the grant and open the directory without following
+        // symlinks. Standalone copy calls still enumerate as before.
+        if (op == 5) {
+            if (pending_listing) |snapshot| {
+                if (std.mem.eql(u8, snapshot.path, path)) {
+                    if (bytes.len != snapshot.names.len) return error.Changed;
+                    @memcpy(bytes, snapshot.names);
+                    return @intCast(bytes.len);
+                }
+            }
+        }
         var it = dir.iterate();
         var result: std.ArrayList(u8) = .empty;
+        defer result.deinit(a);
         while (try it.next(io)) |entry| {
             if (entry.kind != .file or !valid(entry.name)) continue;
             if (result.items.len + entry.name.len + 1 > max_bytes) return error.TooLarge;
-            if (result.items.len > 0) try result.append(alloc, '\n');
-            try result.appendSlice(alloc, entry.name);
+            if (result.items.len > 0) try result.append(a, '\n');
+            try result.appendSlice(a, entry.name);
         }
-        if (op == 5) {
+        const size = result.items.len;
+        if (op == 4) {
+            const key = try a.dupe(u8, path);
+            errdefer a.free(key);
+            pending_listing = .{ .path = key, .names = try result.toOwnedSlice(a) };
+        } else {
             if (result.items.len != bytes.len) return error.Changed;
             @memcpy(bytes, result.items);
         }
-        return @intCast(result.items.len);
+        return @intCast(size);
     }
     if (op == 3) {
         try dir.deleteFile(io, name);
@@ -177,16 +234,25 @@ pub fn access(op: i32, path: []const u8, bytes: []u8) !i32 {
     return @intCast(try f.readPositionalAll(io, bytes, 0));
 }
 
+pub fn resetTestGrants() void {
+    if (!@import("builtin").is_test) @compileError("test only");
+    shutdown();
+}
+
+pub fn shutdown() void {
+    identity = null;
+    discardListing();
+    var iter = grants.keyIterator();
+    while (iter.next()) |key| a.free(key.*);
+    grants.deinit(a);
+    grants = .empty;
+}
+
 test "picker grants cover only selected files or descendants of an explicitly selected directory" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    defer {
-        var iter = grants.keyIterator();
-        while (iter.next()) |key| a.free(key.*);
-        grants.deinit(a);
-        grants = .empty;
-    }
+    defer resetTestGrants();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -199,6 +265,9 @@ test "picker grants cover only selected files or descendants of an explicitly se
     try tmp.dir.writeFile(t.io, .{ .sub_path = "selected.txt", .data = "text" });
     try t.expectError(error.Denied, access(0, leaf, &.{}));
     try grant(leaf, false);
+    // Roll back only new grants, even when a failing selection has duplicates.
+    try t.expectError(error.InvalidFile, grantSelection(&.{ leaf, sibling, sibling, "relative" }, false));
+    try t.expect(!grants.contains(sibling));
     try t.expectEqual(4, try access(0, leaf, &.{}));
     try t.expectError(error.Denied, access(3, leaf, &.{}));
     try t.expectError(error.Denied, resolveShellFile(alloc, leaf, true));
@@ -228,4 +297,48 @@ test "resolving a standard folder does not grant access to its contents" {
     try std.testing.expect(std.fs.path.isAbsolute(name));
     try std.testing.expectError(error.Denied, access(4, name, &.{}));
     try std.testing.expectError(error.UnknownFolder, systemPath(arena.allocator(), "../"));
+}
+
+test "listFiles consumes one exact snapshot then sees subsequent filesystem changes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    defer resetTestGrants();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const child = try std.mem.concat(t.allocator, u8, &.{ root, "/child" });
+    defer t.allocator.free(child);
+    try tmp.dir.createDir(t.io, "child", .default_dir);
+    try grant(root, true);
+    var out: [3]u8 = undefined;
+    try t.expectEqual(0, try access(4, root, &.{}));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "one", .data = "" });
+    try t.expectEqual(0, try access(5, root, &.{}));
+    try t.expectEqual(3, try access(4, root, &.{}));
+    try tmp.dir.deleteFile(t.io, "one");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two", .data = "" });
+    try t.expectEqual(3, try access(5, root, &out));
+    try t.expectEqualStrings("one", &out);
+    try t.expect(pending_listing == null);
+    try t.expectEqual(3, try access(5, root, &out));
+    try t.expectEqualStrings("two", &out);
+
+    _ = try access(4, root, &.{});
+    try t.expectError(error.Changed, access(5, root, out[0..2]));
+    try t.expect(pending_listing == null);
+    _ = try access(4, root, &.{});
+    try t.expectEqual(0, try access(5, child, &.{}));
+    try t.expect(pending_listing == null);
+    _ = try access(4, root, &.{});
+    try t.expectEqual(0, try access(4, child, &.{}));
+    try t.expectEqual(3, try access(5, root, &out));
+    try t.expectEqualStrings("two", &out);
+    _ = try access(4, root, &.{});
+    try t.expectError(error.InvalidPath, access(3, root, &.{}));
+    try t.expect(pending_listing == null);
+    _ = try access(4, root, &.{});
+    const removed = grants.fetchRemove(root).?;
+    defer a.free(removed.key);
+    try t.expectError(error.Denied, access(5, root, &out));
+    try t.expect(pending_listing == null);
 }

@@ -63,6 +63,7 @@ test("Kitchen resolves tasks and SDK types through Hutch", () => {
 		"test:odin-window-size-observation",
 		"test:rust-webview-observations",
 		"test:tooling",
+		"test:tooling:release-vm",
 		"test:zig-webview-observations",
 	]);
 	for (const command of [

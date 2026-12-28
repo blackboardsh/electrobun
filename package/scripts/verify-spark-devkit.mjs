@@ -2,19 +2,24 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { componentFiles } from "./stage-zig-sdk.mjs";
+import { componentFiles, zigSdkFiles } from "./stage-zig-sdk.mjs";
 import { msvcEnvironment } from "./windows-msvc-environment.mjs";
 
 // The Zig host opens the core and the GPU UI host resolves its own symbols
 // from the native wrapper. Inspect both without loading either library.
+const supervisor = { win: "ElectrobunSidecars.dll", linux: "libElectrobunSidecars.so", macos: "libElectrobunSidecars.dylib" };
+const sidecarExports = ["Start", "Read", "Write", "Ready", "CloseInput", "Wait", "Cancel", "Release", "Shutdown"]
+	.map(method => "electrobunSidecar" + method);
 const core = [
+	...sidecarExports,
 	"electrobun_core_run_main_thread", "setWebviewHostTransportEnabled",
 	"createWindow", "createWGPUView", "setWGPUViewFrame", "getWindowContentSize",
 	"resizeWebview", "webviewFocus", "webviewSetHidden", "webviewSetPassthrough",
 ];
 const wrapper = [
 	"initWGPUView", "initWebview", "uiRunOnMainThread", "wgpuViewSetUIDestroyHandler",
-	"wgpuViewSetUIHandlers", "wgpuViewRequestFrame", "wgpuViewSetImeRect", "wgpuViewGetMetrics",
+	"wgpuViewSetUIHandlers", "wgpuViewSetUIMotionHandler",
+	"wgpuViewRequestFrame", "wgpuViewRequestFrameAfter", "wgpuViewSetImeRect", "wgpuViewGetMetrics",
 	"wgpuViewGetNativeHandle", "wgpuViewBeginWindowDrag", "uiSetCursor",
 ];
 const extras = {
@@ -24,7 +29,7 @@ const extras = {
 };
 const options = { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true };
 
-export function verifySparkExports(root, { target: { os, arch }, layout: { runtime } },
+export function verifySparkExports(root, { target: { os, arch }, layout: { runtime }, sidecarOwnerVersion },
 	inspect = execFileSync, windowsEnvironment = msvcEnvironment) {
 	const dll = os === "win" && { ...options, env: windowsEnvironment({ arch }) };
 	function check(file, required) {
@@ -46,6 +51,8 @@ export function verifySparkExports(root, { target: { os, arch }, layout: { runti
 		if (missing.length) throw Error(file + " missing Spark exports: " + missing.join(", "));
 	}
 	check(runtime.coreLibrary, core);
+	check(supervisor[os], sidecarOwnerVersion === 1 ? [...sidecarExports,
+		"electrobunSidecarOwnerPrepareV1", "electrobunSidecarOwnerRunV1", "electrobunSidecarOwnerStopV1"] : sidecarExports);
 	for (const file of new Set([runtime.nativeWrapper, runtime.nativeWrapperCef])) {
 		check(file, [...wrapper, ...extras[os]]);
 	}
@@ -60,6 +67,7 @@ export function verifySparkFiles(root, manifest) {
 	const src = fileURLToPath(new URL("../src", import.meta.url));
 	const suffix = manifest.target.os === "win" ? ".exe" : "";
 	const entries = new Set([runtime.coreLibrary, runtime.nativeWrapper, runtime.nativeWrapperCef,
+		supervisor[manifest.target.os], "spark-worker" + suffix,
 		"hop" + suffix, "hop-ui" + suffix, "hop-fast" + suffix, "hop-ui-fast" + suffix, "hop-compiler.mjs"]);
 	function source(from, file) {
 		if (!readFileSync(join(src, from)).equals(readFileSync(join(root, file)))) {
@@ -69,7 +77,7 @@ export function verifySparkFiles(root, manifest) {
 	}
 	source("hop/native/spark-bundle.mjs", "spark-bundle.mjs");
 	for (const name of aotTools) source("hop/native/aot/" + name, "spark-aot/" + name);
-	source("sdks/zig/electrobun.zig", zig.root + "/electrobun.zig");
+	for (const name of zigSdkFiles) source("sdks/zig/" + name, zig.root + "/" + name);
 	for (const name of componentFiles) source("hop/native/" + name, zig.root + "/spark-native/" + name);
 	for (const path of readdirSync(join(src, "ui-core/src"), { recursive: true })) {
 		const name = path.replaceAll("\\", "/");

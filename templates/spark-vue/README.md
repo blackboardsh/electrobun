@@ -1,6 +1,8 @@
 # Vue · Spark
 
-The main process runs Spark. The system webview loads the local Vite bundle. Use `hutch run dev:hmr` for live edits in `src/mainview`.
+Try a reactive Vue counter in a desktop webview and edit its single-file component.
+
+Spark runs the main process. The system webview loads the local Vite bundle. Use `hutch run dev:hmr` for live edits in `src/mainview`.
 
 Run `hutch run install` once to install dependencies. Run `hutch run dev` to launch and `hutch run build` to package.
 

@@ -38,9 +38,9 @@ describe("Windows profile path source contract", () => {
 
 	test("opens views resources and ASAR archives through wide filesystem paths", () => {
 		expect(wrapper).toContain('#include "../shared/windows_resource_paths.h"');
-		expect(wrapper).toContain(
-			"static AsarArchive* open(const std::filesystem::path& path)",
-		);
+		for (const path of ["widePath", "asarPath"]) {
+			expect(wrapper).toContain(`electrobun::windowsExtendedLengthPath(${path})`);
+		}
 		expect(wrapper).toContain("electrobun::windowsResourcesDirectory()");
 		expect(wrapper).toContain("electrobun::readWindowsBinaryFile(");
 		expect(resourceHelper).toContain("getModuleFileNameWide()");

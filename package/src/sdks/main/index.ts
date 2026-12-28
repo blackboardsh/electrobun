@@ -1,4 +1,6 @@
 import electobunEventEmmitter from "./events/eventEmitter";
+import { WindowState } from "./core/WindowState";
+export type { WindowMode, WindowPlacement } from "./core/WindowState";
 import { BrowserWindow, type WindowOptionsType } from "./core/BrowserWindow";
 import {
 	BrowserView,
@@ -7,6 +9,9 @@ import {
 } from "./core/BrowserView";
 import { GpuWindow, type GpuWindowOptionsType } from "./core/GpuWindow";
 import { WGPUView, type WGPUViewOptions } from "./core/WGPUView";
+export type { TrayBoundsResult, TrayClick, TrayClickHandler, TrayMenuPosition, TrayMenuTrigger, TrayStatus } from "./proc/trayControls";
+import { NativeImage } from "./core/NativeImage";
+export type { NativeImageFormat, NativeImageInfo, NativeImageDecodeOptions } from "./core/NativeImage";
 import { Tray, type TrayOptions } from "./core/Tray";
 import * as ApplicationMenu from "./core/ApplicationMenu";
 import * as ContextMenu from "./core/ContextMenu";
@@ -19,6 +24,9 @@ import {
 	type UpdateStatusDetails,
 } from "./core/Updater";
 import * as Utils from "./core/Utils";
+import { Sidecar, SidecarError } from "./core/Sidecar";
+export type { SidecarOptions, SidecarExit, SidecarStatus } from "./core/Sidecar";
+export { encodeSidecarFrame, SidecarFrameDecoder, SidecarRPC, SidecarRPCError, type SidecarFrame } from "./core/SidecarProtocol";
 import type {
 	MessageBoxOptions,
 	MessageBoxResponse,
@@ -38,7 +46,7 @@ import WGPU from "./webGPU";
 import webgpu from "./webgpuAdapter";
 import type { ElectrobunConfig } from "../../config/ElectrobunConfig";
 import type { WindowsWebView2Permission } from "../../config/windowsPermissions";
-import { GlobalShortcut, Screen, Session, WGPUBridge } from "./proc/native";
+import { GlobalShortcut, Screen, Power, SystemAppearance, Secrets, Session, WGPUBridge } from "./proc/native";
 import type {
 	Display,
 	Rectangle,
@@ -52,7 +60,26 @@ import type {
 import { BuildConfig, type BuildConfigType } from "./core/BuildConfig";
 import { Insights, type InsightsConfig, type InsightsProperties } from "./core/Insights";
 import { Installation } from "./core/Installation";
-import { bridge, hasFFI } from "./proc/native";
+import { bridge, hasFFI, launchAPI } from "./proc/native";
+import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
+export type { WebviewDownloadEvent, WebviewDownloadHandler, DownloadStatus, DownloadSaveOptions } from "./proc/webviewDownloads";
+export type { WebviewResourceRequest, WebviewResourceResponse, WebviewResources } from "./proc/webviewResources";
+export type { WebviewPolicy, WebviewGrant, WebviewRequestContext, WebviewMethod } from "./proc/webviewPolicy";
+export type {
+	WebviewPageSettings, WebviewOutputCapabilities, WebviewPrintOptions, WebviewPrintResult,
+	WebviewPDFOptions, WebviewPNGOptions, WebviewExportResult,
+} from "./proc/webviewOutput";
+export type { WebviewLifecycleEvent, WebviewLifecycleHandler, WebviewLifecycleState } from "./proc/webviewLifecycle";
+export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "./proc/clipboard";
+export type { NetworkRule, SessionNetworkOptions, NetworkStatus, NetworkSnapshotResult } from "./proc/sessionNetwork";
+export type { SecretResult, SecretStatus } from "./proc/secrets";
+export type { PowerEvent, PowerState, SleepInhibitorKind, SleepInhibitorResult } from "./proc/power";
+export type { SystemAppearanceSnapshot } from "./proc/systemAppearance";
+export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
+export type { FileDragAction, FileDragResult, FileDropEvent, FileDropStatus } from "./proc/fileDrag";
+export type { SaveAsOptions, SaveAsResult } from "./proc/saveAs";
+export type { LifecycleStatus, LoginItemResult, LoginItemState } from "./proc/lifecycle";
+export { InstanceError, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 
 // Carrot boot state — populated from __bunnyCarrotBootstrap injected by Bunny Ears
 let _carrotManifest: Record<string, unknown> | null = null;
@@ -139,6 +166,17 @@ export const Carrots = {
 	},
 };
 
+function onAppEvent(name: "launch", handler: (payload: LaunchEvent) => void): () => void;
+function onAppEvent(name: "second-instance", handler: (payload: SecondInstance) => void): () => void;
+function onAppEvent(name: "open-url", handler: (payload: { url: string }) => void): () => void;
+function onAppEvent(name: string, handler: (payload: unknown) => void): () => void;
+function onAppEvent(name: string, handler: (payload: any) => void) {
+	if (bridge) return isLaunchEvent(name) ? () => {} : bridge.on(name, handler);
+	const listener = (event: { data: unknown }) => handler(event.data);
+	electobunEventEmmitter.on(name, listener);
+	return () => { electobunEventEmmitter.off(name, listener); };
+}
+
 export const app = {
 	/** Read this app profile's persisted install ID without enabling Insights or making a request.
 	 * Suitable for a copy action in About, Help, or app settings. Returns null when
@@ -147,13 +185,14 @@ export const app = {
 	getInstallationId(): string | null {
 		return Installation.getId();
 	},
-	on(name: string, handler: (payload: unknown) => void) {
-		if (bridge) {
-			return bridge.on(name, handler);
-		}
-		electobunEventEmmitter.on(name, (e: { data: unknown }) => handler(e.data));
-		return () => {};
-	},
+	on: onAppEvent,
+	get launchEventsAvailable() { return launchAPI.available; },
+	/** True for the primary, false after forwarding. Never exits automatically. */
+	claimInstance(options: InstanceOptions): boolean { return launchAPI.claim(options); },
+	releaseInstance(): void { launchAPI.release(); },
+	getLoginItem: Utils.getLoginItem,
+	setLoginItem: Utils.setLoginItem,
+	relaunch: Utils.relaunch,
 	quit() {
 		Utils.quit();
 	},
@@ -264,13 +303,17 @@ export {
 	createRPC,
 	defineElectrobunRPC,
 	BrowserWindow,
+	WindowState,
 	BrowserView,
 	GpuWindow,
 	WGPUView,
+	NativeImage,
 	Tray,
 	Updater,
 	Insights,
 	Utils,
+	Sidecar,
+	SidecarError,
 	ApplicationMenu,
 	ContextMenu,
 	Dock,
@@ -280,6 +323,9 @@ export {
 	webgpu,
 	GlobalShortcut,
 	Screen,
+	Power,
+	SystemAppearance,
+	Secrets,
 	Session,
 	WGPUBridge,
 
@@ -290,18 +336,25 @@ export {
 const Electrobun = {
 	app,
 	BrowserWindow,
+	WindowState,
 	BrowserView,
 	GpuWindow,
 	WGPUView,
+	NativeImage,
 	Tray,
 	Updater,
 	Insights,
 	Utils,
+	Sidecar,
+	SidecarError,
 	ApplicationMenu,
 	ContextMenu,
 	Dock,
 	GlobalShortcut,
 	Screen,
+	Power,
+	SystemAppearance,
+	Secrets,
 	Session,
 	WGPUBridge,
 

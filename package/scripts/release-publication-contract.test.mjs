@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { matchesGlob } from "node:path/posix";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
@@ -51,7 +52,7 @@ function validatePublicationContract(source) {
 		"workflow permissions must default to read-only contents",
 	);
 	const checkoutSteps = stepsUsingPattern(source, /^actions\/checkout@/);
-	assert.equal(checkoutSteps.length, 7, "every release job checkout is audited");
+	assert.equal(checkoutSteps.length, 8, "audit every release checkout including the legacy desktop helper");
 	for (const checkout of checkoutSteps) {
 		assert.match(checkout, /^      - uses: actions\/checkout@\S+$/m);
 		assert.match(
@@ -627,6 +628,7 @@ test("contract rejects mutable Kitchen publication before the npm gate", () => {
 function validateReleaseTestGates(source) {
 	const release = job(source, "release");
 	const managed = job(source, "managed-services");
+	const windowsCore = job(source, "windows-core");
 	const build = job(source, "build");
 	const vm = job(source, "test-vm");
 	const uiCore = job(source, "ui-core");
@@ -640,6 +642,9 @@ function validateReleaseTestGates(source) {
 	assert.ok(dependencies(release).includes("build"));
 	assert.ok(dependencies(release).includes("managed-services"), "publication must wait for managed client contracts");
 	assert.ok(dependencies(build).includes("managed-services"), "SDK builds must wait for the early managed gate");
+	assert.ok(dependencies(build).includes("windows-core"), "Windows ARM must receive the matching Core fixtures");
+	assert.match(windowsCore, /uses: \.\/\.github\/workflows\/windows-core-sync\.yml/);
+	assert.doesNotMatch(windowsCore, /^    (?:if|continue-on-error):/m);
 	assert.ok(dependencies(vm).includes("managed-services"), "VM tests must wait for the early managed gate");
 	assert.ok(dependencies(release).includes("test-vm"), "publication must wait for VM tests");
 	assert.ok(dependencies(release).includes("ui-core"), "publication must wait for UI engine tests");
@@ -664,6 +669,7 @@ function validateReleaseTestGates(source) {
 		assert.ok(managed.includes(`platform: ${platform}`), `managed contracts retain ${platform} coverage`);
 	}
 	assert.equal(vm.match(/^      ref: (.+)$/m)?.[1], buildRef, "VM tests must build the same release ref");
+	assert.equal(windowsCore.match(/^      ref: (.+)$/m)?.[1], buildRef, "Core fixtures must build the same release ref");
 	assert.equal(uiCore.match(/^      ref: (.+)$/m)?.[1], buildRef, "UI engine tests must test the same release ref");
 	assert.equal(warren.match(/^      ref: (.+)$/m)?.[1], buildRef, "Warren tests must test the same release ref");
 	assert.match(smoke, /version: \$\{\{ github\.event\.inputs\.tag \|\| github\.ref_name \}\}/);
@@ -675,6 +681,19 @@ test("release test gates and post-publication desktop smoke use the release bein
 	assert.ok(selectedRef);
 	assert.throws(() => validateReleaseTestGates(workflow.replace(selectedRef,
 		"          ref: main")), { code: "ERR_ASSERTION" }, "managed tests cannot accidentally validate the branch instead of the requested release");
+});
+
+test("Spark relaunch runs both optimization modes with the vendored compiler on every release host", () => {
+	const build = job(workflow, "build");
+	const zig = "${{ github.workspace }}/package/vendors/zig/zig";
+	for (const [target, suffix] of [
+		["", "${{ runner.os == 'Windows' && '.exe' || '' }}"],
+		["Linux ", ""],
+	]) {
+		const step = namedStep(build, `Test Spark Kitchen with the ${target}release devkit`);
+		assert.equal(step.match(/^          ZIG: (.+)$/m)?.[1], zig + suffix);
+		assert.match(step, /test-spark-kitchen\.mjs .*--release-fast\b.*--relaunch-check\b/);
+	}
 });
 
 test("release tests have one automatic entry point and local updater checks retain host contracts", () => {
@@ -695,6 +714,31 @@ test("release tests have one automatic entry point and local updater checks reta
 	assert.match(updater, /node --test [^&]*scripts\/updater-lifecycle-host\.test\.mjs/);
 });
 
+test("both mobile probes follow the browser kit and keep platform smoke scripts separate", () => {
+	for (const platform of ["android", "ios"]) {
+		const filename = `.github/workflows/mobile-${platform}-probe.yml`;
+		const workflow = readFileSync(new URL("../../" + filename, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+		const paths = workflow.match(/^on:\n  push:\n    branches: \[prototype\/mobile-combined\]\n    paths:\n((?:      .+\n)+)/m);
+		assert.ok(paths, `${platform} probe must stay on the mobile branch`);
+		const patterns = [...paths[1].matchAll(/^      - '([^']+)'$/gm)].map(match => match[1]);
+		const triggers = file => patterns.some(pattern => matchesGlob(file, pattern));
+		for (const file of [
+			filename, "package/src/mobile/stage.mjs", "package/src/mobile/native/mobile.h",
+			"package/src/ui-core/src/render/ui.wgsl", "package/src/ui-core/src/browser.zig",
+			"package/src/ui-core/build-browser.sh", "package/src/ui-core/testdata/fonts/Roboto-Subset.ttf",
+			"package/src/browser/hop/compiler.js", "package/src/browser/hop/package-lock.json",
+			"package/src/browser/gpu-ui/surface.js", "package/src/sdks/hop/index.ts",
+			"package/scripts/stage-spark-sdk.mjs", "package/package.json", "templates/hop-catalog.mjs",
+			"templates/spark-bunny/view.html", "templates/spark-mobile-notes/icon.png",
+			"templates/mobile-zig/electrobun.config.ts", "templates/mobile-rust/electrobun.config.ts",
+		]) assert.ok(triggers(file), `${platform} probe misses ${file}`);
+		assert.equal(triggers("package/src/mobile/android/smoke.sh"), platform === "android");
+		assert.equal(triggers("package/src/mobile/ios/smoke.mjs"), platform === "ios");
+		assert.ok(!triggers("package/src/native/win/nativeWrapper.cpp"));
+		assert.ok(!triggers("templates/spark-bunny/README.md"));
+	}
+});
+
 test("the reusable Warren gate runs DOM and browser regressions on the requested release ref", () => {
 	const warren = readFileSync(new URL("../../.github/workflows/warren.yml", import.meta.url), "utf8");
 	assert.match(warren, /workflow_call:\n    inputs:\n      ref:/);
@@ -710,7 +754,9 @@ test("test gate contract rejects early publication or premature desktop smoke", 
 		["needs: [managed-services, build, test-vm, ui-core, warren]", "needs: [managed-services, build, ui-core, warren]"],
 		["needs: [managed-services, build, test-vm, ui-core, warren]", "needs: [managed-services, build, test-vm, warren]"],
 		["needs: [managed-services, build, test-vm, ui-core, warren]", "needs: [managed-services, build, test-vm, ui-core]"],
-		["  build:\n    needs: [managed-services]", "  build:"],
+		["  build:\n    needs: [managed-services, windows-core]", "  build:\n    needs: [windows-core]"],
+		["  build:\n    needs: [managed-services, windows-core]", "  build:\n    needs: [managed-services]"],
+		["  windows-core:\n", "  windows-core:\n    if: false\n"],
 		["  test-vm:\n    needs: [managed-services]", "  test-vm:"],
 		["run: hutch run test:managed-services", "run: hutch --version"],
 		["  managed-services:\n", "  managed-services:\n    continue-on-error: true\n"],
@@ -943,6 +989,40 @@ test("release keeps six artifact builds and six published desktop acceptance tar
 		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
 });
 
+test("only the Windows x64 release VM can overlap Core stress with one updater lifecycle", () => {
+	const vm = job(windowDiagnosticWorkflow, "test");
+	const condition = vm.match(/^      ELECTROBUN_WINDOWS_VM_OVERLAP: (.+)$/m)?.[1];
+	const matrix = vm.match(/^        include: (.+)$/m)?.[1];
+	assert.ok(condition);
+	assert.ok(matrix);
+	for (const inputs of [{}, { release_validation: false }, { release_validation: true }]) {
+		const enabled = Array.from(evaluateWorkflowExpression(matrix, { inputs }))
+			.filter(target => evaluateWorkflowExpression(condition, { inputs, matrix: target }) === "1")
+			.map(({ runner, arch }) => [runner, arch]);
+		assert.deepEqual(enabled, inputs.release_validation ? [["windows-2022", "x64"]] : []);
+	}
+});
+
+test("only paired release VMs delegate callback fixtures to all six mandatory release builds", () => {
+	assert.match(job(workflow, "test-vm"), /^      callback_tests_in_build: true$/m);
+	assert.match(windowDiagnosticWorkflow,
+		/callback_tests_in_build:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	const selection = job(windowDiagnosticWorkflow, "test").match(/^      ELECTROBUN_CALLBACK_TESTS_IN_BUILD: (.+)$/m)?.[1];
+	assert.ok(selection);
+	for (const inputs of [{}, { release_validation: true }, { callback_tests_in_build: true }]) {
+		assert.equal(evaluateWorkflowExpression(selection, { inputs }), "0");
+	}
+	assert.equal(evaluateWorkflowExpression(selection, {
+		inputs: { release_validation: true, callback_tests_in_build: true },
+	}), "1");
+	const build = job(workflow, "build");
+	for (const name of ["Rust", "Go", "Zig"]) {
+		const step = namedStep(build, `Test ${name} Kitchen callback isolation`);
+		assert.match(step, /^        working-directory: kitchen$/m);
+		assert.equal(step.match(/^        run: (.+)$/m)?.[1], `node scripts/test-${name.toLowerCase()}-webview-observations.mjs`);
+	}
+});
+
 test("release runs three primary VM suites while standalone full matrices remain available", () => {
 	assert.match(windowDiagnosticWorkflow,
 		/release_validation:\n        description: [^\n]+\n        type: boolean\n        default: false/);
@@ -1043,6 +1123,70 @@ test("secondary architecture checks reuse each release build and preserve deskto
 	}
 });
 
+test("Windows desktop setup opts in only on the intended disposable runners in their original shell", () => {
+	const sourceSmoke = readFileSync(new URL("../../.github/workflows/source-desktop-smoke.yml", import.meta.url), "utf8");
+	for (const [source, release, standalone] of [
+		[workflow, true, false], [windowDiagnosticWorkflow, false, false],
+		[publishedSmokeWorkflow, false, false], [sourceSmoke, false, true],
+	]) {
+		const step = namedStep(source, release ? "Prepare secondary Windows desktop shell" : "Prepare Windows desktop shell");
+		assert.equal(step.match(/^        if: (.+)$/m)[1],
+			release ? "matrix.platform == 'win32' && matrix.arch == 'arm64'" : "runner.os == 'Windows'");
+		assert.equal(step.match(/^        shell: (.+)$/m)[1],
+			standalone ? "powershell" : "node scripts/ci-desktop-shell.mjs {0} 120");
+		assert.doesNotMatch(step, /working-directory:|continue-on-error:/);
+		assert.match(step, /^[ \t]+& \.\/scripts\/prepare-windows-desktop\.ps1$/m);
+		assert.doesNotMatch(source, /DisablePrivacyExperience|UserOOBEBroker|Shell_TrayWnd/);
+		const profile = step.match(/^          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: (.+)$/m)[1];
+		for (const image of ["windows-11-arm", "windows-2025", "windows-2022", "unknown"]) {
+			for (const environment of ["github-hosted", "self-hosted"]) {
+				const expected = environment === "github-hosted" && (image === "windows-11-arm" || standalone && image === "windows-2025")
+					? "github" : !release && !standalone && environment === "self-hosted" && image === "windows-2022"
+						? "namespace" : "unsupported";
+				const matrix = release ? { os: image } : { runner: image };
+				assert.equal(evaluateWorkflowExpression(profile, { matrix, runner: { environment } }), expected);
+				if (expected === "namespace") {
+					const bridge = source.match(/^      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: (.+)$/m)[1];
+					assert.equal(evaluateWorkflowExpression(bridge, { matrix }), "1");
+				}
+			}
+		}
+	}
+	const script = readFileSync(new URL("../../scripts/prepare-windows-desktop.ps1", import.meta.url), "utf8");
+	const guard = script.slice(0, script.search(/New-Item|Stop-Process|SendWait|Start-Process/));
+	assert.match(guard, /\$env:GITHUB_ACTIONS -ne 'true' -or \$env:RUNNER_OS -ne 'Windows' -or/);
+	assert.match(guard, /\$profileName = \$env:ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP/);
+	assert.match(guard, /\$bridged = \$env:ELECTROBUN_WINDOWS_DESKTOP_BRIDGE -eq '1'/);
+	assert.match(guard, /-not \(\(\$profileName -eq 'github' -and -not \$bridged\) -or\s+\(\$profileName -eq 'namespace' -and \$bridged\)\)\) \{\s+throw /);
+	assert.match(script, /\$runnerSession = \(Get-Process -Id \$PID\).SessionId/);
+	assert.match(script, /UserOOBEBroker,CloudExperienceHostBroker,WWAHost .*Where-Object SessionId -eq \$runnerSession/);
+	assert.match(script, /\$setupProcesses \| Stop-Process -Force/);
+	assert.match(script, /while \(\[DesktopShell\]::FindWindow\('Shell_TrayWnd'.*\) \{\s+if \(\(Get-Date\) -gt \$deadline\) \{\s+throw /);
+});
+
+test("Windows desktop setup fetches only the pinned helper for manually selected tags missing it", () => {
+	for (const source of [job(workflow, "build"), job(windowDiagnosticWorkflow, "test")]) {
+		const checkout = stepsUsingPattern(source, /^actions\/checkout@/).find(step => step.includes("id: legacyDesktop"));
+		assert.match(checkout, /ref: \$\{\{ github\.workflow_sha \}\}/);
+		assert.match(checkout, /persist-credentials: false/);
+		assert.match(checkout, /path: \.ci-windows-desktop\s+sparse-checkout: \/scripts\/prepare-windows-desktop\.ps1\s+sparse-checkout-cone-mode: false/);
+		assert.match(source, /if \('\$\{\{ steps\.legacyDesktop\.outcome \}\}' -eq 'success'\) \{\s+& \.\/\.ci-windows-desktop\/scripts\/prepare-windows-desktop\.ps1\s+\} else \{\s+& \.\/scripts\/prepare-windows-desktop\.ps1/);
+		const condition = checkout.match(/^        if: (.+)$/m)[1];
+		for (const event_name of ["workflow_dispatch", "push"]) {
+			for (const hash of ["", "present"]) {
+				const enabled = evaluateWorkflowExpression(`\${{ ${condition} }}`, {
+					matrix: { platform: "win32", arch: "arm64" }, runner: { os: "Windows" },
+					inputs: { ref: "refs/tags/v1" }, github: { event_name }, hashFiles: file => {
+						assert.equal(file, "scripts/prepare-windows-desktop.ps1");
+						return hash;
+					},
+				});
+				assert.equal(enabled, event_name === "workflow_dispatch" && !hash);
+			}
+		}
+	}
+});
+
 test("pure release checks run once per OS while native and built-artifact gates retain both architectures", () => {
 	const build = job(workflow, "build");
 	for (const name of [
@@ -1104,6 +1248,7 @@ const namespaceRoutes = {
 	"windows-2022": "namespace-profile-win-x64",
 };
 const releaseWorkflowNames = new Set([
+	"windows-core-sync.yml",
 	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml", "spark-cross-bundle.yml", "warren.yml",
 ]);
 
@@ -1520,7 +1665,7 @@ test("Namespace cache provenance records only successful workloads and retains f
 
 test("Namespace volumes avoid duplicate archive caching and survive release cleanup", () => {
 	const build = job(workflow, "build");
-	for (const name of ["Cache CEF vendor directory", "Cache core build dependencies", "Cache process_helper binary"]) {
+	for (const name of ["Restore static CEF wrapper", "Cache core build dependencies", "Cache process_helper binary"]) {
 		const condition = namedStep(build, name).match(/^        if: (.+)$/m)[1];
 		for (const row of releaseBuildTargets) {
 			const enabled = ["macos-26", "windows-2022"].includes(row.os) ? "1" : "";
@@ -1538,20 +1683,24 @@ test("Namespace volumes avoid duplicate archive caching and survive release clea
 test("Intel image changes invalidate only its compiled CEF and process helper caches", () => {
 	const build = job(workflow, "build");
 	const format = (template, value) => template.replace("{0}", value);
-	for (const name of ["Cache CEF vendor directory", "Cache process_helper binary"]) {
-		const key = namedStep(build, name).match(/^          key: (.+)$/m)?.[1];
-		assert.ok(key);
-		const suffix = key.match(/(\$\{\{ matrix\.platform == 'darwin'[^\n]+\}\})$/)?.[1];
-		assert.ok(suffix, `${name} must distinguish the Intel image`);
-		for (const matrix of releaseBuildTargets) {
-			assert.equal(evaluateWorkflowExpression(suffix, { matrix, format }),
-				matrix.platform === "darwin" && matrix.arch === "x64" ? `-${matrix.os}` : "",
-				`${name}: unrelated targets must keep their existing cache identity`);
-		}
-		const intel = releaseBuildTargets.find(matrix => matrix.platform === "darwin" && matrix.arch === "x64");
-		assert.notEqual(evaluateWorkflowExpression(suffix, { matrix: intel, format }),
-			evaluateWorkflowExpression(suffix, { matrix: { ...intel, os: "macos-26-intel" }, format }));
+	const wrapper = namedStep(build, "Restore static CEF wrapper");
+	assert.match(wrapper, /uses: \.\/\.github\/actions\/cef-wrapper/);
+	assert.match(wrapper, /image: \$\{\{ matrix\.os \}\}/);
+	assert.match(namedStep(build, "Build for ${{ matrix.platform_name }}-${{ matrix.arch }}"),
+		/ELECTROBUN_CEF_WRAPPER_KEY: .*outputs.hit == 'true' && steps.cef-wrapper.outputs.key/);
+	const name = "Cache process_helper binary";
+	const key = namedStep(build, name).match(/^          key: (.+)$/m)?.[1];
+	assert.ok(key);
+	const suffix = key.match(/(\$\{\{ matrix\.platform == 'darwin'[^\n]+\}\})$/)?.[1];
+	assert.ok(suffix, `${name} must distinguish the Intel image`);
+	for (const matrix of releaseBuildTargets) {
+		assert.equal(evaluateWorkflowExpression(suffix, { matrix, format }),
+			matrix.platform === "darwin" && matrix.arch === "x64" ? `-${matrix.os}` : "",
+			`${name}: unrelated targets must keep their existing cache identity`);
 	}
+	const intel = releaseBuildTargets.find(matrix => matrix.platform === "darwin" && matrix.arch === "x64");
+	assert.notEqual(evaluateWorkflowExpression(suffix, { matrix: intel, format }),
+		evaluateWorkflowExpression(suffix, { matrix: { ...intel, os: "macos-26-intel" }, format }));
 	assert.doesNotMatch(namedStep(build, "Cache core build dependencies"), /matrix\.os/,
 		"pinned downloaded dependencies do not need image invalidation");
 });

@@ -1,7 +1,9 @@
+import type { TrayBoundsResult, TrayClickHandler, TrayMenuPosition, TrayMenuTrigger, TrayStatus } from "../proc/trayControls";
 import { ffi, type MenuItemConfig, type Rectangle } from "../proc/native";
 import electrobunEventEmitter from "../events/eventEmitter";
 import { VIEWS_FOLDER } from "./Paths";
 import { join } from "path";
+import { setTrayNativeImage, type NativeImage } from "./NativeImage";
 
 type NonDividerMenuItem = Exclude<
 	MenuItemConfig,
@@ -27,6 +29,7 @@ export class Tray {
 	width = 16;
 	height = 16;
 	menu: Array<MenuItemConfig> | null = null;
+	private readonly clickHandlers: Array<(event: unknown) => void> = [];
 	private menuActions: ReturnType<typeof ffi.internal.createMenuActionScope> | undefined;
 
 	constructor({
@@ -62,9 +65,16 @@ export class Tray {
 			}
 
 			this.id = trayId;
+			// A failed first creation leaves no native ID to own the menu or
+			// receive clicks. Restore only on creation, never on ordinary show.
+			if (this.menu) this.replaceMenu(this.menu, false);
+			for (const handler of this.clickHandlers) {
+				electrobunEventEmitter.on(`tray-clicked-${trayId}`, handler);
+			}
 			this.visible = true;
 			return true;
 		} catch (error) {
+			if (this.id) this.releaseNativeTray();
 			console.warn("Tray creation failed:", error);
 			console.warn(
 				"System tray functionality may not be available on this platform",
@@ -89,33 +99,90 @@ export class Tray {
 		ffi.request.setTrayTitle({ id: this.id, title });
 	}
 
+	/** Core retains a successful replacement. The caller can release the image. */
+	setNativeImage(image: NativeImage) {
+		setTrayNativeImage(this.id, image);
+		this.image = "";
+	}
+
 	setImage(imgPath: string) {
+		if (this.id) {
+			ffi.request.setTrayImage({
+				id: this.id,
+				image: this.resolveImagePath(imgPath),
+			});
+		}
 		this.image = imgPath;
-		if (!this.id) return;
-		ffi.request.setTrayImage({
-			id: this.id,
-			image: this.resolveImagePath(imgPath),
-		});
 	}
 
 	setMenu(menu: Array<MenuItemConfig>) {
-		this.menu = menu;
-		if (!this.id) return;
+		if (!this.id) {
+			this.menu = menu;
+			return;
+		}
+		this.replaceMenu(menu, false);
+	}
+
+	/** Update a live menu. Rejection preserves the previous menu and its action data. */
+	updateMenu(menu: Array<MenuItemConfig>): TrayStatus {
+		if (!this.id) return "invalid_handle";
+		if (!Array.isArray(menu)) return "invalid_argument";
+		return this.replaceMenu(menu, true);
+	}
+
+	private replaceMenu(menu: Array<MenuItemConfig>, live: boolean): TrayStatus {
 		const scope = ffi.internal.createMenuActionScope();
 		try {
 			const menuWithDefaults = menuConfigWithDefaults(menu, scope);
-			ffi.request.setTrayMenu({ id: this.id, menuConfig: JSON.stringify(menuWithDefaults) });
+			const menuConfig = JSON.stringify(menuWithDefaults);
+			if (live) {
+				const result = ffi.trayControls.updateMenu(this.id, menuConfig);
+				if (result !== "ok") return result;
+			} else {
+				ffi.request.setTrayMenu({ id: this.id, menuConfig });
+			}
+			this.menu = menu;
 			this.menuActions?.dispose();
 			this.menuActions = scope;
+			return "ok";
 		} catch (error) {
-			scope.dispose();
+			if (live) return "invalid_argument";
 			throw error;
+		} finally {
+			if (this.menuActions !== scope) scope.dispose();
 		}
 	}
 
+	setTooltip(text: string): TrayStatus {
+		return ffi.trayControls.setTooltip(this.id, text);
+	}
+
+	/** Configure detailed activation events independently of legacy tray-clicked actions. */
+	setClickHandler(handler: TrayClickHandler | null): TrayStatus {
+		return ffi.trayControls.setClickHandler(this.id, handler);
+	}
+
+	setMenuTrigger(trigger: TrayMenuTrigger): TrayStatus {
+		return ffi.trayControls.setMenuTrigger(this.id, trigger);
+	}
+
+	popupMenu(position: TrayMenuPosition = "tray"): TrayStatus {
+		return ffi.trayControls.popupMenu(this.id, position);
+	}
+
+	/** Fresh top-left logical screen bounds; unavailable for hidden trays. */
+	getVisibleBounds(): TrayBoundsResult {
+		return ffi.trayControls.getVisibleBounds(this.id);
+	}
+
+	/** Anchored popup placement clamped to the display's work area. */
+	getPopupBounds(width: number, height: number, gap = 0): TrayBoundsResult {
+		return ffi.trayControls.getPopupBounds(this.id, width, height, gap);
+	}
+
 	on(name: "tray-clicked", handler: (event: unknown) => void) {
-		const specificName = `${name}-${this.id}`;
-		electrobunEventEmitter.on(specificName, handler);
+		if (this.id) electrobunEventEmitter.on(`${name}-${this.id}`, handler);
+		this.clickHandlers.push(handler);
 	}
 
 	setVisible(visible: boolean) {
@@ -143,17 +210,27 @@ export class Tray {
 		return ffi.request.getTrayBounds({ id: this.id });
 	}
 
-	remove() {
-		console.log("Tray.remove() called for id:", this.id);
+	private releaseNativeTray() {
 		const trayId = this.id;
 		if (trayId) {
 			ffi.request.removeTray({ id: trayId });
+			for (const handler of this.clickHandlers) {
+				electrobunEventEmitter.off(`tray-clicked-${trayId}`, handler);
+			}
 		}
 		this.visible = false;
 		delete TrayMap[trayId];
 		this.menuActions?.dispose();
 		this.menuActions = undefined;
 		this.id = 0;
+	}
+
+	remove() {
+		const trayId = this.id;
+		console.log("Tray.remove() called for id:", trayId);
+		this.releaseNativeTray();
+		this.menu = null;
+		this.clickHandlers.length = 0;
 		console.log("Tray removed from TrayMap");
 	}
 

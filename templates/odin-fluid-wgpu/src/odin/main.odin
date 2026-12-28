@@ -744,6 +744,11 @@ Wgpu_Api :: struct {
 	queue_write_buffer:               Queue_Write_Buffer_Fn,
 	queue_submit:                     Queue_Submit_Fn,
 	instance_process_events:          Process_Events_Fn,
+	queue_release:                    Release_Fn,
+	shader_module_release:            Release_Fn,
+	render_pipeline_release:          Release_Fn,
+	buffer_release:                   Release_Fn,
+	render_pass_encoder_release:      Release_Fn,
 	texture_release:                  Release_Fn,
 	texture_view_release:             Release_Fn,
 	command_buffer_release:           Release_Fn,
@@ -792,6 +797,16 @@ wgpu_api_load :: proc(native: ^electrobun.WgpuNative) -> (api: Wgpu_Api, ok: boo
 	api.queue_submit = cast(Queue_Submit_Fn)p
 	p = wgpu_symbol(lib, "wgpuInstanceProcessEvents") or_return
 	api.instance_process_events = cast(Process_Events_Fn)p
+	p = wgpu_symbol(lib, "wgpuQueueRelease") or_return
+	api.queue_release = cast(Release_Fn)p
+	p = wgpu_symbol(lib, "wgpuShaderModuleRelease") or_return
+	api.shader_module_release = cast(Release_Fn)p
+	p = wgpu_symbol(lib, "wgpuRenderPipelineRelease") or_return
+	api.render_pipeline_release = cast(Release_Fn)p
+	p = wgpu_symbol(lib, "wgpuBufferRelease") or_return
+	api.buffer_release = cast(Release_Fn)p
+	p = wgpu_symbol(lib, "wgpuRenderPassEncoderRelease") or_return
+	api.render_pass_encoder_release = cast(Release_Fn)p
 	p = wgpu_symbol(lib, "wgpuTextureRelease") or_return
 	api.texture_release = cast(Release_Fn)p
 	p = wgpu_symbol(lib, "wgpuTextureViewRelease") or_return
@@ -888,6 +903,62 @@ Gpu_Pipeline :: struct {
 	instance_buffer: rawptr,
 }
 
+release_pipeline :: proc(api: Wgpu_Api, pipeline: Gpu_Pipeline) {
+	if pipeline.instance_buffer != nil { api.buffer_release(pipeline.instance_buffer) }
+	if pipeline.corner_buffer != nil { api.buffer_release(pipeline.corner_buffer) }
+	if pipeline.pipeline != nil { api.render_pipeline_release(pipeline.pipeline) }
+}
+
+Gpu_Renderer :: struct {
+	view_id, width, height: u32,
+	format, alpha_mode: u32,
+	ctx: electrobun.WgpuContext,
+	queue: rawptr,
+	pipeline: Gpu_Pipeline,
+}
+
+release_renderer :: proc(r: ^Gpu_Renderer, core: ^electrobun.Core, native: ^electrobun.WgpuNative, api: Wgpu_Api) {
+	owned := r^
+	r^ = {}
+	release_pipeline(api, owned.pipeline)
+	if owned.queue != nil { api.queue_release(owned.queue) }
+	electrobun.wgpuContextRelease(&owned.ctx, core, native)
+}
+
+prepare_renderer :: proc(
+	r: ^Gpu_Renderer,
+	core: ^electrobun.Core,
+	native: ^electrobun.WgpuNative,
+	api: Wgpu_Api,
+	view_id, width, height: u32,
+) -> bool {
+	ctx, err := electrobun.createForWgpuView(core, native, view_id)
+	if err != .None {
+		fmt.eprintfln("[odin-fluid] failed to create WGPU context: %v", err)
+		return false
+	}
+	r.ctx = ctx
+	r.queue = electrobun.getQueue(ctx, native)
+	if r.queue == nil {
+		fmt.eprintln("[odin-fluid] failed to get WGPU queue")
+		return false
+	}
+	ok: bool
+	r.format, r.alpha_mode, ok = pick_surface_configuration(api, ctx)
+	if !ok {
+		fmt.eprintln("[odin-fluid] failed to read surface capabilities")
+		return false
+	}
+	r.pipeline, ok = create_fluid_pipeline(api, ctx, r.queue, r.format)
+	if !ok { return false }
+	if configure_surface(core, ctx, width, height, r.format, r.alpha_mode) != .None {
+		fmt.eprintln("[odin-fluid] failed to configure surface")
+		return false
+	}
+	r.view_id, r.width, r.height = view_id, width, height
+	return true
+}
+
 create_fluid_pipeline :: proc(
 	api: Wgpu_Api,
 	ctx: electrobun.WgpuContext,
@@ -910,6 +981,7 @@ create_fluid_pipeline :: proc(
 		fmt.eprintln("[odin-fluid] failed to create shader module")
 		return {}, false
 	}
+	defer api.shader_module_release(shader_module)
 
 	corner_attributes := [1]Wgpu_Vertex_Attribute{
 		{format = VERTEX_FORMAT_FLOAT32X2, offset = 0, shader_location = 0},
@@ -979,6 +1051,7 @@ create_fluid_pipeline :: proc(
 	}
 	pipeline.corner_buffer = api.device_create_buffer(ctx.device_ptr, &corner_descriptor)
 	if pipeline.corner_buffer == nil {
+		release_pipeline(api, pipeline)
 		fmt.eprintln("[odin-fluid] failed to create corner buffer")
 		return {}, false
 	}
@@ -989,6 +1062,7 @@ create_fluid_pipeline :: proc(
 	}
 	pipeline.instance_buffer = api.device_create_buffer(ctx.device_ptr, &instance_descriptor)
 	if pipeline.instance_buffer == nil {
+		release_pipeline(api, pipeline)
 		fmt.eprintln("[odin-fluid] failed to create instance buffer")
 		return {}, false
 	}
@@ -1073,14 +1147,15 @@ render_frame :: proc(
 	}
 
 	surface_texture: Wgpu_Surface_Texture
-	if electrobun.wgpuSurfaceGetCurrentTextureMainThread(core, ctx.surface_ptr, &surface_texture) != .None {
+	acquired := electrobun.wgpuSurfaceGetCurrentTextureMainThread(core, ctx.surface_ptr, &surface_texture)
+	defer if surface_texture.texture != nil { api.texture_release(surface_texture.texture) }
+	if acquired != .None {
 		return false
 	}
 	// 1 = SuccessOptimal, 2 = SuccessSuboptimal
 	if (surface_texture.status != 1 && surface_texture.status != 2) || surface_texture.texture == nil {
 		return false
 	}
-	defer api.texture_release(surface_texture.texture)
 
 	texture_view := api.texture_create_view(surface_texture.texture, nil)
 	if texture_view == nil {
@@ -1117,6 +1192,7 @@ render_frame :: proc(
 		api.render_pass_encoder_draw(pass, CORNER_VERTEX_COUNT, u32(instance_count), 0, 0)
 	}
 	api.render_pass_encoder_end(pass)
+	api.render_pass_encoder_release(pass)
 
 	command_buffer := api.command_encoder_finish(encoder, nil)
 	if command_buffer == nil {
@@ -1197,16 +1273,9 @@ gpu_render_loop :: proc() {
 	defer delete(instance_data)
 	local_inputs: [MAX_INPUTS]Fluid_Input
 
-	active_view_id: u32
-	ctx: electrobun.WgpuContext
-	has_context := false
-	pipeline: Gpu_Pipeline
-	queue: rawptr
-	configured_width: u32
-	configured_height: u32
+	active: Gpu_Renderer
+	defer release_renderer(&active, state.core, &native, api)
 	frame: u64
-	surface_format := DEFAULT_SURFACE_FORMAT
-	alpha_mode := COMPOSITE_ALPHA_MODE_OPAQUE
 	logged_first_frame := false
 	fps_tick := time.tick_now()
 	frames_since_report := 0
@@ -1236,73 +1305,37 @@ gpu_render_loop :: proc() {
 			fmt.println("[odin-fluid] pointer input connected")
 		}
 
-		if !running || view_id == 0 {
+		if !running || view_id == 0 || width == 0 || height == 0 {
 			time.sleep(16 * time.Millisecond)
 			continue
 		}
 
-		if !has_context || active_view_id != view_id {
-			new_ctx, ctx_err := electrobun.createForWgpuView(state.core, &native, view_id)
-			if ctx_err != .None {
-				fmt.eprintfln("[odin-fluid] failed to create WGPU context: %v", ctx_err)
+		if active.view_id != view_id {
+			// Only retire a working renderer once the replacement is configured.
+			next: Gpu_Renderer
+			if !prepare_renderer(&next, state.core, &native, api, view_id, width, height) {
+				release_renderer(&next, state.core, &native, api)
 				time.sleep(250 * time.Millisecond)
 				continue
 			}
-			ctx = new_ctx
-			queue = electrobun.getQueue(ctx, &native)
-			if queue == nil {
-				fmt.eprintln("[odin-fluid] failed to get WGPU queue")
-				time.sleep(250 * time.Millisecond)
-				continue
-			}
-			selected_format, selected_alpha_mode, capabilities_ok :=
-				pick_surface_configuration(api, ctx)
-			if !capabilities_ok {
-				fmt.eprintln("[odin-fluid] failed to read surface capabilities")
-				time.sleep(250 * time.Millisecond)
-				continue
-			}
-			new_pipeline, pipeline_ok := create_fluid_pipeline(
-				api,
-				ctx,
-				queue,
-				selected_format,
-			)
-			if !pipeline_ok {
-				time.sleep(250 * time.Millisecond)
-				continue
-			}
-			pipeline = new_pipeline
-			surface_format = selected_format
-			alpha_mode = selected_alpha_mode
-			has_context = true
-			active_view_id = view_id
-			configured_width = 0
-			configured_height = 0
+			release_renderer(&active, state.core, &native, api)
+			active = next
 			logged_first_frame = false
 			fmt.printfln(
 				"[odin-fluid] WGPU context ready for view %d (format=%d alpha=%d)",
 				view_id,
-				surface_format,
-				alpha_mode,
+				active.format,
+				active.alpha_mode,
 			)
 		}
 
-		if configured_width != width || configured_height != height {
-			if configure_surface(
-				state.core,
-				ctx,
-				width,
-				height,
-				surface_format,
-				alpha_mode,
-			) != .None {
+		if active.width != width || active.height != height {
+			if configure_surface(state.core, active.ctx, width, height, active.format, active.alpha_mode) != .None {
 				fmt.eprintln("[odin-fluid] failed to configure surface")
 				time.sleep(250 * time.Millisecond)
 				continue
 			}
-			configured_width = width
-			configured_height = height
+			active.width, active.height = width, height
 		}
 
 		aspect := f32(width) / max(f32(height), 1)
@@ -1316,7 +1349,7 @@ gpu_render_loop :: proc() {
 		}
 		instance_count, active_cells := pack_instances(sim, instance_data)
 
-		if !render_frame(state.core, api, ctx, pipeline, queue, instance_data, instance_count) {
+		if !render_frame(state.core, api, active.ctx, active.pipeline, active.queue, instance_data, instance_count) {
 			time.sleep(100 * time.Millisecond)
 			continue
 		}

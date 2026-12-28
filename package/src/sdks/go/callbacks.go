@@ -5,14 +5,30 @@ package electrobun
 */
 import "C"
 
-import "sync"
+import (
+	"encoding/json"
+	"sync"
+)
 
 var callbackMu sync.RWMutex
 
 var windowCallbackRegistry = map[uint32]WindowCallbacks{}
-var webviewCallbackRegistry = map[uint32]WebviewCallbacks{}
+
+// Keep host-side registrations together so removal, parent close and loop
+// shutdown invalidate the same state, even without a user close handler.
+type webviewState struct {
+	downloads *WebviewDownloads
+	WebviewCallbacks
+	window uint32
+	webviewGuard
+	output *WebviewOutputRequest
+}
+
+var webviewCallbackRegistry = map[uint32]webviewState{}
 
 var statusItemHandler StatusItemHandler
+var notificationRegistration sync.Mutex
+var notificationHandler func(NotificationClick)
 var globalShortcutHandler func(string)
 var urlOpenHandler func(string)
 var appReopenHandler func()
@@ -33,14 +49,14 @@ func registerWindowCallbacks(windowID uint32, callbacks WindowCallbacks) {
 	callbackMu.Unlock()
 }
 
-func forgetWindowCallbacks(windowID uint32) {
-	callbackMu.Lock()
-	delete(windowCallbackRegistry, windowID)
-	callbackMu.Unlock()
+func (c *Core) trackWebviews() bool {
+	return c.hasWebviewPolicy() || c.symbol("electrobunInstallWebviewResources") != nil ||
+		c.symbol("electrobunStartWebviewOutput") != nil || c.canGuardWebviewOutput() ||
+		c.symbol("electrobunConfigureWebviewDownloads") != nil
 }
 
-func registerWebviewCallbacks(webviewID uint32, callbacks WebviewCallbacks) {
-	if callbacks.DecideNavigation == nil &&
+func registerWebviewCallbacks(webviewID, windowID uint32, track bool, callbacks WebviewCallbacks) {
+	if !track && callbacks.DecideNavigation == nil &&
 		callbacks.Event == nil &&
 		callbacks.EventBridge == nil &&
 		callbacks.HostBridge == nil &&
@@ -48,13 +64,34 @@ func registerWebviewCallbacks(webviewID uint32, callbacks WebviewCallbacks) {
 		return
 	}
 	callbackMu.Lock()
-	webviewCallbackRegistry[webviewID] = callbacks
+	webviewCallbackRegistry[webviewID] = webviewState{WebviewCallbacks: callbacks, window: windowID}
 	callbackMu.Unlock()
 }
 
 func forgetWebviewCallbacks(webviewID uint32) {
 	callbackMu.Lock()
-	delete(webviewCallbackRegistry, webviewID)
+	forgetWebviewLocked(webviewID)
+	callbackMu.Unlock()
+}
+
+func forgetWebviewLocked(id uint32) {
+	state := webviewCallbackRegistry[id]
+	if state.downloads != nil {
+		close(state.downloads.wake)
+	}
+	if r := state.output; r != nil {
+		signalDoneLocked(r.done)
+	}
+	delete(webviewCallbackRegistry, id)
+}
+
+func invalidateWebviews(window uint32) {
+	callbackMu.Lock()
+	for id, view := range webviewCallbackRegistry {
+		if window == 0 || window == view.window {
+			forgetWebviewLocked(id)
+		}
+	}
 	callbackMu.Unlock()
 }
 
@@ -91,9 +128,13 @@ func setQuitRequestedHandler(handler func()) {
 //export electrobunWindowCloseHandler
 func electrobunWindowCloseHandler(windowID C.uint32_t) {
 	id := uint32(windowID)
-	callbackMu.RLock()
+	invalidateSaveAs(id)
+	invalidateFileViews(id)
+	invalidateWebviews(id)
+	callbackMu.Lock()
 	handler := windowCallbackRegistry[id].Close
-	callbackMu.RUnlock()
+	delete(windowCallbackRegistry, id)
+	callbackMu.Unlock()
 	if handler != nil {
 		handler(id)
 	}
@@ -269,4 +310,29 @@ func electrobunQuitRequestedHandler() {
 	if handler != nil {
 		handler()
 	}
+}
+
+//export electrobunNotificationHandler
+func electrobunNotificationHandler(_ C.uint32_t, message *C.char) {
+	callbackMu.RLock()
+	handler := notificationHandler
+	callbackMu.RUnlock()
+	if handler == nil || message == nil {
+		return
+	}
+	// The synchronous Core callback lends us the payload only until return.
+	// Unmarshal copies the raw JSON too, preserving absent vs explicit null.
+	raw := C.GoString(message)
+	if len(raw) > 128<<10 {
+		return
+	}
+	var event struct {
+		ID     string          `json:"id"`
+		Action *string         `json:"actionIdentifier"`
+		Data   json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal([]byte(raw), &event) != nil || event.ID == "" || event.Action == nil {
+		return
+	}
+	handler(NotificationClick{ID: event.ID, ActionIdentifier: *event.Action, Data: event.Data})
 }

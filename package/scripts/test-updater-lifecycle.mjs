@@ -26,6 +26,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 
 import { systemTarBinary } from "./windows-tar.mjs";
+import { macosZigTarget } from "./macos-release.js";
 import { updaterLifecycleBuildTarget, updaterLifecycleHutchBinary } from "./updater-lifecycle-target.mjs";
 import { assertRecipeMatchesInstalled, readCompressedTarIdentity } from "./archive-recipe-test-utils.mjs";
 import { assertLifecycleInstallation, assertLifecycleProfile, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
@@ -34,7 +35,7 @@ import { parseUpdaterLifecycleBackend, parseWindowsLifecycleMode, updaterLifecyc
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
-import { startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
+import { markWindowsRecoveryRequests, startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
 import { assertOnlyHeldWindowsInstance, startWindowsExtraInstance, windowsProcessesAtImages } from "./updater-lifecycle-windows-extra-instance.mjs";
 
 const FOCUSES = new Set(["build", "install", "install-uninstall", "update", "uninstall", "full"]);
@@ -89,8 +90,9 @@ const bootstrapVerificationPath = join(signalDirectory, "verify-v2-bootstrap");
 const identityProbePath = join(signalDirectory, "probe-installation");
 const managedExitPath = join(signalDirectory, "finish-managed-launch");
 const windowsRetryPath = join(signalDirectory, "retry-blocked-update.json");
-const windowsBlockerCoverage = process.platform === "win32" && backend === "bun" &&
-	!process.env.ELECTROBUN_UPDATER_E2E_HOST_ADAPTER;
+const directBun = backend === "bun" && !process.env.ELECTROBUN_UPDATER_E2E_HOST_ADAPTER;
+const windowsBlockerCoverage = process.platform === "win32" && directBun;
+const liveHelper = directBun && ["full", "update", "build"].includes(focus);
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
 let hutchLauncher = updaterLifecycleHutchBinary();
 let hutchEngine = process.env.HUTCH_ENGINE_BINARY;
@@ -441,6 +443,34 @@ function eventWasRecorded(event, version) {
 	);
 }
 
+// The witness stays alive for two minutes after EOF. Observe its death as
+// soon as the app exits, independently of slow installation or relaunch.
+async function verifyHelperShutdown(eventStart, version, vetoedHash, rollbackTransaction) {
+	const event = rollbackTransaction ? "rollback-helper-ready" :
+		vetoedHash === undefined ? "target-helper-ready" : "source-helper-survived-veto";
+	const witness = await waitFor(`${event} in ${version}`, () =>
+		recordedEvents().slice(eventStart).find(entry => entry.event === event), relaunchTimeoutMs);
+	assert.equal(witness.version, version);
+	assert.equal(witness.details.version, version, "installed helper must report its own release");
+	assert.equal(witness.details.vetoedHash, vetoedHash);
+	const pid = witness.details.pid;
+	assert.ok(Number.isSafeInteger(witness.pid) && witness.pid > 0, "expected a fixture app PID");
+	assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== witness.pid, "expected an independent helper PID");
+	function exited(id) {
+		try { process.kill(id, 0); return false; }
+		catch (error) { if (error?.code === "ESRCH") return true; throw error; }
+	}
+	await waitFor(`${version} app exit after ${event}`, () => exited(witness.pid), relaunchTimeoutMs);
+	await waitFor(`${version} sidecar ${pid} cleanup after ${event}`, () => exited(pid), 5_000);
+	if (rollbackTransaction) {
+		const { transactionId, launcherPid } = witness.details;
+		assert.equal(transactionId, rollbackTransaction);
+		assert.ok(Number.isSafeInteger(launcherPid) && launcherPid > 0 && launcherPid !== witness.pid);
+		await waitFor("restored Windows launcher exit", () => exited(launcherPid), 15_000);
+	}
+	return witness;
+}
+
 function createFixtureProject(projectRoot, builtVersion) {
 	assertWithin(temporaryRoot, projectRoot, "fixture project");
 	cpSync(fixtureTemplate, projectRoot, { recursive: true });
@@ -465,6 +495,7 @@ function createFixtureProject(projectRoot, builtVersion) {
 		identifier,
 		builtVersion,
 		...runtimeControl,
+		...(backend === "zig" ? {} : { liveHelper }),
 		initialVersion: INITIAL_VERSION,
 		intermediateVersion: INTERMEDIATE_VERSION,
 		patchTargetVersion: PATCH_TARGET_VERSION,
@@ -496,6 +527,7 @@ function buildEnvironment(version, baseUrl) {
 		HUTCH_ELECTROBUN_DEVKIT_ROOT: devkitRoot,
 		ELECTROBUN_UPDATER_E2E_SDK_VERSION: packageJson.version,
 		ELECTROBUN_UPDATER_E2E_BACKEND: backend,
+		ELECTROBUN_UPDATER_E2E_WITNESS: liveHelper ? `witness${executableSuffix}` : "",
 		ELECTROBUN_UPDATER_E2E_VERSION: version,
 		ELECTROBUN_UPDATER_E2E_NAME: appName,
 		ELECTROBUN_UPDATER_E2E_IDENTIFIER: identifier,
@@ -517,6 +549,19 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 	// main-process compiler can reuse an earlier entrypoint.
 	const projectRoot = join(temporaryRoot, `project-${label}`);
 	createFixtureProject(projectRoot, version);
+	if (liveHelper) {
+		// Compile for the kit even when Windows ARM runs an x64 Node host.
+		const vendored = join(packageRoot, "vendors", "zig", `zig${executableSuffix}`);
+		const compiler = process.env.ZIG_BINARY || process.env.ZIG || (existsSync(vendored) ? vendored : "zig");
+		const zig = /[\\/]/.test(compiler) ? resolve(compiler) : compiler;
+		const { arch, os } = fixtureTarget;
+		const cpu = arch === "arm64" ? "aarch64" : "x86_64";
+		const target = os === "macos" ? macosZigTarget(arch) : `${cpu}-${os === "win" ? "windows" : "linux"}-gnu`;
+		await run(zig, ["cc", "-Os", "-target", target, `-DWITNESS_VERSION="${version}"`,
+			"witness.c", "-o", `witness${executableSuffix}`], {
+			cwd: join(projectRoot, "src"), label: `build installed ${target} sidecar for ${version}`,
+		});
+	}
 	const releaseMarker = `Updater lifecycle fixture ${version}\n`;
 	assert.equal(
 		Buffer.byteLength(releaseMarker),
@@ -536,15 +581,6 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 		timeout: 20 * 60_000,
 	});
 	const artifactRoot = join(projectRoot, "artifacts");
-	if (windowsTestSigner) {
-		const platformBuildRoot = join(projectRoot, "build", `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`);
-		// Native compiler staging under build/ is intentionally unsigned: only
-		// the copies included in the packaged payload are release artifacts.
-		windowsTestSigner.verify([
-			...windowsSigningTargets(join(platformBuildRoot, artifactAppName)),
-			join(platformBuildRoot, `${artifactAppName}-Setup.exe`),
-		], `${label} outer wrapper and Setup`);
-	}
 	assert.equal(pathExists(artifactRoot), true, `${label} artifact directory missing`);
 	const destination = join(releaseRoot, label);
 	copyDirectoryContents(artifactRoot, destination);
@@ -553,6 +589,7 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 		version,
 		label,
 		previousRelease,
+		projectRoot,
 	);
 	if (macosExpanded) {
 		const builtApp = join(projectRoot, "build", `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`, `${artifactAppName}.app`);
@@ -575,7 +612,7 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 	return release;
 }
 
-async function inspectArtifacts(root, version, label, previousRelease) {
+async function inspectArtifacts(root, version, label, previousRelease, projectRoot) {
 	const names = readdirSync(root);
 	const releasePrefix = `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`;
 	const installerPrefix = `${platform.updatePlatform}-${platform.updateArch}-`;
@@ -610,10 +647,6 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		: undefined;
 	if (headlessInstallerPath) {
 		assert.equal(pathExists(headlessInstallerPath), true, `${label} headless installer artifact`);
-		// Hutch embeds developer metadata before signing, then moves this final
-		// executable into artifacts. Verify those exact distributable bytes.
-		windowsTestSigner.verify([headlessInstallerPath], `${label} configured headless installer`);
-		if (version === INITIAL_VERSION) windowsTestSigner.verifyTamperRejected(headlessInstallerPath);
 	}
 	assert.doesNotMatch(
 		basename(installerPath),
@@ -666,24 +699,40 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		const verificationRoot = join(temporaryRoot, `signed-artifacts-${label}`);
 		const archiveRoot = join(verificationRoot, "payload");
 		const installerRoot = join(verificationRoot, "installer");
-		mkdirSync(archiveRoot, { recursive: true });
-		mkdirSync(installerRoot, { recursive: true });
 		try {
+			mkdirSync(archiveRoot, { recursive: true });
+			mkdirSync(installerRoot, { recursive: true });
 			const tarPath = join(verificationRoot, "payload.tar");
 			await run(join(devkitRoot, `zig-zstd${executableSuffix}`), ["decompress", "-i", archivePath, "-o", tarPath, "--no-timing"], { label: `decompress signed ${label}` });
 			await run(systemTarBinary(), ["-xf", tarPath, "-C", archiveRoot], { label: `extract signed ${label}` });
 			rmSync(tarPath);
 			const payloadTargets = windowsSigningTargets(archiveRoot);
 			assert.ok(payloadTargets.some(path => basename(path) === "uninstall"), `${label}: extensionless bundled uninstaller missing`);
-			windowsTestSigner.verify(payloadTargets, `${label} update archive`);
-			await removeTreeWithRetry(archiveRoot);
-			// Only the executable needs Authenticode verification; the adjacent
-			// archive is already verified above and can be hundreds of megabytes.
+			// Extract only Setup. The adjacent archive can be hundreds of MB.
+			// Keep both extracted trees alive until all signatures are checked.
 			await run(systemTarBinary(), ["-xf", installerPath, "-C", installerRoot, `${artifactAppName}-Setup.exe`], { label: `unpack signed Setup ${label}` });
 			const setupTargets = windowsSigningTargets(installerRoot);
 			assert.equal(setupTargets.length, 1, `${label}: expected signed Setup executable`);
-			windowsTestSigner.verify(setupTargets, `${label} installer ZIP`);
-			if (version === INITIAL_VERSION) windowsTestSigner.verifyTamperRejected(setupTargets[0]);
+			// This build's outputs are immutable until inspection returns. No
+			// installer is launched or release published before this entire pass.
+			// Exclude unsigned compiler staging outside the packaged app.
+			const platformBuildRoot = join(projectRoot, "build", releasePrefix);
+			const groups = [{ label: `${label} outer wrapper and Setup`, files: [
+				...windowsSigningTargets(join(platformBuildRoot, artifactAppName)),
+				join(platformBuildRoot, `${artifactAppName}-Setup.exe`),
+			] }];
+			if (headlessInstallerPath) {
+				groups.push({ label: `${label} configured headless installer`, files: [headlessInstallerPath] });
+			}
+			groups.push(
+				{ label: `${label} update archive`, files: payloadTargets },
+				{ label: `${label} installer ZIP`, files: setupTargets },
+			);
+			windowsTestSigner.verifyGroups(groups);
+			if (version === INITIAL_VERSION) {
+				if (headlessInstallerPath) windowsTestSigner.verifyTamperRejected(headlessInstallerPath);
+				windowsTestSigner.verifyTamperRejected(setupTargets[0]);
+			}
 		} finally { await removeTreeWithRetry(verificationRoot); }
 	}
 	return {
@@ -982,9 +1031,9 @@ function resultFiles() {
 		.map((name) => join(channelRoot, name));
 }
 
-async function createWindowsBlocker(label) {
+async function createWindowsBlocker(label, path = join(appBundlePath, "bin")) {
 	const blocker = await startWindowsUpdateBlocker({
-		path: join(appBundlePath, "bin"), signalDirectory, label,
+		path, signalDirectory, label,
 		environment: profile.environment, timeoutMs: 2 * timeoutMs + 120_000,
 	});
 	windowsBlockers.add(blocker);
@@ -996,7 +1045,7 @@ async function releaseWindowsBlocker(blocker) {
 	finally { windowsBlockers.delete(blocker); }
 }
 
-async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
+async function waitForWindowsApplyPlan(launcher, target) {
 	const plan = await waitFor("one Windows apply plan", () => {
 		const paths = readdirSync(channelRoot).filter(name => PLAN_PATTERN.test(name));
 		if (!paths.length) return false;
@@ -1007,6 +1056,11 @@ async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
 	assert.equal(plan.hash, target.metadata.hash);
 	assert.equal(plan.parent_pid, launcher.pid, "apply must wait for the fixture's real launcher");
 	cleanupTransactionIds.add(plan.transaction_id);
+	return plan;
+}
+
+async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
+	const plan = await waitForWindowsApplyPlan(launcher, target);
 	// The source fixture has already read activation before publishing a plan.
 	// Configure recovery before slow process inspection can consume retry time.
 	onPlan(plan);
@@ -1070,6 +1124,59 @@ async function verifyTransientWindowsBlocker(blocker, launcher, source, target, 
 	} finally { await releaseWindowsBlocker(blocker); }
 }
 
+// The standalone manager is outside the application tree. Holding it lets
+// both app renames succeed, then prevents the integration step from replacing
+// the manager. The separate directory handle gates the swap until the real
+// plan has supplied a transaction ID and recovery has been configured.
+async function verifyWindowsIntegrationRollback(source, target) {
+	const eventStart = recordedEvents().length;
+	const gate = await createWindowsBlocker("rollback-directory");
+	let manager;
+	try {
+		manager = await createWindowsBlocker("rollback-manager", platform.uninstallerPath(channelRoot));
+		const launcher = launchInstalledApp(target.metadata.version);
+		// Release the gate as soon as the activation is armed. A slow process
+		// snapshot here could outlast the bounded directory rename retries.
+		const plan = await waitForWindowsApplyPlan(launcher, target);
+		const transactionId = plan.transaction_id;
+		writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
+			blockedRecovery: { phase: "integrating", transactionId,
+				sourceHash: source.metadata.hash, targetHash: target.metadata.hash } });
+		const resultPath = join(channelRoot, `.electrobun-update-${transactionId}.result.json`);
+		assert.equal(pathExists(resultPath), false, "rollback must not start with a failed directory swap");
+		const recoveryStart = recordedEvents().length;
+		await releaseWindowsBlocker(gate);
+		await verifyHelperShutdown(eventStart, source.metadata.version, target.metadata.hash);
+		await waitFor("Windows rollback source launcher exit", () => launcher.exitCode !== null);
+		assert.equal(launcher.exitCode, 0);
+		await waitFor("Windows integration rollback result", () => pathExists(resultPath), 45_000);
+		const result = readJson(resultPath);
+		assert.equal(result.transaction_id, transactionId);
+		assert.equal(result.success, false);
+		assert.equal(result.phase, "integrating");
+		assert.equal(result.message, "WindowsManagerCopyFailed");
+		assert.equal(result.hash, target.metadata.hash);
+		assert.equal(readJson(platform.versionPath(appBundlePath)).hash, source.metadata.hash);
+		assert.equal(pathExists(`${appBundlePath}.previous`), false, "rollback must restore the previous tree");
+		completedUpdateResults.push(result);
+		await releaseWindowsBlocker(manager);
+
+		const restored = await verifyHelperShutdown(recoveryStart, source.metadata.version, undefined, transactionId);
+		const recovery = recordedEvents().slice(recoveryStart);
+		const launch = exactlyOne(recovery.filter(e => e.event === "launched"), "automatic post-rollback launch");
+		assert.equal(launch.pid, restored.pid);
+		assert.equal(launch.details.hash, source.metadata.hash);
+		const observed = exactlyOne(recovery.filter(e => e.event === "expected-update-failure"), "rollback report");
+		assert.equal(observed.details.transactionId, transactionId);
+		assert.equal(observed.pid, restored.pid);
+		writeSignalJson(join(signalDirectory, "windows-integration-rollback.json"), {
+			plan, gate: gate.ready, manager: manager.ready, result, restored,
+		});
+	} finally {
+		await Promise.all([gate, manager].filter(blocker => windowsBlockers.has(blocker)).map(releaseWindowsBlocker));
+	}
+}
+
 async function verifyWindowsExtraInstance(source, target) {
 	const instance = await startWindowsExtraInstance({
 		runToken: token, signalDirectory, appBundlePath, sourceHash: source.metadata.hash,
@@ -1080,6 +1187,7 @@ async function verifyWindowsExtraInstance(source, target) {
 		},
 	});
 	try {
+		const eventStart = recordedEvents().length;
 		const launcher = launchInstalledApp(target.metadata.version);
 		let expectedFailure;
 		const handoff = await waitForWindowsApplyHandoff(launcher, target, plan => {
@@ -1088,6 +1196,7 @@ async function verifyWindowsExtraInstance(source, target) {
 			writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
 				blockedRecovery: expectedFailure });
 		});
+		await verifyHelperShutdown(eventStart, source.metadata.version, target.metadata.hash);
 		const { transaction_id: transactionId } = handoff.plan;
 		const recoveryEventStart = recordedEvents().length;
 		const resultPath = join(channelRoot, `.electrobun-update-${transactionId}.result.json`);
@@ -1119,10 +1228,13 @@ async function verifyPersistentWindowsBlocker(source, target, previousFailure) {
 	try {
 		const launcher = launchInstalledApp(target.metadata.version,
 			previousFailure ? { expectedPreviousFailure: previousFailure } : {});
+		let recoveryRequestStart;
 		const handoff = await waitForWindowsApplyHandoff(launcher, target, plan => {
+			recoveryRequestStart = markWindowsRecoveryRequests(requests, `/${basename(target.updatePath)}`);
 			writeSignalJson(updateActivationPath, { runToken: token, targetVersion: target.metadata.version,
 				blockedRecovery: { transactionId: plan.transaction_id, sourceHash: source.metadata.hash, targetHash: target.metadata.hash } });
 		});
+		await verifyHelperShutdown(eventStart, source.metadata.version, target.metadata.hash);
 		const { transaction_id: transactionId } = handoff.plan;
 		const resultPath = join(channelRoot, `.electrobun-update-${transactionId}.result.json`);
 		const elapsedBeforeWait = Date.now() - handoff.exitedAt;
@@ -1162,9 +1274,7 @@ async function verifyPersistentWindowsBlocker(source, target, previousFailure) {
 		assert.equal(prepared.hash, target.metadata.hash);
 		assert.equal(pathExists(prepared.staging_path), true, "recovery must publish a fresh stage before retry");
 		assert.equal(readJson(platform.versionPath(appBundlePath)).hash, source.metadata.hash);
-		const recoveryStart = events.find(event => event.event === "failed-update-recovery-started" && event.pid === recovered.pid);
-		const requestStart = requests.findIndex(request => request.time >= Date.parse(recoveryStart.time));
-		assert.notEqual(requestStart, -1, "recovery must use the real release host");
+		const requestStart = recoveryRequestStart();
 		writeFileSync(join(signalDirectory, "windows-persistent-blocker.json"), JSON.stringify({
 			...handoff, blocker: blocker.ready, elapsedMs, result, recovered,
 		}));
@@ -1227,6 +1337,7 @@ async function verifySuccessfulUpdate({
 	assert.equal(sentinel.channel, CHANNEL);
 	assert.equal(sentinel.version, toRelease.metadata.version);
 	assert.equal(sentinel.hash, toRelease.metadata.hash);
+	if (liveHelper) await verifyHelperShutdown(eventStart, toRelease.metadata.version);
 
 	const resultPath = exactlyOne(
 		resultFiles().filter((path) => !previousResultPaths.has(path)),
@@ -1413,9 +1524,11 @@ async function verifySuccessfulUpdate({
 				verify: (entry) => entry.details?.details?.latestHash === toRelease.metadata.hash,
 			},
 			{ event: "download-completed", version: sourceVersion },
+			...(liveHelper ? [{ event: "source-helper-survived-veto", version: sourceVersion }] : []),
 			{ event: "launched", version: targetVersion },
 			{ event: "user-data-preserved", version: targetVersion },
 			{ event: "update-result-reconciled", version: targetVersion },
+			...(liveHelper ? [{ event: "target-helper-ready", version: targetVersion, verify: e => e.pid === sentinel.pid }] : []),
 			{ event: "target-relaunched", version: targetVersion },
 		],
 		`${sourceVersion} -> ${targetVersion}`,
@@ -2098,6 +2211,7 @@ async function main() {
 	const transientBlocker = windowsBlockerCoverage ? await createWindowsBlocker("transient-directory") : null;
 	const firstLauncher = launchInstalledApp(PATCH_TARGET_VERSION);
 	if (transientBlocker) await verifyTransientWindowsBlocker(transientBlocker, firstLauncher, v1, v3, firstPriorResults);
+	if (liveHelper) await verifyHelperShutdown(firstEventStart, INITIAL_VERSION, v3.metadata.hash);
 	await waitFor("v3 relaunch sentinel", () => pathExists(patchRelaunchSentinelPath), relaunchTimeoutMs);
 	await waitFor("first durable updater result", () =>
 		resultFiles().some((path) => !firstPriorResults.has(path)),
@@ -2148,12 +2262,14 @@ async function main() {
 	let secondEventStart = recordedEvents().length;
 	let secondPriorResults = new Set(resultFiles());
 	if (windowsBlockerCoverage) {
+		await verifyWindowsIntegrationRollback(v3, v4);
 		const extraInstanceFailure = await verifyWindowsExtraInstance(v3, v4);
 		const recovered = await verifyPersistentWindowsBlocker(v3, v4, extraInstanceFailure);
 		secondRequestStart = recovered.requestStart;
 		secondEventStart = recovered.eventStart;
 		secondPriorResults = recovered.previousResultPaths;
 	} else launchInstalledApp(FALLBACK_TARGET_VERSION);
+	if (liveHelper) await verifyHelperShutdown(secondEventStart, PATCH_TARGET_VERSION, v4.metadata.hash);
 	await waitFor("v4 relaunch sentinel", () => pathExists(fallbackRelaunchSentinelPath), relaunchTimeoutMs);
 	await waitFor("second durable updater result", () =>
 		resultFiles().some((path) => !secondPriorResults.has(path)),

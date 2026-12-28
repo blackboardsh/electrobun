@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import hutchConfig from "../hutch.config.ts";
 import { nativeWindowsArchitecture, zigCompilerHostArchitecture } from "./zig-compiler-host.mjs";
 import { coreTestsCompleted, runSynchronizationProcess, synchronizationTargets } from "./core-synchronization-stress.mjs";
 import { systemTarBinary } from "./windows-tar.mjs";
@@ -226,6 +227,28 @@ test("Windows profile path and lifecycle source regressions are release gates wi
   assert.match(nativeRunner, /run\(executable, \[\]\)/);
 });
 
+test("both Windows release builds run the full validation task before artifact upload", () => {
+  const packaged = workflow.indexOf("        run: node scripts/package-release.js");
+  const start = workflow.indexOf("      - name: Test Windows release validation contract");
+  assert.ok(packaged >= 0 && start > packaged);
+  assert.ok(start < workflow.indexOf("      - name: Upload core artifact"));
+  const section = workflow.slice(start, workflow.indexOf("      - name:", start + 12));
+  assert.match(section, /^        if: matrix\.platform == 'win32'$/m);
+  assert.match(section, /^        working-directory: package$/m);
+  assert.match(section, /^        run: hutch test:windows-release-contract$/m);
+  assert.doesNotMatch(section, /continue-on-error/);
+
+  // Follow the task selected by the checked-out tag. A name filter or a shell
+  // fallback could turn the presence of a test file into a false positive.
+  const [node, flag, ...files] = hutchConfig.scripts["test:windows-release-contract"].trim().split(/\s+/);
+  assert.deepEqual([node, flag], ["node", "--test"]);
+  for (const file of files) assert.match(file, /^scripts\/[\w-]+\.test\.mjs$/);
+  for (const suite of ["windows-release-validation", "webview2-runtime", "windows-msvc-environment",
+    "updater-lifecycle-target", "windows-signing-batches", "windows-zig-projects"]) {
+    assert.ok(files.includes("scripts/" + suite + ".test.mjs"), "Missing Windows release contract: " + suite);
+  }
+});
+
 test("real WebView2 ownership and presentation assertion regressions gate Windows publication", () => {
   const start = workflow.indexOf("      - name: Test Windows profile paths and WebView2 teardown");
   const section = workflow.slice(start, workflow.indexOf("      - name:", start + 12));
@@ -237,7 +260,6 @@ test("real WebView2 ownership and presentation assertion regressions gate Window
   assert.match(webview2Runner, /assertWindowsBinaryArchitecture\(executable, process\.arch\)/);
   assert.match(webview2Runner, /ensureWebview2Runtime/);
   assert.match(webview2Runner, /allowInstall: process\.argv\.includes\("--install-missing-runtime"\)/);
-  assert.match(workflow, /node --test scripts\/windows-release-validation\.test\.mjs scripts\/webview2-runtime\.test\.mjs/);
   assert.match(webview2Runner, /--legacy-coordinate-control/);
   assert.match(webview2Runner, /assert\.equal\(negative\.status, 1/);
   assert.match(webview2Runner, /zero-size target must be exact top sibling/);

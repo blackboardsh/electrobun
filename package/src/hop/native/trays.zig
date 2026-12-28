@@ -6,7 +6,13 @@ const loop = @import("loop.zig");
 const validMenu = @import("desktop.zig").validMenu;
 const a = std.heap.c_allocator;
 
-const Slot = struct { id: u32, handler: []u8 };
+const status = @import("windows.zig").status;
+const Slot = struct {
+    id: u32,
+    handler: []u8,
+    detail: ?[]const u8 = null, // borrowed from the validated export table
+    generation: u64 = 0,
+};
 const Registry = struct {
     entries: [16]?Slot = @splat(null),
 
@@ -54,6 +60,9 @@ pub fn Trays(comptime Caller: type, comptime Host: type) type {
         var active: ?*Click = null;
         const Click = struct { id: u32, action: []u8 };
 
+        pub fn owns(handle: i32) bool {
+            return handle > 0 and registry.find(@intCast(handle)) != null;
+        }
         pub fn hasTrays() bool {
             for (registry.entries) |entry| if (entry != null) return true;
             return false;
@@ -152,8 +161,90 @@ pub fn Trays(comptime Caller: type, comptime Host: type) type {
             }
             return 1;
         }
+        // Only the desktop loop touches tray slots. The native callback may
+        // run off-thread and its payload expires before the next loop turn.
+        const Detail = struct { id: u32, generation: u64, flags: i32 };
+        var revision = std.atomic.Value(u64).init(0);
+        fn clicked(id: u32, ptr: [*:0]const u8) callconv(.c) void {
+            const generation = revision.load(.acquire);
+            const click = eb.TrayClick.parse(std.mem.span(ptr)) catch return;
+            const detail = a.create(Detail) catch return;
+            var flags: i32 = @intCast(@backingInt(click.button));
+            if (click.shift) flags |= 4;
+            if (click.control) flags |= 8;
+            if (click.alt) flags |= 16;
+            if (click.meta) flags |= 32;
+            detail.* = .{ .id = id, .generation = generation, .flags = flags };
+            if (!Host.post(0, detail, deliver)) a.destroy(detail);
+        }
+
+        fn deliver(ctx: ?*anyopaque) callconv(.c) void {
+            const event: *Detail = @ptrCast(@alignCast(ctx.?));
+            defer a.destroy(event);
+            const slot = registry.find(event.id) orelse return;
+            if (event.generation < slot.*.?.generation) return;
+            const action_name = slot.*.?.detail orelse return;
+            Host.pair(action_name, @intCast(event.id), event.flags);
+        }
+
+        pub fn control(c: *Caller, handle: i32, op: i32, ptr: i32, arg: i32) i32 {
+            if (!Host.running.*) return -2;
+            if (handle <= 0) return -6;
+            const id: u32 = @intCast(handle);
+            const slot = registry.find(id) orelse return -6;
+            switch (op) {
+                0, 1, 2 => {
+                    const value = Host.read(c, ptr) catch return -5;
+                    defer a.free(value);
+                    switch (op) {
+                        0 => core.setTrayTooltip(id, value) catch |err| return -status(err),
+                        1 => {
+                            const name = if (value.len == 0) null else Host.findPair(value) orelse return -5;
+                            if (name != null and !loop.canPostFromWorker()) return -1;
+                            core.setTrayClickHandler(id, if (name != null) clicked else null) catch |err| return -status(err);
+                            slot.*.?.detail = name;
+                            slot.*.?.generation = revision.fetchAdd(1, .acq_rel) + 1;
+                        },
+                        else => {
+                            const parsed = std.json.parseFromSlice(std.json.Value, a, value, .{}) catch return -5;
+                            defer parsed.deinit();
+                            if (!validMenu(parsed.value, 0)) return -5;
+                            core.updateTrayMenuJson(id, value) catch |err| return -status(err);
+                        },
+                    }
+                },
+                3 => {
+                    if (arg < 0 or arg > 4) return -5;
+                    core.setTrayMenuTrigger(id, @fromBackingInt(@intCast(@as(u32, @intCast(arg))))) catch |err| return -status(err);
+                },
+                4, 5, 6 => {
+                    const position: eb.TrayMenuPosition = switch (op) {
+                        4 => .tray,
+                        5 => .cursor,
+                        else => blk: {
+                            const dest = Host.output(c, arg, 16) orelse return -5;
+                            const coords = std.mem.bytesToValue([2]f64, dest[0..16]);
+                            break :blk .{ .point = .{ .x = coords[0], .y = coords[1] } };
+                        },
+                    };
+                    core.popupTrayMenu(id, position) catch |err| return -status(err);
+                },
+                7, 8 => {
+                    const dest = Host.output(c, arg, 32) orelse return -5;
+                    const bounds = if (op == 7) core.getTrayBoundsLogical(id) catch |err| return -status(err) else blk: {
+                        const dims = std.mem.bytesToValue([3]f64, dest[0..24]);
+                        break :blk core.getTrayPopupBounds(id, dims[0], dims[1], dims[2]) catch |err| return -status(err);
+                    };
+                    const result = [4]f64{ bounds.x, bounds.y, bounds.width, bounds.height };
+                    @memcpy(dest, std.mem.asBytes(&result));
+                },
+                else => return -5,
+            }
+            return 0;
+        }
+
         pub fn frame(c: *Caller, handle: i32, ptr: i32) i32 {
-            if (handle <= 0 or registry.find(@intCast(handle)) == null) return 0;
+            if (!owns(handle)) return 0;
             const dest = Host.output(c, ptr, 32) orelse return 0;
             const bounds = core.getTrayBounds(@intCast(handle)) catch return 0;
             if (bounds.width <= 0 or bounds.height <= 0) return 0;
@@ -209,4 +300,99 @@ test "tray icons are packaged assets" {
     for ([_][]const u8{ "../cloud.png", "icons/../cloud.png", "/cloud.png", "C:/cloud.ico", "icons\\a.png", "cloud.json", ".secret.png", "https://example.org/cloud.png" }) |bad| {
         try std.testing.expect(!validAsset(bad));
     }
+}
+
+test "tray controls isolate click subscribers, validate menus and preserve negative coordinates" {
+    const t = std.testing;
+    const Mock = struct {
+        const Api = Trays(void, @This());
+        const running = &enabled;
+        var enabled = true;
+        var backend = @This(){};
+        var text: []const u8 = "clicked";
+        var bytes: [33]u8 = undefined;
+        var hook: ?eb.TrayClickHandler = null;
+        var queued: ?*anyopaque = null;
+        var clicks: u32 = 0;
+        var updates: u32 = 0;
+        fn post(_: u32, ctx: ?*anyopaque, _: *const fn (?*anyopaque) callconv(.c) void) bool {
+            queued = ctx;
+            return true;
+        }
+        fn read(_: *void, _: i32) ![]u8 {
+            return a.dupe(u8, text);
+        }
+        fn output(_: *void, _: i32, cap: i32) ?[]u8 {
+            return bytes[1..][0..@intCast(cap)];
+        }
+        fn findPair(name: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, name, "clicked")) "clicked" else null;
+        }
+        fn pair(handler: []const u8, id: i32, flags: i32) void {
+            t.expectEqualStrings("clicked", handler) catch unreachable;
+            t.expectEqual(7, id) catch unreachable;
+            t.expectEqual(2 | 4 | 32, flags) catch unreachable;
+            clicks += 1;
+        }
+        fn setTrayClickHandler(_: @This(), id: u32, next: ?eb.TrayClickHandler) !void {
+            try t.expectEqual(7, id);
+            hook = next;
+        }
+        fn setTrayTooltip(_: @This(), _: u32, _: []const u8) !void {
+            return error.Unavailable;
+        }
+        fn setTrayMenuTrigger(_: @This(), _: u32, trigger: eb.TrayMenuTrigger) !void {
+            try t.expectEqual(.manual, trigger);
+        }
+        fn updateTrayMenuJson(_: @This(), _: u32, _: []const u8) !void {
+            updates += 1;
+        }
+        fn popupTrayMenu(_: @This(), _: u32, position: eb.TrayMenuPosition) !void {
+            try t.expectEqual(-200.5, position.point.x);
+            try t.expectEqual(16, position.point.y);
+        }
+        fn getTrayBoundsLogical(_: @This(), _: u32) !eb.Rect {
+            return error.Unavailable;
+        }
+        fn getTrayPopupBounds(_: @This(), _: u32, w: f64, h: f64, gap: f64) !eb.Rect {
+            try t.expect(w == 80 and h == 30 and gap == 4);
+            return .{ .x = -200.5, .y = 16, .width = w, .height = h };
+        }
+    };
+    const api = Mock.Api;
+    var c: void = {};
+    api.registry.entries[0] = .{ .id = 7, .handler = &.{} };
+    try t.expectEqual(-6, api.control(&c, 8, 1, 0, 0));
+    try t.expectEqual(-1, api.control(&c, 7, 0, 0, 0));
+    try t.expectEqual(0, api.control(&c, 7, 1, 0, 0));
+    Mock.hook.?(7, "{}");
+    try t.expect(Mock.queued == null);
+    const click = "{\"button\":2,\"modifiers\":9}";
+    Mock.hook.?(7, click);
+    try t.expectEqual(0, Mock.clicks);
+    api.deliver(Mock.queued);
+    try t.expectEqual(1, Mock.clicks);
+    Mock.hook.?(7, click);
+    Mock.text = "";
+    try t.expectEqual(0, api.control(&c, 7, 1, 0, 0));
+    try t.expect(Mock.hook == null);
+    Mock.text = "clicked";
+    try t.expectEqual(0, api.control(&c, 7, 1, 0, 0));
+    api.deliver(Mock.queued);
+    try t.expectEqual(1, Mock.clicks);
+    Mock.text = "[{\"label\":false}]";
+    try t.expectEqual(-5, api.control(&c, 7, 2, 0, 0));
+    Mock.text = "[{\"label\":\"OK\"}]";
+    try t.expectEqual(0, api.control(&c, 7, 2, 0, 0));
+    try t.expectEqual(1, Mock.updates);
+    try t.expectEqual(-5, api.control(&c, 7, 3, 0, 5));
+    try t.expectEqual(0, api.control(&c, 7, 3, 0, 4));
+    try t.expectEqual(-1, api.control(&c, 7, 7, 0, 0));
+    @memcpy(Mock.bytes[1..], std.mem.asBytes(&[4]f64{ 80, 30, 4, 0 }));
+    try t.expectEqual(0, api.control(&c, 7, 8, 0, 0));
+    try t.expectEqual(0, api.control(&c, 7, 6, 0, 0));
+    Mock.hook.?(7, click);
+    api.registry.entries[0] = null;
+    api.deliver(Mock.queued);
+    try t.expectEqual(1, Mock.clicks);
 }

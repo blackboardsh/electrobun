@@ -101,3 +101,151 @@ On macOS set `SPARK_PROFILE_PASSES=1` when launching the native executable to lo
 timestamps at a fixed drawable size. Keep the app visible and motion
 enabled. Submission intervals measure pacing on the CPU. They do not measure
 GPU execution time or guarantee display timing.
+
+### Linux scene wake regression
+
+After building the Linux devkit, run
+`bash package/src/hop/native/fixture/scene/check.sh package/dist` from the
+repository root. The check uses Zig, Mesa lavapipe, D-Bus, Xvfb, Xauth,
+Openbox, xdotool, x11-utils and x11-xserver-utils. Local runs also use
+naga-cli 30.0.2. Set `ZIG` or `NAGA` to an absolute tool path if needed.
+
+Release CI translates the two Vulkan pipelines and this fixture once on
+Linux x64 with `python3 spirv.py --stage <directory>` from this directory.
+Linux runners use `ELECTROBUN_SPARK_SPIRV` to select that same run's shader
+directory. They check each payload against its WGSL, generator and version
+before use. A missing or mismatched input fails the build. The staged files
+stay out of the SDK. Run `NAGA="$(command -v naga)" python3 -B test-spirv.py`
+here to compare local and staged output byte for byte.
+
+The fixture bundles one guest as both releaseSmall and releaseFast and
+launches each on a private display. It checks silent startup frames, an idle
+interval with no guest callbacks, explicit wake, key press and release,
+loss of focus with a held key, and normal exit. The software Vulkan driver
+covers scheduling and guest behavior without requiring a physical GPU.
+
+## Spark launch delivery on macOS
+
+On an interactive Mac, run `node test-launch.mjs <native-devkit>` from this
+directory. It stages and ad hoc signs a releaseSmall Spark app, directs cold
+and warm opens to it through LaunchServices, then starts a second copy with
+application arguments from a different directory. The app delays subscription
+until after startup and verifies both `onLaunch` and legacy `onOpenURL`
+delivery. The test uses a unique app identifier and cleans up its temporary
+bundle and private event files. It leaves default URL and file handlers alone.
+
+## Desktop relaunch
+
+Run `node test-relaunch.mjs <native-devkit>` in an interactive desktop session
+on macOS, Windows or Linux. Add `--release-fast` for the native guest. A hidden
+Spark app vetoes one request, approves a second, then checks that its replacement
+can claim primary ownership. Each test uses a unique identity.
+
+For a headless regression check from the package directory, set
+`ELECTROBUN_TEST_LAUNCHER` to the freshly built launcher beside Core, then run
+`node --test scripts/desktop-relaunch.test.mjs`. The fixture compiles with the
+vendor Zig toolchain or `ZIG_BINARY`. It uses a small wrapper that fails with
+exit 85 if Core waits for shutdown inside the event loop. The replacement
+verifies exact arguments before exiting with 77.
+
+## Headless Spark sidecars
+
+A declared Spark helper runs in a separate process. The devkit stages
+`spark-worker` alongside the desktop runners. The worker uses the pinned
+zwasm interpreter without WASI. It does not initialize Core, create windows
+or load the app's UI. An app only needs this executable when it ships Spark
+helpers. The worker uses the same interpreter on every desktop target.
+
+The [AssemblyScript example](fixture/sidecar/echo.ts) echoes binary stdin to stdout
+and writes its optional first argument to stderr. To build and check a helper
+against a native devkit from this directory, set `DEVKIT` to its root and run
+
+```sh
+node "$DEVKIT/hop-compiler.mjs" fixture/sidecar/echo.ts echo.wasm --worker
+printf 'hello' | "$DEVKIT/spark-worker" echo.wasm "first argument"
+node test-worker.mjs "$DEVKIT/spark-worker" "$DEVKIT/hop-compiler.mjs"
+```
+
+A precompiled module can use the same ABI. Export `run(): i32` and return an
+exit status from 0 to 255. The host admits only the following imports and the
+AssemblyScript `env.abort` trap. All parameters and results below are i32.
+The runner bounds module size and linear memory to 16 MiB each, table size
+to 65,536 entries and execution to the pinned interpreter's default fuel.
+
+| Import | Behavior |
+| --- | --- |
+| `hop.readStdin(ptr, capacity)` | Read up to 65,536 bytes. Return the byte count, zero at EOF, or −1 on failure. |
+| `hop.writeStdout(ptr, length)`, `hop.writeStderr(ptr, length)` | Write up to 65,536 bytes. Wait for downstream capacity. Return the byte count or −1 on failure. |
+| `hop.argCount()` | Count arguments following the Wasm entrypoint. Excludes both executable and module paths. |
+| `hop.readArg(index, ptr, capacity)` | Read an argument as UTF-8. Pass zero capacity for the byte length. Invalid indexes and undersized buffers return −1. |
+
+Use the supervisor's cancellation API to stop a blocked worker. The worker
+does not expose filesystem, network, environment or process creation APIs
+to the guest. The parent controls which arguments reach each named helper.
+
+## Motion preferences in Thunder scenes
+
+Call `prefersReducedMotion()` from `electrobun/thunder` in the frame callback.
+Spark reads the initial desktop preference and shares Core's appearance
+observer with the app, including in scenes without an overlay. If only the
+initial snapshot is available, the scene keeps that value. An unknown
+preference defaults to full motion. An app can still offer its own Pause
+control. The Tab Browser starter pauses its sunset on a reduced-motion change.
+
+## Optional managed desktop updates
+
+The host default is off. To opt in, set `build.spark.managedUpdateControls`
+in the project configuration and package a managed Canary or Stable app
+with direct update authority. Hutch 0.32.0-canary.13 writes
+`managedUpdateControls: true`, `managed.appId` and `managed.apiUrl` into
+`Resources/build.json`. The installed app must also have a version and
+hash. Its managed ID, API URL, channel and direct authority must agree
+with the local updater metadata in `Resources/version.json`. These checks
+select the UI. Package authenticity remains the responsibility of the
+packager, installer and Core updater.
+
+Open **Updates…** from the following locations.
+
+- On macOS use the application menu, above **Quit**.
+- On Windows use the primary window's system menu via Alt+Space or a
+  right-click on the title bar.
+- On Linux focus the main Spark window and press F10. The matching GTK
+  wrapper also handles F10 while an embedded WebKit page has focus. Older
+  wrappers require focus on the Spark surface. Wayland uses XWayland.
+- A tray-only app or a transparent app using the built-in `tray()` gets
+  the action above **Quit** in its tray instead. Linux also keeps F10 for
+  transparent windows because some desktops hide tray indicators. On Windows
+  a managed borderless window with no tray gets a host tray with **Show Window**,
+  **Updates…** and **Quit**. A guest-provided tray takes precedence.
+
+The host leaves independent low-level tray handles and guest callbacks
+alone. Guests importing `hop.updater` or `hop.onQuitRequested` own their
+own flow. On macOS and Linux the same applies to `hop.setApplicationMenu`.
+Close secondary windows through the app before approving a restart so
+their close guards can run. Apps relying solely on child windows or a
+custom low-level tray should supply their own update UI.
+
+Copying the installation ID requires separate confirmation. Share it only
+with the developer and clear the clipboard afterwards. **Check for Updates**
+uses the current channel. Downloading and restarting each require a separate
+choice. The menu command changes to a cancellation action while working.
+A previously verified download can go directly to restart confirmation after
+a fresh check. Declining keeps the current app running. The host uses Core's
+existing installation and updater APIs and leaves Insights settings alone.
+
+The fake Core tests in `managed_updates_test.zig` run in `test-linux.sh`.
+The Linux popup test exercises the real menu parser in
+`test-managed-updates-linux.sh`. The AppKit menu test runs in
+`test-macos-presenters.sh`. Before shipping,
+exercise installed upgrades, modal dialogs and cancellation on each supported
+OS and architecture. Include closing the dialog, going offline, retrying
+and verifying that the next installed build still offers the action.
+
+On Linux, run `xvfb-run -a node package/scripts/test-linux-window-resize-native.js`
+from the repository root to check GTK menu key handling. For an installed app
+with managed controls enabled, focus the main Spark surface. Press F10 and
+then Escape to dismiss the menu. Reopen it with F10 and press Down then Enter
+to open a single **Updates…** dialog. Verify that menu navigation never
+triggers scene actions. In a game, hold a movement key, press F10 and release
+the key while the menu is open. After dismissal, movement should have stopped.
+Repeat on the shared GTK display and the standalone X11 path.

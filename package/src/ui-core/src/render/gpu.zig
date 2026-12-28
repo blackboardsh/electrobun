@@ -58,6 +58,11 @@ const Atlas = struct {
     shelf_h: u32 = 0,
     format_bpp: u32,
 
+    fn release(a: Atlas, api: *const wgpu.Api) void {
+        api.textureViewRelease(a.view);
+        api.textureRelease(a.tex);
+    }
+
     fn alloc(a: *Atlas, w: u32, h: u32) ?[2]u32 {
         if (w + 2 > a.size or h + 2 > a.size) return null;
         if (a.shelf_x + w + 1 > a.size) {
@@ -89,7 +94,7 @@ const ImageTex = struct {
 const Target = struct {
     tex: wgpu.Texture,
     view: wgpu.TextureView,
-    bind: ?wgpu.BindGroup = null, // as a group-1 texture
+    bind: wgpu.BindGroup, // as a group-1 texture
     w: u32,
     h: u32,
 };
@@ -157,6 +162,9 @@ pub const Renderer = struct {
     layer_commands: std.ArrayList([2]u32) = .empty,
     layer_limit: u32 = 0,
     full_canvas: bool = false,
+    // Geometry stays in DisplayList.surfaces. Like the CPU renderer, native
+    // presenters paint no pixels for the anchor itself.
+    allow_surface_anchors: bool = false,
     // Opt-in extension: [offset, 2], [left, top], [right, bottom], then
     // Kernel.emit records. Uses one scratch target at depth zero.
     allow_backdrop: bool = false,
@@ -190,6 +198,17 @@ pub const Renderer = struct {
         return .{ .gpa = gpa, .fonts = fonts, .atlas = atlas, .color_atlas = .{ .tex = undefined, .view = undefined, .size = 1024, .format_bpp = 4 }, .api = undefined, .ctx = undefined, .format = 0, .pipeline = undefined, .blur_pipeline = undefined, .blit_pipeline = undefined, .bgl0 = undefined, .bgl1 = undefined, .blur_bgl = undefined, .sampler = undefined, .nearest = undefined, .uniforms = undefined, .blur_uniforms = undefined, .lut = undefined, .lut_view = undefined, .dummy = undefined };
     }
 
+    /// Native presenters consume the same image records and layer commands.
+    /// Recompute the nesting budget on resize. Each layer is a full RGBA8 target.
+    pub fn configureNativeFrame(r: *Renderer, store: *const images_mod.Store, w: u32, h: u32) void {
+        r.store = store;
+        r.image_limit = 8192;
+        r.allow_surface_anchors = true;
+        r.allow_backdrop = true;
+        const pixels = @as(u64, w) * h;
+        r.layer_limit = if (pixels == 0) 0 else @intCast(@min(8, (128 * 1024 * 1024 / 4) / pixels));
+    }
+
     /// Caller has already checked that the same backend/target is in use.
     /// Keep geometry, clips, atlas rows and glyphs. A linear gradient's
     /// position changes only its center, even under a parent transform.
@@ -220,7 +239,7 @@ pub const Renderer = struct {
         // Hosts must opt into image records and layer commands.
         defer r.simple_backdrop = null;
         for (dl.cmds.items) |cmd| switch (cmd) {
-            .surface => return error.RequiresCPU,
+            .surface => if (!r.allow_surface_anchors) return error.RequiresCPU,
             .push_layer => |l| {
                 if (r.layer_limit == 0) return error.RequiresCPU;
                 if (l.backdrop.len != 0) {
@@ -265,13 +284,16 @@ pub const Renderer = struct {
             .{ .binding = 5, .visibility = wgpu.shader_stage_fragment, .sampler = .{ .type = wgpu.sampler_binding_filtering } },
         };
         const bgl0 = api.deviceCreateBindGroupLayout(dev, &.{ .entry_count = e0.len, .entries = &e0 }) orelse return error.Layout;
+        errdefer api.bindGroupLayoutRelease(bgl0);
         // group 1: one texture (image / layer)
         const e1 = [_]wgpu.BindGroupLayoutEntry{
             .{ .binding = 0, .visibility = wgpu.shader_stage_fragment, .texture = .{ .sample_type = wgpu.texture_sample_float, .view_dimension = wgpu.view_dimension_2d } },
         };
         const bgl1 = api.deviceCreateBindGroupLayout(dev, &.{ .entry_count = e1.len, .entries = &e1 }) orelse return error.Layout;
+        errdefer api.bindGroupLayoutRelease(bgl1);
         const layouts = [_]wgpu.BindGroupLayout{ bgl0, bgl1 };
         const pl = api.deviceCreatePipelineLayout(dev, &.{ .bind_group_layout_count = 2, .bind_group_layouts = &layouts }) orelse return error.Layout;
+        defer api.pipelineLayoutRelease(pl);
         const blend = wgpu.BlendState{};
         const target_state = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat.bgra8_unorm, .blend = &blend }};
         const frag = wgpu.FragmentState{ .module = module, .entry_point = wgpu.StringView.from("fs_main"), .target_count = 1, .targets = &target_state };
@@ -281,6 +303,7 @@ pub const Renderer = struct {
             .primitive = .{ .topology = wgpu.topology_triangle_strip },
             .fragment = &frag,
         }) orelse return error.Pipeline;
+        errdefer api.renderPipelineRelease(pipeline);
 
         // blur: uniforms + source texture + sampler
         const eb = [_]wgpu.BindGroupLayoutEntry{
@@ -289,8 +312,10 @@ pub const Renderer = struct {
             .{ .binding = 2, .visibility = wgpu.shader_stage_fragment, .sampler = .{ .type = wgpu.sampler_binding_filtering } },
         };
         const blur_bgl = api.deviceCreateBindGroupLayout(dev, &.{ .entry_count = eb.len, .entries = &eb }) orelse return error.Layout;
+        errdefer api.bindGroupLayoutRelease(blur_bgl);
         const blur_layouts = [_]wgpu.BindGroupLayout{blur_bgl};
         const blur_pl = api.deviceCreatePipelineLayout(dev, &.{ .bind_group_layout_count = 1, .bind_group_layouts = &blur_layouts }) orelse return error.Layout;
+        defer api.pipelineLayoutRelease(blur_pl);
         const no_blend_target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat.bgra8_unorm, .blend = null }};
         const blur_frag = wgpu.FragmentState{ .module = module, .entry_point = wgpu.StringView.from("fs_blur"), .target_count = 1, .targets = &no_blend_target };
         const blur_pipeline = api.deviceCreateRenderPipeline(dev, &.{
@@ -299,6 +324,7 @@ pub const Renderer = struct {
             .primitive = .{ .topology = wgpu.topology_triangle_list },
             .fragment = &blur_frag,
         }) orelse return error.Pipeline;
+        errdefer api.renderPipelineRelease(blur_pipeline);
         const blit_target = [_]wgpu.ColorTargetState{.{ .format = format, .blend = null }};
         const blit_frag = wgpu.FragmentState{ .module = module, .entry_point = wgpu.StringView.from("fs_blit"), .target_count = 1, .targets = &blit_target };
         const blit_pipeline = api.deviceCreateRenderPipeline(dev, &.{
@@ -307,11 +333,16 @@ pub const Renderer = struct {
             .primitive = .{ .topology = wgpu.topology_triangle_list },
             .fragment = &blit_frag,
         }) orelse return error.Pipeline;
+        errdefer api.renderPipelineRelease(blit_pipeline);
 
         const sampler = api.deviceCreateSampler(dev, &.{}) orelse return error.Sampler;
+        errdefer api.samplerRelease(sampler);
         const nearest = api.deviceCreateSampler(dev, &.{ .mag_filter = wgpu.filter_nearest, .min_filter = wgpu.filter_nearest }) orelse return error.Sampler;
+        errdefer api.samplerRelease(nearest);
         const uniforms = api.deviceCreateBuffer(dev, &.{ .usage = wgpu.buffer_usage_uniform | wgpu.buffer_usage_copy_dst, .size = @sizeOf(Uniforms) }) orelse return error.Buffer;
+        errdefer api.bufferRelease(uniforms);
         const blur_uniforms = api.deviceCreateBuffer(dev, &.{ .usage = wgpu.buffer_usage_uniform | wgpu.buffer_usage_copy_dst, .size = 256 * 64 }) orelse return error.Buffer;
+        errdefer api.bufferRelease(blur_uniforms);
 
         r.* = .{
             .gpa = gpa,
@@ -329,14 +360,20 @@ pub const Renderer = struct {
             .nearest = nearest,
             .uniforms = uniforms,
             .blur_uniforms = blur_uniforms,
-            .atlas = try r.makeAtlas(2048, wgpu.TextureFormat.r8_unorm, 1),
-            .color_atlas = try r.makeAtlas(1024, wgpu.TextureFormat.rgba8_unorm, 4),
+            .atlas = undefined,
+            .color_atlas = undefined,
             .lut = undefined,
             .lut_view = undefined,
             .dummy = undefined,
         };
+        r.atlas = try r.makeAtlas(2048, wgpu.TextureFormat.r8_unorm, 1);
+        errdefer r.atlas.release(api);
+        r.color_atlas = try r.makeAtlas(1024, wgpu.TextureFormat.rgba8_unorm, 4);
+        errdefer r.color_atlas.release(api);
         r.lut = api.deviceCreateTexture(dev, &.{ .usage = wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_dst, .size = .{ .width = 256, .height = 512 }, .format = wgpu.TextureFormat.rgba8_unorm }) orelse return error.Texture;
+        errdefer api.textureRelease(r.lut);
         r.lut_view = api.textureCreateView(r.lut, null) orelse return error.Texture;
+        errdefer api.textureViewRelease(r.lut_view);
         const white = [4]u8{ 255, 255, 255, 255 };
         r.dummy = try r.createImageTex(1, 1, &white);
         return r;
@@ -344,6 +381,7 @@ pub const Renderer = struct {
 
     fn makeAtlas(r: *Renderer, size: u32, format: u32, bpp: u32) !Atlas {
         const tex = r.api.deviceCreateTexture(r.ctx.device, &.{ .usage = wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_dst, .size = .{ .width = size, .height = size }, .format = format }) orelse return error.Texture;
+        errdefer r.api.textureRelease(tex);
         const view = r.api.textureCreateView(tex, null) orelse return error.Texture;
         return .{ .tex = tex, .view = view, .size = size, .format_bpp = bpp };
     }
@@ -366,14 +404,18 @@ pub const Renderer = struct {
         if (r.prims_buf) |b| api.bufferRelease(b);
         api.bufferRelease(r.uniforms);
         api.bufferRelease(r.blur_uniforms);
-        api.textureViewRelease(r.atlas.view);
-        api.textureRelease(r.atlas.tex);
-        api.textureViewRelease(r.color_atlas.view);
-        api.textureRelease(r.color_atlas.tex);
+        r.atlas.release(api);
+        r.color_atlas.release(api);
         api.textureViewRelease(r.lut_view);
         api.textureRelease(r.lut);
         api.samplerRelease(r.sampler);
         api.samplerRelease(r.nearest);
+        api.renderPipelineRelease(r.pipeline);
+        api.renderPipelineRelease(r.blur_pipeline);
+        api.renderPipelineRelease(r.blit_pipeline);
+        api.bindGroupLayoutRelease(r.bgl0);
+        api.bindGroupLayoutRelease(r.bgl1);
+        api.bindGroupLayoutRelease(r.blur_bgl);
         r.gpa.destroy(r);
     }
 
@@ -384,7 +426,7 @@ pub const Renderer = struct {
     }
 
     fn releaseTarget(api: *const wgpu.Api, t: Target) void {
-        if (t.bind) |b| api.bindGroupRelease(b);
+        api.bindGroupRelease(t.bind);
         api.textureViewRelease(t.view);
         api.textureDestroy(t.tex);
         api.textureRelease(t.tex);
@@ -430,16 +472,19 @@ pub const Renderer = struct {
     }
 
     fn newTarget(r: *Renderer) !u32 {
+        try r.targets.ensureUnusedCapacity(r.gpa, 1);
         const api = r.api;
         const tex = api.deviceCreateTexture(r.ctx.device, &.{
             .usage = wgpu.texture_usage_render_attachment | wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_src | wgpu.texture_usage_copy_dst,
             .size = .{ .width = r.width, .height = r.height },
             .format = wgpu.TextureFormat.bgra8_unorm,
         }) orelse return error.Texture;
+        errdefer api.textureRelease(tex);
         const view = api.textureCreateView(tex, null) orelse return error.Texture;
+        errdefer api.textureViewRelease(view);
         const entries = [_]wgpu.BindGroupEntry{.{ .binding = 0, .texture_view = view }};
-        const bind = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl1, .entry_count = 1, .entries = &entries });
-        try r.targets.append(r.gpa, .{ .tex = tex, .view = view, .bind = bind, .w = r.width, .h = r.height });
+        const bind = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl1, .entry_count = 1, .entries = &entries }) orelse return error.BindGroup;
+        r.targets.appendAssumeCapacity(.{ .tex = tex, .view = view, .bind = bind, .w = r.width, .h = r.height });
         return @intCast(r.targets.items.len - 1);
     }
 
@@ -503,6 +548,7 @@ pub const Renderer = struct {
 
     const Builder = struct {
         r: *Renderer,
+        transform: Transform = Transform.identity,
         transforms: std.ArrayList(Transform) = .empty,
         clips: std.ArrayList(ClipEntry) = .empty,
         layer_stack: std.ArrayList(struct { target: u32, opacity: f32, filters: []const style_mod.Filter, bounds: Rect, saved_clips: usize }) = .empty,
@@ -520,7 +566,7 @@ pub const Renderer = struct {
         }
 
         fn xf(b: *Builder) Transform {
-            return b.transforms.items[b.transforms.items.len - 1];
+            return b.transform;
         }
 
         /// flush pending prims as a draw op
@@ -634,21 +680,26 @@ pub const Renderer = struct {
         }
     }
 
-    // An empty group or one textured quad needs no canvas-sized intermediate.
-    // Preserve groups with child overlap, filters or nested command records.
-    fn foldImageOpacity(r: *Renderer, opacity: f32) bool {
+    // An empty group or one solid or textured quad needs no canvas-sized intermediate.
+    // Preserve groups with child overlap, other effects or nested commands.
+    fn foldOpacity(r: *Renderer, opacity: f32, allow_rect: bool) bool {
         const push = r.layer_commands.getLast();
         if (push[1] != 1) return false;
         const first = push[0];
         if (first != r.prims.items.len) {
             if (first + 1 != r.prims.items.len) return false;
             const prim = &r.prims.items[first];
-            if (prim.xf1[2] != kindBits(.image)) return false;
-            // Keep the direct alpha for older hosts. The current shader
-            // reproduces the former layer's UNORM conversion before opacity.
-            prim.params[2] = prim.params[0];
+            // Older hosts use the attenuated premultiplied color or image
+            // alpha directly. The current shader also has the original value
+            // to reproduce the layer's UNORM conversion before opacity.
+            if (prim.xf1[2] == kindBits(.image)) {
+                prim.params[2] = prim.params[0];
+                prim.params[0] *= opacity;
+            } else if (allow_rect and prim.xf1[2] == kindBits(.rect) and opacity > 0 and opacity <= 1) {
+                prim.c1 = prim.color;
+                for (&prim.color) |*channel| channel.* *= opacity;
+            } else return false;
             prim.params[3] = opacity;
-            prim.params[0] *= opacity;
         }
         _ = r.layer_commands.pop();
         return true;
@@ -667,7 +718,6 @@ pub const Renderer = struct {
         r.lut_data.clearRetainingCapacity();
         var b = Builder{ .r = r };
         defer b.deinit();
-        try b.transforms.append(r.gpa, Transform.identity);
         // background
         try b.emit(.{ .bounds = .{ 0, 0, @as(f32, @floatFromInt(r.width)) / r.scale, @as(f32, @floatFromInt(r.height)) / r.scale }, .rect = .{ -1, -1, 1e6, 1e6 }, .color = premulF(dl.background), .xf1 = .{ 0, 0, kindBits(.rect), 0 } });
         const aa = 1.0 / r.scale;
@@ -787,11 +837,11 @@ pub const Renderer = struct {
                         .uv = .{ @as(f32, @floatFromInt(g.x)) / atlas_size, @as(f32, @floatFromInt(g.y)) / atlas_size, @as(f32, @floatFromInt(g.w)) / atlas_size, @as(f32, @floatFromInt(g.h)) / atlas_size },
                         .xf1 = .{ 0, 0, kindBits(if (g.color) .color_glyph else .glyph), 0 },
                     };
-                    const saved = b.transforms.items[b.transforms.items.len - 1];
-                    b.transforms.items[b.transforms.items.len - 1] = ink_transform;
+                    const saved = b.transform;
+                    b.transform = ink_transform;
                     p.rect = p.bounds;
                     try b.emit(p);
-                    b.transforms.items[b.transforms.items.len - 1] = saved;
+                    b.transform = saved;
                 }
             },
             .image => |c| {
@@ -822,10 +872,10 @@ pub const Renderer = struct {
             },
             .pop_clip => _ = b.clips.pop(),
             .push_transform => |t| {
-                const cur = b.xf();
-                try b.transforms.append(r.gpa, t.then(cur));
+                try b.transforms.append(r.gpa, b.transform);
+                b.transform = t.then(b.transform);
             },
-            .pop_transform => _ = b.transforms.pop(),
+            .pop_transform => b.transform = b.transforms.pop() orelse Transform.identity,
             .push_layer => |l| {
                 if (external) {
                     if (l.backdrop.len != 0) {
@@ -860,19 +910,24 @@ pub const Renderer = struct {
                     if (depth == 0) return error.RequiresCPU;
                     depth -= 1;
                     const layer = layer_stack[depth];
-                    // A backdrop has a variable-length payload, not a tail push/pop.
-                    if (depth == 0 and r.simple_backdrop == null and layer.filters.len == 0 and r.foldImageOpacity(layer.opacity)) continue;
-                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
-                    // The children already carry the transform and rounded clips.
-                    // Composite in device space once, including overflowing children.
                     var opacity = layer.opacity;
                     var matrix: ?[12]f32 = null;
+                    var opacity_only = true;
                     for (layer.filters) |f| switch (f) {
                         .blur => return error.RequiresCPU,
                         .opacity => |o| opacity *= o,
-                        .drop_shadow => {}, // Same semantics as CPU and Dawn.
-                        else => matrix = composeMatrix(matrix, f),
+                        .drop_shadow => opacity_only = false, // Preserve the group.
+                        else => {
+                            opacity_only = false;
+                            matrix = composeMatrix(matrix, f);
+                        },
                     };
+                    // A backdrop has a variable-length payload, not a tail push/pop.
+                    // CSS opacity() filters multiply the same final group alpha.
+                    if (depth == 0 and r.simple_backdrop == null and opacity_only and r.foldOpacity(opacity, layer.filters.len == 0)) continue;
+                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
+                    // The children already carry the transform and rounded clips.
+                    // Composite in device space once, including overflowing children.
                     const m = matrix orelse identityMatrix();
                     const viewport = r.prims.items[0].bounds;
                     try r.prims.append(r.gpa, .{
@@ -911,8 +966,8 @@ pub const Renderer = struct {
                 try b.setBind(r.targets.items[layer].bind);
                 const full = Rect{ .w = @as(f32, @floatFromInt(r.width)) / r.scale, .h = @as(f32, @floatFromInt(r.height)) / r.scale };
                 const m = matrix orelse identityMatrix();
-                const saved = b.transforms.items[b.transforms.items.len - 1];
-                b.transforms.items[b.transforms.items.len - 1] = Transform.identity;
+                const saved = b.transform;
+                b.transform = Transform.identity;
                 // layers are composited in device space, unclipped by the clips pushed inside
                 const saved_clip_len = b.clips.items.len;
                 b.clips.shrinkRetainingCapacity(@min(saved_clip_len, top.saved_clips));
@@ -926,7 +981,7 @@ pub const Renderer = struct {
                     .uv = .{ 0, 0, 1, 1 },
                     .xf1 = .{ 0, 0, kindBits(.layer), 0 },
                 });
-                b.transforms.items[b.transforms.items.len - 1] = saved;
+                b.transform = saved;
                 try b.setBind(null);
                 try r.free_layers.append(r.gpa, layer);
             },
@@ -993,6 +1048,36 @@ pub const Renderer = struct {
         r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = r.targets.items[0].tex }, image.px.ptr, image.px.len, &.{ .bytes_per_row = w * 4, .rows_per_image = h }, &.{ .width = w, .height = h });
     }
 
+    fn ensurePrimBindings(r: *Renderer, need: usize) !void {
+        const api = r.api;
+        if (r.prims_buf == null or r.prims_cap < need) {
+            // A failed growth must leave no stale buffer or bind group for
+            // the next frame or renderer teardown to reuse.
+            if (r.bind0) |bg| api.bindGroupRelease(bg);
+            r.bind0 = null;
+            if (r.prims_buf) |pb| {
+                api.bufferDestroy(pb);
+                api.bufferRelease(pb);
+            }
+            r.prims_buf = null;
+            r.prims_cap = 0;
+            const cap = std.math.ceilPowerOfTwo(usize, need) catch need;
+            r.prims_buf = api.deviceCreateBuffer(r.ctx.device, &.{ .usage = wgpu.buffer_usage_storage | wgpu.buffer_usage_copy_dst, .size = cap }) orelse return error.Buffer;
+            r.prims_cap = cap;
+        }
+        if (r.bind0 == null) {
+            const entries = [_]wgpu.BindGroupEntry{
+                .{ .binding = 0, .buffer = r.uniforms, .size = @sizeOf(Uniforms) },
+                .{ .binding = 1, .buffer = r.prims_buf.? },
+                .{ .binding = 2, .texture_view = r.atlas.view },
+                .{ .binding = 3, .texture_view = r.color_atlas.view },
+                .{ .binding = 4, .texture_view = r.lut_view },
+                .{ .binding = 5, .sampler = r.sampler },
+            };
+            r.bind0 = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl0, .entry_count = entries.len, .entries = &entries }) orelse return error.BindGroup;
+        }
+    }
+
     /// Render a display list into the internal target. Call `present` (or
     /// `readPixels`) afterwards.
     pub fn render(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) !void {
@@ -1016,30 +1101,7 @@ pub const Renderer = struct {
         const u = Uniforms{ .viewport = .{ @floatFromInt(w), @floatFromInt(h), scale, 0 } };
         api.queueWriteBuffer(q, r.uniforms, 0, &u, @sizeOf(Uniforms));
         if (r.lut_rows > 0) api.queueWriteTexture(q, &.{ .texture = r.lut }, r.lut_data.items.ptr, r.lut_data.items.len, &.{ .bytes_per_row = 256 * 4, .rows_per_image = r.lut_rows }, &.{ .width = 256, .height = r.lut_rows });
-        // prims buffer
-        const need = @max(1, r.prims.items.len) * @sizeOf(Prim);
-        if (r.prims_buf == null or r.prims_cap < need) {
-            if (r.prims_buf) |pb| {
-                api.bufferDestroy(pb);
-                api.bufferRelease(pb);
-            }
-            const cap = std.math.ceilPowerOfTwo(usize, need) catch need;
-            r.prims_buf = api.deviceCreateBuffer(r.ctx.device, &.{ .usage = wgpu.buffer_usage_storage | wgpu.buffer_usage_copy_dst, .size = cap }) orelse return error.Buffer;
-            r.prims_cap = cap;
-            if (r.bind0) |bg| api.bindGroupRelease(bg);
-            r.bind0 = null;
-        }
-        if (r.bind0 == null) {
-            const entries = [_]wgpu.BindGroupEntry{
-                .{ .binding = 0, .buffer = r.uniforms, .size = @sizeOf(Uniforms) },
-                .{ .binding = 1, .buffer = r.prims_buf.? },
-                .{ .binding = 2, .texture_view = r.atlas.view },
-                .{ .binding = 3, .texture_view = r.color_atlas.view },
-                .{ .binding = 4, .texture_view = r.lut_view },
-                .{ .binding = 5, .sampler = r.sampler },
-            };
-            r.bind0 = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl0, .entry_count = entries.len, .entries = &entries }) orelse return error.BindGroup;
-        }
+        try r.ensurePrimBindings(@max(1, r.prims.items.len) * @sizeOf(Prim));
         if (r.prims.items.len > 0) api.queueWriteBuffer(q, r.prims_buf.?, 0, r.prims.items.ptr, r.prims.items.len * @sizeOf(Prim));
 
         // blur parameter slots (256-byte aligned dynamic offsets)
@@ -1056,9 +1118,6 @@ pub const Renderer = struct {
         const enc = api.deviceCreateCommandEncoder(r.ctx.device, null) orelse return error.Encoder;
         defer api.commandEncoderRelease(enc);
         var blur_index: u32 = 0;
-        var cleared = std.ArrayList(bool).empty;
-        defer cleared.deinit(r.gpa);
-        try cleared.appendNTimes(r.gpa, false, r.targets.items.len);
         for (r.ops.items) |op| switch (op) {
             .draw => |d| {
                 const t = r.targets.items[d.target];
@@ -1109,6 +1168,7 @@ pub const Renderer = struct {
 
     /// Blit the rendered frame to a surface texture view.
     pub fn present(r: *Renderer, view: wgpu.TextureView) !void {
+        if (r.targets.items.len == 0) return error.NoTarget;
         const api = r.api;
         const t = r.targets.items[0];
         const entries = [_]wgpu.BindGroupEntry{
@@ -1136,6 +1196,7 @@ pub const Renderer = struct {
 
     /// Read the main target back as premultiplied RGBA (tests, screenshots).
     pub fn readPixels(r: *Renderer, gpa: Allocator) ![]u8 {
+        if (r.targets.items.len == 0) return error.NoTarget;
         const api = r.api;
         const w = r.width;
         const h = r.height;
@@ -1153,20 +1214,8 @@ pub const Renderer = struct {
         defer api.commandBufferRelease(cmd);
         const cmds = [_]wgpu.CommandBuffer{cmd};
         api.queueSubmit(r.ctx.queue, 1, &cmds);
-        var done = false;
-        const cb = struct {
-            fn f(status: u32, message: wgpu.StringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
-                _ = status;
-                _ = message;
-                _ = ud2;
-                const d: *bool = @ptrCast(@alignCast(ud1.?));
-                d.* = true;
-            }
-        }.f;
-        _ = api.bufferMapAsync(buf, wgpu.map_mode_read, 0, @intCast(size), .{ .callback = cb, .userdata1 = &done });
-        var spins: usize = 0;
-        while (!done and spins < 1_000_000) : (spins += 1) api.instanceProcessEvents(r.ctx.instance);
-        if (!done) return error.MapTimeout;
+        try r.ctx.mapRead(buf, @intCast(size));
+        defer api.bufferUnmap(buf);
         const ptr = api.bufferGetConstMappedRange(buf, 0, @intCast(size)) orelse return error.Map;
         const src: [*]const u8 = @ptrCast(ptr);
         const out = try gpa.alloc(u8, @as(usize, w) * h * 4);
@@ -1181,7 +1230,6 @@ pub const Renderer = struct {
                 d[3] = s[3];
             }
         }
-        api.bufferUnmap(buf);
         return out;
     }
 };
@@ -1266,6 +1314,116 @@ fn composeMatrix(prev: ?[12]f32, f: style_mod.Filter) [12]f32 {
     return out;
 }
 
+test "Dawn renderer releases every handle after success or any failed creation" {
+    const Probe = @import("gpu_test_device.zig");
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const api = Probe.api();
+    var probe = Probe{};
+    const ctx = probe.context(&api);
+    const r = try Renderer.init(t.allocator, &api, ctx, fonts, wgpu.TextureFormat.bgra8_unorm);
+    const count = probe.attempts;
+    // The shader module and both pipeline layouts are temporary.
+    try t.expectEqual(count - 3, probe.live);
+    r.deinit();
+    try t.expectEqual(0, probe.live);
+    for (0..count) |i| {
+        probe = .{ .fail_at = i };
+        if (Renderer.init(t.allocator, &api, ctx, fonts, wgpu.TextureFormat.bgra8_unorm)) |unexpected| {
+            unexpected.deinit();
+            return error.ExpectedCreationFailure;
+        } else |_| {}
+        try t.expectEqual(i + 1, probe.attempts);
+        try t.expectEqual(0, probe.live);
+    }
+}
+
+test "Dawn renderer retries failed targets and buffer growth without stale bindings" {
+    const Probe = @import("gpu_test_device.zig");
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const api = Probe.api();
+    var probe = Probe{};
+    const r = try Renderer.init(t.allocator, &api, probe.context(&api), fonts, wgpu.TextureFormat.bgra8_unorm);
+    const count = probe.live;
+    for ([_]anyerror{ error.Texture, error.Texture, error.BindGroup }, 0..) |err, index| {
+        probe.fail_at = probe.attempts + index;
+        try t.expectError(err, r.ensureTargets(24, 24));
+        try t.expectEqual(count, probe.live);
+        try t.expectError(error.NoTarget, r.readPixels(t.allocator));
+        try t.expectError(error.NoTarget, r.present(@ptrCast(&probe)));
+    }
+    probe.fail_at = null;
+    try r.ensureTargets(24, 24);
+    const with_target = probe.live;
+    try r.ensureTargets(48, 24);
+    try t.expectEqual(with_target, probe.live);
+    try r.ensurePrimBindings(64);
+    try t.expectEqual(with_target + 2, probe.live);
+
+    probe.fail_at = probe.attempts;
+    try t.expectError(error.Buffer, r.ensurePrimBindings(128));
+    try t.expect(r.prims_buf == null and r.bind0 == null);
+    try t.expectEqual(with_target, probe.live);
+    probe.fail_at = probe.attempts + 1;
+    try t.expectError(error.BindGroup, r.ensurePrimBindings(128));
+    const buffer = r.prims_buf.?;
+    probe.fail_at = null;
+    try r.ensurePrimBindings(128);
+    try t.expectEqual(buffer, r.prims_buf.?);
+    try t.expectEqual(with_target + 2, probe.live);
+    r.deinit();
+    try t.expectEqual(0, probe.live);
+}
+
+test "Dawn and external plain frames reuse storage and restore nested transforms" {
+    const Probe = @import("gpu_test_device.zig");
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    var dl = paint.DisplayList.init(t.allocator);
+    defer dl.deinit();
+    const box = paint.Cmd{ .rect = .{ .rect = .{ .w = 4, .h = 5 }, .radii = .{}, .color = .black } };
+    try dl.push(box);
+    var tracked = t.FailingAllocator.init(t.allocator, .{});
+    const api = Probe.api();
+    var probe = Probe{};
+    const native = try Renderer.init(tracked.allocator(), &api, probe.context(&api), fonts, wgpu.TextureFormat.bgra8_unorm);
+    defer native.deinit();
+    var external = Renderer.initBrowser(tracked.allocator(), fonts);
+    defer external.deinitSinglePass();
+    try native.render(&dl, 64, 64, 1);
+    _ = try external.browserFrame(&dl, 64, 64, 1);
+    const allocations = tracked.allocations;
+    for (0..3) |_| {
+        try native.render(&dl, 64, 64, 1);
+        _ = try external.browserFrame(&dl, 64, 64, 1);
+    }
+    try t.expectEqual(4, native.frame_count);
+    try t.expectEqual(allocations, tracked.allocations);
+
+    try dl.push(.{ .push_transform = Transform.translation(4, 7) });
+    try dl.push(.{ .push_transform = Transform.scaling(2, 3) });
+    try dl.push(box);
+    try dl.push(.pop_transform);
+    try dl.push(box);
+    try dl.push(.pop_transform);
+    try dl.push(box);
+    try native.render(&dl, 64, 64, 1);
+    _ = try external.browserFrame(&dl, 64, 64, 1);
+    for ([_]*Renderer{ native, &external }) |renderer| {
+        const p = renderer.prims.items;
+        try t.expectEqual(5, p.len);
+        try t.expectEqual([4]f32{ 2, 0, 0, 3 }, p[2].xf0);
+        try t.expectEqual([2]f32{ 4, 7 }, p[2].xf1[0..2].*);
+        try t.expectEqual(p[1].xf0, p[3].xf0);
+        try t.expectEqual(p[2].xf1, p[3].xf1);
+        try t.expectEqual(p[1], p[4]);
+    }
+}
+
 test "native external presenter preserves wide pixel addresses and nested opacity batches" {
     const gpa = std.testing.allocator;
     const fonts = try font.MockBackend.create(gpa);
@@ -1286,7 +1444,13 @@ test "native external presenter preserves wide pixel addresses and nested opacit
     renderer.image_limit = 1024;
     renderer.layer_limit = 1;
     try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
-    renderer.layer_limit = 2;
+    renderer.configureNativeFrame(&store, 8192, 8192);
+    try std.testing.expectEqual(0, renderer.layer_limit);
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+    renderer.configureNativeFrame(&store, 4096, 4096);
+    try std.testing.expectEqual(2, renderer.layer_limit);
+    renderer.configureNativeFrame(&store, 32, 32);
+    try std.testing.expectEqual(8, renderer.layer_limit);
     const bytes = try renderer.browserFrame(&dl, 32, 32, 1);
     try std.testing.expectEqual(4 * @sizeOf(Prim), bytes.len);
     try std.testing.expectEqual(1, renderer.image_draws.items.len);
@@ -1300,6 +1464,53 @@ test "native external presenter preserves wide pixel addresses and nested opacit
     try std.testing.expectEqual([4]f32{ 0.375, 1, 0, 0 }, outer.params);
     dl.cmds.items[0].push_layer.filters = &.{.{ .blur = 2 }};
     try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+}
+
+test "native surface anchors preserve image and opacity batches without changing browser fallback" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const ui = try @import("../ui.zig").Ui.create(t.allocator, .{ .fonts = fonts });
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>body{margin:0}img,electrobun-webview{display:block;width:12px;height:12px}</style>
+        \\<div style="opacity:.5"><img src="slot:a"><electrobun-webview></electrobun-webview><img src="slot:a"></div>
+    );
+    try ui.images.setPixels("slot:a", 1, 1, &.{ 40, 60, 80, 128 });
+    ui.resize(64, 64, 1);
+    _ = try ui.update();
+    try t.expectEqual(1, ui.dl.surfaces.items.len);
+    const anchor = ui.dl.surfaces.items[0];
+
+    // Preserve layout and clips. Remove just the anchor from the reference.
+    var reference = paint.DisplayList.init(t.allocator);
+    defer reference.deinit();
+    reference.background = ui.dl.background;
+    for (ui.dl.cmds.items) |cmd| if (cmd != .surface) try reference.push(cmd);
+    var browser = Renderer.initBrowser(t.allocator, fonts);
+    defer browser.deinitSinglePass();
+    browser.store = &ui.images;
+    browser.image_limit = 8192;
+    browser.layer_limit = 8;
+    browser.allow_backdrop = true;
+    try t.expectError(error.RequiresCPU, browser.browserFrame(&ui.dl, 64, 64, 1));
+    const expected = try browser.browserFrame(&reference, 64, 64, 1);
+
+    var native = Renderer.initBrowser(t.allocator, fonts);
+    defer native.deinitSinglePass();
+    native.configureNativeFrame(&ui.images, 64, 64);
+    const actual = try native.browserFrame(&ui.dl, 64, 64, 1);
+    try t.expectEqualSlices(u8, expected, actual);
+    try t.expectEqual(2, native.image_draws.items.len);
+    try t.expectEqual(2, native.layer_commands.items.len);
+    try t.expectEqualSlices([6]usize, browser.image_draws.items, native.image_draws.items);
+    try t.expectEqualSlices([2]u32, browser.layer_commands.items, native.layer_commands.items);
+    try t.expectEqual(anchor, ui.dl.surfaces.items[0]);
+
+    // Sampling a backdrop across an embedded surface is still unsupported.
+    try ui.dl.push(.{ .push_layer = .{ .opacity = 1, .bounds = anchor.rect, .backdrop = &.{.{ .blur = 2 }} } });
+    try ui.dl.push(.pop_layer);
+    try t.expectError(error.RequiresCPU, native.browserFrame(&ui.dl, 64, 64, 1));
 }
 
 test "an atlas reset rebuilds the entire frame once before falling back to CPU" {
@@ -1419,7 +1630,7 @@ test "nested clipping keeps transformed intersections and only the nearest round
     try std.testing.expectEqual(0, p[6].xf1[3]);
 }
 
-test "opacity skips empty and single-image groups without flattening overlaps or filters" {
+test "opacity skips empty and single-image groups without flattening overlaps or color filters" {
     const gpa = std.testing.allocator;
     const fonts = try font.MockBackend.create(gpa);
     defer fonts.deinit();
@@ -1448,6 +1659,18 @@ test "opacity skips empty and single-image groups without flattening overlaps or
     try std.testing.expectEqual(0.375, renderer.prims.items[1].params[0]);
     try std.testing.expectEqual(0.75, renderer.prims.items[1].params[2]);
     try std.testing.expectEqual(0.5, renderer.prims.items[1].params[3]);
+
+    dl.cmds.items[2].push_layer.filters = &.{ .{ .opacity = 0.5 }, .{ .opacity = 0.25 } };
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqual(0, renderer.layer_commands.items.len);
+    try std.testing.expectEqual(2, renderer.prims.items.len);
+    try std.testing.expectEqual(1, renderer.image_draws.items[0][0]);
+    try std.testing.expectEqual([4]f32{ 0.046875, 0, 0.75, 0.0625 }, renderer.prims.items[1].params);
+
+    dl.cmds.items[2].push_layer.filters = &.{ .{ .opacity = 0.5 }, .{ .brightness = 0.5 } };
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 2, 0 } }, renderer.layer_commands.items);
+    try std.testing.expectEqual(0.25, renderer.prims.items[2].params[0]);
 
     dl.cmds.items[2].push_layer.filters = &.{.{ .brightness = 0.5 }};
     _ = try renderer.browserFrame(&dl, 32, 32, 1);
@@ -1500,5 +1723,96 @@ test "full canvas skips equal opaque fills only inside solid coverage" {
     try dl.push(.{ .rect = .{ .rect = box, .radii = .{}, .color = .white } });
     try dl.push(.pop_layer);
     _ = try renderer.browserFrame(&dl, 320, 260, 1);
-    try t.expectEqual(3, renderer.prims.items.len);
+    // White on white still needs a child in the group before folding.
+    try t.expectEqual(2, renderer.prims.items.len);
+    try t.expectEqual([4]f32{ 0.5, 0.5, 0.5, 0.5 }, renderer.prims.items[1].color);
+}
+
+test "opacity folds a clipped rounded fill but preserves overlapping, nested and filtered groups" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    var renderer = Renderer.initBrowser(t.allocator, fonts);
+    defer renderer.deinitSinglePass();
+    renderer.layer_limit = 2;
+    var dl = paint.DisplayList.init(t.allocator);
+    defer dl.deinit();
+    const box = Rect{ .x = 2.25, .y = 4.5, .w = 48, .h = 24 };
+    const color = Color.rgba(198, 37, 78, 183);
+    const group = paint.Cmd{ .push_layer = .{ .bounds = box, .opacity = 0.5 } };
+    const fill = paint.Cmd{ .rect = .{ .rect = box, .radii = .all(6), .color = color } };
+    try dl.push(group);
+    try dl.push(.{ .push_clip = .{ .rect = box.outset(-1), .radii = .all(8) } });
+    try dl.push(fill);
+    try dl.push(.pop_clip);
+    try dl.push(.pop_layer);
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqual(0, renderer.layer_commands.items.len);
+    try t.expectEqual(2, renderer.prims.items.len);
+    const folded = renderer.prims.items[1];
+    try t.expectEqual(0.5, folded.params[3]);
+    try t.expectEqual(Renderer.premulF(color), folded.c1);
+    for (folded.c1, folded.color) |orig, direct| try t.expectEqual(orig * 0.5, direct);
+    try t.expectEqual(1, folded.xf1[3]);
+    try t.expectEqual([4]f32{ 6, 6, 6, 6 }, folded.radii);
+    try t.expectEqual([4]f32{ 8, 8, 8, 8 }, folded.clip_radii);
+    try t.expectEqual([4]f32{ 6.5, 11, 98.5, 55 }, folded.clip);
+
+    dl.cmds.items[0].push_layer.filters = &.{.{ .brightness = 0.5 }};
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 2, 0 } }, renderer.layer_commands.items);
+    try t.expectEqual(0, renderer.prims.items[1].params[3]);
+    dl.cmds.items[0] = group;
+    dl.cmds.items[1] = group;
+    dl.cmds.items[3] = .pop_layer;
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 1, 1 }, .{ 2, 0 }, .{ 3, 0 } }, renderer.layer_commands.items);
+    dl.cmds.items[1] = fill;
+    _ = dl.cmds.pop();
+    _ = try renderer.browserFrame(&dl, 128, 64, 2);
+    try t.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 3, 0 } }, renderer.layer_commands.items);
+    for (renderer.prims.items[1..3]) |prim| try t.expectEqual(Renderer.premulF(color), prim.color);
+}
+
+test "opacity skeleton pulse avoids viewport composites in native frame assembly" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const ui = try @import("../ui.zig").Ui.create(t.allocator, .{ .fonts = fonts });
+    defer ui.destroy();
+    try ui.useComponents();
+    const bar = "<div class='eb-skeleton' style='width:120px;height:14px'></div>";
+    var markup: [12 * bar.len]u8 = undefined;
+    for (0..12) |i| @memcpy(markup[i * bar.len ..][0..bar.len], bar);
+    try ui.setHtml(&markup);
+    ui.resize(1280, 720, 2);
+    ui.tick(0);
+    _ = try ui.update();
+    ui.tick(0.8);
+    _ = try ui.update();
+
+    const w = 2560;
+    const h = 1440;
+    var renderer = Renderer.initBrowser(t.allocator, fonts);
+    defer renderer.deinitSinglePass();
+    renderer.configureNativeFrame(&ui.images, w, h);
+    // Force the original group path for identical geometry and opacity.
+    for (ui.dl.cmds.items) |*cmd| {
+        if (cmd.* != .push_layer) continue;
+        try t.expectEqual(0, cmd.push_layer.filters.len);
+        try t.expectApproxEqAbs(@as(f32, 0.45), cmd.push_layer.opacity, 0.01);
+        cmd.push_layer.filters = &.{.{ .opacity = 1 }};
+    }
+    const before = (try renderer.browserFrame(&ui.dl, w, h, 2)).len;
+    const groups = renderer.layer_commands.items.len / 2;
+    try t.expectEqual(12, groups);
+    for (ui.dl.cmds.items) |*cmd| {
+        if (cmd.* == .push_layer) cmd.push_layer.filters = &.{};
+    }
+    const after = (try renderer.browserFrame(&ui.dl, w, h, 2)).len;
+    try t.expectEqual(0, renderer.layer_commands.items.len);
+    try t.expectEqual(groups * @sizeOf(Prim), before - after);
+    // Count logical sampled RGBA8 bytes only. Sibling groups can reuse one
+    // target, and actual memory traffic is hardware dependent.
+    std.debug.print("skeleton {d}x{d}: removed {d} composites, {d} logical sample bytes, {d} primitive bytes/frame\n", .{ w, h, groups, groups * w * h * 4, before - after });
 }

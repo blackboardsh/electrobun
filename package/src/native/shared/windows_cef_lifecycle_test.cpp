@@ -1,12 +1,16 @@
 #include <Windows.h>
 #include <winrt/Windows.Data.Json.h>
 #include <atomic>
+#include <cstring>
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include "callbacks.h"
+#include "windows_osr_bitmap.h"
+#include "windows_cef_pump_test.h"
+#include <vector>
 #pragma comment(lib, "windowsapp.lib")
 
 using namespace electrobun;
@@ -28,6 +32,75 @@ struct Region {
     ~Region() { DeleteObject(value); }
 };
 
+static void testOSRBitmapResize() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    require(dc != nullptr, "Create OSR test DC");
+    const SIZE sizes[] = {{640, 480}, {17, 3}, {1, 1}, {37, 83}, {83, 37}};
+    for (auto [width, height] : sizes) {
+        std::vector<uint32_t> frame(width * height);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] = 0xff000000u | static_cast<uint32_t>(i);
+        HBITMAP bitmap = createOSRBitmap(dc, frame.data(), width, height);
+        require(bitmap != nullptr, "Copy current CEF frame to DIB");
+        BITMAP info{};
+        require(GetObjectW(bitmap, sizeof(info), &info) == sizeof(info) &&
+            info.bmBits && info.bmWidth == width && info.bmHeight == height &&
+            info.bmWidthBytes == width * 4 && info.bmBitsPixel == 32,
+            "DIB must fit the current physical size after shrink and grow");
+        require(std::memcmp(info.bmBits, frame.data(), frame.size() * 4) == 0, "Preserve BGRA rows");
+        require(DeleteObject(bitmap), "Release OSR bitmap");
+    }
+    const uint32_t pixel = 0;
+    require(!createOSRBitmap(dc, nullptr, 1, 1) && !createOSRBitmap(dc, &pixel, 1, 0) &&
+        !createOSRBitmap(dc, &pixel, -1, 1) && !createOSRBitmap(dc, &pixel, INT32_MAX, 1) &&
+        !createOSRBitmap(dc, &pixel, 65536, 65536), "Reject invalid OSR geometry");
+    require(DeleteDC(dc), "Release OSR test DC");
+}
+
+#include "windows_navigation_test.h"
+#include "windows_cef_output_test.h"
+
+namespace resourceTest {
+struct Headers {
+    uint64_t total, offset, length;
+    uint32_t status;
+    char mime[128];
+};
+static std::atomic<uint32_t> opened{0}, closed{0};
+static std::atomic<int> outcome{0}, lifecycle{0};
+static uint32_t open(uint32_t view, const char* origin, bool trusted, const char* url,
+                     const char* range, void (*ready)(uint64_t), uint64_t* id) {
+    if (++opened != 1 || lifecycle != 2 || !range || std::strcmp(range, "bytes=2-5") || view != 72 || !trusted || std::strcmp(origin, "views://resource") ||
+        std::strcmp(url, "views://resource/__electrobun_resource/sample")) return 2;
+    *id = 123;
+    ready(*id); // legal before open returns
+    return 0;
+}
+static uint32_t read(uint64_t id, Headers* headers, uint8_t* bytes, uint32_t capacity, uint32_t* length) {
+    if (id != 123) return 6;
+    *length = 0;
+    if (headers) *headers = {6, 2, 4, 206, "text/plain"};
+    else {
+        if (!bytes || capacity < 4) return 5;
+        memcpy(bytes, "ream", 4);
+        *length = 4;
+    }
+    return 0;
+}
+static void close(uint64_t id) { if (id == 123) ++closed; }
+static void navigation(uint32_t id, uint32_t phase, const char* url, int32_t, const char*) {
+    if (id != 72 || !url) return;
+    if (phase == 1 || phase == 2 || phase == 3) {
+        if (!std::strcmp(url, "views://resource/index.html") &&
+            ((phase == 1 && lifecycle == 0) || (phase == 3 && lifecycle == 1))) ++lifecycle;
+        else if (lifecycle == 1) outcome = -1;
+    }
+    if (phase != 1) return;
+    if (!std::strcmp(url, "views://resource/passed.html")) outcome = 1;
+    if (std::strstr(url, "views://resource/failed.html")) outcome = -1;
+}
+using Install = uint32_t(*)(uint32_t, const char*, decltype(&open), decltype(&read), decltype(&close));
+} // namespace resourceTest
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -43,6 +116,8 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)));
         return EXCEPTION_EXECUTE_HANDLER;
     });
+    testWindowsCefPump();
+    testOSRBitmapResize();
     require(argc == 2, "Pass the freshly built native wrapper DLL");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "LoadLibraryW failed");
@@ -51,6 +126,7 @@ int wmain(int argc, wchar_t** argv) {
     using Init = void*(*)(uint32_t, void*, const char*, const char*, double, double, double, double,
         bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
         HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
+    auto subscribe = symbol<void(*)(navigationTest::Handler)>(module, "setWebviewLifecycleHandler");
     auto init = symbol<Init>(module, "initWebview");
     auto getState = symbol<bool(*)(uint32_t, char*, uint32_t)>(module, "cefTestGetState");
     auto holdCreation = symbol<bool(*)()>(module, "cefTestHoldNextCreation");
@@ -184,6 +260,7 @@ int wmain(int argc, wchar_t** argv) {
                 void* view = create(id, osr);
                 hide(view, true); // Includes hiding before async creation finishes.
                 until([&] { return state(id).GetNamedBoolean(L"ready"); }, "CEF browser never became ready");
+                outputTest::unavailable(module, id);
                 if (!osr) {
                     HWND child = reinterpret_cast<HWND>(static_cast<uintptr_t>(state(id).GetNamedNumber(L"hwnd")));
                     require(child && child != parent, "Expected a separate CEF child HWND");
@@ -214,6 +291,57 @@ int wmain(int argc, wchar_t** argv) {
                     require(SetWindowRgn(parent, nullptr, FALSE), "Clear fixture-owned OSR owner region");
                 }
             }
+            void* empty = init(43, parent, "cef", "", 0, 0, 100, 100, false,
+                "persist:policy-regression", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(empty != nullptr, "Create empty sandbox for policy test");
+            navigationTest::checkPolicyUnavailable(module, 43);
+            auto guard = symbol<uint32_t(*)(void*, const char*, DecideNavigationCallback)>(
+                module, "installWebviewNavigationGuard");
+            require(guard(empty, "[]", [](uint32_t, const char*) { return 1u; }) == 1,
+                "CEF must not advertise an unenforceable navigation guard");
+            remove(empty);
+            until(drained, "Policy test browser did not close");
+            auto installResources = symbol<resourceTest::Install>(module, "electrobunNativeInstallWebviewResources");
+            subscribe(resourceTest::navigation);
+            void* resource = init(72, parent, "cef", "", 0, 0, 100, 100, false,
+                "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(resource != nullptr, "Create sandbox for CEF resources");
+            auto install = [&] {
+                return installResources(72, "views://resource", resourceTest::open, resourceTest::read, resourceTest::close);
+            };
+            require(install() == 0, "Install CEF local stream");
+            auto navigate = symbol<void(*)(void*, const char*)>(module, "loadURLInWebView");
+            navigate(resource, "views://resource/index.html");
+            until([]{ return resourceTest::outcome != 0; }, "CEF resource navigation timed out");
+            require(resourceTest::outcome == 1 && resourceTest::opened == 1 && resourceTest::closed == 1,
+                "Expected one authenticated stream and no fallback after navigation");
+            require(install() == 2, "Reinstalled a retired stream");
+            remove(resource);
+            until(drained, "Resource test browser did not close");
+            std::puts("PASS: CEF local resource streams retire on same-origin navigation");
+            subscribe(navigationTest::receive);
+            void* lifecycleView = init(41, parent, "cef", navigationTest::target, 0, 0, 100, 100,
+                false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(lifecycleView != nullptr, "Create native lifecycle view");
+            navigationTest::check(module, lifecycleView);
+            remove(lifecycleView);
+            until(drained, "Lifecycle test browser did not close");
+            // Show only this private test window. The capture target is covered
+            // by an opaque sibling and must come from CEF's compositor.
+            subscribe(outputTest::navigation);
+            require(SetWindowPos(parent, nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE |
+                                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER), "Show CEF output fixture");
+            void* outputView = init(outputTest::id, parent, "cef", outputTest::url, 0, 0, 128, 96,
+                false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(outputView != nullptr, "Create isolated CEF output view");
+            const auto retiredTicket = outputTest::check(module, outputView, child(outputTest::id));
+            until(drained, "Output fixture browser did not close");
+            ShowWindow(parent, SW_HIDE);
+            outputTest::checkParentClose(module, init, retiredTicket);
+            until(drained, "Closing the output parent leaked a CEF browser");
+            subscribe(nullptr);
+            require(outputTest::calls == outputTest::expectedCalls, "Duplicate completion after CEF view removal");
+            std::puts("PASS: covered CEF viewport PNG, same-URL tickets and cancellation");
             // Removing an async view before OnAfterCreated must close the
             // eventually-created browser too, without reattaching it.
             for (uint32_t i = 0; i < 8; ++i) remove(create(300 + i, (i % 2) != 0));
@@ -231,6 +359,7 @@ int wmain(int argc, wchar_t** argv) {
     });
     loop("dev.electrobun.cef-lifecycle-regression", "CEF lifecycle regression", "dev");
     worker.join();
+    if (!status) require(outputTest::calls == outputTest::expectedCalls, "Late CEF completion during shutdown");
     DestroyWindow(parent);
     return status;
 }

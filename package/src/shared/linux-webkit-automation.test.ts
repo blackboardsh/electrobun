@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const packageRoot = join(import.meta.dirname, "..");
@@ -68,3 +70,27 @@ describe("Linux WebKitGTK automation contract", () => {
 		);
 	});
 });
+
+it.skipIf(process.platform !== "linux")("Linux WebKit asset streams own their data through close", () => {
+	const scratch = mkdtempSync(join(tmpdir(), "electrobun-view-asset-"));
+	try {
+		const source = join(packageRoot, "native/linux/tests/view_asset_test.cpp");
+		const binary = join(scratch, "view-asset");
+		const flags = spawnSync("pkg-config", ["--cflags", "--libs", "gio-2.0"], {
+			encoding: "utf8", timeout: 5_000,
+		});
+		expect(flags.status, flags.error?.message ?? flags.stderr).toBe(0);
+		const compile = spawnSync(process.env["CXX"] || "c++", [
+			"-std=c++17", "-Wall", "-Wextra", "-Werror", source, "-o", binary,
+			...flags.stdout.trim().split(/\s+/),
+		], { encoding: "utf8", timeout: 30_000 });
+		expect(compile.status, compile.error?.message ?? compile.stderr).toBe(0);
+		const run = spawnSync(binary, [], {
+			cwd: scratch, env: { ...process.env, G_DEBUG: "fatal-warnings" },
+			encoding: "utf8", timeout: 10_000,
+		});
+		expect(run.status, run.error?.message ?? run.stderr).toBe(0);
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
+}, 50_000);

@@ -1,6 +1,6 @@
 ---
 title: Spark files and app data
-description: Save private app data, read a user-selected file and test persistence in Spark OS.
+description: Save private app data, choose a destination, use file drops and test persistence in Spark OS.
 ---
 
 Use relative paths for settings, drafts and other files your app owns. Use
@@ -68,6 +68,56 @@ process. Use the returned path unchanged. Confirm before overwriting a
 document. A selection grants no access to neighboring files or permission
 to delete the selected document. After relaunch, ask the user to select it
 again.
+
+## Save a new file
+
+In a native desktop Spark app, import `saveAs`, `SaveAsOptions`,
+`SaveStatus`, `writeSaveAs`, `finishSaveAs` and `cancelSaveAs` from
+`electrobun/save-as`. The host keeps the path private. Each handle can
+publish one new file. Choosing an existing file returns
+`SaveStatus.Unavailable`. Ask the user to choose a new name.
+
+1. Call `saveAs(owner, new SaveAsOptions("notes.md", "md,txt"), "onSave")`
+   with a live `BrowserWindow`. A positive result is the guest request ID.
+   A negative status means the request could not start.
+2. Export `onSave(id: i32, status: i32): void`. On each `SaveStatus.Ready`,
+   submit one chunk of 1 byte to 256 KiB with `writeSaveAs(id, bytes)` or call
+   `finishSaveAs(id)` if there is no more data. Check the return status
+   of each command. Use `cancelSaveAs(id)` to abandon an unfinished save.
+3. Wait for the terminal callback before reporting success. Zero means
+   the file was published. Negative values include `SaveStatus.Cancelled`,
+   `SaveStatus.Denied` and `SaveStatus.Failed`. Once the host accepts
+   `finishSaveAs`, the commit cannot be cancelled.
+
+## Drag and drop files
+
+Import these file operations from `electrobun/file-drag` in a native
+desktop Spark app. Register after the receiving window has mounted.
+Each handle is read-only and belongs to that window's current view.
+
+1. Call `setFileDrop(owner, FileDragActions.Copy, "onDrop")`. A zero
+   return value means the request was queued. The exported
+   `onDrop(windowId: i32, result: i32): void` receives zero when
+   registered, a positive file ID for each drop or a negative error.
+2. Call `getDroppedFile(id)` for the name, size, action and logical
+   coordinates relative to the view's top left. The host keeps the full
+   path private. Check for `null` if the handle has expired.
+3. Request up to 256 KiB with `readDroppedFile(id, offset, length, "onRead")`.
+   Only one read can be pending per file. In the exported
+   `onRead(id: i32, count: i32): void`, a positive count means you can
+   copy the data with `readDroppedChunk(id)` during that callback.
+   Zero means end of file and a negative value indicates an error.
+4. Call `releaseDroppedFile(id)` when done. Replacing the registration,
+   detaching with `FileDragActions.None` or closing the window revokes
+   the old handles.
+
+To drag out, call `dragFiles(owner, paths, actions, handler)` during a
+primary pointer gesture on the source view. Use app-private files or
+files independently authorized by a picker. A drop alone grants no
+permission to export the file. The handler receives the window ID and
+the negotiated copy or link action, or a negative status. See
+[desktop drag support](/electrobun/apis/webgpu/#drag-and-drop-files)
+for backend limits.
 
 ## Where files live
 

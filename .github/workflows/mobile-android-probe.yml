@@ -2,7 +2,36 @@ name: Android mobile probe
 on:
   push:
     branches: [prototype/mobile-combined]
-    paths: ['package/src/mobile/android/**', 'package/src/mobile/native/**', 'package/src/mobile/webview.mjs', 'package/src/mobile/runtime.mjs', 'package/src/mobile/android.mjs', 'package/src/mobile/*.js', 'package/src/mobile/build.mjs', 'package/src/mobile/stage*.mjs', 'templates/spark-mobile*/**', 'templates/mobile-zig/**', 'templates/mobile-rust/**', '.github/workflows/mobile-android-probe.yml']
+    paths:
+      - 'package/src/mobile/android/**'
+      - 'package/src/mobile/native/**'
+      - 'package/src/mobile/*.js'
+      - 'package/src/mobile/web.zig'
+      - 'package/src/mobile/android.mjs'
+      - 'package/src/mobile/build.mjs'
+      - 'package/src/mobile/runtime.mjs'
+      - 'package/src/mobile/stage*.mjs'
+      - 'package/src/mobile/webview.mjs'
+      - 'templates/spark-mobile*/**'
+      - 'templates/mobile-zig/**'
+      - 'templates/mobile-rust/**'
+      - '.github/workflows/mobile-android-probe.yml'
+      # stage.mjs consumes the browser kit, including Wasm, WGSL, fonts and the Spark SDK.
+      - 'package/src/ui-core/src/**'
+      - 'package/src/ui-core/build-browser.sh'
+      - 'package/src/ui-core/testdata/fonts/**'
+      - 'package/src/browser/hop/**'
+      - 'package/src/browser/gpu-ui/**'
+      - 'package/src/sdks/hop/**'
+      - 'package/scripts/stage-spark-sdk.mjs'
+      - 'package/package.json'
+      # The browser build reads these files while staging the portable catalog.
+      - 'templates/hop-catalog.mjs'
+      - 'templates/spark-*/main.ts'
+      - 'templates/spark-*/view.html'
+      - 'templates/spark-*/style.css'
+      - 'templates/spark-*/artwork.ts'
+      - 'templates/spark-*/shaders.ts'
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun

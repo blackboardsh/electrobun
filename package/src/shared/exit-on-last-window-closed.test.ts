@@ -12,13 +12,25 @@ const readTemplate = (path: string) =>
 	normalize(readFileSync(join(repoRoot, "templates", path), "utf8"));
 
 describe("exit on last window closed contract", () => {
-	it("asks the quit-requested handler to quit when the last window closes", () => {
+	it("requests quit only for the last real window, ignoring duplicate closes and rollbacks", () => {
 		const core = read("core/main.zig");
+		const close = core.match(/^fn windowCloseTrampoline\([\s\S]*?^\}/m)?.[0].replace(/\s+/g, " ") ?? "";
+		const open = core.match(/^fn hasOpenWindows\(\) bool \{[\s\S]*?^\}/m)?.[0] ?? "";
 
 		expect(core).toContain("var exit_on_last_window_closed: bool = true;");
 		expect(core).toContain("export fn setExitOnLastWindowClosed(enabled: bool) void");
-		expect(core).toContain(
-			"if (exit_on_last_window_closed and !hasOpenWindows()) {",
+		expect(core).toContain("exit_on_last_window_closed = enabled;");
+		expect(close).toMatch(
+			/const removed = window_registry\.fetchRemove\(window_id\) orelse \{[^}]*\breturn;/,
+		);
+		// A rejected constructor can still be waiting for its native close.
+		// It must neither request quit itself nor mask the last real close.
+		expect(open.replace(/\s+/g, " ")).toContain(
+			"while (windows.next()) |window| if (!window.rolling_back) return true; return false;",
+		);
+		expect(close).toContain(
+			"if (!removed.value.rolling_back and exit_on_last_window_closed and !hasOpenWindows()) { " +
+			"if (managed_quit_requested_handler) |handler| { handler();",
 		);
 	});
 

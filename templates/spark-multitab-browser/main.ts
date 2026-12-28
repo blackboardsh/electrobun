@@ -1,55 +1,80 @@
 import * as app from "electrobun"
+import { prefersReducedMotion, surfaceHeight, surfaceWidth } from "electrobun/thunder"
+import { drawSunset } from "./artwork"
 
 // Geometry in logical pixels. Keep in sync with the two rows and menu in style.css.
 const chromeHeight = 100
 const menuWidth = 228
 const menuHeight = 208
+const homePage = "https://electrobun.dev/"
+const randomPage = "https://en.wikipedia.org/wiki/Special:Random"
 const primary = app.BrowserWindow.primary()
-const tabs = new Array<Tab>()
+const tabs: Tab[] = []
 let selected = 0
 let offset = 0
 let menuOpen = false
-let homePage = ""
 let pin = ""
+let timeMs: f64 = 0
+let paused = false
+let reducedMotion = false
 
 class Tab {
   view: app.BrowserView | null = null
-  draft: string
+  url: string = ""
+  draft: string = ""
   loading: bool = false
-  constructor(public url: string) { this.draft = url }
 }
 
 export function start(): void {
-  openBrowser(["https://electrobun.dev/", "https://en.wikipedia.org/", "https://example.com/"])
-}
-
-function openBrowser(addresses: string[]): void {
   app.window("Tab Browser")
   app.size(1400, 900)
-  homePage = addresses[0]
-  pin = homePage
-  for (let i = 0; i < addresses.length; i++) tabs.push(new Tab(addresses[i]))
+  tabs.push(new Tab())
   app.signal("menuClosed", 1)
-  app.signal("invalid", 0)
-  app.text("notice", "")
   app.text("menuLabel", "Menu")
+  error("")
+  updateMotion()
   updateChrome()
   app.onReady("mounted")
 }
 
 export function mounted(): void {
   primary.onEvent("windowEvent")
-  activate(0)
 }
 
 export function windowEvent(id: i32, event: i32): void {
   if (event == app.WindowEvent.Resize) layout()
 }
 
+function updateMotion(): void {
+  app.signal("paused", paused ? 1 : 0)
+  app.text("motionLabel", paused ? "Play animation" : "Pause animation")
+}
+
+export function toggleMotion(): void {
+  paused = !paused
+  updateMotion()
+}
+
+// New tabs share the scene clock. Browsing a page does no scene work.
+export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, down: i32): void {
+  if (tabs[selected].view) return
+  const reduce = prefersReducedMotion()
+  if (reduce != reducedMotion) {
+    reducedMotion = reduce
+    paused = reducedMotion
+    updateMotion()
+  }
+  const width = i32(surfaceWidth()), height = i32(surfaceHeight())
+  if (width < 1 || height < 1) return
+  if (!paused) timeMs += dt * 1000
+  drawSunset(width, height, timeMs, paused)
+}
+
 function layout(): void {
   const view = tabs[selected].view
+  if (!view) return
   const frame = primary.getContentBounds() || primary.getFrame()
-  if (!view || !frame) return
+  if (!frame) return
   const width = max(1, i32(frame.width))
   const height = max(1, i32(frame.height) - chromeHeight)
   view.setFrame(0, chromeHeight, width, height)
@@ -61,9 +86,15 @@ function layout(): void {
   }
 }
 
+function hostName(url: string): string {
+  return url.slice(8).split("/")[0].split("?")[0].split("#")[0]
+}
+
 function label(url: string): string {
-  const host = url.slice(8).split("/")[0]
-  return host.length > 18 ? host.slice(0, 16) + "…" : host
+  if (!url.length) return "New tab"
+  const host = hostName(url)
+  if (host == "en.wikipedia.org") return "Wikipedia"
+  return host.startsWith("www.") ? host.slice(4) : host
 }
 
 function updateChrome(): void {
@@ -71,17 +102,25 @@ function updateChrome(): void {
   for (let i = 0; i < 3; i++) {
     const index = offset + i
     const key = i.toString()
-    app.signal("hidden" + key, index >= tabs.length ? 1 : 0)
+    const visible = index < tabs.length
+    const title = visible ? label(tabs[index].url) : ""
+    app.signal("hidden" + key, visible ? 0 : 1)
     app.signal("active" + key, index == selected ? 1 : 0)
-    app.text("tab" + key, index < tabs.length ? label(tabs[index].url) : "")
+    app.signal("local" + key, visible && !tabs[index].view ? 1 : 0)
+    app.text("tab" + key, title)
+    app.text("name" + key, "Tab " + (index + 1).toString() + " · " + title)
   }
+  app.signal("count", tabs.length)
   app.text("counter", (selected + 1).toString() + " / " + tabs.length.toString())
-  app.text("pinLabel", "Open " + label(pin))
+  app.signal("hasPin", pin.length ? 1 : 0)
+  app.text("pinLabel", pin.length ? "Open " + label(pin) : "Open pinned page")
   const tab = tabs[selected]
   const view = tab.view
+  app.signal("startPage", view ? 0 : 1)
+  app.signal("pinned", pin.length && tab.url == pin ? 1 : 0)
   app.signal("noBack", view && view.canGoBack() ? 0 : 1)
   app.signal("noForward", view && view.canGoForward() ? 0 : 1)
-  app.text("goLabel", tab.loading ? "…" : "Go")
+  app.signal("loading", tab.loading ? 1 : 0)
 }
 
 function error(message: string): void {
@@ -89,33 +128,30 @@ function error(message: string): void {
   app.text("notice", message)
 }
 
-// Only allocate a native webview the first time a tab becomes active.
-// Retain its document, scroll position, form state and navigation history.
-function activate(index: i32): void {
-  if (index < 0 || index >= tabs.length) return
-  hideMenu()
-  const old = tabs[selected]
-  if (old.view) {
-    old.draft = app.value("address")
-    if (index != selected) old.view!.setHidden(true)
-  }
-  selected = index
-  const tab = tabs[index]
+export function editAddress(): void {
+  error("")
+}
+
+function displayTab(): void {
+  const tab = tabs[selected]
   app.setValue("address", tab.draft)
   error("")
-  if (!tab.view) {
-    const view = new app.BrowserView(primary.id, tab.url, "pageEvent", "persist:default", false)
-    if (view.id) {
-      tab.view = view
-      tab.loading = true
-    } else error("Page unavailable")
-  }
   layout()
   if (tab.view) {
     tab.view!.setHidden(false)
     tab.view!.focus()
   }
   updateChrome()
+}
+
+function activate(index: i32): void {
+  if (index < 0 || index >= tabs.length) return
+  hideMenu()
+  const old = tabs[selected]
+  old.draft = app.value("address")
+  if (old.view && index != selected) old.view!.setHidden(true)
+  selected = index
+  displayTab()
 }
 
 // Route late results by view ID, including redirects in background tabs.
@@ -127,7 +163,7 @@ export function pageEvent(id: i32): void {
     const name = app.BrowserView.eventName(id)
     if (name == "did-navigate" || name == "did-commit-navigation") {
       const url = app.BrowserView.eventDetail(id)
-      if (url.startsWith("https://") || url.startsWith("views://")) {
+      if (url.length <= 2048 && (url.startsWith("https://") || url.startsWith("views://"))) {
         if (i == selected) tab.draft = app.value("address")
         if (tab.draft == tab.url) {
           tab.draft = url
@@ -151,7 +187,7 @@ export function third(): void { activate(offset + 2) }
 
 export function add(): void {
   if (tabs.length >= 16) { error("Close a tab first"); return }
-  tabs.push(new Tab(homePage))
+  tabs.push(new Tab())
   activate(tabs.length - 1)
 }
 
@@ -160,10 +196,9 @@ export function closeTab(): void {
   const view = tabs[selected].view
   if (view) view.remove()
   tabs.splice(selected, 1)
-  if (!tabs.length) tabs.push(new Tab(homePage))
+  if (!tabs.length) tabs.push(new Tab())
   selected = min(selected, tabs.length - 1)
-  app.setValue("address", tabs[selected].draft)
-  activate(selected)
+  displayTab()
 }
 
 export function toggleMenu(): void {
@@ -175,40 +210,67 @@ export function toggleMenu(): void {
 }
 function hideMenu(): void { if (menuOpen) toggleMenu() }
 
+// A blank tab stays entirely local until an address is opened. Once created,
+// its sandboxed view owns page history, scroll position and form state.
 function navigate(url: string): void {
   hideMenu()
   const tab = tabs[selected]
   const view = tab.view
-  if (view && !view.loadURL(url)) { error("Check address"); return }
+  if (view) {
+    if (!view.loadURL(url)) { error("Check address"); return }
+  } else {
+    const created = new app.BrowserView(primary.id, url, "pageEvent", "persist:default", false)
+    if (!created.id) { updateChrome(); error("Page unavailable"); return }
+    tab.view = created
+    layout()
+    created.setHidden(false)
+    created.focus()
+  }
   tab.url = url
   tab.draft = url
-  app.setValue("address", url)
-  if (!view) { activate(selected); return }
   tab.loading = true
+  app.setValue("address", url)
   error("")
   updateChrome()
 }
 
 export function go(): void {
   const raw = app.value("address").trim()
-  const url = raw.startsWith("https://") ? raw : "https://" + raw
-  if (url.length > 2048 || !url.slice(8).split("/")[0].length ||
-      raw.includes(" ") || (raw.includes("://") && !raw.startsWith("https://"))) {
+  const explicit = raw.slice(0, 8).toLowerCase() == "https://"
+  const url = "https://" + (explicit ? raw.slice(8) : raw)
+  const host = hostName(url)
+  if (url.length > 2048 || !host.length || host.includes("@") || raw.includes("\\") ||
+      raw.includes(" ") || (raw.includes("://") && !explicit)) {
     error("Use HTTPS")
     return
   }
   navigate(url)
 }
 
-export function bookmark(): void { pin = tabs[selected].url; hideMenu(); updateChrome() }
-export function restore(): void { navigate(pin) }
+export function bookmark(): void {
+  const url = tabs[selected].url
+  if (url) pin = url
+  hideMenu()
+  updateChrome()
+}
+export function restore(): void { if (pin.length) navigate(pin) }
 export function home(): void { navigate(homePage) }
-export function copyLink(): void { app.clipboardWriteText(tabs[selected].url); hideMenu() }
+export function randomArticle(): void { navigate(randomPage) }
+export function copyLink(): void {
+  const url = tabs[selected].url
+  if (url) app.clipboardWriteText(url)
+  hideMenu()
+}
 export function refresh(): void {
   hideMenu()
-  const view = tabs[selected].view
-  if (view && view.exists()) view.reload()
-  else { tabs[selected].view = null; activate(selected) }
+  const tab = tabs[selected]
+  const view = tab.view
+  if (!view) return
+  if (view.exists()) view.reload()
+  else {
+    tab.view = null
+    navigate(tab.url)
+  }
 }
 export function prev(): void {
   hideMenu()

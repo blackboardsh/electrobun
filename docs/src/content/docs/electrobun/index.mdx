@@ -16,21 +16,28 @@ hero:
 ---
 import { Card, CardGrid, LinkCard, Tabs, TabItem } from "@astrojs/starlight/components";
 
-Ship updates from [any static HTTPS host](/electrobun/guides/updates/#static-release-hosting)
-or use [Managed Deploys](/electrobun/guides/managed-deploys/) to upload from CI
-and publish in [Electrobun Cloud](https://cloud.electrobun.dev/apps).
-[Insights](/electrobun/guides/insights/) works with either hosting option.
-Already shipping? Follow the [migration guide](/electrobun/guides/migrate-to-managed-deploys/).
-
-You can [list an app for free](https://apps.electrobun.dev/).
-[Compare Cloud plans](https://electrobun.dev/pricing/) for hosting and analytics.
-
 ## Get started
 
-### Build online
+### Build online with Spark
 
-Try [Hello Spark](/electrobun/guides/hello-world-spark/#build-online) in Dash Web.
-Edit the AssemblyScript source and save to run your changes in Spark OS.
+For a new desktop app, start with [Hello Spark](/electrobun/guides/hello-world-spark/#build-online).
+Change a counter and spin a 3D scene in your browser. No installation is
+required. Try the [interactive component gallery](/electrobun/guides/spark-gallery/)
+or [draw with Thunder and Thumper](/electrobun/guides/spark-graphics/).
+
+Spark is in preview. Use a Spark-enabled beta catalog locally or the Dash
+Canary app builder online. If you need npm libraries in the main process,
+[compare runtimes](/electrobun/guides/native-main-process/) before choosing.
+
+### Ship an app
+
+- [Publish a Spark project from Dash](/electrobun/guides/hello-world-spark/#publish-from-dash)
+  or build with your own tools and upload to [Managed Deploys](/electrobun/guides/managed-deploys/).
+- [Host updates yourself](/electrobun/guides/updates/#static-release-hosting)
+  or [migrate an existing release](/electrobun/guides/migrate-to-managed-deploys/).
+  [Insights](/electrobun/guides/insights/) works with either hosting option.
+- [List an app for free](https://apps.electrobun.dev/) or
+  [compare Cloud plans](https://electrobun.dev/pricing/) for hosting and analytics.
 
 ### Build locally
 
@@ -105,8 +112,8 @@ const win = new BrowserWindow({
     external package managers remain an explicit option.
   </Card>
   <Card title="TypeScript first, native when you want it" icon="seti:typescript">
-    Write your main process in TypeScript on Bun — or choose Cottontail,
-    Zig, Rust, Go, or Odin and keep the same workflow.
+    Use AssemblyScript with Spark, TypeScript with Bun or experimental
+    Cottontail, or a native main process in Zig, Rust, Go or Odin.
   </Card>
   <Card title="Native bindings" icon="laptop">
     Windows, menus, trays, dialogs, and GPU surfaces implemented in C++,
@@ -127,7 +134,7 @@ const win = new BrowserWindow({
 <CardGrid>
   <LinkCard
     title="Quick Start"
-    description="Install Hutch, scaffold a template, and run your first app in minutes."
+    description="Try Spark online or install Hutch and run a local template."
     href="/electrobun/guides/quick-start/"
   />
   <LinkCard

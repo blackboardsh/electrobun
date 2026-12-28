@@ -5,7 +5,22 @@ description: Compare Spark with the Zig and Bun desktop APIs and decide what nee
 
 Spark runs an AssemblyScript main process compiled to WebAssembly. Start with Spark for a desktop app that uses GPU UI, a tray, menus, or bundled web pages. One module can run on macOS, Windows and Linux. The host supplies native services for the target OS.
 
-If you're moving an existing app, check how it handles windows, web content and native dependencies first.
+## Try a migration in a separate project
+
+If your goal is hosted updates, you can [keep your current runtime](/electrobun/guides/migrate-to-managed-deploys/).
+To evaluate Spark, keep the existing app intact and port one complete interaction first.
+
+1. Create a [Hello Spark](/electrobun/guides/hello-world-spark/) project.
+   Use a distinct app identifier for testing so the trial build has its own
+   storage and update identity.
+2. List the APIs your main process calls and compare them with the table
+   below. Check whether a packaged sidecar can handle helper processes.
+   A Node server may need a [different runtime](/electrobun/guides/native-main-process/).
+3. Port a handler to AssemblyScript. Connect a GPU UI control to it or keep
+   a bundled frontend and use the [Spark bridge](/electrobun/guides/spark-views/).
+   Changing the configuration alone won't translate existing source.
+4. Test the interaction in Spark OS and on each native target. Use copies
+   of sample data to check reads, writes and upgrades before migrating user data.
 
 ## Moving from Zig or Bun
 
@@ -17,9 +32,17 @@ If you're moving an existing app, check how it handles windows, web content and 
 | [Sessions](/electrobun/guides/spark-sessions/) | Partitioned cookies and storage controls | Cookie persistence and supported storage types depend on the webview backend. |
 | [System services](/electrobun/guides/spark-system/) | File and folder pickers, dialogs, shell actions, notifications | Notification click callbacks and foreground presentation controls are available on macOS, Windows and Linux. Use a quit handler to finish saving. |
 | [Desktop integration](/electrobun/guides/spark-desktop/) | Menus, shortcuts, tray, clipboard, displays, lifecycle events and application launching | Up to 16 [independent trays](/electrobun/guides/spark-system/#multiple-trays) alongside the original tray. Linux lacks the native application menu bar. Dock controls, reopen and URL handling depend on the OS. |
-| [Files](/electrobun/guides/spark-storage/) | App data, bundled assets and user-selected files | No Node filesystem, subprocess or arbitrary native FFI inside the guest. |
+| [Files](/electrobun/guides/spark-storage/) | App data, bundled assets, pickers, Save As and file drag and drop | The guest receives scoped handles for Save As and dropped files. Native FFI stays in the host. |
+| Packaged sidecars | `sidecarStart`, byte streams, readiness, cancellation and exit status | Declare the helper in the bundle. Bun’s sidecar frame decoder and RPC helpers have no direct Spark equivalent. |
 | [HTTP](/electrobun/guides/spark-network/) and [WebSockets](/electrobun/guides/spark-sockets/) | Client requests with exported completion handlers | Port Node server code and dependencies separately. |
 | [Updates](/electrobun/guides/spark-updates/) and [Insights](/electrobun/guides/spark-insights/) | Native services configured by the bundle | The host owns service configuration and shutdown. Test updates with packaged builds. |
+
+## Port desktop calls
+
+- Use `listWindowIds()` and `BrowserWindow` handles to address live windows. Import `WindowState` from `electrobun/window-state` to record normal bounds and restore a placement against the current displays.
+- Subscribe with `BrowserView.onLifecycle` when constructing the view to receive native navigation failures and renderer exits. Read `getLifecycleState()` after a sequence gap to recover the latest main-document state without consuming events. [Recover with a fresh view](/electrobun/guides/spark-views/#observe-navigation-and-recover-a-lost-renderer) after a renderer exit.
+- For single-instance applications, use `claimInstance` and `onLaunch`. Read `launchEventJSON()` during the callback. Import `getLoginItem`, `setLoginItem` and `relaunch` from `electrobun/lifecycle`. Check returned status values for unsupported operations.
+- Import `saveAs` from `electrobun/save-as` to write a new file in chunks. The guest cannot use the destination to overwrite an existing file. Import `setFileDrop` from `electrobun/file-drag` for a mounted window. Release each dropped file handle when finished. Dragging a file out requires an active gesture and independent permission to access that file.
 
 ## Identify the current host
 
@@ -38,7 +61,7 @@ Desktop platforms are `macos`, `windows` and `linux`. Architectures are `arm64` 
 
 ## What to test outside Spark OS
 
-Spark OS reports `browser`, `wasm32` and `dev`. Its bundle identity fields are empty. It runs the app inside a virtual desktop in Dash. Window movement, tray menus and shortcuts stay in that desktop. The clipboard and app storage are virtual. HTTPS requests follow browser network policies.
+Spark OS reports `browser`, `wasm32` and `dev`. Its bundle identity fields are empty. It runs the app inside a virtual desktop in Dash. Window movement, tray menus and shortcuts stay in that desktop. The clipboard and app storage are virtual. The browser supplies `electrobun/intl` through JavaScript Intl. Native Spark guests cannot import these formatting, date parsing and comparison functions. HTTPS requests follow browser network policies.
 
 Bundled webviews in Spark OS run local HTML, CSS and JavaScript in an isolated browser frame. They cannot use network requests, cookies or persistent browser storage. External sites use a limited reader. Use a native build to check external page scripts, webview profiles, WebSockets, notification delivery, global shortcuts, screen capture, file associations and OS permissions. Spark OS doesn't send Insights or install updates. Spark Playground has a narrower, single-window API and rejects desktop-only imports.
 

@@ -1,0 +1,294 @@
+name: Spark performance and test impact
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Last full green commit SHA, or auto for the latest green ancestor tag
+        required: true
+        default: auto
+        type: string
+      native_rpc:
+        description: Also run paired Spark RPC measurements on macOS against an explicit baseline SHA
+        type: boolean
+        default: false
+      studio_version:
+        description: Run packaged Studio with this exact published beta (e.g. 2.0.9-beta.55)
+        type: string
+      studio_baseline:
+        description: Optional published beta for ABBA pairs (repeat studio_version for A/A)
+        type: string
+      studio_platform:
+        description: Studio hosts (primary selects Apple Silicon, Linux x64 and Windows x64)
+        type: choice
+        default: primary
+        options: [primary, all, macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64, windows-arm64]
+      studio_workload:
+        description: Studio workload (all includes startup with 5s idle, input and editor)
+        type: choice
+        default: all
+        options: [all, startup, idle, input, editor, metal-input, metal-editor]
+      studio_cpu:
+        description: Force software rendering for Studio (turn off for Metal measurements)
+        type: boolean
+        default: true
+      studio_samples:
+        description: Rounds per mode and kit (4+controls adds five A/A runs with studio_baseline, about two hours for idle)
+        type: choice
+        default: '4'
+        options: ['2', '4', '8', '4+controls']
+      windows_zig:
+        description: Run only the isolated Windows Zig project concurrency experiment
+        type: choice
+        default: 'off'
+        options: ['off', arm64, x64]
+      zig_pairs:
+        description: Windows Zig comparison pairs (two reverses the order)
+        type: choice
+        default: '2'
+        options: ['1', '2']
+  schedule:
+    - cron: '35 8 * * 2,5'
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-zig:
+    if: github.event_name == 'workflow_dispatch' && (inputs.windows_zig == 'arm64' || inputs.windows_zig == 'x64')
+    runs-on: ${{ inputs.windows_zig == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      ELECTROBUN_BUILD_ARCH: ${{ inputs.windows_zig }}
+      ZIG_PAIRS: ${{ inputs.zig_pairs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Test scheduling and Windows process monitoring
+        shell: pwsh
+        run: |
+          node --test package/scripts/windows-zig-projects.test.mjs package/scripts/perf/windows/zig-build.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Scheduler tests failed' }
+          python -B -m unittest discover -s package/scripts/perf/windows
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ inputs.windows_zig }}
+      - uses: ./.github/actions/vendor-compiler
+      - name: Provision the pinned native compiler on a cache miss
+        shell: pwsh
+        run: |
+          if (!(Test-Path -LiteralPath 'package/vendors/zig/zig.exe')) {
+            node .github/actions/vendor-compiler/archive.mjs seed
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned Zig download failed' }
+            node .github/actions/vendor-compiler/archive.mjs restore
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned Zig extraction failed' }
+          }
+      - name: Compare serial and two-slot builds
+        shell: pwsh
+        run: python -B package/scripts/perf/windows/zig_build.py --pairs "$env:ZIG_PAIRS" --output zig-build.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: windows-zig-${{ inputs.windows_zig }}-${{ github.run_attempt }}
+          path: zig-build.json
+          if-no-files-found: warn
+  studio:
+    if: github.event_name == 'workflow_dispatch' && (inputs.studio_version != '' || inputs.studio_baseline != '')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: >-
+          ${{ fromJSON(inputs.studio_platform == 'all' &&
+            '["macos-arm64","macos-x64","linux-x64","linux-arm64","windows-x64","windows-arm64"]' ||
+            inputs.studio_platform == 'primary' && '["macos-arm64","linux-x64","windows-x64"]' ||
+            format('[{0}]', toJSON(inputs.studio_platform))) }}
+    # Use GitHub's interactive Windows desktops for the isolated HWND probe.
+    runs-on: >-
+      ${{ fromJSON('{"macos-arm64":"namespace-profile-macos-arm","macos-x64":"macos-15-intel",
+        "linux-x64":"namespace-profile-linux-x64","linux-arm64":"namespace-profile-linux-arm",
+        "windows-x64":"windows-2025","windows-arm64":"windows-11-arm"}')[matrix.target] }}
+    # Long calibration measures 6 runs × 4 rounds × 2 modes × 2 kits at
+    # 60 s each. Allow time for 24 warmups, settling and six fresh builds.
+    timeout-minutes: ${{ inputs.studio_workload == 'idle' && inputs.studio_samples == '4+controls' && 150 || 60 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: runner.os != 'macOS'
+        with:
+          python-version: '3.12'
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - name: Install libraries for private X11 displays
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          # Choose ALSA explicitly. With recommendations disabled the ARM64
+          # image otherwise selects the conflicting OSS emulation provider.
+          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth
+          python3 -m venv "$RUNNER_TEMP/studio-python"
+          "$RUNNER_TEMP/studio-python/bin/python" -m pip install python-xlib==0.33
+          echo "$RUNNER_TEMP/studio-python/bin" >> "$GITHUB_PATH"
+      - name: Check Windows probe protocol
+        if: runner.os == 'Windows'
+        working-directory: package/scripts/perf/app
+        run: python -B -m unittest windows_test
+      - name: Verify published kits and measure both Spark modes
+        env:
+          STUDIO_TARGET: ${{ matrix.target }}
+          STUDIO_VERSION: ${{ inputs.studio_version }}
+          STUDIO_BASELINE: ${{ inputs.studio_baseline }}
+          STUDIO_WORKLOAD: ${{ inputs.studio_workload }}
+          STUDIO_CPU: ${{ toJSON(inputs.studio_cpu) }}
+          STUDIO_SAMPLES: ${{ inputs.studio_samples }}
+        run: node package/scripts/perf/app/published.mjs
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: studio-${{ matrix.target }}-${{ github.run_attempt }}
+          path: studio-results/*.json
+          if-no-files-found: error
+  native-rpc:
+    if: github.event_name == 'workflow_dispatch' && inputs.native_rpc
+    runs-on: namespace-profile-macos-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Compare two revisions with the same native timer harness
+        working-directory: package
+        env:
+          BASE: ${{ inputs.baseline }}
+        run: |
+          [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || { echo 'Supply a full baseline commit SHA for native_rpc'; exit 1; }
+          git merge-base --is-ancestor "$BASE" HEAD
+          node --test scripts/perf/rpc/*.test.mjs
+          node scripts/perf/rpc/bench.mjs --baseline "$BASE" --samples 5 --zig "$(command -v zig)" > rpc.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: spark-rpc-macos-${{ github.run_attempt }}
+          path: package/rpc.json
+          if-no-files-found: error
+  report:
+    # A Studio-only comparison needs neither an impact forecast nor a UI build.
+    if: github.event_name != 'workflow_dispatch' || inputs.native_rpc || (inputs.windows_zig == 'off' && inputs.studio_version == '' && inputs.studio_baseline == '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      # Archive the original forecast before any benchmark or test results.
+      # Release jobs never depend on this report or use it to skip checks.
+      - name: Forecast from a comparable release
+        if: github.event_name != 'schedule'
+        env:
+          BASE: ${{ inputs.baseline || 'auto' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$BASE" == auto ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&status=success&per_page=30" > "$RUNNER_TEMP/green.json"
+            node package/scripts/test-impact-forecast.mjs "$GITHUB_SHA" < "$RUNNER_TEMP/green.json" > impact.json
+          else
+            [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
+            node package/scripts/test-impact.mjs "$BASE" HEAD > impact.json
+          fi
+          if [[ ! -s impact.json ]]; then
+            rm -f impact.json
+          else
+            node -e '
+              const { changed, recommendations } = require("./impact.json");
+              if (!recommendations.length) {
+                console.log("::warning::The forecast recommended zero test groups for " + changed.length +
+                  " changed paths. Review the fallback reasons in impact.json. Full validation remains required.");
+              }'
+          fi
+      - uses: actions/upload-artifact@v6
+        if: github.event_name != 'schedule' && hashFiles('impact.json') != ''
+        with:
+          name: impact-forecast-${{ github.run_attempt }}
+          path: impact.json
+          if-no-files-found: error
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Test app measurements and Metal timing parser
+        run: python3 -B -m unittest discover -s package/scripts/perf/app
+      - name: Test packaged WebView measurement contracts
+        run: python3 -B -m unittest discover -s package/scripts/perf/webview
+      - name: Test report tools
+        run: node --test package/scripts/test-impact*.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
+      - name: Restore advisory benchmark history
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/perf.jsonl
+          key: ui-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ui-history-v1-
+      - name: Headless GPU UI workloads
+        env:
+          ZIG_BINARY: zig
+        run: |
+          node package/scripts/perf/run.mjs --suite ui --history "$RUNNER_TEMP/perf.jsonl" --runner ubuntu-24.04 > ui.json
+          cp "$RUNNER_TEMP/perf.jsonl" ui-history.jsonl
+          node -e 'const {comparison:c}=require("./ui.json"); console.log("Matched prior runs", c.priorRuns); console.table(c.alerts)' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save advisory benchmark history
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/perf.jsonl
+          key: ui-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: performance-and-impact
+          path: |
+            impact.json
+            ui.json
+            ui-history.jsonl
+          if-no-files-found: error

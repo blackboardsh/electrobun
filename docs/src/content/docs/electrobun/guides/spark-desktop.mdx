@@ -106,7 +106,16 @@ release the app's registrations. In Spark OS the desktop must have focus.
 Read `isVisible()`, `isMinimized()`, `isMaximized()`, `isFullscreen()`
 and `isAlwaysOnTop()` after the window opens. These report a snapshot.
 Window commands run on the event loop, so a query immediately after
-`maximize()` can still report the previous state.
+`maximize()` can still report the previous state. Use
+`BrowserWindow.tryMaximize()` when you need to know whether the host
+queued the request. Even on success, the window can close before the
+command runs.
+
+When restoring a new normal window with `electrobun/window-state`,
+`WindowPlacement.apply(window)` queues the frame first and then requests
+maximization if saved. A `false` result can mean the frame was accepted
+but maximization was rejected. The frame stays queued. Check the settled
+window state before retrying or saving a new placement.
 
 On macOS, `onReopen("reopen")` receives application reopen requests and
 `onOpenURL("receive")` handles URLs delivered to the app. Read
@@ -115,8 +124,167 @@ and validate incoming URLs before using them. Windows and Linux do not
 currently deliver these events through the native wrapper.
 
 `clipboardFormats()` returns an array of available formats. Check for
-`"text"` before calling `clipboardReadText()`. Spark OS has a separate,
-text-only clipboard scoped to the desktop tab.
+`"text"` before calling `clipboardReadText()`, which reads up to 64 KiB.
+For a larger paste, call `clipboardReadTextBounded(maxBytes)` with a UTF-8
+byte limit from 1 to 1,048,576. Choose the limit before reading. Each call
+allocates a buffer of that size and reads the current clipboard once.
+Both functions return an empty string for missing, empty or oversized text.
+An invalid limit returns an empty string without reading the clipboard.
+Spark OS has a separate clipboard scoped to the desktop tab.
+
+## Use an icon in a tray or on the clipboard
+
+Native Spark apps can create an immutable `NativeImage` from app-owned
+PNG or JPEG bytes with `decode(bytes, maxEdge, scale)`. For tightly packed,
+top-down RGBA8 pixels with straight alpha, use
+`fromRGBA(bytes, width, height, scale)`. The default scale is 1000 for 1×.
+The optional `maxEdge` reduces the decoded image without enlarging it.
+Zero keeps the source dimensions.
+
+These calls run synchronously. Inputs are limited to 1 MiB and 512 pixels
+on each side, even when requesting a smaller thumbnail. Prepare larger
+assets before loading them. Each app can hold up to 16 live images.
+`info()` returns physical width, height and scale while the image is live.
+`crop(x, y, width, height)`, `resize(width, height)` and `withScale(scale)`
+create independent images. Call `close()` on each successful result.
+Use `withScale(2000)` for a 2× variant. A 22 × 22 image at scale 1000
+becomes 44 × 44 at scale 2000. A variant must still fit the 512-pixel limit.
+
+```ts sdk=spark
+import { Tray, NativeImage, ImageStatus } from "electrobun"
+
+export function updateIcon(tray: Tray, png: Uint8Array): bool {
+  const image = NativeImage.decode(png, 44, 2000)
+  let status = image.status
+  if (status == ImageStatus.Ok) {
+    status = image.setTrayImage(tray)
+    image.close()
+  }
+  if (status == ImageStatus.Unavailable) return tray.setImage("default.png")
+  return status == ImageStatus.Ok
+}
+```
+
+To read pixels or encode a small icon, import `ImageFormat` from
+`electrobun` and call `image.copyTo(out, ImageFormat.PNG)`. Pass a nonempty
+`Uint8Array` of at most 1 MiB. The return value is the number of bytes
+written or a negative `ImageStatus`. On failure the array is unchanged.
+Even a 512 × 512 PNG can exceed the limit. If you get
+`ImageStatus.BufferTooSmall`, use a larger buffer within the limit
+or resize the image first.
+
+`ImageFormat.RGBA` uses four bytes per pixel in row order.
+`ImageFormat.JPEG` takes an optional third argument for quality from 1
+to 100, defaults to 90 and flattens transparency over white.
+Leave the third argument out for PNG or RGBA.
+
+The tray retains a successful update after the image closes. Include
+`default.png` as a packaged tray asset for this fallback. Check each
+operation separately because support varies by platform. To copy an image
+on a user's request, call `image.writeClipboard()` before closing it.
+The API takes no file paths and is unavailable to browser preview or
+webview pages.
+
+## Control an individual tray
+
+The native desktop methods below extend a `Tray` instance. Check the
+`TrayStatus` returned by each action. Zero means accepted. An unsupported
+operation returns `TrayStatus.Unavailable`. Browser preview supports
+the original tray operations only. On Linux, AppIndicator supports
+`updateMenu` and leaves the other controls below to the desktop panel.
+
+- `setTooltip(text)` accepts up to 4096 UTF-8 bytes. Windows also limits
+  text to 127 UTF-16 code units. Pass `""` to clear it.
+- `onClick("clicked")` registers a separate exported
+  `clicked(id: i32, flags: i32): void` callback. Use `new TrayClick(flags)`
+  for `button` (`TrayButton.Left`, `Right`, `Middle` or `Unknown`), `shift`,
+  `control`, `alt` and `meta`. Pass `""` to detach. The original tray
+  action handler still receives its events. Detailed callbacks are queued
+  and cannot suppress an automatic menu.
+- `updateMenu(json)` replaces the current menu. If it returns
+  `TrayStatus.WouldBlock`, retry after menu tracking ends.
+- `setMenuTrigger(TrayMenuTrigger.Manual)` disables automatic presentation
+  where supported. Other triggers are `Default`, `Left`, `Right` and `Either`.
+  Use `popupMenu()`, `popupMenuAtCursor()` or `popupMenuAt(x, y)` to open
+  a configured menu at the tray, pointer or a global logical point.
+- `getBoundsLogical()` gives the visible tray rectangle.
+  `getPopupBounds(width, height, gap)` gives a suggested rectangle for
+  a popup window within the display work area. Coordinates use top-left
+  logical units and can be negative. Both return `null` when unavailable.
+
+## Watch power and session changes
+
+On native desktop, register `PowerState.onChange("changed")` with an
+exported zero-argument handler. Then call `PowerState.get()` for the
+initial snapshot. Reading alone installs no observer. A missing snapshot
+returns `null`. Compare `externalPower`, `batteryPresent`, `charging` and
+`locked` with `PowerFlag.Yes`, `No` or `Unknown`. A `batteryPercent` of
+`-1` means unknown. Zero means an empty battery.
+
+Call `get()` inside the handler to read that event's snapshot. Its `event`
+is `PowerEvent.StateChanged`, `WillSleep` or `DidWake`. Check
+`sleepNotifications` for sleep support. Delivery is asynchronous and can
+coalesce changes. Never rely on a callback running before suspension.
+`PowerState.onChange("")` detaches the observer.
+
+To keep the machine awake during a specific task, call
+`SleepInhibitor.acquire(SleepInhibitorKind.System, "Exporting video")`.
+Use `Display` only when the display must stay awake too. Supply a reason
+of 1–255 UTF-8 bytes. Acquisition can return `null`. Keep the returned
+inhibitor and call its `release()` when the task finishes, fails or is
+cancelled. Users can still lock or sleep their machines manually.
+Browser preview has no power controls.
+
+On Linux, `System` only inhibits logind's idle action. Desktop power
+managers may still suspend the machine. `Display` requires GNOME
+SessionManager support and can also delay automatic screen locking.
+
+## Read system appearance
+
+Call `SystemAppearance.get()` to read the desktop preferences independently
+of the theme your app selected. A snapshot alone installs no listener.
+For updates, register one zero-argument export before reading the first
+snapshot. The system sends subsequent changes and Spark delivers the
+latest snapshot on the desktop event loop. There is no polling.
+
+```ts sdk=spark
+import {
+  window, onReady, setTitle, SystemAppearance, SystemColorScheme, AppearancePreference
+} from "electrobun"
+
+export function start(): void {
+  window("Preview")
+  onReady("ready")
+}
+
+export function ready(): void {
+  SystemAppearance.onChange("showPreferences")
+  showPreferences()
+}
+
+export function showPreferences(): void {
+  const prefs = SystemAppearance.get()
+  let title = "Preview"
+  if (prefs) {
+    if (prefs.colorScheme == SystemColorScheme.Dark) title += " · Dark"
+    if (prefs.colorScheme == SystemColorScheme.Light) title += " · Light"
+    if (prefs.highContrast == AppearancePreference.On) title += " · High contrast"
+    if (prefs.reducedMotion == AppearancePreference.On) title += " · Reduced motion"
+  }
+  setTitle(title)
+}
+```
+
+`onChange` returns `false` if registration is unavailable. Pass `""` to
+unsubscribe. A later registration replaces the previous export. During the
+callback, `get()` returns the queued snapshot. Reading it never changes GPU UI
+styles or starts animations.
+
+Spark OS and older hosts return `null` when there is no system source.
+A native snapshot can report only part of the preferences. Check for
+`SystemColorScheme.Unknown` and compare each preference explicitly with
+`AppearancePreference.On`, `Off` or `Unknown`. Check `hasAccent` before using
+`accentRGBA`, an unsigned straight-alpha sRGB color in `0xRRGGBBAA` order.
 
 ## Timers
 
@@ -203,3 +371,33 @@ It returns whether the host accepted the request. `clipboardReadImage()`
 returns PNG bytes or `null`. Windows reads the registered PNG format.
 A clipboard with only a Windows device-independent bitmap yields `null`.
 Spark OS keeps clipboard data inside the desktop session.
+
+## Copy and paste HTML
+
+Native Spark desktop apps can publish one clipboard item containing an HTML
+fragment, a required plain-text fallback and an optional PNG. Use these
+helpers in response to an explicit copy or paste action.
+
+```ts sdk=spark
+import { clipboardWriteHTML, clipboardReadHTML, text } from "electrobun"
+
+export function copySelection(): void {
+  const copied = clipboardWriteHTML("<strong>Quarterly report</strong>", "Quarterly report")
+  text("status", copied ? "Copied" : "Rich copy unavailable")
+}
+
+export function inspectPaste(): void {
+  const fragment = clipboardReadHTML()
+  text("status", fragment === null ? "No HTML available" : "HTML received")
+}
+```
+
+Pass a PNG byte array as the third argument to include it in the same
+operation. Unsupported combinations return `false` without separate fallback
+writes. Each string is limited to 1 MiB of UTF-8 without embedded NULs.
+The PNG limit is 16 MiB, subject to available guest memory.
+
+`clipboardReadHTML()` returns raw, untrusted markup. Sanitize it before
+rendering. An empty fragment returns `""`. Missing, invalid, oversized or
+unreadable HTML returns `null`. These helpers cannot read file lists. Only
+native desktop guests can import them. Browser previews reject these imports.

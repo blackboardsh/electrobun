@@ -4,10 +4,12 @@ const zstd = std.compress.zstd;
 const archive_recipe = @import("archive_recipe.zig");
 const prepare_update = @import("prepare_update.zig");
 const headless_backend = @import("headless_backend.zig");
+const linux_associations = @import("linux_associations.zig");
 const linux_uninstall_prompt = @import("linux_uninstall_prompt.zig");
 const windows_command = @import("windows_command.zig");
 
 test {
+    _ = linux_associations;
     _ = archive_recipe;
     _ = prepare_update;
     _ = @import("stream_patch.zig");
@@ -228,6 +230,7 @@ const APPLY_UPDATE_RESULT_SUFFIX = ".result.json";
 const APPLY_UPDATE_HELPER_PREFIX = "electrobun-update-";
 const APPLY_UPDATE_PREPARED_FILE = ".electrobun-prepared-update.json";
 const APPLY_UPDATE_PARENT_WAIT_MILLISECONDS: u64 = 120_000;
+const APPLY_UPDATE_LOCK_TIMEOUT_MILLISECONDS: u64 = 5_000;
 const APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS: u64 = 30_000;
 const APPLY_UPDATE_WINDOWS_RENAME_RETRY_MILLISECONDS: u64 = 500;
 
@@ -645,6 +648,7 @@ const LinuxUninstallManifest = struct {
     desktop_entry: []const u8,
     application_entry_sha256: []const u8,
     desktop_entry_sha256: []const u8,
+    mime_package_sha256: ?[]const u8 = null,
     data_path_versions: ?[]const u32 = null,
     home: ?[]const u8 = null,
     xdg_cache_home: ?[]const u8 = null,
@@ -2526,23 +2530,33 @@ fn desktopEntryInstallName(source_name: []const u8) ?[]const u8 {
     return source_name;
 }
 
+const linuxOpenArguments = " --electrobun-open -- %U";
+
 fn rewriteDesktopEntry(
     allocator: std.mem.Allocator,
     desktop_content: []const u8,
     launcher_path: []const u8,
     icon_path: ?[]const u8,
+    mime_types: []const u8,
 ) ![]u8 {
     var lines = std.mem.tokenizeScalar(u8, desktop_content, '\n');
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
+    var in_entry = false;
     while (lines.next()) |line| {
+        if (line[0] == '[') in_entry = std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r"), "[Desktop Entry]");
+        if (in_entry and mime_types.len != 0 and std.mem.startsWith(u8, line, "MimeType=")) continue;
         if (std.mem.startsWith(u8, line, "Exec=")) {
             const escaped_launcher_path = try escapeDesktopString(allocator, launcher_path);
             defer allocator.free(escaped_launcher_path);
             try result.appendSlice(allocator, "Exec=\"");
             try result.appendSlice(allocator, escaped_launcher_path);
-            try result.appendSlice(allocator, "\"\n");
+            if (in_entry and mime_types.len != 0) {
+                try result.appendSlice(allocator, "\"" ++ linuxOpenArguments ++ "\nMimeType=");
+                try result.appendSlice(allocator, mime_types);
+                try result.append(allocator, '\n');
+            } else try result.appendSlice(allocator, "\"\n");
         } else if (std.mem.startsWith(u8, line, "Icon=")) {
             if (icon_path) |path| {
                 try result.appendSlice(allocator, "Icon=");
@@ -2574,6 +2588,7 @@ fn createDesktopShortcut(
     preserved_application_entry: ?[]const u8,
     preserved_desktop_entry: ?[]const u8,
     collision_policy: LinuxDesktopCollisionPolicy,
+    mime_types: []const u8,
 ) !LinuxDesktopIntegration {
     var integration: LinuxDesktopIntegration = .{};
     errdefer integration.deinit(allocator);
@@ -2690,6 +2705,7 @@ fn createDesktopShortcut(
                 desktop_content,
                 launcher_path,
                 if (icon_path_allocated) icon_path else null,
+                mime_types,
             );
             defer allocator.free(rewritten_desktop);
             var entry_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -3460,6 +3476,7 @@ fn registerWindowsUninstallEntry(
     manifest: WindowsUninstallManifest,
     app_dir: []const u8,
     uninstall_path: []const u8,
+    refresh_associations: bool,
 ) !void {
     const key = try windowsUninstallRegistryKey(allocator, manifest.identifier, manifest.channel);
     defer allocator.free(key);
@@ -3506,6 +3523,9 @@ fn registerWindowsUninstallEntry(
             reg_exe, "add", key, "/v", value.name, "/t", value.kind, "/d", value.data, "/f", "/reg:64",
         };
         try runWindowsCommandChecked(allocator, "register-uninstall-registry-entry", &argv);
+    }
+    if (refresh_associations) {
+        try @import("windows_associations.zig").apply(allocator, g_io, manifest.identifier, manifest.channel, display_name, app_dir, .install);
     }
     std.debug.print("Registered Windows uninstaller: {s}\n", .{key});
 }
@@ -4126,6 +4146,9 @@ fn validateLinuxUninstallManifest(
     {
         return error.InvalidUninstallManifest;
     }
+    if (manifest.mime_package_sha256) |hash| {
+        if (!isValidSha256Hex(hash) or manifest.application_entry.len == 0) return error.InvalidUninstallManifest;
+    }
     if (!linuxRootMatchesInstallIdentity(
         scope.channel,
         manifest.channel,
@@ -4173,7 +4196,7 @@ fn writeLinuxUninstallManifest(
     const json = try std.json.Stringify.valueAlloc(
         allocator,
         manifest,
-        .{ .whitespace = .indent_2 },
+        .{ .whitespace = .indent_2, .emit_null_optional_fields = false },
     );
     defer allocator.free(json);
 
@@ -4268,7 +4291,12 @@ fn linuxDesktopEntryTargetsLauncher(
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!std.mem.startsWith(u8, line, "Exec=")) continue;
-        const parsed_path = (try unescapeLinuxDesktopExecPath(allocator, line["Exec=".len..])) orelse return false;
+        const value = line["Exec=".len..];
+        // Both generations are ours, but arbitrary extra flags are not.
+        const quoted_path = for ([_][]const u8{ linuxOpenArguments, " %U" }) |suffix| {
+            if (std.mem.endsWith(u8, value, suffix)) break value[0 .. value.len - suffix.len];
+        } else value;
+        const parsed_path = (try unescapeLinuxDesktopExecPath(allocator, quoted_path)) orelse return false;
         defer allocator.free(parsed_path);
         if (!std.mem.eql(u8, parsed_path, launcher_path)) return false;
         found_exec = true;
@@ -4308,10 +4336,19 @@ fn prepareLinuxDesktopEntry(
 ) !PreparedLinuxDesktopEntry {
     if (path.len == 0) return .{ .already_absent = true };
     try validateLinuxIntegrationPath(path, allowed_parent);
+    return prepareLinuxIntegrationFile(allocator, allowed_parent, std.fs.path.basename(path), expected_hash, launcher_path);
+}
+
+fn prepareLinuxIntegrationFile(
+    allocator: std.mem.Allocator,
+    allowed_parent: []const u8,
+    basename: []const u8,
+    expected_hash: []const u8,
+    launcher_path: ?[]const u8,
+) !PreparedLinuxDesktopEntry {
     var parent = (try openOptionalLinuxAbsoluteDirNoSymlinks(allowed_parent)) orelse
         return .{ .already_absent = true };
     errdefer parent.close(g_io);
-    const basename = std.fs.path.basename(path);
     const stat = parent.statFile(g_io, basename, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{
             .parent = parent,
@@ -4337,7 +4374,7 @@ fn prepareLinuxDesktopEntry(
     std.crypto.hash.sha2.Sha256.hash(contents, &digest, .{});
     const actual_hash = std.fmt.bytesToHex(digest, .lower);
     const owned = std.ascii.eqlIgnoreCase(&actual_hash, expected_hash) and
-        try linuxDesktopEntryTargetsLauncher(allocator, contents, launcher_path);
+        (launcher_path == null or try linuxDesktopEntryTargetsLauncher(allocator, contents, launcher_path.?));
     return .{
         .parent = parent,
         .basename = basename,
@@ -4511,6 +4548,32 @@ fn cleanupNewLinuxIntegrationEntry(
     _ = try prepared.remove();
 }
 
+const LinuxMimePackage = struct {
+    mime_dir: []const u8,
+    packages_dir: []const u8,
+    name: []const u8,
+
+    fn init(arena: std.mem.Allocator, scope: LinuxInstallScope) !LinuxMimePackage {
+        const mime_dir = try std.fs.path.join(arena, &.{ scope.data_home_path, "mime" });
+        return .{
+            .mime_dir = mime_dir,
+            .packages_dir = try std.fs.path.join(arena, &.{ mime_dir, "packages" }),
+            .name = try linux_associations.packageName(arena, scope.identifier, scope.channel),
+        };
+    }
+
+    fn prepare(self: @This(), allocator: std.mem.Allocator, hash: ?[]const u8) !PreparedLinuxDesktopEntry {
+        const expected = hash orelse return .{};
+        return prepareLinuxIntegrationFile(allocator, self.packages_dir, self.name, expected, null);
+    }
+
+    fn cleanup(self: @This(), allocator: std.mem.Allocator, hash: []const u8) !void {
+        var file = try self.prepare(allocator, hash);
+        defer file.deinit();
+        if (try file.remove()) linux_associations.refresh(g_io, self.mime_dir);
+    }
+};
+
 fn installLinuxIntegration(
     allocator: std.mem.Allocator,
     app_dir: []const u8,
@@ -4550,6 +4613,10 @@ fn installLinuxIntegration(
     // Refuse an incomplete bundle before touching any existing desktop
     // integration. Hutch self-extracting packages must carry this thin manager.
     try preflightLinuxManagerResource(allocator, app_dir);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const associations = try linux_associations.load(arena.allocator(), g_io, app_dir);
+    const mime = try LinuxMimePackage.init(arena.allocator(), scope);
 
     var preserved_application_entry: ?[]u8 = null;
     defer if (preserved_application_entry) |path| allocator.free(path);
@@ -4593,6 +4660,9 @@ fn installLinuxIntegration(
             break :blk PreparedLinuxDesktopEntry{};
         };
         defer desktop.deinit();
+        if (old.mime_package_sha256) |hash| {
+            mime.cleanup(allocator, hash) catch |err| std.debug.print("Warning: could not remove MIME package: {}\n", .{err});
+        }
         const application_removed = application.remove() catch false;
         const desktop_removed = desktop.remove() catch false;
         if (old.application_entry.len != 0 and !application_removed) {
@@ -4614,6 +4684,7 @@ fn installLinuxIntegration(
         preserved_application_entry,
         preserved_desktop_entry,
         collision_policy,
+        associations.mime_types,
     );
     defer integration.deinit(allocator);
     // In preserve mode returned entries were created by this invocation. A
@@ -4641,6 +4712,16 @@ fn installLinuxIntegration(
     const version = try readInstalledVersion(allocator, app_dir);
     defer allocator.free(version);
 
+    var package_hash: ?[64]u8 = null;
+    if (integration.application_entry != null and associations.xml.len != 0) {
+        package_hash = linux_associations.installPackage(g_io, scope.data_home_dir, mime.name, associations.xml) catch |err| blk: {
+            std.debug.print("Warning: could not install MIME package: {}\n", .{err});
+            break :blk null;
+        };
+    }
+    errdefer if (package_hash) |*hash| {
+        mime.cleanup(allocator, hash) catch |err| std.debug.print("Warning: could not roll back MIME package: {}\n", .{err});
+    };
     try installLinuxManagerFromResource(allocator, scope, app_dir);
     const data_path_versions = [_]u32{LINUX_DATA_PATH_VERSION};
     try writeLinuxUninstallManifest(allocator, scope.channel_dir, .{
@@ -4653,12 +4734,14 @@ fn installLinuxIntegration(
         .desktop_entry = integration.desktop_entry orelse "",
         .application_entry_sha256 = integration.application_entry_sha256 orelse "",
         .desktop_entry_sha256 = integration.desktop_entry_sha256 orelse "",
+        .mime_package_sha256 = if (package_hash) |*hash| hash else null,
         .data_path_versions = &data_path_versions,
         .home = home,
         .xdg_cache_home = cache_root,
         .xdg_state_home = state_root,
         .install_root_name = scope.channel,
     });
+    if (package_hash != null) linux_associations.refresh(g_io, mime.mime_dir);
     std.debug.print("Installed Linux uninstaller under: {s}\n", .{base_dir});
 }
 
@@ -4716,6 +4799,7 @@ fn refreshLinuxUninstallMetadata(
         .desktop_entry = old.desktop_entry,
         .application_entry_sha256 = old.application_entry_sha256,
         .desktop_entry_sha256 = old.desktop_entry_sha256,
+        .mime_package_sha256 = old.mime_package_sha256,
         .data_path_versions = old.data_path_versions,
         .home = old.home,
         .xdg_cache_home = old.xdg_cache_home,
@@ -4807,6 +4891,11 @@ fn uninstallLinux(
         launcher_path,
     );
     defer desktop_entry.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const mime = try LinuxMimePackage.init(arena.allocator(), scope);
+    var package = try mime.prepare(allocator, manifest.mime_package_sha256);
+    defer package.deinit();
 
     var cache_target: LinuxScopedDeletionTarget = .{};
     defer cache_target.deinit();
@@ -4828,8 +4917,11 @@ fn uninstallLinux(
         );
     }
 
+    const app_dir = try std.fs.path.join(arena.allocator(), &.{ base_dir, "app" });
+    if (builtin.os.tag == .linux) removeLoginItem(app_dir);
     _ = try application_entry.remove();
     _ = try desktop_entry.remove();
+    if (try package.remove()) linux_associations.refresh(g_io, mime.mime_dir);
     refreshLinuxDesktopDatabase(manifest.application_entry);
 
     if (mode == .app_and_data) {
@@ -4968,7 +5060,7 @@ fn installWindowsIntegration(
     try createWindowsShortcutFile(allocator, desktop_shortcut, target_path, working_dir, target_path);
     try createWindowsShortcutFile(allocator, start_menu_shortcut, target_path, working_dir, target_path);
     bootstrapTrace("windows integration: register uninstall entry");
-    try registerWindowsUninstallEntry(allocator, manifest, app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, manifest, app_dir, paths.uninstaller, true);
     bootstrapTrace("windows integration: complete");
 }
 
@@ -5279,10 +5371,10 @@ fn refreshWindowsUninstallRegistration(allocator: std.mem.Allocator) !void {
         // retain a fully usable retry entry if either manifest or registry
         // refresh fails after replacement.
         writeWindowsUninstallManifest(allocator, paths.manifest, old) catch {};
-        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller) catch {};
+        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller, false) catch {};
     };
     try writeWindowsUninstallManifest(allocator, paths.manifest, refreshed);
-    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller, true);
 }
 
 fn refreshWindowsUninstallRegistrationFromUpdate(
@@ -5363,7 +5455,7 @@ fn refreshWindowsUninstallRegistrationFromUpdate(
         // The new thin manager remains runnable with the old manifest. Restore
         // the previous generation and ARP entry so the operation can be retried.
         writeWindowsUninstallManifest(allocator, paths.manifest, old) catch {};
-        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller) catch {};
+        registerWindowsUninstallEntry(allocator, old, paths.app_dir, paths.uninstaller, false) catch {};
     };
 
     // The staged .exe is only an execution shim. Bind installed manager bytes
@@ -5371,7 +5463,7 @@ fn refreshWindowsUninstallRegistrationFromUpdate(
     try atomicCopyWindowsManager(allocator, paths.bundled_uninstaller, paths.uninstaller);
     manager_replaced = true;
     try writeWindowsUninstallManifest(allocator, paths.manifest, refreshed);
-    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, refreshed, paths.app_dir, paths.uninstaller, true);
 }
 
 fn uninstallWindows(
@@ -5450,6 +5542,10 @@ fn uninstallWindows(
     errdefer deleteFileIfExists(worker_path) catch {};
     const worker_dir = std.fs.path.dirname(worker_path) orelse return error.InvalidPath;
 
+    const display_name = try windowsDisplayName(allocator, manifest.name, manifest.channel);
+    defer allocator.free(display_name);
+    try @import("windows_associations.zig").apply(allocator, g_io, manifest.identifier, manifest.channel, display_name, paths.app_dir, .uninstall);
+
     var cleanup_error: ?anyerror = null;
     if (update_task_exists) {
         const end_task_args = [_][]const u8{ schtasks_path, "/end", "/tn", update_task_name };
@@ -5466,6 +5562,7 @@ fn uninstallWindows(
         std.debug.print("Warning: Could not stop running app processes: {}\n", .{err});
     };
 
+    if (builtin.os.tag == .windows) removeLoginItem(paths.app_dir);
     retryDeleteTreeInDir(channel_dir, "app") catch |err| if (cleanup_error == null) {
         cleanup_error = err;
     };
@@ -5636,6 +5733,7 @@ fn cleanupWindowsUninstaller(
                 manifest,
                 paths.app_dir,
                 paths.uninstaller,
+                false,
             ) catch {};
         };
         try deleteWindowsUninstallEntry(allocator, manifest.identifier, manifest.channel);
@@ -5686,6 +5784,7 @@ fn cleanupWindowsUninstaller(
                 manifest,
                 paths.app_dir,
                 paths.uninstaller,
+                false,
             ) catch {};
         };
         try deleteWindowsUninstallEntry(allocator, manifest.identifier, manifest.channel);
@@ -5739,7 +5838,7 @@ fn restoreWindowsManagerForRetry(
     defer channel_dir.close(g_io);
     try atomicCopyWindowsManager(allocator, worker_path, paths.uninstaller);
     try writeWindowsUninstallManifest(allocator, paths.manifest, manifest);
-    try registerWindowsUninstallEntry(allocator, manifest, paths.app_dir, paths.uninstaller);
+    try registerWindowsUninstallEntry(allocator, manifest, paths.app_dir, paths.uninstaller, false);
 }
 
 fn isSafeMacosComponent(value: []const u8) bool {
@@ -7062,7 +7161,7 @@ fn legacyApplyUpdateDisplayName(
 fn validateApplyUpdateHelper(
     allocator: std.mem.Allocator,
     transaction_id: []const u8,
-) ![]u8 {
+) ![:0]u8 {
     const executable_path = try std.process.executablePathAlloc(g_io, allocator);
     errdefer allocator.free(executable_path);
     const expected_name = try applyUpdateHelperName(allocator, transaction_id);
@@ -8334,7 +8433,7 @@ const ApplyUpdateManagerCleanup = struct {
     lifecycle_lock: ?std.Io.File = null,
     cleanup_transport: bool = false,
     cleanup_plan: bool = false,
-    helper_path: ?[]u8 = null,
+    helper_path: ?[:0]u8 = null,
 
     fn finish(
         self: *@This(),
@@ -8386,6 +8485,29 @@ fn inspectApplyUpdateValidationRecovery(allocator: std.mem.Allocator, plan: Appl
     var snapshot = ApplyUpdatePreparedSnapshot.open(extraction_path, allocator, plan) catch return .unowned;
     defer snapshot.deinit();
     return .recover;
+}
+
+// Core allows the running app to quit once this helper starts. A short
+// overlap with prepare or install must not strand a valid handoff. Reopen
+// the channel on each attempt and let the caller revalidate the complete
+// transaction under the lock. Invalid plans still use the nonblocking path.
+fn acquireApplyUpdateLifecycleLock(cleanup: *ApplyUpdateManagerCleanup, clock: anytype) !void {
+    const deadline = clock.now() + APPLY_UPDATE_LOCK_TIMEOUT_MILLISECONDS;
+    while (true) {
+        const dir = try std.Io.Dir.openDirAbsolute(g_io, cleanup.plan.channel_root, .{ .follow_symlinks = false });
+        const lock = headless_backend.acquireLifecycleLock(g_io, dir) catch |err| {
+            dir.close(g_io);
+            if (err != error.InstallationBusy) return err;
+            const remaining = deadline - clock.now();
+            if (remaining <= 0) return err;
+            clock.sleep(@intCast(@min(remaining, 50)));
+            if (clock.now() >= deadline) return err;
+            continue;
+        };
+        cleanup.channel_dir = dir;
+        cleanup.lifecycle_lock = lock;
+        return;
+    }
 }
 
 fn runApplyUpdateManager(
@@ -8463,13 +8585,12 @@ fn runApplyUpdateManager(
     // cleanup as well as the swap. Releasing at the end of the swap would let
     // cleanup delete a concurrently installed app's new recipe/rollback copy.
     if (builtin.os.tag == .windows) cleanup.windows_lock = try acquireWindowsUninstallLock(allocator, plan.channel_root);
-    cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, plan.channel_root, .{ .follow_symlinks = false });
-    cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+    try acquireApplyUpdateLifecycleLock(&cleanup, ApplyUpdateRetryClock{});
     cleanup.cleanup_transport = true;
     cleanup.cleanup_plan = true;
 
-    // Another helper or installer may have completed while we waited for the
-    // Windows mutex. Revalidate under both locks before owning any stage or
+    // Another helper or installer may have completed while we waited for a
+    // lock. Revalidate under both locks before owning any stage or
     // failure cleanup. Same-hash preparation can replace the pointer with
     // identical JSON, so also compare the retained file identity.
     var locked_progress: ApplyUpdateValidationProgress = .{};
@@ -9548,12 +9669,26 @@ test "Linux pinned roots reject a symlinked XDG intermediate" {
     );
 }
 
+test "Linux association launch arguments separate opens from CLI flags and retain old ownership" {
+    const a = std.testing.allocator;
+    const launcher = "/home/文 書/bin/launcher";
+    const prefix = "[Desktop Entry]\nExec=\"" ++ launcher ++ "\"";
+    const rewritten = try rewriteDesktopEntry(a, "[Desktop Entry]\nExec=launcher\n", launcher, null, "text/plain;");
+    defer a.free(rewritten);
+    try std.testing.expectEqualStrings(prefix ++ " --electrobun-open -- %U\nMimeType=text/plain;\n", rewritten);
+    try std.testing.expect(try linuxDesktopEntryTargetsLauncher(a, rewritten, launcher));
+    try std.testing.expect(try linuxDesktopEntryTargetsLauncher(a, prefix ++ " %U\n", launcher));
+    try std.testing.expect(!try linuxDesktopEntryTargetsLauncher(a, prefix ++ " --automation --electrobun-open -- %U\n", launcher));
+    try std.testing.expect(!try linuxDesktopEntryTargetsLauncher(a, prefix ++ " --electrobun-open -- %U --uninstall\n", launcher));
+}
+
 test "Linux desktop entry launcher paths are escaped" {
     const rewritten = try rewriteDesktopEntry(
         std.testing.allocator,
         "[Desktop Entry]\nExec=launcher\nIcon=theme-icon\n",
         "/tmp/Quoted \"App\"/bin/launcher",
         null,
+        "",
     );
     defer std.testing.allocator.free(rewritten);
     try std.testing.expectEqualStrings(
@@ -9575,6 +9710,23 @@ test "Linux desktop entry launcher paths are escaped" {
         "[Desktop Entry]\nExec=launcher --unexpected-argument\n",
         "/tmp/Quoted \"App\"/bin/launcher",
     ));
+}
+
+test "Linux uninstall retains a user-edited MIME definition" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    g_io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hash = try linux_associations.installPackage(g_io, tmp.dir, "document.xml", "generated");
+    const packages = try tmp.dir.realPathFileAlloc(g_io, "mime/packages", a);
+    defer a.free(packages);
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "mime/packages/document.xml", .data = "user edit" });
+    var edited = try prepareLinuxIntegrationFile(a, packages, "document.xml", &hash, null);
+    defer edited.deinit();
+    try std.testing.expect(!try edited.remove());
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("user edit", try tmp.dir.readFile(g_io, "mime/packages/document.xml", &buffer));
 }
 
 test "Linux legacy desktop adoption requires exact generated contents and launcher" {
@@ -9684,6 +9836,10 @@ test "Windows update task identities are stable and channel scoped" {
     try std.testing.expect(!std.mem.eql(u8, stable, canary));
 }
 
+test {
+    _ = @import("windows_associations.zig");
+}
+
 test "Windows uninstall registration reads the packaged app version" {
     const version = try parseInstalledVersion(
         std.testing.allocator,
@@ -9758,7 +9914,7 @@ test "Linux desktop entries preserve channel-specific names and omit missing ico
         "Exec=launcher\n" ++
         "Icon=appIcon\n" ++
         "Terminal=false\n";
-    const without_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", null);
+    const without_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", null, "");
     defer std.testing.allocator.free(without_icon);
     try std.testing.expect(std.mem.indexOf(u8, without_icon, "Exec=\"/opt/archive/bin/launcher\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, without_icon, "Icon=") == null);
@@ -9767,11 +9923,11 @@ test "Linux desktop entries preserve channel-specific names and omit missing ico
         "[Desktop Entry]\n" ++
         "Exec=launcher\n" ++
         "Icon=org.example.ArchiveApp\n";
-    const themed_icon = try rewriteDesktopEntry(std.testing.allocator, themed_source, "/opt/archive/bin/launcher", null);
+    const themed_icon = try rewriteDesktopEntry(std.testing.allocator, themed_source, "/opt/archive/bin/launcher", null, "");
     defer std.testing.allocator.free(themed_icon);
     try std.testing.expect(std.mem.indexOf(u8, themed_icon, "Icon=org.example.ArchiveApp") != null);
 
-    const with_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", "/opt/archive/Resources/appIcon.png");
+    const with_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", "/opt/archive/Resources/appIcon.png", "");
     defer std.testing.allocator.free(with_icon);
     try std.testing.expect(std.mem.indexOf(u8, with_icon, "Icon=/opt/archive/Resources/appIcon.png") != null);
 }
@@ -11385,8 +11541,39 @@ test "apply-update recovery starts after transport cleanup and lifecycle lock re
             .parent_exited = &parent_exited,
         };
         defer cleanup.finish(allocator, RecoveryProbe.recover);
-        cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, root, .{});
-        cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+        if (builtin.os.tag != .windows) {
+            // executablePathAlloc owns the sentinel too. Exercise that exact
+            // allocation shape when the helper deletes itself before recovery.
+            try tmp.dir.writeFile(g_io, .{ .sub_path = "fixture-helper", .data = "" });
+            cleanup.helper_path = try std.fs.path.joinZ(allocator, &.{ root, "fixture-helper" });
+        }
+        // Exercise the same advisory contention as an overlapping prepare.
+        // The clock releases a real lock without a timing-sensitive sleep.
+        const Clock = struct {
+            elapsed: i128 = 0,
+            held: ?std.Io.File,
+            release: bool = false,
+
+            fn now(self: *@This()) i128 {
+                return self.elapsed;
+            }
+            fn sleep(self: *@This(), milliseconds: u64) void {
+                self.elapsed += milliseconds;
+                if (self.release) {
+                    self.held.?.close(g_io);
+                    self.held = null;
+                }
+            }
+        };
+        var clock = Clock{ .held = try headless_backend.acquireLifecycleLock(g_io, tmp.dir) };
+        defer if (clock.held) |held| held.close(g_io);
+        try std.testing.expectError(error.InstallationBusy, acquireApplyUpdateLifecycleLock(&cleanup, &clock));
+        try std.testing.expectEqual(@as(i128, APPLY_UPDATE_LOCK_TIMEOUT_MILLISECONDS), clock.elapsed);
+        try std.testing.expect(cleanup.channel_dir == null and cleanup.lifecycle_lock == null);
+
+        clock.release = true;
+        try acquireApplyUpdateLifecycleLock(&cleanup, &clock);
+        try std.testing.expect(clock.held == null);
         try std.testing.expectError(error.InstallationBusy, headless_backend.acquireLifecycleLock(g_io, tmp.dir));
         try tmp.dir.writeFile(g_io, .{ .sub_path = plan_name, .data = "failed transaction" });
         cleanup.cleanup_transport = true;
@@ -11394,6 +11581,7 @@ test "apply-update recovery starts after transport cleanup and lifecycle lock re
         try publishApplyUpdateResult(allocator, plan, false, phase, "AccessDenied");
         cleanup.recovery_error = error.AccessDenied;
     }
+    if (builtin.os.tag != .windows) try std.testing.expectError(error.FileNotFound, tmp.dir.access(g_io, "fixture-helper", .{}));
     try std.testing.expectEqual(@as(usize, 1), RecoveryProbe.calls);
     if (RecoveryProbe.failure) |err| return err;
 }
@@ -11447,4 +11635,12 @@ test "successful apply-update result uses the complete phase" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value.success);
     try std.testing.expectEqualStrings("complete", parsed.value.phase);
+}
+
+fn removeLoginItem(app_dir: []const u8) void {
+    // An entry changed by a user or another program no longer belongs to us.
+    switch (@import("login_item").uninstall(g_io, app_dir)) {
+        .ok, .unavailable, .denied => {},
+        else => |status| std.debug.print("Warning: could not clean up login item ({s})\n", .{@tagName(status)}),
+    }
 }

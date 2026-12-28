@@ -1,0 +1,115 @@
+name: Packaged sidecar compatibility
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Native desktop (primary selects Apple silicon, Linux x64 and Windows x64)
+        type: choice
+        options: [all, primary, linux-x64, macos-arm64, windows-x64, windows-arm64, macos-x64, linux-arm64]
+        default: all
+      suite:
+        description: Exercise app hosts or packaged helpers
+        type: choice
+        options: [both, parents, helpers]
+        default: both
+      release_run:
+        description: Build and Release run ID for this exact tag
+        type: string
+        required: true
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  probe:
+    name: Sidecar ${{ inputs.suite }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.target == 'all' && '["macos-arm64","linux-x64","windows-x64","linux-arm64","windows-arm64","macos-x64"]' || inputs.target == 'primary' && '["macos-arm64","linux-x64","windows-x64"]' || format('[{0}]', toJSON(inputs.target))) }}
+    runs-on: >-
+      ${{ fromJSON('{"macos-arm64":"namespace-profile-macos-arm","macos-x64":"macos-15-intel","linux-x64":"namespace-profile-linux-x64","linux-arm64":"namespace-profile-linux-arm","windows-x64":"namespace-profile-win-x64","windows-arm64":"windows-11-arm"}')[matrix.target] }}
+    timeout-minutes: 100
+    env:
+      HOST: ${{ startsWith(matrix.target,'macos') && 'darwin' || startsWith(matrix.target,'windows') && 'win' || 'linux' }}
+      ARCH: ${{ endsWith(matrix.target,'arm64') && 'arm64' || 'x64' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: ${{ env.ARCH }}
+          package-manager-cache: false
+      - name: Check the selected kit producer against this checkout
+        shell: bash
+        env:
+          RELEASE_RUN: ${{ inputs.release_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_RUN" =~ ^[0-9]+$ ]] || exit 1
+          test "$GITHUB_REF" = "refs/tags/v$(node -p "require('./package/package.json').version")"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN" | node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const run = JSON.parse(readFileSync(0, "utf8"));
+            assert.equal(run.event, "push");
+            assert.equal(run.path, ".github/workflows/release.yml");
+            assert.equal(run.head_sha, process.env.GITHUB_SHA);
+            assert.equal(run.head_branch, process.env.GITHUB_REF_NAME);
+            assert.equal(run.repository.full_name, process.env.GITHUB_REPOSITORY);
+          '
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ env.ARCH }}
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      # The Spark compiler and the SDK fixtures must share this exact installation.
+      - uses: ./.github/actions/managed-compiler
+        with:
+          add-to-path: 'true'
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: electrobun-core-${{ env.HOST }}-${{ env.ARCH }}
+          path: kit
+      - name: Verify the native kit and harness contracts
+        shell: bash
+        run: |
+          mkdir -p package/dist
+          tar -xzf kit/electrobun-core-${HOST}-${ARCH}.tar.gz -C package/dist
+          node --input-type=module -e 'import {verifyArchitectureDevkit} from "./package/scripts/verify-architecture-devkit.mjs"; verifyArchitectureDevkit("package/dist")'
+          node --test package/src/hop/native/test-sidecars.test.mjs package/scripts/packaged-sidecars/*.test.mjs
+      - name: Install software presentation libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 xvfb xauth dbus-x11 libvulkan1 mesa-vulkan-drivers
+      - name: Compile real parents and exercise independent helpers twice per package
+        if: inputs.suite != 'helpers'
+        timeout-minutes: 60
+        shell: node scripts/ci-desktop-shell.mjs {0} 3500
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/packaged-sidecars/parents.mjs
+      - name: Build the CI helper languages once and verify the packaged runtimes
+        if: ${{ !cancelled() && inputs.suite != 'parents' }}
+        timeout-minutes: 36
+        shell: node scripts/ci-desktop-shell.mjs {0} 2100
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/packaged-sidecars/helpers.mjs
+      - name: Preserve test evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sidecars-${{ matrix.target }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/packaged-parents-*/**
+            ${{ runner.temp }}/packaged-helpers-*/**
+          if-no-files-found: warn

@@ -7,19 +7,25 @@ Spark apps use AssemblyScript for application logic. Hutch compiles that code to
 
 ## Build online
 
-In [Dash Web](https://dash.electrobun.dev), open **Cloud → Projects → New Spark App**
-and choose Hello Spark. Open **Spark OS** and run the app. Edit a project file
-and save to rebuild the preview.
+In the [Dash Web](https://dash.electrobun.dev/) Canary app builder, choose
+**Try it now** on Welcome. If you're signed in, choose **Hello Spark** from
+the templates. Open **Spark OS** and click **Sparks**. In `main.ts`, change
+`count += 1` to `count += 2` and save. After the preview restarts, two
+clicks should show 4.
 
-See [Spark apps and Remixes](https://docs.electrobun.dev/dash/spark-apps-and-remixes/)
-for drafts, sharing and release controls.
+To keep a browser draft, sign in on the same browser and choose **Import**.
+Check **Cloud → Projects** for the saved source. The app's preview data stays
+in that browser. In Dash Desktop, open the saved project's settings and
+choose **Build & run locally** to try the same code on your computer.
+Only run projects you trust. A local development build needs no signing
+certificate or paid account.
 
 ## Build locally
 
 Use a Spark-enabled Hutch build, template catalog and matching Electrobun devkit. This preview is under development. If your catalog lacks `spark-hello-world`, the following commands require a newer catalog.
 
 ```sh
-hutch electrobun init my-app --template=spark-hello-world
+hutch electrobun init my-app --beta --template=spark-hello-world
 cd my-app
 hutch run dev
 ```
@@ -57,7 +63,8 @@ To preview bundled files, use literal paths in `build.copy`. For example,
 `copy: { "media": "assets", "help.html": "views/mainview/help.html" }` makes
 `asset("logo.png")` read `media/logo.png` and lets
 `openWindow("Help", "views://mainview/help.html")` show a static preview.
-Child windows display basic text and structure. Scripts and styles are omitted.
+For interactive bundled pages, test scripts, messaging, authentication and
+storage in a native build. Browser previews use an isolated environment.
 The preview allows up to 8 MiB per asset and 16 MiB total.
 
 ### Which screen does my app see?
@@ -145,7 +152,7 @@ The cube lives in `cube.ts`. Thumper builds the scene and Thunder draws it into 
 const config = {
   build: {
     mainProcess: "spark",
-    spark: { entrypoint: "main.ts" },
+    spark: { entrypoint: "main.ts", managedUpdateControls: true },
     mac: { bundleThunder: false },
     win: { bundleThunder: false },
     linux: { bundleThunder: false },
@@ -160,12 +167,15 @@ GPU UI stays available in both runners, including software rendering. Spark scen
 Set `build.spark.optimize` in `electrobun.config.ts`. Use the same Spark code for both modes.
 
 ```ts
+import type { ElectrobunConfig } from "electrobun";
+
 export default {
+  app: { name: "Sketch", identifier: "com.example.sketch", version: "1.0.0" },
   build: {
     mainProcess: "spark",
-    spark: { entrypoint: "main.ts", optimize: "releaseFast" },
+    spark: { entrypoint: "main.ts", managedUpdateControls: true, optimize: "releaseFast" },
   },
-}
+} satisfies ElectrobunConfig;
 ```
 
 | Mode | Desktop bundle | Choose it when |
@@ -192,7 +202,37 @@ with the matching devkit. For macOS signing and notarization or experimental
 Windows signing, configure your own [signing credentials](/electrobun/guides/code-signing/)
 for canary or stable builds.
 
+## Publish from Dash
+
+Dash Canary can build saved desktop Spark projects for macOS, Windows and
+Linux on both x64 and arm64. Check for a Pro or Team account, a managed
+hosting slot and [available compute credits](https://docs.electrobun.dev/dash/account-and-privacy/#compute-credits).
+
+1. From **Cloud → Projects**, open project settings. Connect a test app in
+   Electrobun Cloud and enable managed hosting. A free directory listing
+   alone doesn't host releases.
+2. Set up [code signing](/electrobun/guides/code-signing/) under **Signing**
+   in Cloud. Use your own Apple Developer ID credentials and notarization
+   key for macOS and a supported code signing certificate for Windows.
+   Keep private keys and passwords out of project files.
+3. In **Releases**, choose **Refresh**, select **Canary** and check the
+   version, signing targets and maximum charge. Save the source before
+   selecting **Build for Mac, Windows and Linux**.
+4. Review all six results. Publish to a **Prerelease group** first. Test
+   downloads and launch on each target. Publish a higher version to that
+   group. In the installed app, open [Updates…](/electrobun/guides/spark-updates/#built-in-update-controls),
+   install the update and verify the app keeps its data.
+5. Review the audience before publishing to **Everyone**. Add the desired
+   hosted downloads to your directory listing if you want a public page.
+
+See the [Dash release walkthrough](https://docs.electrobun.dev/dash/spark-apps-and-remixes/#how-do-i-release-a-version)
+for credit reservations, retries and download links. If you build on your
+own runners, follow [Managed Deploys](/electrobun/guides/managed-deploys/).
+
 ## Build a larger app
+
+Explore the [component gallery](/electrobun/guides/spark-gallery/) or
+[change the cube and draw a triangle](/electrobun/guides/spark-graphics/).
 
 [Kitchen Sink for Spark](https://github.com/blackboardsh/electrobun/tree/main/kitchen/src/spark)
 combines a scratchpad, a child window, reactive controls and a Thumper scene.

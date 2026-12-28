@@ -1,5 +1,7 @@
 # Cloud Lab · Spark
 
+Fly through Lovis Odin’s Cloud Lab and change the light, wind and cloud formations as you go.
+
 An interactive port of [Lovis Odin’s Cloud Lab](https://github.com/lovisdotio/cloud-lab/tree/ca81df11147cdfc32b9a65cac83fc8c7dc6e5ba3). Open **Desktop → Clouds** in web Dash. The opening flight is Sun gate.
 
 - **Orbit** (O) rotates around the formation. Drag to turn and scroll to move closer or farther away.

@@ -3,7 +3,7 @@
 import { $ } from "bun";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
-import { platform, arch, tmpdir } from "os";
+import { availableParallelism, platform, arch, tmpdir } from "os";
 import { basename, join } from "path";
 import {
 	existsSync,
@@ -38,10 +38,15 @@ import { RUST_VERSION } from "./src/shared/rust-version";
 import { GO_VERSION } from "./src/shared/go-version";
 import { ODIN_VERSION } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
+import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTraceFlags } from "./scripts/native-wrapper-build.mjs";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
+import { findVisualStudioInstallation } from "./scripts/windows-msvc-environment.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
+import { buildWindowsProjects, releaseProjects } from "./scripts/windows-zig-projects.mjs";
+import { hasWrapperOverrides, restoreWrapper, stageWrapper, wrapperIdentity } from "./scripts/cef-wrapper-cache.mjs";
+import { macosCefRecipe, windowsCefRecipe } from "./scripts/cef-wrapper-recipe";
 import { systemTarBinary } from "./scripts/windows-tar.mjs";
 import { stageZigSdk } from "./scripts/stage-zig-sdk.mjs";
 import { missingBsdiffPackageFiles, stageBsdiffPackage } from "./scripts/bsdiff-package.mjs";
@@ -58,6 +63,8 @@ import {
 } from "./scripts/macos-release.js";
 import {
 	formatWindowsBatchCommand,
+	macosWrapperCompileFlags,
+	posixWrapperOptimization,
 	serializeNativeCompileFlags,
 	type NativeCompilePlatform,
 } from "./src/shared/native-compile-flags";
@@ -76,6 +83,8 @@ const { values: args } = parseArgs({
 		"core-only": {
 			type: "boolean",
 		},
+		"windows-zig-sample": { type: "boolean" },
+		"vendor-cef-only": { type: "boolean" },
 		"vendor-rust-only": {
 			type: "boolean",
 		},
@@ -223,9 +232,23 @@ function outputMissingOrOlder(outputPath: string, inputPaths: string[]): boolean
 	});
 }
 
-// TODO: setup file watchers
 try {
-	if (args["vendor-rust-only"] || args["vendor-go-only"]) {
+	if (args["windows-zig-sample"]) {
+		if (OS !== "win" || ARCH !== ZIG_HOST_ARCH || !args.release ||
+			Object.keys(args).some((key) => !["release", "windows-zig-sample"].includes(key))) {
+			throw new Error("Use the Windows Zig benchmark driver with a native release target");
+		}
+		verifyVendoredZig();
+		const commands = releaseProjects(await Promise.all(zigProjects()), process.cwd(), WINDOWS_TARGET.zig);
+		const { measureZigSample } = await import("./scripts/perf/windows/zig-build.mjs");
+		await measureZigSample(commands, PATH.zig.BIN, runInherited, ARCH, ZIG_VERSION);
+	} else if (args["vendor-cef-only"]) {
+		// Compile and link process_helper with the same recipe as the release
+		// before exporting a library to the default-branch cache.
+		if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");
+		await checkDependencies();
+		await vendorCEF();
+	} else if (args["vendor-rust-only"] || args["vendor-go-only"]) {
 		// Core release archives deliberately omit SDK compilers. Allow native
 		// regression gates to provision this exact toolchain without building
 		// Electrobun again or downloading the other SDK toolchains.
@@ -373,12 +396,10 @@ async function runZigBuild(
 	const optimizeArgs =
 		CHANNEL === "release" ? [`-Doptimize=${releaseOptimize}`] : [];
 	if (OS === "win") {
-		runInherited(
-			PATH.zig.BIN,
-			["build", ...optimizeArgs, ...zigArgs],
-			join(process.cwd(), "src", projectDir),
-		);
-		return;
+		return {
+			args: ["build", ...optimizeArgs, ...zigArgs],
+			cwd: join(process.cwd(), "src", projectDir),
+		};
 	}
 
 	const projectPath = join("src", projectDir);
@@ -397,48 +418,17 @@ function findWindowsExecutable(name: string) {
 	}
 }
 
-function findVisualStudioInstallation() {
-	const vswherePath = join(
-		process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
-		"Microsoft Visual Studio",
-		"Installer",
-		"vswhere.exe",
-	);
-	const command = existsSync(vswherePath) ? vswherePath : "vswhere.exe";
-	const result = spawnSync(
-		command,
-		[
-			"-latest",
-			"-products",
-			"*",
-			"-requires",
-			WINDOWS_TARGET.vcComponent,
-			"-property",
-			"installationPath",
-		],
-		{ encoding: "utf8", stdio: "pipe" },
-	);
-	if (result.error || result.status !== 0) return "";
-	return String(result.stdout || "").trim();
-}
-
 async function findMsvcTools() {
 	if (OS !== "win") return;
 
 	try {
-		const vsInstallPath = findVisualStudioInstallation();
-		if (!vsInstallPath) {
+		const selected = findVisualStudioInstallation(ARCH);
+		if (!selected) {
 			console.log("Could not find Visual Studio installation path");
 			return;
 		}
 
-		VCVARSALL_PATH = join(
-			vsInstallPath,
-			"VC",
-			"Auxiliary",
-			"Build",
-			"vcvarsall.bat",
-		);
+		VCVARSALL_PATH = selected.vcvars;
 
 		if (!existsSync(VCVARSALL_PATH)) {
 			console.log("vcvarsall.bat not found at expected location");
@@ -493,13 +483,6 @@ async function runMsvcCommand(command: string) {
 		}
 		if (cleanupError) throw cleanupError;
 	}
-}
-
-function getWindowsCmakeGenerator() {
-	// Prefer a toolchain-driven generator over the Visual Studio IDE generator.
-	// On CI we may have MSVC Build Tools + vcvarsall without a full VS instance
-	// that CMake can discover for `-G "Visual Studio 17 2022"`.
-	return VCVARSALL_PATH ? "NMake Makefiles" : "Visual Studio 17 2022";
 }
 
 function getWindowsCefWrapperLibPath() {
@@ -577,7 +560,7 @@ async function checkDependencies() {
 			missingDeps.push("cmake");
 		}
 
-		if (!findVisualStudioInstallation()) missingDeps.push("visual-studio");
+		if (!findVisualStudioInstallation(ARCH)) missingDeps.push("visual-studio");
 
 		if (missingDeps.length > 0) {
 			// In CI we should not attempt interactive installs
@@ -602,7 +585,7 @@ async function checkDependencies() {
 				}
 
 				// Re-check Visual Studio
-				if (!findVisualStudioInstallation()) {
+				if (!findVisualStudioInstallation(ARCH)) {
 					newMissing.push("visual-studio");
 				}
 
@@ -710,13 +693,23 @@ async function build() {
 	console.log("Building preload script...");
 	await buildPreload();
 
-	await Promise.all([
-		buildSelfExtractor(),
-		buildCore(),
-		buildUI(),
-		buildLauncher(),
-		buildMainJs(),
-	]);
+	if (OS === "win") {
+		// The benchmark and release use the same command plan. Keep JS bundling
+		// after both Windows compiler slots drain, as in the serial build.
+		await buildWindowsProjects(await Promise.all(zigProjects()), {
+			root: process.cwd(), target: WINDOWS_TARGET.zig, native: ARCH === ZIG_HOST_ARCH,
+			release: CHANNEL === "release", actions: process.env["GITHUB_ACTIONS"],
+			localCache: process.env["ZIG_LOCAL_CACHE_DIR"],
+			zig: PATH.zig.BIN, runSync: runInherited,
+		});
+		await buildMainJs();
+	} else {
+		await Promise.all([...zigProjects(), buildMainJs()]);
+	}
+}
+
+function zigProjects() {
+	return [buildSelfExtractor(), buildCore(), buildUI(), buildLauncher()];
 }
 
 async function buildForNpm() {
@@ -810,6 +803,8 @@ async function copyToDist() {
 				: "libElectrobunCore.so";
 	const coreLibSourceDir = OS === "win" ? "bin" : "lib";
 	cpSync(join("src", "core", "zig-out", coreLibSourceDir, coreLibName), join("dist", coreLibName), { force: true });
+	const supervisorLibName = coreLibName.replace("ElectrobunCore", "ElectrobunSidecars");
+	cpSync(join("src", "core", "zig-out", coreLibSourceDir, supervisorLibName), join("dist", supervisorLibName), { force: true });
 	const uiLibName =
 		OS === "win" ? "ElectrobunUI.dll" : OS === "macos" ? "libElectrobunUI.dylib" : "libElectrobunUI.so";
 	// like the core, Zig installs the Windows DLL in bin (lib holds the import library)
@@ -1030,6 +1025,7 @@ async function copyToDist() {
 	const nativeDevkitManifest = createNativeDevkitManifest({
 		productVersion: ELECTROBUN_VERSION,
 		target: nativeDevkitTarget(OS, ARCH),
+		...(OS !== "win" && { sidecarOwnerVersion: 1 as const }),
 	});
 	writeFileSync(
 		join("dist", NATIVE_DEVKIT_MANIFEST_FILENAME),
@@ -1734,14 +1730,13 @@ function macCefBuildIsCurrent(wrapperPath: string): boolean {
 	);
 }
 
-async function buildMacCefWrapper(): Promise<string> {
+async function buildMacCefWrapper(recipe = macosCefRecipe(ARCH)): Promise<string> {
 	const buildDir = macCefBuildDir();
 	const wrapperPath = join(buildDir, "libcef_dll_wrapper", "libcef_dll_wrapper.a");
-	const buildArch = macosNativeArchitecture(ARCH);
 
 	rmSync(buildDir, { recursive: true, force: true });
 	mkdirSync(buildDir, { recursive: true });
-	await $`cd ${buildDir} && "${CMAKE_BIN}" -DPROJECT_ARCH=${buildArch} -DCMAKE_OSX_ARCHITECTURES=${buildArch} -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_DEPLOYMENT_TARGET} .. && make -j8 libcef_dll_wrapper`;
+	await $`cd ${buildDir} && "${CMAKE_BIN}" ${recipe.configure} && ${recipe.generator} ${recipe.build}`;
 
 	if (!existsSync(wrapperPath)) {
 		throw new Error(`CEF wrapper library not found at ${wrapperPath}`);
@@ -1754,11 +1749,20 @@ async function vendorCEF() {
 	// CEF_VERSION, CHROMIUM_VERSION, and DEFAULT_CEF_VERSION_STRING are imported from src/shared/cef-version.ts
 	const expectedVersionString = `${DEFAULT_CEF_VERSION_STRING}-${OS}-${ARCH}`;
 
-	// Keep per-platform aliases for backward compatibility in URL construction below.
-	const CEF_VERSION_MAC = CEF_VERSION;
-	const CHROMIUM_VERSION_MAC = CHROMIUM_VERSION;
-	const CEF_VERSION_WIN = CEF_VERSION;
-	const CHROMIUM_VERSION_WIN = CHROMIUM_VERSION;
+	// Stage outside vendors/cef. Version checks and release cleanup both remove
+	// that tree. The library becomes visible only after fresh CEF extraction.
+	const archiveDir = join(process.cwd(), "..", ".ci-cef-wrapper");
+	const recipe = OS === "win" ? windowsCefRecipe(ARCH, CMAKE_BIN, !!VCVARSALL_PATH)
+		: OS === "macos" ? macosCefRecipe(ARCH) : undefined;
+	const identity = (key: string) => wrapperIdentity(key, expectedVersionString, recipe, CMAKE_BIN, VCVARSALL_PATH);
+	let restoreKey = process.env.ELECTROBUN_CEF_WRAPPER_KEY;
+	const seedKey = args["vendor-cef-only"] && process.env.ELECTROBUN_CEF_WRAPPER_SEED;
+	if ((restoreKey || seedKey) && (hasWrapperOverrides(OS, process.env) || (OS === "win" && !VCVARSALL_PATH))) {
+		if (seedKey) throw new Error("Cannot seed a CEF wrapper with an unverified toolchain");
+		console.warn("Skipping static CEF wrapper cache for an unverified toolchain");
+		restoreKey = undefined;
+	}
+
 	const CEF_VERSION_LINUX = CEF_VERSION;
 	const CHROMIUM_VERSION_LINUX = CHROMIUM_VERSION;
 
@@ -1781,8 +1785,7 @@ async function vendorCEF() {
 			await $`rm -f src/native/build/process_helper src/native/build/process_helper.exe`;
 			await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 			await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
-			await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-			await $`rm -f src/native/macos/build/nativeWrapper.o src/native/linux/build/nativeWrapper.o src/native/linux/build/wayland_screen_capture.o src/native/linux/build/wayland_pipewire_capture.o`;
+			await $`rm -f src/native/win/build/libNativeWrapper.dll ${windowsWrapper.objects} ${macosWrapper.objects} ${linuxWrapper.objects}`;
 		}
 	} else if (existsSync(cefDir) && !existsSync(versionFile)) {
 		// CEF dir exists but no version file (legacy state) — force re-vendor
@@ -1793,15 +1796,13 @@ async function vendorCEF() {
 		await $`rm -f src/native/build/process_helper src/native/build/process_helper.exe`;
 		await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 		await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
-		await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-		await $`rm -f src/native/macos/build/nativeWrapper.o src/native/linux/build/nativeWrapper.o src/native/linux/build/wayland_screen_capture.o src/native/linux/build/wayland_pipewire_capture.o`;
+		await $`rm -f src/native/win/build/libNativeWrapper.dll ${windowsWrapper.objects} ${macosWrapper.objects} ${linuxWrapper.objects}`;
 	}
 
-	if (OS === "macos") {
+	if (recipe?.platform === "macos") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
-			const cefArch = ARCH === "arm64" ? "macosarm64" : "macosx64";
 			console.log(`Downloading CEF for macOS ${ARCH}...`);
-			const cefUrl = `https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION_MAC}+chromium-${CHROMIUM_VERSION_MAC}_${cefArch}_minimal.tar.bz2`;
+			const cefUrl = recipe.url;
 			console.log("CEF URL:", cefUrl);
 
 			// Never fall back to an older Chromium build when the pinned artifact
@@ -1888,6 +1889,9 @@ async function vendorCEF() {
 			"macos",
 			"cef_process_helper_mac.cc",
 		);
+		if (restoreKey && restoreWrapper(archiveDir, identity(restoreKey), wrapperPath)) {
+			writeFileSync(macCefBuildStamp(), `${ARCH}-${MACOS_DEPLOYMENT_TARGET}\n`);
+		}
 		const wrapperNeedsBuild = !macCefBuildIsCurrent(wrapperPath);
 		const helperNeedsBuild = outputMissingOrOlder(processHelperPath, [
 			helperSourcePath,
@@ -1896,7 +1900,7 @@ async function vendorCEF() {
 			await $`mkdir -p src/native/build`;
 			if (wrapperNeedsBuild) {
 				console.log("Building CEF wrapper library...");
-				await buildMacCefWrapper();
+				await buildMacCefWrapper(recipe);
 				console.log("CEF wrapper library built successfully");
 			}
 
@@ -1908,7 +1912,8 @@ async function vendorCEF() {
 			// Note: Can use `otool -L src/native/build/process_helper` to check the value
 			await $`install_name_tool -change "@executable_path/../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" "@executable_path/../../../../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" src/native/build/process_helper`;
 		}
-	} else if (OS === "win") {
+		if (seedKey) stageWrapper(archiveDir, identity(seedKey), wrapperPath);
+	} else if (recipe?.platform === "win") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
 			// Download Windows CEF binaries (minimal distribution)
 			const tempPath = join(process.cwd(), "vendors", "cef_temp.tar.bz2");
@@ -1916,9 +1921,8 @@ async function vendorCEF() {
 
 			// Download CEF - using URL encoding for the + character
 			console.log("Downloading CEF binaries...");
-			const cefArch = WINDOWS_TARGET.cef;
 			console.log(`Downloading CEF for Windows ${ARCH}...`);
-			await $`curl -fL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION_WIN}%2Bchromium-${CHROMIUM_VERSION_WIN}_${cefArch}_minimal.tar.bz2" -o "${tempPath}"`;
+			await $`curl -fL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 "${recipe.url}" -o "${tempPath}"`;
 
 			// Validate download
 			validateDownload(tempPath, "cef");
@@ -1957,28 +1961,13 @@ async function vendorCEF() {
 		}
 
 		// Build CEF wrapper library for Windows
-		if (
-			!existsSync(getWindowsCefWrapperLibPath())
-		) {
+		if (restoreKey) restoreWrapper(archiveDir, identity(restoreKey), getWindowsCefWrapperLibPath());
+		if (!existsSync(getWindowsCefWrapperLibPath())) {
 			// Clean and create build directory
 			await $`cd vendors/cef && powershell -command "if (Test-Path build) { Remove-Item -Recurse -Force build }"`;
 			await $`cd vendors/cef && mkdir build`;
-			const cmakeGenerator = getWindowsCmakeGenerator();
-			const generatorArgs =
-				cmakeGenerator === "Visual Studio 17 2022"
-					? `-G "${cmakeGenerator}" -A ${WINDOWS_TARGET.cmake}`
-					: `-G "${cmakeGenerator}"`;
-
-			// Generate the CEF wrapper project with sandbox disabled.
-			// When vcvarsall is available, prefer an MSVC toolchain generator that
-			// does not require a full Visual Studio IDE instance to be discoverable.
-			await runMsvcCommand(
-				`cd vendors\\cef\\build && "${CMAKE_BIN}" ${generatorArgs} -DPROJECT_ARCH=${ARCH === "arm64" ? "arm64" : "x86_64"} -DCEF_USE_SANDBOX=OFF -DCMAKE_BUILD_TYPE=Release ..`,
-			);
-			// Build the wrapper library only.
-			await runMsvcCommand(
-				`cd vendors\\cef\\build && "${CMAKE_BIN}" --build . --target libcef_dll_wrapper`,
-			);
+			await runMsvcCommand(recipe.configure);
+			await runMsvcCommand(recipe.build);
 		}
 
 		// Build process_helper binary for Windows
@@ -2013,6 +2002,7 @@ async function vendorCEF() {
 				`link /OUT:src/native/build/process_helper.exe user32.lib ole32.lib shell32.lib "${cefLib}" "${cefWrapperLib}" /SUBSYSTEM:WINDOWS src/native/build/process_helper_win.obj`,
 			);
 		}
+		if (seedKey) stageWrapper(archiveDir, identity(seedKey), getWindowsCefWrapperLibPath());
 	} else if (OS === "linux") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
 			const cefArch = ARCH === "arm64" ? "linuxarm64" : "linux64";
@@ -2255,6 +2245,7 @@ function writeNativeCompileFlags(
 }
 
 async function buildNative() {
+	const traceDir = process.env.ELECTROBUN_NATIVE_TRACE_DIR;
 	if (OS === "macos") {
 		// Ensure CEF wrapper library is built first
 		const wrapperPath = join(
@@ -2284,20 +2275,23 @@ async function buildNative() {
 		if (!sdkPath) {
 			throw new Error("xcrun did not return a macOS SDK path");
 		}
-		const compileFlags = [
-			...macosClangTargetFlags,
-			"-fobjc-arc",
-			"-fno-objc-msgsend-selector-stubs",
-			`-I${cefInclude}`,
-			...(existsSync(wgpuIncludeDir) ? [`-I${wgpuIncludeDir}`] : []),
-			"-std=c++20",
-			"-isysroot",
+		const compileFlags = macosWrapperCompileFlags({
+			channel: CHANNEL,
+			targetFlags: macosClangTargetFlags,
+			cefInclude,
+			wgpuInclude: existsSync(wgpuIncludeDir) ? wgpuIncludeDir : undefined,
 			sdkPath,
-		];
+		});
 		writeNativeCompileFlags("macos", compileFlags);
 		await $`mkdir -p src/native/macos/build`;
-		await $`xcrun --sdk macosx clang++ -c src/native/macos/nativeWrapper.mm -o src/native/macos/build/nativeWrapper.o ${compileFlags}`;
-		await $`mkdir -p src/native/build && xcrun --sdk macosx clang++ ${macosClangTargetFlags} -o src/native/build/libNativeWrapper.dylib src/native/macos/build/nativeWrapper.o ./vendors/zig-asar/libasar.dylib -framework Cocoa -framework WebKit -framework QuartzCore -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -F./vendors/cef/Release -weak_framework 'Chromium Embedded Framework' -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++ -shared -install_name @executable_path/libNativeWrapper.dylib -Wl,-rpath,@executable_path`;
+		const cppFlags = compileFlags.filter(
+			(flag) => !flag.startsWith("-fobjc-") && !flag.startsWith("-fno-objc-"),
+		);
+		await compileWrapper(macosWrapper, availableParallelism(), async ({ source, object }) => {
+			const flags = source.endsWith(".mm") ? compileFlags : cppFlags;
+			await $`xcrun --sdk macosx clang++ -c ${source} -o ${object} ${flags} ${wrapperTraceFlags(traceDir, object)}`;
+		});
+		await $`mkdir -p src/native/build && xcrun --sdk macosx clang++ ${macosClangTargetFlags} -o src/native/build/libNativeWrapper.dylib ${macosWrapper.objects} ./vendors/zig-asar/libasar.dylib -framework CoreFoundation -framework CoreText -framework CoreGraphics -framework Cocoa -framework WebKit -framework QuartzCore -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit -F./vendors/cef/Release -weak_framework 'Chromium Embedded Framework' -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++ -shared -install_name @executable_path/libNativeWrapper.dylib -Wl,-rpath,@executable_path`;
 	} else if (OS === "win") {
 		const webview2Include = join(
 			process.cwd(),
@@ -2353,8 +2347,9 @@ async function buildNative() {
 				"cl",
 				"/c",
 				...compileFlags,
-				"/Fosrc/native/win/build/nativeWrapper.obj",
-				"src/native/win/nativeWrapper.cpp",
+				...wrapperTraceFlags(traceDir),
+				"/Fosrc\\native\\win\\build\\",
+				...windowsWrapper.units.map(({ source }) => source),
 			]),
 		);
 
@@ -2364,7 +2359,7 @@ async function buildNative() {
 		// d3d12.lib: D3D12 types used by D3D11On12 interop
 		// DELAYLOAD webgpu_dawn.dll: only loaded when zero-copy bridge is used
 		await runMsvcCommand(
-			`link /DLL /MANIFEST:EMBED /OUT:src/native/win/build/libNativeWrapper.dll user32.lib ole32.lib shell32.lib shlwapi.lib advapi32.lib dcomp.lib d2d1.lib d3d12.lib kernel32.lib comctl32.lib ${wgpuLib} "${webview2Lib}" "${cefLib}" "${cefWrapperLib}" delayimp.lib /DELAYLOAD:libcef.dll /DELAYLOAD:webgpu_dawn.dll libcmt.lib /IMPLIB:src/native/win/build/libNativeWrapper.lib src/native/win/build/nativeWrapper.obj`,
+			`link /DLL /MANIFEST:EMBED /OUT:src/native/win/build/libNativeWrapper.dll user32.lib ole32.lib shell32.lib shlwapi.lib advapi32.lib dcomp.lib d2d1.lib d3d12.lib kernel32.lib comctl32.lib ${wgpuLib} "${webview2Lib}" "${cefLib}" "${cefWrapperLib}" delayimp.lib /DELAYLOAD:libcef.dll /DELAYLOAD:webgpu_dawn.dll libcmt.lib /IMPLIB:src/native/win/build/libNativeWrapper.lib ${windowsWrapper.objects.join(" ")}`,
 		);
 	} else if (OS === "linux") {
 		// Skip package checks in CI or continue anyway if packages are missing
@@ -2482,6 +2477,7 @@ async function buildNative() {
 
 			// Build the complete g++ command as an array to avoid shell interpolation issues
 			const compileFlags = [
+				...posixWrapperOptimization(CHANNEL),
 				"-std=c++20",
 				"-fPIC",
 				...pkgConfigCflags.split(/\s+/).filter((f) => f),
@@ -2494,36 +2490,9 @@ async function buildNative() {
 					: []),
 			];
 			writeNativeCompileFlags("linux", compileFlags);
-			const compileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/nativeWrapper.o",
-				"src/native/linux/nativeWrapper.cpp",
-			];
-
-			await $`${compileCmd}`;
-
-			const waylandCaptureCompileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/wayland_screen_capture.o",
-				"src/native/linux/wayland_screen_capture.cpp",
-			];
-			await $`${waylandCaptureCompileCmd}`;
-
-			const waylandPipeWireCaptureCompileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/wayland_pipewire_capture.o",
-				"src/native/linux/wayland_pipewire_capture.cpp",
-			];
-			await $`${waylandPipeWireCaptureCompileCmd}`;
+			await compileWrapper(linuxWrapper, availableParallelism(), async ({ source, object }) => {
+				await $`g++ -c ${compileFlags} ${wrapperTraceFlags(traceDir, object)} -o ${object} ${source}`;
+			});
 
 			// Link with WebKitGTK, AppIndicator, and optionally CEF libraries using weak linking
 			await $`mkdir -p src/native/build`;
@@ -2537,9 +2506,7 @@ async function buildNative() {
 				"-shared",
 				"-o",
 				"src/native/build/libNativeWrapper.so",
-				"src/native/linux/build/nativeWrapper.o",
-				"src/native/linux/build/wayland_screen_capture.o",
-				"src/native/linux/build/wayland_pipewire_capture.o",
+				...linuxWrapper.objects,
 				asarLib,
 				...pkgConfigLibs.split(/\s+/).filter((f) => f),
 				"-ldl",
@@ -2559,9 +2526,7 @@ async function buildNative() {
 					"-shared",
 					"-o",
 					"src/native/build/libNativeWrapper_cef.so",
-					"src/native/linux/build/nativeWrapper.o",
-					"src/native/linux/build/wayland_screen_capture.o",
-					"src/native/linux/build/wayland_pipewire_capture.o",
+					...linuxWrapper.objects,
 					"src/native/linux/build/cef_loader.o",
 					asarLib,
 					...pkgConfigLibs.split(/\s+/).filter((f) => f),
@@ -2608,7 +2573,7 @@ async function buildLauncher() {
 		zigArgs = [`-Dtarget=${macosZigTarget(ARCH)}`];
 	}
 
-	await runZigBuild("launcher", zigArgs);
+	return runZigBuild("launcher", zigArgs);
 }
 
 // The native UI core (src/ui-core) ships as its own library so webview-only
@@ -2629,8 +2594,10 @@ async function buildUI() {
 	// with a stack trace at the faulty line instead of corrupting memory
 	const optimize = CHANNEL === "release" ? "ReleaseSmall" : "ReleaseSafe";
 	if (OS === "win") {
-		runInherited(PATH.zig.BIN, ["build", `-Doptimize=${optimize}`, ...zigArgs], join(process.cwd(), "src", "ui-core"));
-		return;
+		return {
+			args: ["build", `-Doptimize=${optimize}`, ...zigArgs],
+			cwd: join(process.cwd(), "src", "ui-core"),
+		};
 	}
 	await $`cd src/ui-core && ../../vendors/zig/zig build -Doptimize=${optimize} ${zigArgs}`;
 }
@@ -2652,7 +2619,7 @@ async function buildCore() {
 		zigArgs = [`-Dtarget=${macosZigTarget(ARCH)}`];
 	}
 
-	await runZigBuild("core", zigArgs);
+	return runZigBuild("core", zigArgs);
 }
 
 async function buildMainJs() {
@@ -2691,7 +2658,7 @@ async function buildSelfExtractor() {
 				? ["-Dcpu=baseline"]
 				: [];
 
-	await runZigBuild("extractor", zigArgs, "ReleaseFast");
+	return runZigBuild("extractor", zigArgs, "ReleaseFast");
 }
 
 async function buildPreload() {

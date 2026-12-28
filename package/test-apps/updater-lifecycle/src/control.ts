@@ -5,6 +5,7 @@ export type UpdaterLifecycleControl = {
 	readonly identifier: string;
 	readonly builtVersion: string;
 	readonly mainProcess: "bun" | "cottontail";
+	readonly liveHelper: boolean;
 	readonly runtimeVersion?: string;
 	readonly initialVersion: string;
 	readonly intermediateVersion: string;

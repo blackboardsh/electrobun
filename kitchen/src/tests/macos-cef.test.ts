@@ -79,10 +79,10 @@ export const macosCefTests = [
       }
     },
   }),
-  defineTest({
-    name: "macOS CEF child removal preserves its owner and siblings",
-    category: "macOS CEF",
-    requires: { platform: "darwin", renderer: "cef" },
+  ...(["darwin", "linux"] as const).map((platform) => defineTest({
+    name: `${platform === "darwin" ? "macOS" : "Linux"} CEF child removal preserves its owner and siblings`,
+    category: platform === "darwin" ? "macOS CEF" : "CEF",
+    requires: { platform, renderer: "cef" },
     timeout: 60000,
     async run({ createWindow, log }) {
       const runId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -144,14 +144,25 @@ export const macosCefTests = [
         await sleep(250);
         await ping(sibling, "after-close-handshakes");
         expect(osrOwnerClosed, "OSR removal must preserve its parent window").toBe(false);
-        log("PASS: macOS CEF pending/ready child removal, closing parents, and OSR teardown preserve live siblings");
+        if (platform === "linux") {
+          // Closing the parent also tears down its private X11 connection.
+          // Leave both a live OSR client and a pending creation on that parent.
+          open(osrHost.id, "osr-live");
+          await until(() => visits.has("/osr-live"), "Second OSR child did not load");
+          open(osrHost.id, "osr-pending");
+          osrHost.close();
+          await until(() => osrOwnerClosed, "OSR parent did not close");
+          osrHost = undefined;
+          await ping(sibling, "after-osr-parent-close");
+        }
+        log(`PASS: ${platform === "darwin" ? "macOS" : "Linux"} CEF pending/ready child removal, closing parents, and OSR teardown preserve live siblings`);
       } finally {
         for (const view of views) view.remove();
         osrHost?.close();
         server.stop(true);
       }
     },
-  }),
+  })),
   defineTest({
     name: "macOS CEF persistent partitions preserve cookies",
     category: "macOS CEF",

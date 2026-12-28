@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -23,7 +23,8 @@ if (process.platform !== "win32") {
   assert.equal(windowsBinaryArchitecture(join(cef, "libcef.dll")), arch, "CEF DLL must match wrapper architecture");
   const env = msvcEnvironment({ arch });
   const temporaryRoot = realpathSync(tmpdir());
-  const directory = mkdtempSync(join(temporaryRoot, "electrobun-cef-lifecycle-"));
+  const fixture = mkdtempSync(join(temporaryRoot, "electrobun-cef-lifecycle-"));
+  const directory = join(fixture, "bin");
   const executable = join(directory, "cef-lifecycle-regression.exe");
   const cefResources = join(directory, "cef");
   const cachedLocales = realpathSync(join(cef, "Resources", "locales"));
@@ -37,6 +38,46 @@ if (process.platform !== "win32") {
     return `${result.stdout || ""}${result.stderr || ""}`;
   }
   try {
+    mkdirSync(directory);
+    const views = join(fixture, "Resources", "app", "views", "resource");
+    mkdirSync(join(views, "__electrobun_resource"), { recursive: true });
+    writeFileSync(join(views, "__electrobun_resource", "sample"), "unexpected bundle fallback");
+    // Keep a tall, solid viewport on screen. The print layout exposes both
+    // page links checked by cef_output_pdf_fixture.h.
+    writeFileSync(join(views, "output.html"), `<!doctype html><style>
+        @media screen { html{background:#98231e} body{height:2000px} section{display:none} }
+        @media print { section + section{break-before:page} }
+      </style>
+      <section><a href="views://fixture/first-sheet">First sheet</a></section>
+      <section><a href="views://fixture/second-sheet">Second sheet</a></section>`);
+    writeFileSync(join(views, "child.html"), `<!DOCTYPE html><script>
+        fetch("/__electrobun_resource/sample")
+          .then(r => parent.postMessage(r.ok, "*"))
+          .catch(() => parent.postMessage(false, "*"));
+      </script>`);
+    writeFileSync(join(views, "index.html"), `<!DOCTYPE html><script>
+        (async () => {
+          const frame = document.createElement("iframe");
+          const reply = new Promise(resolve => addEventListener("message", event => {
+            if (event.source === frame.contentWindow) resolve(event.data);
+          }));
+          frame.src = "/child.html";
+          document.documentElement.append(frame);
+          if (await reply) throw Error("child accepted");
+          const r = await fetch("/__electrobun_resource/sample", { headers: { Range: "bytes=2-5" } });
+          if (r.status !== 206 || r.headers.get("Cache-Control") !== "no-store" ||
+              r.headers.get("Content-Range") !== "bytes 2-5/6" || await r.text() !== "ream")
+            throw Error("wrong stream " + r.status + " " + r.headers.get("Cache-Control"));
+          location.href = "/next.html";
+        })().catch(err => location.href = "/failed.html?reason=" + encodeURIComponent(err.message));
+      </script>`);
+    writeFileSync(join(views, "next.html"), `<!DOCTYPE html><script>
+        fetch("/__electrobun_resource/sample")
+          .then(r => location.href = r.ok ? "/failed.html" : "/passed.html")
+          .catch(() => location.href = "/passed.html");
+      </script>`);
+    writeFileSync(join(views, "passed.html"), "<!DOCTYPE html>OK");
+    writeFileSync(join(views, "failed.html"), "<!DOCTYPE html>FAIL");
     // Reuse hundreds of MB of cached CEF assets without copying or downloading.
     mkdirSync(join(cefResources, "Resources"), { recursive: true });
     for (const entry of readdirSync(cef, { withFileTypes: true })) {
@@ -53,18 +94,21 @@ if (process.platform !== "win32") {
     symlinkSync(cachedLocales, localesJunction, "junction");
     run("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT", "/DNOMINMAX", "/UNDEBUG",
       join(packageRoot, "src/native/shared/windows_cef_lifecycle_test.cpp"),
-      `/Fo${join(directory, "cef-lifecycle-regression.obj")}`, `/Fe${executable}`, "user32.lib", "gdi32.lib", "ole32.lib"], env, 180_000);
+      `/Fo${join(directory, "cef-lifecycle-regression.obj")}`, `/Fe${executable}`, "user32.lib", "gdi32.lib", "ole32.lib", "windowscodecs.lib"], env, 180_000);
     const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
+    assert.match(output, /PASS: CEF local resource streams retire on same-origin navigation/);
     assert.match(output, /PASS: real CEF windowed, offscreen, and pending removal drain/);
     assert.match(output, /PASS: real hidden CEF child stays hidden/);
     assert.match(output, /PASS: delayed real CEF creation preserves queued geometry, masks, and logical sibling order/);
     assert.match(output, /PASS: real OSR creation and resize preserve the owner region and non-client frame/);
+    assert.match(output, /PASS: covered CEF viewport PNG, same-URL tickets and cancellation/);
+    assert.match(output, /PASS: CEF two-page PDF, page settings and cancellation/);
     assert.match(output, /CefShutdown complete/);
     assert.doesNotMatch(output, /Timed out waiting/);
     assert.doesNotMatch(output, /Failed to load .*\.pak|Failed to parse extension manifest|Unable to load bitmap/);
     console.log(output);
   } finally {
-    const target = resolve(directory);
+    const target = resolve(fixture);
     assert.equal(dirname(target).toLowerCase(), temporaryRoot.toLowerCase());
     assert.ok(basename(target).startsWith("electrobun-cef-lifecycle-"));
     assert.ok(!lstatSync(target).isSymbolicLink());

@@ -462,6 +462,11 @@ struct WgpuApi {
     queue_write_buffer: unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *const c_void, u64),
     queue_submit: unsafe extern "C" fn(*mut c_void, u64, *const *mut c_void),
     instance_process_events: unsafe extern "C" fn(*mut c_void),
+    queue_release: unsafe extern "C" fn(*mut c_void),
+    shader_module_release: unsafe extern "C" fn(*mut c_void),
+    render_pipeline_release: unsafe extern "C" fn(*mut c_void),
+    buffer_release: unsafe extern "C" fn(*mut c_void),
+    render_pass_encoder_release: unsafe extern "C" fn(*mut c_void),
     texture_release: unsafe extern "C" fn(*mut c_void),
     texture_view_release: unsafe extern "C" fn(*mut c_void),
     command_buffer_release: unsafe extern "C" fn(*mut c_void),
@@ -489,6 +494,11 @@ impl WgpuApi {
             queue_write_buffer: native.symbol("wgpuQueueWriteBuffer")?,
             queue_submit: native.symbol("wgpuQueueSubmit")?,
             instance_process_events: native.symbol("wgpuInstanceProcessEvents")?,
+            queue_release: native.symbol("wgpuQueueRelease")?,
+            shader_module_release: native.symbol("wgpuShaderModuleRelease")?,
+            render_pipeline_release: native.symbol("wgpuRenderPipelineRelease")?,
+            buffer_release: native.symbol("wgpuBufferRelease")?,
+            render_pass_encoder_release: native.symbol("wgpuRenderPassEncoderRelease")?,
             texture_release: native.symbol("wgpuTextureRelease")?,
             texture_view_release: native.symbol("wgpuTextureViewRelease")?,
             command_buffer_release: native.symbol("wgpuCommandBufferRelease")?,
@@ -497,9 +507,107 @@ impl WgpuApi {
     }
 }
 
+// Own exactly one reference. Every early return releases all previously
+// acquired objects, including frames that fail to present.
+struct GpuHandle {
+    ptr: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+impl GpuHandle {
+    fn take(
+        ptr: *mut c_void,
+        release: unsafe extern "C" fn(*mut c_void),
+        name: &str,
+    ) -> Result<Self, String> {
+        if ptr.is_null() {
+            return Err(format!("missing {name}"));
+        }
+        Ok(Self { ptr, release })
+    }
+}
+
+impl Drop for GpuHandle {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.ptr) }
+    }
+}
+
 struct GpuPipeline {
-    pipeline: *mut c_void,
-    vertex_buffer: *mut c_void,
+    vertex_buffer: GpuHandle,
+    pipeline: GpuHandle,
+}
+
+#[test]
+fn partial_and_complete_pipelines_release_each_owned_reference_once() {
+    unsafe extern "C" fn count(ptr: *mut c_void) {
+        unsafe { *ptr.cast::<u32>() += 1 };
+    }
+    let mut releases = 0_u32;
+    let ptr = std::ptr::addr_of_mut!(releases).cast();
+    let prepare = |buffer| {
+        let pipeline = GpuHandle::take(ptr, count, "pipeline")?;
+        let vertex_buffer = GpuHandle::take(buffer, count, "buffer")?;
+        Ok::<_, String>(GpuPipeline {
+            pipeline,
+            vertex_buffer,
+        })
+    };
+    let active = prepare(ptr).unwrap();
+    assert!(prepare(std::ptr::null_mut()).is_err());
+    assert_eq!(releases, 1);
+    drop(active);
+    assert_eq!(releases, 3);
+}
+
+struct ViewContext<'a> {
+    core: &'a Core,
+    native: &'a WgpuNative,
+    ctx: WgpuContext,
+}
+
+impl Drop for ViewContext<'_> {
+    fn drop(&mut self) {
+        // All queue, pipeline and frame references are gone. No copy escapes.
+        unsafe { self.ctx.release(self.core, self.native) };
+    }
+}
+
+// Fields drop in declaration order, before the enclosing Dawn library.
+struct Renderer<'a> {
+    pipeline: GpuPipeline,
+    queue: GpuHandle,
+    view: ViewContext<'a>,
+    view_id: u32,
+    settings: SurfaceSettings,
+    size: (u32, u32),
+}
+
+impl<'a> Renderer<'a> {
+    fn prepare(
+        core: &'a Core,
+        native: &'a WgpuNative,
+        api: &WgpuApi,
+        config: FlockConfig,
+    ) -> Result<Self, String> {
+        let view = ViewContext {
+            core,
+            native,
+            ctx: WgpuContext::create_for_wgpu_view(core, native, config.view_id)?,
+        };
+        let queue = GpuHandle::take(view.ctx.get_queue(native)?, api.queue_release, "queue")?;
+        let settings = select_surface_settings(api, view.ctx)?;
+        let pipeline = create_flock_pipeline(api, view.ctx, settings.format)?;
+        configure_surface(core, view.ctx, config.width, config.height, settings)?;
+        Ok(Self {
+            pipeline,
+            queue,
+            view,
+            view_id: config.view_id,
+            settings,
+            size: (config.width, config.height),
+        })
+    }
 }
 
 const FLOCK_SHADER: &str = r#"
@@ -756,13 +864,7 @@ fn flock_render_loop() {
 
     let mut simulation = Simulation::new(2600, 800, 540);
     let mut vertices = Vec::with_capacity(MAX_AGENTS * VERTICES_PER_AGENT * FLOATS_PER_VERTEX);
-    let mut active_view_id = 0_u32;
-    let mut context: Option<WgpuContext> = None;
-    let mut pipeline: Option<GpuPipeline> = None;
-    let mut queue: *mut c_void = std::ptr::null_mut();
-    let mut settings = SurfaceSettings::default();
-    let mut configured_width = 0_u32;
-    let mut configured_height = 0_u32;
+    let mut active: Option<Renderer<'_>> = None;
     let mut frame = 0_u64;
     let mut last_stat = Instant::now();
     let mut stat_frames = 0_u32;
@@ -775,91 +877,62 @@ fn flock_render_loop() {
             .map(|guard| *guard)
             .unwrap_or_else(|_| FlockConfig::new());
 
-        if !config.running || config.view_id == 0 {
+        if !config.running || config.view_id == 0 || config.width == 0 || config.height == 0 {
             thread::sleep(Duration::from_millis(16));
             continue;
         }
 
-        if context.is_none() || active_view_id != config.view_id {
-            match WgpuContext::create_for_wgpu_view(state.core, &native, config.view_id) {
-                Ok(new_context) => {
-                    queue = match new_context.get_queue(&native) {
-                        Ok(queue) => queue,
-                        Err(err) => {
-                            eprintln!("[rust-flock-wgpu] failed to get WGPU queue: {err}");
-                            thread::sleep(Duration::from_millis(250));
-                            continue;
-                        }
-                    };
-                    settings = match select_surface_settings(&api, new_context) {
-                        Ok(settings) => settings,
-                        Err(err) => {
-                            eprintln!("[rust-flock-wgpu] failed to query surface capabilities: {err}");
-                            thread::sleep(Duration::from_millis(250));
-                            continue;
-                        }
-                    };
-                    pipeline = match create_flock_pipeline(&api, new_context, settings.format) {
-                        Ok(pipeline) => Some(pipeline),
-                        Err(err) => {
-                            eprintln!("[rust-flock-wgpu] failed to create WGPU pipeline: {err}");
-                            thread::sleep(Duration::from_millis(250));
-                            continue;
-                        }
-                    };
-                    context = Some(new_context);
-                    active_view_id = config.view_id;
-                    configured_width = 0;
-                    configured_height = 0;
+        if active.as_ref().map(|r| r.view_id) != Some(config.view_id) {
+            // Replace the active renderer only after the new one is usable.
+            match Renderer::prepare(state.core, &native, &api, config) {
+                Ok(next) => {
+                    active = Some(next);
                     eprintln!(
                         "[rust-flock-wgpu] WGPU context ready for view {}",
                         config.view_id
                     );
                 }
                 Err(err) => {
-                    eprintln!("[rust-flock-wgpu] failed to create WGPU context: {err}");
+                    eprintln!("[rust-flock-wgpu] failed to prepare renderer: {err}");
                     thread::sleep(Duration::from_millis(250));
                     continue;
                 }
             }
         }
 
-        if configured_width != config.width || configured_height != config.height {
-            if let Some(context) = context {
-                if let Err(err) =
-                    configure_surface(state.core, context, config.width, config.height, settings)
-                {
-                    eprintln!("[rust-flock-wgpu] failed to configure surface: {err}");
-                    thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-                configured_width = config.width;
-                configured_height = config.height;
+        let Some(renderer) = active.as_mut() else {
+            continue;
+        };
+        if renderer.size != (config.width, config.height) {
+            if let Err(err) = configure_surface(
+                state.core,
+                renderer.view.ctx,
+                config.width,
+                config.height,
+                renderer.settings,
+            ) {
+                eprintln!("[rust-flock-wgpu] failed to configure surface: {err}");
+                thread::sleep(Duration::from_millis(250));
+                continue;
             }
+            renderer.size = (config.width, config.height);
         }
 
         let mouse = native_cursor_in_surface(state.core, config);
         simulation.step(config, mouse);
         simulation.write_vertices(config, mouse, &mut vertices);
 
-        if let (Some(context), Some(pipeline)) = (context, &pipeline) {
-            match render_frame(
-                state.core,
-                &api,
-                context,
-                pipeline,
-                queue,
-                &vertices,
-                config.width,
-                config.height,
-            ) {
-                Ok(()) => {}
-                Err(err) => {
-                    eprintln!("[rust-flock-wgpu] failed to render frame: {err}");
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            }
+        if let Err(err) = render_frame(
+            state.core,
+            &api,
+            renderer.view.ctx,
+            &renderer.pipeline,
+            renderer.queue.ptr,
+            &vertices,
+        ) {
+            eprintln!("[rust-flock-wgpu] failed to render frame: {err}");
+            thread::sleep(Duration::from_millis(100));
+            continue;
         }
 
         frame += 1;
@@ -923,7 +996,11 @@ fn configure_surface(
     core.wgpu_surface_configure_main_thread(context.surface_ptr, ptr_from_bytes(&mut config))
 }
 
-fn create_flock_pipeline(api: &WgpuApi, context: WgpuContext, surface_format: u32) -> Result<GpuPipeline, String> {
+fn create_flock_pipeline(
+    api: &WgpuApi,
+    context: WgpuContext,
+    surface_format: u32,
+) -> Result<GpuPipeline, String> {
     const WGPU_VERTEX_FORMAT_FLOAT32X2: u32 = 0x0000001d;
     const WGPU_VERTEX_FORMAT_FLOAT32X4: u32 = 0x0000001f;
     let shader_code = std::ffi::CString::new(FLOCK_SHADER).map_err(|err| err.to_string())?;
@@ -938,9 +1015,7 @@ fn create_flock_pipeline(api: &WgpuApi, context: WgpuContext, surface_format: u3
             ptr_from_bytes(&mut shader_descriptor),
         )
     };
-    if shader_module.is_null() {
-        return Err("missing shader module".to_string());
-    }
+    let shader_module = GpuHandle::take(shader_module, api.shader_module_release, "shader module")?;
 
     let mut attributes = [0_u8; 64];
     write_vertex_attribute(&mut attributes, 0, 0, 0, WGPU_VERTEX_FORMAT_FLOAT32X2);
@@ -948,13 +1023,13 @@ fn create_flock_pipeline(api: &WgpuApi, context: WgpuContext, surface_format: u3
 
     let mut vertex_layout = make_vertex_buffer_layout(ptr_from_bytes(&mut attributes), 2);
     let vertex_state = make_vertex_state(
-        shader_module,
+        shader_module.ptr,
         vs_entry.as_ptr() as *const c_void,
         ptr_from_bytes(&mut vertex_layout),
     );
     let mut color_target = make_color_target_state(surface_format);
     let mut fragment_state = make_fragment_state(
-        shader_module,
+        shader_module.ptr,
         fs_entry.as_ptr() as *const c_void,
         ptr_from_bytes(&mut color_target),
     );
@@ -973,9 +1048,7 @@ fn create_flock_pipeline(api: &WgpuApi, context: WgpuContext, surface_format: u3
             ptr_from_bytes(&mut pipeline_descriptor),
         )
     };
-    if pipeline.is_null() {
-        return Err("missing render pipeline".to_string());
-    }
+    let pipeline = GpuHandle::take(pipeline, api.render_pipeline_release, "render pipeline")?;
 
     let mut vertex_buffer_descriptor = make_buffer_descriptor(VERTEX_BUFFER_SIZE);
     let vertex_buffer = unsafe {
@@ -984,9 +1057,7 @@ fn create_flock_pipeline(api: &WgpuApi, context: WgpuContext, surface_format: u3
             ptr_from_bytes(&mut vertex_buffer_descriptor),
         )
     };
-    if vertex_buffer.is_null() {
-        return Err("missing vertex buffer".to_string());
-    }
+    let vertex_buffer = GpuHandle::take(vertex_buffer, api.buffer_release, "vertex buffer")?;
 
     Ok(GpuPipeline {
         pipeline,
@@ -1001,8 +1072,6 @@ fn render_frame(
     pipeline: &GpuPipeline,
     queue: *mut c_void,
     vertices: &[f32],
-    _width: u32,
-    _height: u32,
 ) -> Result<(), String> {
     const WGPU_DEPTH_SLICE_UNDEFINED: u32 = 0xffffffff;
     const WGPU_LOAD_OP_CLEAR: u32 = 0x00000002;
@@ -1017,7 +1086,7 @@ fn render_frame(
         unsafe {
             (api.queue_write_buffer)(
                 queue,
-                pipeline.vertex_buffer,
+                pipeline.vertex_buffer.ptr,
                 0,
                 vertices.as_ptr() as *const c_void,
                 active_bytes,
@@ -1025,40 +1094,40 @@ fn render_frame(
         }
     }
 
-    let mut surface_texture = [0_u8; 24];
-    core.wgpu_surface_get_current_texture_main_thread(
+    #[repr(C)]
+    struct SurfaceTexture {
+        next: *mut c_void,
+        texture: *mut c_void,
+        status: u32,
+    }
+    let mut acquired = SurfaceTexture {
+        next: std::ptr::null_mut(),
+        texture: std::ptr::null_mut(),
+        status: 0,
+    };
+    let result = core.wgpu_surface_get_current_texture_main_thread(
         context.surface_ptr,
-        ptr_from_bytes(&mut surface_texture),
-    )?;
-    let texture_ptr = read_u64(&surface_texture, 8) as *mut c_void;
-    let status = read_u32(&surface_texture, 16);
-    if status != 1 && status != 2 {
+        std::ptr::addr_of_mut!(acquired).cast(),
+    );
+    let texture = GpuHandle::take(acquired.texture, api.texture_release, "surface texture");
+    result?;
+    if acquired.status != 1 && acquired.status != 2 {
         return Err("surface texture unavailable".to_string());
     }
-    if texture_ptr.is_null() {
-        return Err("missing surface texture".to_string());
-    }
-
-    let texture_view = unsafe { (api.texture_create_view)(texture_ptr, std::ptr::null_mut()) };
-    if texture_view.is_null() {
-        unsafe {
-            (api.texture_release)(texture_ptr);
-        }
-        return Err("missing texture view".to_string());
-    }
-
-    let encoder =
-        unsafe { (api.device_create_command_encoder)(context.device_ptr, std::ptr::null_mut()) };
-    if encoder.is_null() {
-        unsafe {
-            (api.texture_view_release)(texture_view);
-            (api.texture_release)(texture_ptr);
-        }
-        return Err("missing command encoder".to_string());
-    }
+    let texture = texture?;
+    let texture_view = GpuHandle::take(
+        unsafe { (api.texture_create_view)(texture.ptr, std::ptr::null_mut()) },
+        api.texture_view_release,
+        "texture view",
+    )?;
+    let encoder = GpuHandle::take(
+        unsafe { (api.device_create_command_encoder)(context.device_ptr, std::ptr::null_mut()) },
+        api.command_encoder_release,
+        "command encoder",
+    )?;
 
     let mut color_attachment = [0_u8; 72];
-    write_ptr(&mut color_attachment, 8, texture_view);
+    write_ptr(&mut color_attachment, 8, texture_view.ptr);
     write_u32(&mut color_attachment, 16, WGPU_DEPTH_SLICE_UNDEFINED);
     write_ptr(&mut color_attachment, 24, std::ptr::null_mut());
     write_u32(&mut color_attachment, 32, WGPU_LOAD_OP_CLEAR);
@@ -1076,54 +1145,38 @@ fn render_frame(
         ptr_from_bytes(&mut color_attachment),
     );
 
-    let pass = unsafe {
-        (api.command_encoder_begin_render_pass)(encoder, ptr_from_bytes(&mut pass_descriptor))
-    };
-    if pass.is_null() {
+    let pass = GpuHandle::take(
         unsafe {
-            (api.command_encoder_release)(encoder);
-            (api.texture_view_release)(texture_view);
-            (api.texture_release)(texture_ptr);
-        }
-        return Err("missing render pass".to_string());
-    }
-
+            (api.command_encoder_begin_render_pass)(encoder.ptr, ptr_from_bytes(&mut pass_descriptor))
+        },
+        api.render_pass_encoder_release,
+        "render pass",
+    )?;
     let vertex_count = (vertices.len() / FLOATS_PER_VERTEX) as u32;
     unsafe {
-        (api.render_pass_encoder_set_pipeline)(pass, pipeline.pipeline);
+        (api.render_pass_encoder_set_pipeline)(pass.ptr, pipeline.pipeline.ptr);
         (api.render_pass_encoder_set_vertex_buffer)(
-            pass,
+            pass.ptr,
             0,
-            pipeline.vertex_buffer,
+            pipeline.vertex_buffer.ptr,
             0,
             active_bytes,
         );
-        (api.render_pass_encoder_draw)(pass, vertex_count, 1, 0, 0);
-        (api.render_pass_encoder_end)(pass);
+        (api.render_pass_encoder_draw)(pass.ptr, vertex_count, 1, 0, 0);
+        (api.render_pass_encoder_end)(pass.ptr);
     }
 
-    let command_buffer = unsafe { (api.command_encoder_finish)(encoder, std::ptr::null_mut()) };
-    if command_buffer.is_null() {
-        unsafe {
-            (api.command_encoder_release)(encoder);
-            (api.texture_view_release)(texture_view);
-            (api.texture_release)(texture_ptr);
-        }
-        return Err("missing command buffer".to_string());
-    }
-
-    let commands = [command_buffer];
+    drop(pass);
+    let command_buffer = GpuHandle::take(
+        unsafe { (api.command_encoder_finish)(encoder.ptr, std::ptr::null_mut()) },
+        api.command_buffer_release,
+        "command buffer",
+    )?;
+    let commands = [command_buffer.ptr];
     unsafe {
         (api.queue_submit)(queue, 1, commands.as_ptr());
     }
-    let _ = core.wgpu_surface_present_main_thread(context.surface_ptr)?;
-
-    unsafe {
-        (api.command_buffer_release)(command_buffer);
-        (api.command_encoder_release)(encoder);
-        (api.texture_view_release)(texture_view);
-        (api.texture_release)(texture_ptr);
-    }
+    core.wgpu_surface_present_main_thread(context.surface_ptr)?;
     Ok(())
 }
 
@@ -1354,14 +1407,6 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 
 fn write_f64(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap_or([0; 8]))
 }
 
 fn ptr_from_bytes(bytes: &mut [u8]) -> *mut c_void {

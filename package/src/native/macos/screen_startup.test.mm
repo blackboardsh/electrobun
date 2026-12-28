@@ -19,6 +19,52 @@
 - (void)keyDown:(NSEvent *)event { ++self.keyEvents; }
 @end
 
+static std::atomic<bool> stopping{false};
+static electrobun::MacDisplayChanges changes(stopping);
+static unsigned revision = 0, calls = 0, snapshots = 0;
+
+static NSArray<NSDictionary *> *testScreens() {
+  CHECK(NSThread.isMainThread, "screen snapshots run on the UI thread");
+  snapshots++;
+  return @[@{@"id": @1, @"scaleFactor": @(revision + 1)}];
+}
+
+static void testScreenChanges() {
+  auto notify = [] {
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:NSApplicationDidChangeScreenParametersNotification object:NSApp];
+  };
+  changes.set(nullptr);
+  notify();
+  CHECK(snapshots == 0, "no observer installed by default");
+  changes.set([] { ++calls; }, testScreens);
+  notify();
+  CHECK(calls == 0, "initial and unchanged screen lists do not wake the host");
+  ++revision;
+  notify();
+  notify();
+  CHECK(calls == 1, "one wake for a scale change");
+  changes.set([] {
+    CHECK(NSThread.isMainThread, "screen changes arrive on the UI thread");
+    ++calls;
+    changes.set(nullptr);
+  }, testScreens);
+  ++revision;
+  notify();
+  const unsigned reads = snapshots;
+  ++revision;
+  notify();
+  changes.set(nullptr);
+  CHECK(calls == 2 && snapshots == reads, "replacement and reentrant unsubscribe stop observation");
+  changes.set([] { ++calls; }, testScreens);
+  stopping.store(true);
+  ++revision;
+  notify();
+  changes.set(nullptr);
+  CHECK(calls == 2, "shutdown suppresses callbacks before UI teardown");
+  electrobun::freeMacOSDisplayJSON(nullptr);
+}
+
 int main() {
   @autoreleasepool {
     // Exercise the ordering reported in #598: the runtime worker uses Screen
@@ -36,8 +82,8 @@ int main() {
           NSDictionary *primary = [NSJSONSerialization JSONObjectWithData:
               [[NSString stringWithUTF8String:primaryJSON] dataUsingEncoding:NSUTF8StringEncoding]
               options:0 error:nil];
-          free((void *)allJSON);
-          free((void *)primaryJSON);
+          electrobun::freeMacOSDisplayJSON(allJSON);
+          electrobun::freeMacOSDisplayJSON(primaryJSON);
           CHECK([all isKindOfClass:[NSArray class]] && all.count > 0, "worker sees a real screen");
           CHECK([primary[@"isPrimary"] boolValue], "primary display is present");
           CHECK([primary[@"bounds"][@"width"] intValue] > 0, "screen geometry is valid");
@@ -61,6 +107,7 @@ int main() {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
+    testScreenChanges();
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 240, 160)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];

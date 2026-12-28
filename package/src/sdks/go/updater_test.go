@@ -85,6 +85,11 @@ FIXTURE_EXPORT void updaterShutdown(void) { shutdowns++; }
 
 func loadUpdaterFixture(t *testing.T, includeUpdater bool) *Core {
 	t.Helper()
+	return loadCoreFixture(t, includeUpdater, "")
+}
+
+func loadCoreFixture(t testing.TB, includeUpdater bool, extra string, overrides ...string) *Core {
+	t.Helper()
 	compilerName := os.Getenv("ELECTROBUN_TEST_ZIG")
 	var compilerArgs []string
 	explicitCompiler := compilerName != ""
@@ -117,13 +122,18 @@ func loadUpdaterFixture(t *testing.T, includeUpdater bool) *Core {
 		source.WriteString(updaterFixture)
 	} else {
 		source.WriteString(`#include <stdbool.h>
-FIXTURE_EXPORT const char* electrobun_core_last_error(void) { return ""; }
+static _Thread_local char fixture_error[64];
+FIXTURE_EXPORT const char* electrobun_core_last_error(void) { return fixture_error; }
 FIXTURE_EXPORT void setExitOnLastWindowClosed(bool value) {}
 FIXTURE_EXPORT void setQuitRequestedHandler(void (*callback)(void)) {}
 FIXTURE_EXPORT int electrobun_core_run_main_thread(const char* a, const char* b, const char* c, int d) { return 0; }
 FIXTURE_EXPORT void stopEventLoop(void) {}
 FIXTURE_EXPORT void freeCoreString(char* value) {}
 `)
+	}
+	source.WriteString(extra)
+	for _, name := range overrides {
+		implemented[name] = true
 	}
 	for _, name := range requiredSymbols {
 		if !implemented[name] {
@@ -146,6 +156,18 @@ FIXTURE_EXPORT void freeCoreString(char* value) {}
 	output, err := exec.Command(compiler, compilerArgs...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("build ABI fixture: %v\n%s", err, output)
+	}
+	if runtime.GOOS == "windows" {
+		// Move the built DLL so the Core and Dawn tests exercise the loader
+		// independently of the compiler's handling of Unicode output paths.
+		bundle := filepath.Join(dir, "Desktop 雪 🚀")
+		if err := os.Mkdir(bundle, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, coreLibraryName()), filepath.Join(bundle, coreLibraryName())); err != nil {
+			t.Fatal(err)
+		}
+		dir = bundle
 	}
 	core, err := loadCoreFromBundle(BundlePaths{ExeDir: dir, ResourcesDir: filepath.Join(dir, "Resources")})
 	if err != nil {

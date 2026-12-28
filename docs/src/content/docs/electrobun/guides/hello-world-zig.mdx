@@ -251,6 +251,50 @@ To start from a working Zig project instead of an empty folder:
 hutch electrobun init my-app --template=zig-wgpu
 ```
 
+## Running a packaged sidecar
+
+Call `core.startSidecar` from a worker. The helper name must match a declared
+entry in the bundle’s sidecar manifest. Core enforces the manifest’s argument
+and environment policy. An older Core without the complete sidecar API returns
+`error.Unavailable` before launching a process.
+
+This example assumes a declared `indexer` that allows arguments, writes no
+output and exits after indexing a bundled file.
+
+```zig
+fn index(core: *electrobun.Core) !u32 {
+    const child = try core.startSidecar(.{
+        .name = "indexer",
+        .args = &.{"notes with spaces.txt"},
+    });
+    defer child.release() catch |err| {
+        std.debug.print("sidecar release failed {s}\n", .{@errorName(err)});
+    };
+    try child.closeInput();
+    return switch (try child.wait(5000)) {
+        .exited => |code| code,
+        else => error.IndexerInterrupted,
+    };
+}
+```
+
+- `SidecarOptions.env` is a `std.json.ArrayHashMap([]const u8)`. Populate
+  `env.map` with allowed keys and call `env.deinit(allocator)` after launch.
+  Core accepts up to 64 KiB of encoded launch options.
+- For a helper that produces output, drain `child.read(.stdout, buffer)` and
+  `child.read(.stderr, buffer)` on separate workers until `error.Closed`, even
+  after the process exits. Waiting first can stall a child whose buffers fill.
+- Reads and writes return the byte count transferred. Keep the unwritten
+  suffix after a partial `child.write(bytes)`. On `error.WouldBlock`, wait on
+  a worker with `try child.ready(.stdin)`, `.stdout` or `.stderr` before retrying.
+  Readiness may itself report `error.Closed`.
+- `wait(0)` checks for exit immediately. Positive timeouts are in milliseconds
+  and belong on a worker. A timeout returns `error.WouldBlock`. To abort the
+  helper and discard buffered data, call `child.cancel()`.
+- Copies of a handle refer to the same process. Release once on a worker
+  before closing Core. Release stops any remaining child and invalidates
+  the handle, including all copies.
+
 ## Toolchain
 
 Electrobun defaults to Zig **0.17.0**. Override it exactly with

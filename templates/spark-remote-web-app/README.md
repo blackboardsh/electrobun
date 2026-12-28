@@ -1,6 +1,6 @@
 # Hosted App · Spark
 
-Set the HTTPS URL in `view.html`. The system webview runs sandboxed. The original template also exposes per-site navigation rules and partitions, which Spark does not yet expose.
+Open a hosted HTTPS app in a sandboxed system webview. Set the URL in `view.html`. The original template also exposes per-site navigation rules and partitions, which Spark does not yet expose.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

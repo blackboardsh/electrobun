@@ -8,7 +8,7 @@ export default {
 	},
 	build: {
 		mainProcess: "spark",
-		spark: { entrypoint: "main.ts" },
+		spark: { entrypoint: "main.ts", managedUpdateControls: true },
 		views: { mainview: { entrypoint: "src/mainview/index.ts" } },
 		copy: {
 			"src/mainview/index.html": "views/mainview/index.html",

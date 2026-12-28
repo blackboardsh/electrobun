@@ -296,6 +296,49 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, spans: *Spans, offs
     }
 }
 
+// Bare URI spans keep the original byte offsets for editing.
+pub fn autoLinks(src: S, kinds: []u16, a: std.mem.Allocator, existing: []const Span, prefix: S, raw: bool) ![]const Span {
+    var spans: std.ArrayList(Span) = .empty;
+    var at: usize = 0;
+    var next: usize = 0;
+    if (prefix.len > 0) while (std.mem.findPos(u8, src, at, prefix)) |start| {
+        at = start + prefix.len;
+        if (start > 0 and std.mem.findScalar(u8, " \t\r\n([<{\"'*", src[start - 1]) == null) continue;
+        if (kinds[start] & (code | link) != 0 or hidden(kinds[start])) continue;
+        while (at < src.len and src[at] > 32 and std.mem.findScalar(u8, "<>\"'[](){}*\x60", src[at]) == null and !hidden(kinds[at])) at += 1;
+        const url = std.mem.trimEnd(u8, src[start..at], ".,;:!?");
+        if (url.len <= prefix.len or url.len > 8192) continue;
+        while (next < existing.len and existing[next].start <= start) : (next += 1) try spans.append(a, existing[next]);
+        try spans.append(a, .{ .start = @intCast(start), .end = @intCast(start + url.len), .action = .{ .url = try a.dupe(u8, url) } });
+        for (kinds[start..][0..url.len]) |*kind| kind.* |= link;
+    };
+    if (raw) {
+        @memset(kinds, 0);
+        for (spans.items) |span| @memset(kinds[span.start..span.end], link);
+    }
+    if (spans.items.len == 0) return existing;
+    try spans.appendSlice(a, existing[next..]);
+    return spans.items;
+}
+
+test "autolink keeps offsets and excludes code and existing links" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "(dash://tasks/a), [B](dash://notes/b) \x60a dash://notes/code\x60 dash://notes/c.";
+    var kinds: [src.len]u16 = undefined;
+    const existing = try visual(src, &kinds, a);
+    const spans = try autoLinks(src, &kinds, a, existing, "dash://", false);
+    try std.testing.expectEqual(3, spans.len);
+    try std.testing.expectEqualStrings("dash://tasks/a", spans[0].action.url);
+    try std.testing.expectEqualStrings("dash://notes/b", spans[1].action.url);
+    try std.testing.expectEqualStrings("dash://notes/c", spans[2].action.url);
+    _ = try classify(src, &kinds, a);
+    const raw = try autoLinks(src, &kinds, a, &.{}, "dash://", true);
+    try std.testing.expectEqual(3, raw.len);
+    try std.testing.expectEqual(link, kinds[1]);
+}
+
 pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
     return parse(src, kinds, a, false, null, &.{}, null, null);
 }

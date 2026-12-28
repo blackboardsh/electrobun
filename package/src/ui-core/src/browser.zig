@@ -1166,10 +1166,23 @@ export fn patchKey(p: [*]u8, len: usize, mods: u32, down: bool) u32 {
 // scheduling separate from the much slower insertion caret clock.
 export fn setFrameTime(seconds: f64, reduced: bool) void {
     if (std.math.isFinite(seconds)) ui.tick(@max(seconds, ui.now));
-    ui.reduced_motion = reduced;
+    _ = ui.setReducedMotion(reduced);
 }
 
 export fn nextFrameDelay() i32 {
     if (ui.animator.active()) return 0;
     return @intCast(ui.caretBlinkDelay() orelse return -1);
+}
+
+var markdown_code_hit: [5]u32 = undefined;
+export fn markdownCodeAt(id: u32, x: f32, y: f32) ?*[5]u32 {
+    const hit = ui.ix.markdownCodeAt(id, x, y) orelse return null;
+    markdown_code_hit = .{ hit.start, @bitCast(hit.right), @bitCast(hit.top), @intFromPtr(hit.language.ptr), @intCast(hit.language.len) };
+    return &markdown_code_hit;
+}
+export fn markdownSetLanguage(id: u32, start: u32, p: [*]u8, len: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    const changed = ui.ix.markdownSetLanguage(id, start, p[0..len]);
+    active.rt.flush();
+    return changed;
 }

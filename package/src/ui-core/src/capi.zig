@@ -112,6 +112,9 @@ pub const NativeInput = struct {
 
     context: *anyopaque,
     send: *const fn (*anyopaque, Event) Result,
+    /// Native drag destination, in logical view coordinates. An empty path
+    /// probes acceptance. Borrowed UTF-8 paths are delivered only on drop.
+    file_drop: ?*const fn (*anyopaque, f32, f32, []const u8) bool = null,
 };
 
 pub const Instance = struct {
@@ -125,6 +128,9 @@ pub const Instance = struct {
     queue: std.ArrayList(u8) = .empty,
     actions: std.ArrayList(u32) = .empty,
     action_start: usize = 0,
+    // Each command stream owns its client IDs and reverse event lookup.
+    id_map: IdMap = .empty,
+    rev_map: IdMap = .empty,
     /// listener ids registered through the ABI: (node, type) -> listener
     listeners: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// elements whose window rect is reported when it changes (native views
@@ -241,6 +247,8 @@ pub export fn ebui_destroy(id: u32) void {
     inst.queue.deinit(gpa);
     inst.actions.deinit(gpa);
     inst.listeners.deinit(gpa);
+    inst.id_map.deinit(gpa);
+    inst.rev_map.deinit(gpa);
     inst.watches.deinit(gpa);
     inst.scratch.deinit();
     inst.string_out.deinit(gpa);
@@ -334,6 +342,19 @@ export fn ebui_destroy_node(id: u32, node: u32) void {
     defer unlock();
     const inst = get(id) orelse return;
     if (!validNode(inst, node)) return;
+    // A parent may be finalized before its children. Drop the ABI entries
+    // for the whole subtree before the engine retires the corresponding nodes.
+    const doc = inst.ui.doc;
+    var cur = node;
+    while (cur != dom.null_id) : (cur = doc.nextInTree(cur, node)) {
+        if (inst.rev_map.fetchRemove(cur)) |entry| {
+            if (inst.id_map.get(entry.value) == cur) _ = inst.id_map.remove(entry.value);
+        }
+        var mask = doc.node(cur).listeners;
+        while (mask != 0) : (mask &= mask - 1) {
+            _ = inst.listeners.remove(listenerKey(cur, @intCast(@ctz(mask))));
+        }
+    }
     inst.ui.destroyNode(node);
 }
 
@@ -495,7 +516,7 @@ export fn ebui_watch_rect(id: u32, node: u32, on: bool) bool {
         return true;
     }
     if (!validNode(inst, node)) return false;
-    inst.watches.put(gpa, node, .{ .client = clientOf(inst.id, node) }) catch return false;
+    inst.watches.put(gpa, node, .{ .client = clientOf(inst, node) }) catch return false;
     // report on the next frame even if nothing else changes
     if (inst.request_frame) |rf| rf(inst.request_frame_ctx);
     return true;
@@ -583,32 +604,18 @@ pub const Cmd = enum(u8) {
 /// Client-chosen ids: commands that create nodes carry a client id, and the
 /// core maps it to its own node id (returned via ebui_resolve).
 const IdMap = std.AutoHashMapUnmanaged(u32, u32);
-var id_maps: std.AutoHashMapUnmanaged(u32, IdMap) = .empty;
-/// core node id -> client id, per ui (events report client ids)
-var rev_maps: std.AutoHashMapUnmanaged(u32, IdMap) = .empty;
 
-fn revMap(ui_id: u32) ?*IdMap {
-    const gop = rev_maps.getOrPut(gpa, ui_id) catch return null;
-    if (!gop.found_existing) gop.value_ptr.* = .empty;
-    return gop.value_ptr;
-}
-
-fn clientOf(ui_id: u32, core: u32) u32 {
-    const m = rev_maps.getPtr(ui_id) orelse return 0;
-    return m.get(core) orelse 0;
-}
-
-fn mapId(ui_id: u32, client: u32) u32 {
-    if (client == 0) return 0;
-    const m = id_maps.getPtr(ui_id) orelse return client;
-    return m.get(client) orelse client;
+fn clientOf(inst: *Instance, core: u32) u32 {
+    return inst.rev_map.get(core) orelse 0;
 }
 
 /// Map a client id to a core node id (0 if unknown).
 export fn ebui_resolve(id: u32, client: u32) u32 {
     lock();
     defer unlock();
-    return mapId(id, client);
+    const inst = get(id) orelse return 0;
+    if (client == 0) return 0;
+    return inst.id_map.get(client) orelse client;
 }
 
 const Reader = struct {
@@ -640,9 +647,7 @@ export fn ebui_apply(id: u32, buf: ?[*]const u8, len: usize) u32 {
     defer unlock();
     const inst = get(id) orelse return 0;
     var r = Reader{ .buf = span(buf, len) };
-    const gop = id_maps.getOrPut(gpa, id) catch return 0;
-    if (!gop.found_existing) gop.value_ptr.* = .empty;
-    const map = gop.value_ptr;
+    const map = &inst.id_map;
     var count: u32 = 0;
     const doc = inst.ui.doc;
     while (r.pos < r.buf.len) {
@@ -653,20 +658,20 @@ export fn ebui_apply(id: u32, buf: ?[*]const u8, len: usize) u32 {
                 const tag = r.str() orelse break;
                 const nid = doc.createElement(tag) catch break;
                 map.put(gpa, cid, nid) catch {};
-                if (revMap(id)) |rm| rm.put(gpa, nid, cid) catch {};
+                inst.rev_map.put(gpa, nid, cid) catch {};
             },
             .create_text => {
                 const cid = r.u32_() orelse break;
                 const text = r.str() orelse break;
                 const nid = doc.createText(text) catch break;
                 map.put(gpa, cid, nid) catch {};
-                if (revMap(id)) |rm| rm.put(gpa, nid, cid) catch {};
+                inst.rev_map.put(gpa, nid, cid) catch {};
             },
             .create_comment => {
                 const cid = r.u32_() orelse break;
                 const nid = doc.createComment() catch break;
                 map.put(gpa, cid, nid) catch {};
-                if (revMap(id)) |rm| rm.put(gpa, nid, cid) catch {};
+                inst.rev_map.put(gpa, nid, cid) catch {};
             },
             .insert_before => {
                 const p = map.get(r.u32_() orelse break) orelse 0;
@@ -681,7 +686,6 @@ export fn ebui_apply(id: u32, buf: ?[*]const u8, len: usize) u32 {
                 const nid = map.get(cid) orelse 0;
                 ebui_destroy_node(id, nid);
                 _ = map.remove(cid);
-                if (rev_maps.getPtr(id)) |rm| _ = rm.remove(nid);
             },
             .set_attribute => {
                 const n = map.get(r.u32_() orelse break) orelse 0;
@@ -731,10 +735,9 @@ export fn ebui_apply(id: u32, buf: ?[*]const u8, len: usize) u32 {
 export fn ebui_bind_client_id(id: u32, client: u32, node: u32) void {
     lock();
     defer unlock();
-    const gop = id_maps.getOrPut(gpa, id) catch return;
-    if (!gop.found_existing) gop.value_ptr.* = .empty;
-    gop.value_ptr.put(gpa, client, node) catch {};
-    if (revMap(id)) |rm| rm.put(gpa, node, client) catch {};
+    const inst = get(id) orelse return;
+    inst.id_map.put(gpa, client, node) catch return;
+    inst.rev_map.put(gpa, node, client) catch {};
 }
 
 // ---------------------------------------------------------------------------
@@ -754,12 +757,11 @@ fn domListener(ctx: ?*anyopaque, ev: *events.Event) void {
     // ids, 0 if unknown), target_core u32, x f32, y f32, button u8, mods u8,
     // detail u32, dx f32, dy f32, key str, data str
     const q = &inst.queue;
-    const ui_id = inst.id;
     q.append(gpa, @intFromEnum(RecordKind.dom)) catch return;
     q.append(gpa, @intFromEnum(ev.type)) catch return;
     appendU32(q, ev.serial);
-    appendU32(q, clientOf(ui_id, ev.target));
-    appendU32(q, clientOf(ui_id, ev.current_target));
+    appendU32(q, clientOf(inst, ev.target));
+    appendU32(q, clientOf(inst, ev.current_target));
     appendU32(q, ev.target);
     appendF32(q, ev.x);
     appendF32(q, ev.y);
@@ -1633,4 +1635,27 @@ test "template actions are FIFO, document-local and independent from the DOM eve
     try std.testing.expectEqual(0, ebui_pending_events(id));
     try std.testing.expectEqual(7, ebui_poll_action(id));
     try std.testing.expectEqual(0, ebui_poll_action(id));
+}
+
+test "c abi: client IDs and DOM subscriptions retire with subtrees and instances" {
+    const id = ebui_create_headless();
+    const parent = ebui_create_element(id, "div".ptr, 3);
+    const child = ebui_create_element(id, "input".ptr, 5);
+    ebui_bind_client_id(id, 42, parent);
+    ebui_bind_client_id(id, 43, child);
+    ebui_insert_before(id, parent, child, 0);
+    const input = @intFromEnum(events.EventType.input);
+    try std.testing.expect(ebui_listen(id, child, input));
+    ebui_unlisten(id, child, input);
+    const inst = get(id).?;
+    try std.testing.expectEqual(0, inst.listeners.count());
+    try std.testing.expect(ebui_listen(id, child, input));
+    ebui_destroy_node(id, parent);
+    try std.testing.expectEqual(0, inst.listeners.count());
+    try std.testing.expectEqual(0, inst.id_map.count());
+    try std.testing.expectEqual(0, inst.rev_map.count());
+    ebui_bind_client_id(id, 1, ebui_body(id));
+    ebui_destroy(id);
+    ebui_bind_client_id(id, 1, 999);
+    try std.testing.expectEqual(0, ebui_resolve(id, 1));
 }

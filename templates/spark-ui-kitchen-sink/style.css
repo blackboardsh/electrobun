@@ -261,6 +261,16 @@ button.eb-nav-item { width: 100%; height: auto; border: none; background: transp
 .eb-stepper button:disabled { opacity: .45; cursor: default; }
 .eb-stepper output { min-width: 26px; text-align: center; font-weight: 600; }
 
+/* Stop decorative loops. Keep the original start time of entrances so
+   restoring motion later doesn't briefly hide an already open dialog. */
+@media (prefers-reduced-motion: reduce) {
+  .eb-spinner, .eb-skeleton { animation: none; }
+  .eb-toast { animation: eb-toast-in 0s; }
+  .eb-popover > * { animation: eb-pop-in 0s; }
+  .eb-overlay { animation: eb-fade-in 0s; }
+  .eb-dialog { animation: eb-dialog-in 0s; }
+}
+
 /* Studio */
 body { margin:0; }
 .studio { height:100vh; overflow:auto; padding:28px 36px; --poster:#5144c9; --spot:#d1fa86; --arc:#9c8efa; }

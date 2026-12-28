@@ -306,6 +306,15 @@ pub const Ui = struct {
         ui.dark = dark;
     }
 
+    /// Wake an idle presenter once. The next layout publishes the media
+    /// environment and recomputes the cascade before applying animations.
+    pub fn setReducedMotion(ui: *Ui, reduced: bool) bool {
+        if (ui.reduced_motion == reduced) return false;
+        ui.reduced_motion = reduced;
+        ui.doc.needs_paint = true;
+        return true;
+    }
+
     /// See `transparent`.
     pub fn setTransparent(ui: *Ui, on: bool) void {
         if (ui.transparent == on) return;
@@ -372,6 +381,8 @@ pub const Ui = struct {
         ui.styles.setEnv(.{ .width = ui.width, .height = ui.height, .dark = ui.dark, .reduced_motion = ui.reduced_motion, .resolution = ui.scale });
         ui.animator.now = if (ui.animator.now == 0) ui.now else ui.animator.now;
         ui.animator.reduced_motion = ui.reduced_motion;
+        ui.animator.style_time = ui.now;
+        defer ui.animator.style_time = null;
         const restyled = try ui.styles.update(ui.doc);
         const clean = allow_composite and !restyled and !ui.doc.needs_paint and !ui.ix.caret_moved and ui.animator.running.items.len == 0;
         const epoch = ui.doc.layout_epoch;
@@ -882,6 +893,334 @@ test "css transitions and keyframes" {
     ui.tick(2.0);
     _ = try ui.update();
     try std.testing.expectApproxEqAbs(@as(f32, 100), layout.boxOfNode(ui.doc.node(b)).?.w, 0.5);
+}
+
+test "reduced motion wakes an idle UI once and updates CSS media queries" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>#b { height: 10px }
+        \\ @media (prefers-reduced-motion: no-preference) { #b { width: 40px } }
+        \\ @media (prefers-reduced-motion: reduce) { #b { width: 80px } }</style>
+        \\<div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try t.expectEqual(@as(f32, 40), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expect(!ui.wantsFrames() and !ui.doc.needs_paint);
+    try t.expect(!ui.setReducedMotion(false));
+    try t.expect(!ui.doc.needs_paint);
+    try t.expect(ui.setReducedMotion(true));
+    try t.expect(ui.doc.needs_paint);
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 80), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expect(!ui.wantsFrames());
+    const version = ui.doc.version;
+    try t.expect(!ui.setReducedMotion(true));
+    try t.expect(!ui.doc.needs_paint);
+    try t.expect(!try ui.update());
+    try t.expectEqual(version, ui.doc.version);
+    try t.expect(ui.setReducedMotion(false));
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 40), layout.boxOfNode(ui.doc.node(b)).?.w);
+}
+
+test "reduced motion settles in-flight CSS transitions and suppresses new ones until restored" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>.b { width: 100px; height: 10px; opacity: 1; transition: width 10s linear, opacity 10s linear }
+        \\ .b.off { width: 200px; opacity: 0 }</style>
+        \\<div id="b" class="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try ui.doc.setAttribute(b, "class", "b off");
+    _ = try ui.update();
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 110), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 0.9), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expect(ui.wantsFrames());
+    try t.expect(ui.setReducedMotion(true));
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expectEqual(@as(f32, 0), style_mod.of(ui.doc, b).opacity);
+    try t.expect(!ui.wantsFrames());
+    try t.expect(!try ui.update());
+    try ui.doc.setAttribute(b, "class", "b");
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 100), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, b).opacity);
+    try t.expect(!ui.wantsFrames());
+    try t.expect(ui.setReducedMotion(false));
+    try ui.doc.setAttribute(b, "class", "b off");
+    _ = try ui.update();
+    ui.tick(6);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expect(ui.wantsFrames());
+}
+
+test "restoring motion after idle starts new transitions and media keyframes at the current tick" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }
+        \\ #b { width: 30px; height: 10px; transition: width 2s linear }
+        \\ @media (prefers-reduced-motion: no-preference) {
+        \\   #b { width: 130px; animation: reveal 2s linear forwards }
+        \\ }</style><div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try t.expect(ui.setReducedMotion(true));
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    try t.expectEqual(@as(f32, 30), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expect(ui.setReducedMotion(false));
+    for ([_]f64{ 100, 101, 102 }, [_]f32{ 0, 0.5, 1 }) |now, phase| {
+        ui.tick(now);
+        _ = try ui.update();
+        try t.expectApproxEqAbs(phase, style_mod.of(ui.doc, b).opacity, 0.01);
+        try t.expectApproxEqAbs(30 + 100 * phase, layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+        try t.expectEqual(phase < 1, ui.wantsFrames());
+    }
+}
+
+test "a class change after idle starts CSS at the current tick without freezing a spring" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ #b { width: 20px; height: 10px; transition: width 2s linear }
+        \\ #b.on { width: 60px; animation: fade 2s linear }</style>
+        \\<div id="b"></div><div id="spring"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    const spring = ui.doc.elementById("spring");
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    try ui.animator.springTo(spring, .opacity, .{ .num = 0 }, .{});
+    try ui.doc.setAttribute(b, "class", "on");
+    ui.tick(100);
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 20), layout.boxOfNode(ui.doc.node(b)).?.w);
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, b).opacity);
+    try t.expect(style_mod.of(ui.doc, spring).opacity < 1);
+    ui.tick(101);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 40), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, b).opacity, 0.01);
+}
+
+test "built-in components settle on reduced motion without replaying old entrances" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<div class="eb-spinner"></div>
+        \\<div id="skeleton" class="eb-skeleton"></div>
+        \\<div id="toast" class="eb-toast"></div>
+        \\<div class="eb-popover"><div id="pop"></div></div>
+        \\<div id="overlay" class="eb-overlay"><div id="dialog" class="eb-dialog"></div></div>
+    );
+    defer ui.destroy();
+    try ui.useComponents();
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    ui.tick(1.05);
+    _ = try ui.update();
+    try t.expect(style_mod.of(ui.doc, ui.doc.elementById("toast")).opacity < 1);
+    try t.expect(ui.setReducedMotion(true));
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    for ([_][]const u8{ "skeleton", "toast", "pop", "overlay", "dialog" }) |id| {
+        try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, ui.doc.elementById(id)).opacity);
+    }
+    ui.tick(20);
+    try t.expect(ui.setReducedMotion(false));
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    for ([_][]const u8{ "toast", "pop", "overlay", "dialog" }) |id| {
+        try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, ui.doc.elementById(id)).opacity);
+    }
+}
+
+test "reduced motion preserves authored keyframes, springs and caret deadlines" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ #fade { animation: fade 2s linear infinite }
+        \\ @media (prefers-reduced-motion: no-preference) { #optional { animation: fade 2s linear infinite } }</style>
+        \\<div id="fade"></div><div id="optional"></div><div id="spring"></div><input id="text">
+    );
+    defer ui.destroy();
+    ui.host_ticks_caret = true;
+    ui.ix.focus(ui.doc.elementById("text"), true);
+    ui.ix.textInput("a");
+    const spring = ui.doc.elementById("spring");
+    try ui.animator.springTo(spring, .opacity, .{ .num = 0 }, .{});
+    ui.tick(0.2);
+    _ = try ui.update();
+    ui.tick(0.25);
+    _ = try ui.update();
+    const optional = ui.doc.elementById("optional");
+    try t.expect(style_mod.of(ui.doc, optional).opacity < 1);
+    const delay = ui.caretBlinkDelay();
+    try t.expect(delay != null);
+    try t.expect(ui.setReducedMotion(true));
+    _ = try ui.update();
+    try t.expectEqual(delay, ui.caretBlinkDelay());
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, optional).opacity);
+    try t.expect(style_mod.of(ui.doc, spring).opacity < 1);
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.5), style_mod.of(ui.doc, ui.doc.elementById("fade")).opacity, 0.01);
+    try t.expect(ui.wantsFrames());
+}
+
+test "paused CSS keyframes hold their sample without frames and resume through the finite end" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes grow {
+        \\   from { width: 100px; transform: translateX(0px) }
+        \\   to { width: 200px; transform: translateX(40px) }
+        \\ }
+        \\ #b { height: 10px; animation: grow 4s linear forwards }
+        \\ #b.held { animation: grow 4s linear forwards paused }</style>
+        \\<div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    try t.expectApproxEqAbs(@as(f32, 125), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try ui.doc.setAttribute(b, "class", "held");
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    // Other host updates can reset the frame arena while the run is paused.
+    for ([_]f64{ 2, 8, 64 }) |now| {
+        ui.tick(now);
+        try t.expect(!try ui.update());
+        try t.expectApproxEqAbs(@as(f32, 125), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+        try t.expectApproxEqAbs(@as(f32, 10), style_mod.of(ui.doc, b).transform[0].translate.x.px, 0.01);
+        try t.expect(!ui.wantsFrames());
+    }
+    // No ticks at all between the last paused frame and resuming.
+    try ui.doc.setAttribute(b, "class", "");
+    ui.tick(100);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    try t.expectApproxEqAbs(@as(f32, 125), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    ui.tick(102);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 175), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    ui.tick(103);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(!ui.wantsFrames());
+}
+
+test "a paused animation leaves its sibling running and stays asleep when the sibling finishes" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ @keyframes grow { from { width: 100px } to { width: 200px } }
+        \\ #b { height: 10px; animation: fade 4s linear infinite, grow 2s linear forwards }
+        \\ @media (prefers-reduced-motion: reduce) {
+        \\   #b { animation: fade 4s linear infinite paused, grow 2s linear forwards }
+        \\ }</style><div id="b"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    ui.tick(0.5);
+    _ = try ui.update();
+    try t.expect(ui.setReducedMotion(true));
+    _ = try ui.update();
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.875), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 150), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(ui.wantsFrames());
+    ui.tick(2);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.875), style_mod.of(ui.doc, b).opacity, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(!ui.wantsFrames());
+    const epoch = ui.doc.layout_epoch;
+    ui.tick(3);
+    try t.expect(!try ui.update());
+    try t.expectEqual(epoch, ui.doc.layout_epoch);
+    try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
+    try t.expect(ui.setReducedMotion(false));
+    ui.tick(10);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    ui.tick(10.5);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.75), style_mod.of(ui.doc, b).opacity, 0.01);
+}
+
+test "non-filling keyframes restore the cascade before a paused sibling lets the UI sleep" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ @keyframes grow {
+        \\   from { width: 100px; transform: translateX(0px) }
+        \\   to { width: 200px; transform: translateX(40px) }
+        \\ }
+        \\ div { width: 40px; height: 10px }
+        \\ #b { animation: fade 4s linear infinite paused, grow 2s linear }
+        \\ #c { animation: grow 2s linear backwards }</style>
+        \\<div id="b"></div><div id="c"></div>
+    );
+    defer ui.destroy();
+    const nodes = [_]dom.NodeId{ ui.doc.elementById("b"), ui.doc.elementById("c") };
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    for (nodes) |id| try t.expectApproxEqAbs(@as(f32, 150), layout.boxOfNode(ui.doc.node(id)).?.w, 0.01);
+    ui.tick(2);
+    _ = try ui.update();
+    // Follow the host's real scheduling decision. An unconditional extra
+    // update would hide the last frame getting stuck at the endpoint.
+    if (ui.wantsFrames()) {
+        ui.tick(2.01);
+        _ = try ui.update();
+    }
+    try t.expect(!ui.wantsFrames());
+    for (nodes) |id| {
+        try t.expectEqual(@as(f32, 40), layout.boxOfNode(ui.doc.node(id)).?.w);
+        try t.expectEqual(@as(usize, 0), style_mod.of(ui.doc, id).transform.len);
+    }
+    const epoch = ui.doc.layout_epoch;
+    ui.tick(3);
+    try t.expect(!try ui.update());
+    try t.expectEqual(epoch, ui.doc.layout_epoch);
+}
+
+test "an initially paused animation retains its delay and zero-duration runs never request frames" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ #b { animation: fade 4s linear 2s backwards paused }
+        \\ #b.play { animation: fade 4s linear 2s backwards }
+        \\ #zero { animation: fade 0s infinite }</style>
+        \\<div id="b"></div><div id="zero"></div>
+    );
+    defer ui.destroy();
+    const b = ui.doc.elementById("b");
+    try t.expect(!ui.wantsFrames());
+    try ui.doc.setAttribute(b, "class", "play");
+    ui.tick(100);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    ui.tick(101);
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 1), style_mod.of(ui.doc, b).opacity);
+    ui.tick(103);
+    _ = try ui.update();
+    try t.expectApproxEqAbs(@as(f32, 0.75), style_mod.of(ui.doc, b).opacity, 0.01);
 }
 
 test "finished animations restore cascaded values without a restyle trigger" {
@@ -2646,4 +2985,78 @@ test "compositor only moves inert leaves and opacity within existing layers" {
     ui.tick(1);
     try t.expect(try ui.update());
     try t.expect(!ui.composite_only);
+}
+
+test "Notes editor highlights Markdown fences in source and visual modes" {
+    const t = std.testing;
+    const syntax = @import("code_syntax.zig");
+    const ui = try testUi("<textarea id='notes' data-markdown-syntax style='width:480px;height:480px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("notes");
+    const text = "β const\r\n```ts title\r\nconst a = 12;\r\n```\r\n~~~py\ndef x(): # foo\n~~~\n```unknown\nconst b = 5\n```";
+    try ui.ix.setValue(id, text);
+    for ([_][]const u8{ "false", "visual" }) |mode| {
+        try ui.doc.setAttribute(id, "markdown", mode);
+        _ = try ui.update();
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(text.len, il.syntax.len);
+        for ([_][]const u8{ "const", "const a", "12", "def", "# foo", "const b" }, [_]syntax.Kind{ .plain, .keyword, .number, .keyword, .comment, .plain }) |part, kind| {
+            try t.expectEqual(kind, il.syntax[std.mem.indexOf(u8, text, part).?]);
+        }
+    }
+}
+
+test "Notes editor paints JavaScript calls and strings in compact and multiline Markdown fences" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='notes' data-markdown-syntax style='color:white;background:#111;width:380px;height:260px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("notes");
+    const text = "β\n```javascript console.log('hi') ```\n```js\nconsole.log('hi')\n```";
+    try ui.ix.setValue(id, text);
+    for ([_][]const u8{ "false", "visual" }) |mode| {
+        try ui.doc.setAttribute(id, "markdown", mode);
+        _ = try ui.update();
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(text.len, il.syntax.len);
+        try t.expectEqual(if (mode[0] == 'v') @as(usize, 2) else 0, il.markdown_boxes.len);
+        var calls: usize = 0;
+        var strings: usize = 0;
+        for (ui.dl.cmds.items) |cmd| {
+            if (cmd != .glyphs) continue;
+            if (cmd.glyphs.color.eql(geom.Color.hex(0xd8acff))) calls += cmd.glyphs.glyphs.len;
+            if (cmd.glyphs.color.eql(geom.Color.hex(0x99e3b4))) strings += cmd.glyphs.glyphs.len;
+        }
+        try t.expectEqual(2 * "log".len, calls);
+        try t.expectEqual(2 * "'hi'".len, strings);
+    }
+}
+
+test "native and markup keywords paint in standalone editors and both Markdown modes" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='editor' data-code-editor style='color:white;background:#111;width:380px;height:260px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("editor");
+    for ([_][]const u8{ "go", "odin", "c", "cpp", "objective-c", "objective-cpp", "html", "css" }, [_][]const u8{ "func run()", "run :: proc()", "typedef int X;", "namespace App {}", "@interface App", "@implementation App", "<main>demo</main>", "body { color: black; }" }) |label, code| {
+        try ui.doc.setAttribute(id, "data-language", label);
+        for ([_][]const u8{ "editor", "false", "visual" }) |mode| {
+            if (mode[0] == 'e') {
+                try ui.doc.removeAttribute(id, "data-markdown-syntax");
+                try ui.doc.setAttribute(id, "markdown", "false");
+                try ui.ix.setValue(id, code);
+            } else {
+                try ui.doc.setAttribute(id, "data-markdown-syntax", "");
+                try ui.doc.setAttribute(id, "markdown", mode);
+                const src = try std.mem.concat(t.allocator, u8, &.{ "\x60\x60\x60", label, "\n", code, "\n\x60\x60\x60" });
+                defer t.allocator.free(src);
+                try ui.ix.setValue(id, src);
+            }
+            _ = try ui.update();
+            var painted = false;
+            for (ui.dl.cmds.items) |cmd| {
+                if (cmd == .glyphs and cmd.glyphs.color.eql(geom.Color.hex(0xd8acff))) painted = true;
+            }
+            if (!painted) std.debug.print("No highlighted token for {s} in {s}\n", .{ label, mode });
+            try t.expect(painted);
+        }
+    }
 }

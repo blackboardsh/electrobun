@@ -66,9 +66,15 @@ void testFrameSchedule() {
     assert(schedule.finishPaint(11));
 
     // A retired attachment gets a fresh state and a globally fresh token.
-    schedule = electrobun::UIFrameSchedule{};
+    schedule.request();
+    assert(schedule.queue(111));
+    schedule.request();
+    assert(schedule.retire() == 111);
+    assert(!schedule.ready());
     schedule.request();
     assert(schedule.queue(12));
+    assert(!schedule.acceptWake(111));
+    assert(!schedule.cancel(111));
     assert(!schedule.acceptWake(11));
     assert(!schedule.cancel(11));
     assert(!schedule.finishPaint(11));
@@ -109,6 +115,7 @@ constexpr ULONG_PTR paintClickToken = 0xEB150002;
 
 struct FrameProbe {
     electrobun::UIFrameSchedule schedule;
+    electrobun::UIDelayedFrame delayed;
     uint64_t nextToken = 1;
     bool postLegacyFrames = false;
     bool animate = false;
@@ -138,6 +145,7 @@ void requestFrame(HWND window, FrameProbe& probe) {
 void renderFrame(HWND window, FrameProbe& probe, uint64_t token, bool timer) {
     if (token == 0) return;
     KillTimer(window, static_cast<UINT_PTR>(token));
+    probe.delayed.cancel(window);
     ++probe.frames;
     if (timer) ++probe.timerFrames;
     else ++probe.paintFrames;
@@ -177,7 +185,14 @@ LRESULT CALLBACK frameWindowProc(HWND window, UINT message, WPARAM wParam,
             renderFrame(window, *probe, probe->schedule.beginPaint(), false);
             return 0;
         }
+        if (message == WM_SHOWWINDOW && !lParam && probe->delayed.setHidden(window, !wParam))
+            requestFrame(window, *probe);
+        if (message == WM_NCDESTROY) probe->delayed.cancel(window);
         if (message == WM_TIMER) {
+            if (probe->delayed.take(window, wParam)) {
+                requestFrame(window, *probe);
+                return 0;
+            }
             renderFrame(window, *probe,
                         probe->schedule.beginTimer(static_cast<uint64_t>(wParam)), true);
             return 0;
@@ -357,6 +372,121 @@ MSG takeDueFrameTimer(HWND window, uint64_t flight) {
     return timer;
 }
 
+// Never shown. Exercise actual timer delivery and stale messages without
+// requiring a foreground desktop or injecting input.
+void testDelayedFrame() {
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = frameWindowProc;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"ElectrobunUIDelayedFrameTest";
+    assert(RegisterClassW(&cls));
+    FrameProbe probe;
+    HWND parent = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
+                                  0, 0, 8, 8, nullptr, nullptr, cls.hInstance, nullptr);
+    assert(parent);
+    HWND window = CreateWindowExW(0, cls.lpszClassName, L"", WS_CHILD | WS_VISIBLE,
+                                  0, 0, 8, 8, parent, nullptr, cls.hInstance, &probe);
+    assert(window && !IsWindowVisible(window));
+    auto arm = [&](uint32_t delay) {
+        const UINT_PTR ticket = static_cast<UINT_PTR>(probe.nextToken++);
+        assert(probe.delayed.arm(window, ticket, delay));
+        return ticket;
+    };
+    assert(!probe.delayed.arm(nullptr, 1, 10));
+    assert(!probe.delayed.arm(window, 0, 10));
+    assert(!probe.delayed.arm(window, 1, 0));
+    assert(!probe.delayed.arm(window, 1, 501));
+    auto stale = takeDueFrameTimer(window, arm(1));
+    const auto current = arm(20);
+    dispatch(stale);
+    assert(!probe.schedule.activeFlight());
+    auto timer = takeDueFrameTimer(window, current);
+    dispatch(timer);
+    const auto flight = probe.schedule.activeFlight();
+    assert(flight && !probe.frames); // paced wake only
+    acceptPostedWake(window, probe, flight);
+    dispatch(timer); // cannot consume or replace a newer watchdog
+    assert(probe.schedule.activeFlight() == flight);
+    auto watchdog = takeDueFrameTimer(window, flight);
+    dispatch(watchdog);
+    assert(probe.frames == 1 && !probe.schedule.ready());
+    Sleep(40);
+    MSG idle{};
+    assert(!PeekMessageW(&idle, window, WM_TIMER, WM_TIMER, PM_REMOVE));
+
+    // A regular frame supersedes the delayed request, even if a stale
+    // timer was already removed from the queue by a nested message loop.
+    auto superseded = takeDueFrameTimer(window, arm(1));
+    requestFrame(window, probe);
+    const auto immediate = probe.schedule.activeFlight();
+    acceptPostedWake(window, probe, immediate);
+    SendMessageW(window, WM_PAINT, 0, 0);
+    dispatch(superseded);
+    assert(probe.frames == 2 && !probe.schedule.activeFlight());
+    // The ancestor is still hidden. Only an explicit child hide suspends
+    // delay requests, and show must resume even after a stale WM_TIMER.
+    auto beforeHide = takeDueFrameTimer(window, arm(1));
+    ShowWindow(window, SW_HIDE);
+    dispatch(beforeHide);
+    assert(!probe.schedule.activeFlight());
+    arm(1);
+    Sleep(40);
+    assert(!PeekMessageW(&idle, window, WM_TIMER, WM_TIMER, PM_REMOVE));
+    probe.delayed.cancel(window);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    assert(!IsWindowVisible(window));
+    const auto resumed = probe.schedule.activeFlight();
+    assert(resumed);
+    acceptPostedWake(window, probe, resumed);
+    SendMessageW(window, WM_PAINT, 0, 0);
+    assert(probe.frames == 3 && !probe.schedule.activeFlight());
+
+    // Publish attach, detach and reattach before the event queue drains.
+    // Neither stale operation can disturb the new UI's first frame or timer.
+    const electrobun::UIHandlerChange changes[] = {
+        electrobun::UIHandlerChange(true), electrobun::UIHandlerChange(false),
+        electrobun::UIHandlerChange(true)
+    };
+    requestFrame(window, probe);
+    const auto obsolete = probe.schedule.activeFlight();
+    assert(probe.schedule.retire() == obsolete);
+    requestFrame(window, probe);
+    const auto first = probe.schedule.activeFlight();
+    const auto pending = arm(1);
+    MSG queued{};
+    assert(PeekMessageW(&queued, window, frameWakeMessage, frameWakeMessage, PM_REMOVE));
+    assert(queued.wParam == obsolete);
+    const unsigned wakes = probe.wakes;
+    dispatch(queued);
+    assert(probe.wakes == wakes);
+    unsigned installs = 0;
+    for (const auto& change : changes) {
+        if (!change.current(changes[2].attachment)) continue;
+        if (change.enable) ++installs;
+        else {
+            probe.delayed.cancel(window);
+            probe.schedule.retire();
+        }
+    }
+    assert(installs == 1 && first && probe.schedule.activeFlight() == first);
+    auto due = takeDueFrameTimer(window, pending);
+    assert(probe.delayed.take(window, due.wParam));
+    acceptPostedWake(window, probe, first);
+    SendMessageW(window, WM_PAINT, 0, 0);
+    assert(probe.frames == 4 && !probe.schedule.activeFlight());
+
+    auto detached = takeDueFrameTimer(window, arm(1));
+    probe.delayed.cancel(window);
+    const auto reused = arm(500);
+    dispatch(detached);
+    assert(!probe.schedule.activeFlight());
+    assert(DestroyWindow(window));
+    assert(!probe.delayed.take(nullptr, reused));
+    assert(DestroyWindow(parent));
+    assert(UnregisterClassW(cls.lpszClassName, cls.hInstance));
+    std::puts("Windows delayed frame replacement, pacing and teardown passed");
+}
+
 void testStaleTimer(HWND window, HWND parent, FrameProbe& probe) {
     ShowWindow(parent, SW_HIDE);
     drainMessages();
@@ -457,6 +587,9 @@ void testRealWindowsFrames() {
 
 void runWindowsUIFrameScheduleTests() {
     testFrameSchedule();
+#ifdef _WIN32
+    testDelayedFrame();
+#endif
 }
 
 void runWindowsUIFrameScheduleDesktopTests() {

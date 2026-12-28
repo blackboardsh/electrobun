@@ -5,6 +5,16 @@
 //   xcrun clang++ -std=c++20 -fobjc-arc -I"$out" -framework Cocoa -framework Metal -framework QuartzCore component_bitmap_test.mm -o "$out/tiles"
 //   "$out/tiles"
 #include "component_presenter.mm"
+
+// Exercise the Spark dispatch path without an app, scene or Metal device.
+@protocol SparkHostView
+@property (readonly) NSView *nsView;
+@end
+static struct { __weak NSView *rootUI; } scenes[33];
+static void *sceneViews[33];
+static void releaseScene(void *) { abort(); }
+static unsigned uiFrames;
+#include "presenter.mm"
 #include <vector>
 #include <cassert>
 using Pixels = std::vector<uint32_t>;
@@ -67,8 +77,55 @@ static void compare(ComponentBitmap &grid, CALayer *a, CALayer *b, int scale) {
     assert(snapshot(a,w,h)==image);
 }
 
+static void sparkTiles() {
+    const unsigned w=2560, h=1440;
+    const size_t bytes=size_t(w)*h*4;
+    const uint32_t dirty[][4]={{40,40,132,26}};
+    const uint32_t bad[][4]={{w,0,1,1}};
+    Pixels pixels(w*h,0xff443322);
+    auto *data=(uint8_t *)pixels.data();
+    CALayer *reference=[CALayer layer];
+    reference.frame=CGRectMake(0,0,w/2,h/2);
+    auto attach=[&](unsigned slot) {
+        CALayer *bitmap=[CALayer layer];
+        bitmap.frame=reference.frame;
+        uiSurfaces[slot].uiBitmap=bitmap;
+        // Initialize all pixels, including when a recycled slot receives only
+        // partial damage. Switch to tiles after consecutive sparse submissions.
+        assert(thunderUIBitmapRegions(slot,w,h,data,bytes,dirty,1)==bytes);
+        assert(bitmap.contents && !bitmap.sublayers.count);
+        assert(thunderUIBitmapRegions(slot,w,h,data,bytes,dirty,1)==bytes);
+        assert(!bitmap.contents && bitmap.sublayers.count);
+        return bitmap;
+    };
+    auto primary=attach(0), child=attach(1);
+    assert(uiFrames==2);
+    const auto original=snapshot(primary,w,h);
+    pixels[40*w+40]=0;
+    const auto copied=thunderUIBitmapRegions(0,w,h,data,bytes,dirty,1);
+    assert(copied==256*256*4 && uiFrames==3);
+    assert(!thunderUIBitmapRegions(0,w,h,data,bytes,bad,1) && uiFrames==3);
+    assert(presentBitmap(reference,w,h,data));
+    assert(snapshot(primary,w,h)==snapshot(reference,w,h));
+    assert(snapshot(child,w,h)==original);
+    // Forced full repaint after a tile update must replace stale tile pixels.
+    pixels.back()=0;
+    assert(thunderUIRender(0,w,h,2,data,bytes,true) && uiFrames==4);
+    assert(presentBitmap(reference,w,h,data));
+    assert(snapshot(primary,w,h)==snapshot(reference,w,h));
+    assert(primary.contents && !primary.sublayers.count && !uiBitmaps[0].tiles);
+    thunderUIRelease(1);
+    assert(!uiBitmaps[1].tiles && !uiSurfaces[1].uiBitmap && uiFrames==4);
+    auto reused=attach(1);
+    assert(snapshot(reused,w,h)==snapshot(reference,w,h));
+    thunderUIRelease(1);
+    thunderUIRelease(0);
+    assert(!uiBitmaps[0].tiles && !uiFrames);
+}
+
 int main() {
     @autoreleasepool {
+        sparkTiles();
         ComponentBitmap bitmap;
         CALayer *a=[CALayer layer],*b=[CALayer layer];
         compare(bitmap,a,b,1);

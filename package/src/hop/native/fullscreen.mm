@@ -38,6 +38,11 @@ struct Context {
     void begin(int w, int h) {
         width = w;
         height = h;
+        clearFrame();
+    }
+    // A sleeping scene has no next begin() to relinquish these references.
+    // Keep its textures, pipelines and imported buffers alive.
+    void clearFrame() {
         cmd = nil;
         drawable = nil;
         presented = false;

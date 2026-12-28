@@ -1,3 +1,4 @@
+import type { FileDragAction, FileDragResult, FileDropEvent, FileDropStatus } from "../proc/fileDrag";
 import { ffi } from "../proc/native";
 import electrobunEventEmitter from "../events/eventEmitter";
 import { type Pointer } from "bun:ffi";
@@ -89,6 +90,25 @@ export class WGPUView {
 			startTransparent: this.startTransparent,
 			startPassthrough: this.startPassthrough,
 		});
+	}
+
+	/**
+	 * Replace this view's file drop handler. Pass null to restore default GPU UI
+	 * handling. Each event contains one file and top-left local logical coordinates.
+	 */
+	setFileDrop(handler: ((event: FileDropEvent) => void) | null,
+		actions: readonly FileDragAction[] = ["copy"]): FileDropStatus {
+		if (this.isRemoved) return "invalid_handle";
+		return ffi.fileDrag.setFileDrop(this.id, handler, actions);
+	}
+
+	/**
+	 * Start a drag from an active primary pointer gesture. Supply only absolute
+	 * paths the app has authorized for sharing. No move action is permitted.
+	 */
+	dragFiles(paths: readonly string[], actions: readonly FileDragAction[] = ["copy"]): Promise<FileDragResult> {
+		if (this.isRemoved) return Promise.resolve({ status: "invalid_handle" });
+		return ffi.fileDrag.dragFiles(this.id, paths, actions);
 	}
 
 	setFrame(x: number, y: number, width: number, height: number) {

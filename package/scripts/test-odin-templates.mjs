@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { odinTemplateSdk } from "./odin-template-sdk.mjs";
 import {
-	copyFileSync,
 	existsSync,
 	mkdtempSync,
-	mkdirSync,
 	readdirSync,
 	rmSync,
 } from "node:fs";
@@ -50,26 +49,6 @@ function templateTestPackages() {
 		.sort((left, right) => left.name.localeCompare(right.name));
 }
 
-function resolveSdkCollection() {
-	const builtCollection = join(packageRoot, "dist", "odin-sdk");
-	if (
-		existsSync(join(builtCollection, "electrobun", "electrobun.odin"))
-	) {
-		return { path: builtCollection, cleanup: null };
-	}
-
-	const sourceSdk = join(packageRoot, "src", "sdks", "odin", "electrobun.odin");
-	if (!existsSync(sourceSdk)) {
-		throw new Error(`Electrobun Odin SDK source not found at ${sourceSdk}`);
-	}
-
-	const stagingRoot = mkdtempSync(join(tmpdir(), "electrobun-odin-tests-"));
-	const packageDirectory = join(stagingRoot, "electrobun");
-	mkdirSync(packageDirectory, { recursive: true });
-	copyFileSync(sourceSdk, join(packageDirectory, "electrobun.odin"));
-	return { path: stagingRoot, cleanup: stagingRoot };
-}
-
 function removeTemporaryDirectory(path) {
 	try {
 		rmSync(path, {
@@ -91,17 +70,17 @@ if (tests.length === 0) {
 	throw new Error("No Odin template test packages were found");
 }
 
-const sdkCollection = resolveSdkCollection();
 const executionRoot = mkdtempSync(join(tmpdir(), "electrobun-odin-run-"));
 try {
-	console.log("Checking Kitchen against the Odin SDK...");
+	const collection = odinTemplateSdk(packageRoot, executionRoot, process.env.GITHUB_ACTIONS === "true");
+	console.log("Checking Kitchen against the Odin SDK at", collection);
 	const kitchenCheck = spawnSync(
 		odinBinary,
 		[
 			"check",
 			join(repositoryRoot, "kitchen", "src", "odin"),
 			"-no-entry-point",
-			`-collection:electrobun_sdk=${sdkCollection.path}`,
+			`-collection:electrobun_sdk=${collection}`,
 		],
 		{ cwd: executionRoot, stdio: "inherit" },
 	);
@@ -119,7 +98,7 @@ try {
 			[
 				"test",
 				test.source,
-				`-collection:electrobun_sdk=${sdkCollection.path}`,
+				`-collection:electrobun_sdk=${collection}`,
 			],
 			{ cwd: executionRoot, stdio: "inherit" },
 		);
@@ -131,9 +110,6 @@ try {
 		}
 	}
 } finally {
-	if (sdkCollection.cleanup) {
-		removeTemporaryDirectory(sdkCollection.cleanup);
-	}
 	removeTemporaryDirectory(executionRoot);
 }
 

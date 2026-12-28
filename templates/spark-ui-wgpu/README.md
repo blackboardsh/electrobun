@@ -1,6 +1,6 @@
 # Fractal Studio · Spark
 
-A reactive GPU UI counter changes the Mandelbrot palette beside a system webview.
+Pan and zoom the Mandelbrot set, change its palette and read about it in a webview alongside the image.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

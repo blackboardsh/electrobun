@@ -12,6 +12,16 @@ pub fn System(comptime Caller: type, comptime Host: type) type {
         var pending: usize = 0;
         var picking = false;
 
+        fn replaceSelection(paths: ?[][]u8) void {
+            const old = selected;
+            selected = paths;
+            if (old) |previous| core.freeDialogPaths(previous);
+        }
+
+        pub fn shutdownPicker() void {
+            replaceSelection(null);
+        }
+
         const Request = struct {
             kind: enum { shell, pick, tray, notification },
             op: i32,
@@ -74,8 +84,10 @@ pub fn System(comptime Caller: type, comptime Host: type) type {
                         }
                     },
                     .pick => {
-                        if (selected) |old| core.freeDialogPaths(old);
-                        selected = self.pick() catch null;
+                        // Modal dialogs pump desktop callbacks. Keep the last
+                        // completed selection alive until this one returns.
+                        const paths = self.pick() catch null;
+                        replaceSelection(paths);
                         picking = false;
                         Host.dispatch(first);
                     },
@@ -98,7 +110,7 @@ pub fn System(comptime Caller: type, comptime Host: type) type {
                     const stat = try std.Io.Dir.cwd().statFile(eb.defaultIo(), path, .{ .follow_symlinks = false });
                     if (stat.kind != @as(std.Io.File.Kind, if (folders) .directory else .file)) return error.InvalidPath;
                 }
-                for (paths) |path| try storage.grant(path, folders);
+                try storage.grantSelection(paths, folders);
                 return paths;
             }
         };
@@ -159,4 +171,67 @@ pub fn System(comptime Caller: type, comptime Host: type) type {
             _ = Request.enqueue(.{ .kind = .notification, .op = silent }, c, &.{ title, body, subtitle });
         }
     };
+}
+
+test "modal file selection retains the previous result until cancellation or failure" {
+    const t = std.testing;
+    const Mock = struct {
+        const Caller = [16]u8;
+        const Picker = System(Caller, @This());
+        var api: eb.Core = undefined;
+        const backend = &api;
+        var tray_id: u32 = 0;
+        const tray = &tray_id;
+        var result: [*:0]const u8 = "[]";
+        var caller: Caller = undefined;
+        var nested_reads: usize = 0;
+        var completed: usize = 0;
+        var previous_visible = false;
+        var cleared_at_callback = false;
+
+        fn read(_: *Caller, _: i32) ![]u8 {
+            nested_reads += 1;
+            return error.UnexpectedNestedPicker;
+        }
+        fn output(c: *Caller, _: i32, _: i32) ?[]u8 {
+            return c;
+        }
+        fn open(_: [*:0]const u8, _: [*:0]const u8, _: c_int, _: c_int, _: c_int) callconv(.c) ?[*:0]const u8 {
+            // A timer can read dialogPaths and request another picker while
+            // the first dialog runs its own event loop.
+            previous_visible = Picker.picking and
+                Picker.pickedPath(&caller, 0, 0, 0) == 8 and
+                Picker.pickedPath(&caller, 0, 0, caller.len) == 8 and
+                std.mem.eql(u8, caller[0..8], "previous");
+            Picker.pickPaths(&caller, 0, 0, 0, 1);
+            return result;
+        }
+        fn dispatch(_: []const u8) void {
+            cleared_at_callback = !Picker.picking and Picker.pickedPath(&caller, 0, 0, 0) == 0;
+            completed += 1;
+        }
+    };
+    Mock.api.allocator = t.allocator;
+    Mock.api.symbols.open_file_dialog = Mock.open;
+    defer Mock.Picker.shutdownPicker();
+    var request: Mock.Picker.Request = .{
+        .kind = .pick,
+        .op = 1,
+        .strings = .{ @constCast("done"), @constCast("*"), @constCast("~/") },
+    };
+    for ([_][*:0]const u8{ "[]", "invalid JSON", "[\"one\",\"two\"]" }) |result| {
+        Mock.Picker.replaceSelection(try eb.parseDialogPathsJson(t.allocator, "[\"previous\"]"));
+        Mock.previous_visible = false;
+        Mock.cleared_at_callback = false;
+        Mock.result = result;
+        Mock.Picker.picking = true;
+        try request.perform();
+        try t.expect(Mock.previous_visible);
+        try t.expect(Mock.cleared_at_callback);
+    }
+    try t.expectEqual(0, Mock.nested_reads);
+    try t.expectEqual(3, Mock.completed);
+    Mock.Picker.replaceSelection(try eb.parseDialogPathsJson(t.allocator, "[\"previous\"]"));
+    Mock.Picker.shutdownPicker();
+    try t.expectEqual(0, Mock.Picker.pickedPath(&Mock.caller, 0, 0, 0));
 }

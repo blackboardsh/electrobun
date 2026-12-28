@@ -14,7 +14,8 @@ description.
 
 Bun is the default `build.mainProcess`. Use `build.bun` for its entrypoint and
 bundler options. Cottontail is experimental and requires an explicit
-`mainProcess: "cottontail"` selection with a `build.cottontail.entrypoint`.
+`mainProcess: "cottontail"` selection. Set `build.cottontail.entrypoint`
+if your app uses a different entrypoint from the default below.
 Cottontail-only capability and bytecode options do not apply to Bun. See the
 [migration guide](/electrobun/guides/migrating-to-v2/) for existing configurations.
 The same Bun default applies to `hutch.config.ts`, scripts, tests, hooks, and
@@ -113,13 +114,15 @@ external-bundler aliases.
 | `identifier` | `string` | Platform application identifier, normally reverse-DNS. |
 | `version` | `string` | Application version written into release metadata. |
 | `description` | `string?` | Human-readable description. |
-| `urlSchemes` | `string[]?` | Custom URL schemes on macOS. |
-| `fileAssociations` | `FileAssociation[]?` | Document associations on macOS. |
+| `urlSchemes` | `string[]?` | Custom URL schemes for installed desktop apps. |
+| `fileAssociations` | `FileAssociation[]?` | Document types the installed app can open. |
 
 ### URL Schemes
 
-Custom URL schemes are currently registered on macOS. Install the built app
-in `/Applications` or `~/Applications` so Launch Services can register it.
+Declare scheme names without `://`. Use a distinct scheme for each app or
+channel that users may install side by side. Start each name with an ASCII letter
+and use only ASCII letters, digits, `+`, `-` and `.`. Choose at least two
+characters to avoid ambiguity with Windows drive letters.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -129,31 +132,37 @@ export default {
     name: "Link Receiver",
     identifier: "com.example.link-receiver",
     version: "1.0.0",
-    urlSchemes: ["link-receiver", "link-receiver-dev"],
+    urlSchemes: ["link-receiver"],
   },
 } satisfies ElectrobunConfig;
 ```
 
-Handle the resulting URL in the main process:
+Registration happens at installation. Running a development build alone
+does not install a handler.
 
-```typescript
-import Electrobun from "electrobun/main";
+- **macOS** uses Launch Services and the bundle's `Info.plist`. Install the app
+  in `/Applications` or `~/Applications`.
+- **Windows** registers the app's URL and file capabilities for the current
+  user. Select the handler in Default Apps if needed.
+- **Linux** advertises `x-scheme-handler/<scheme>` and supported MIME types
+  in the installed desktop entry. The desktop environment chooses the handler.
 
-Electrobun.events.on("open-url", (event) => {
-  const url = new URL(event.data.url);
-  console.log(url.protocol, url.pathname);
-});
-```
+Windows and Linux require Hutch `0.32.0-canary.8` or later and the matching
+Electrobun installer. Hutch writes `Resources/launch-associations.json` when
+either list is nonempty. The standard installers register the app without
+overriding user defaults. Copying an unpacked build skips that installer step.
+
+On Windows and Linux, Hutch accepts up to 256 document types and a combined
+total of 256 scheme names, extensions and MIME types. The generated metadata
+must fit in 64 KiB.
 
 ### File Associations
 
-File associations are currently packaged on macOS. Extensions do not include
-the leading dot. An optional icon must be an `.icns` source file. Use `uti` to
-reference an existing type without declaring ownership of it; `ext` is optional
-for an existing UTI. Use `declaration: "imported"` to supply metadata for a type
-owned by another app, or `"exported"` for a type your app owns. Imported types
-require an explicit `uti`. Without `uti`, existing extension-only configurations
-continue to export generated app-specific types.
+Specify `ext` without a leading dot. Windows uses the extensions to list the
+app in **Open with**. Linux advertises `mimeTypes` and reuses known system
+types for extensions. For an unknown extension, the Linux installer uses the
+first supplied MIME type or generates a MIME type from the extension. Set
+`rank` or `role` to `"None"` to skip that file association on Windows and Linux.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -185,25 +194,84 @@ export default {
 } satisfies ElectrobunConfig;
 ```
 
-Opened files arrive through `open-url` as `file:` URLs.
+On **macOS**, `uti` references an existing type without claiming ownership.
+Use `declaration: "imported"` with an explicit `uti` to describe another app's
+type, or `"exported"` for your own type. Without `uti`, extension-only entries
+export app-specific types. An existing UTI can omit `ext` on macOS. The
+optional document icon must be an `.icns` file.
 
-`conformsTo` defaults to `["public.data"]` for declared types. `mimeTypes` adds
-MIME tags to a declaration. `rank` accepts `Owner`, `Default`, `Alternate`, or
-`None`; it influences Launch Services handler ranking without changing the
-user's default application. These UTI fields require Hutch 0.31.0-canary.4 or later.
+For declared types, `conformsTo` defaults to `["public.data"]` and
+`mimeTypes` adds MIME tags. `rank` accepts `Owner`, `Default`, `Alternate`,
+or `None` and influences Launch Services handler ranking. These UTI fields
+require Hutch `0.31.0-canary.4` or later.
+
+### Handle registered launches
+
+On Windows and Linux, [claim the instance](/electrobun/apis/app/#opt-in-to-one-instance-per-profile)
+before creating a window. This turns the installer's `--electrobun-open --`
+arguments into [launch events](/electrobun/apis/events/#launch-events) on
+the first launch and forwards later opens to the same profile. Keep the
+argument list intact. A multi-instance app that skips the claim receives
+the association targets as raw arguments instead.
+
+On macOS, Launch Services sends opens independently of the claim. The
+bounded queue retains early opens until the handler attaches. This Bun or
+Cottontail example uses one instance per profile on all three platforms.
+Use the packaged app's identifier and release channel.
 
 ```typescript
-import Electrobun from "electrobun/main";
+import { app, BrowserWindow } from "electrobun/main";
+import { fileURLToPath } from "node:url";
 
-Electrobun.events.on("open-url", (event) => {
-  const url = new URL(event.data.url);
-  if (url.protocol === "file:") {
-    console.log("Opened file", decodeURIComponent(url.pathname));
-  }
+const primary = app.claimInstance({
+  identifier: "com.example.link-receiver",
+  channel: "stable",
 });
+
+if (!primary) {
+  app.quit();
+} else {
+  const editor = new BrowserWindow({ title: "Link Receiver" });
+  app.on("launch", (event) => {
+    if (event.kind === "second-instance") {
+      editor.activate();
+      return;
+    }
+    try {
+      const url = new URL(event.url);
+      if (event.kind === "file") {
+        const path = fileURLToPath(url);
+        // Validate the path and file type before opening the document.
+      } else if (url.protocol === "link-receiver:") {
+        // Verify the redirect target and OAuth state before using any code.
+      }
+    } catch {
+      // Ignore malformed input. Avoid logging URLs that may contain tokens.
+    }
+  });
+}
 ```
 
-Windows and Linux URL schemes and file associations are not yet implemented.
+The example calls `app.quit()` after the primary accepts the forwarded
+launch. A failed claim throws `InstanceError`. Handle that as a startup
+failure. Choose either `launch` or the narrower `open-url` listener for
+file and URL opens to avoid handling each one twice.
+
+In native SDKs, register the wake handler before claiming and pass
+the application arguments without the executable name. The wake
+callback can run on a producer thread or during registration. Schedule
+a single reader on your event loop and drain until `would_block`.
+
+| SDK | Register wake handler | Claim | Read one event |
+| --- | --- | --- | --- |
+| Zig and Odin | `setLaunchWakeHandler` | `claimInstance` | `readLaunchEvent` |
+| Rust | `set_launch_wake_handler` | `claim_instance` | `read_launch_event` |
+| Go | `SetLaunchWakeHandler` | `ClaimInstance` | `ReadLaunchEvent` |
+
+Native Spark supplies the app identity and arguments to `claimInstance(profile)`.
+A return value of `1` means primary, `0` means forwarded and a negative
+value indicates failure. Register a callback with `onLaunch` and read
+`launchEventJSON()` during that callback.
 
 ## Main Process
 
@@ -212,12 +280,18 @@ Windows and Linux URL schemes and file associations are not yet implemented.
 | Value | Configuration | Project build input |
 | --- | --- | --- |
 | [`spark`](/electrobun/guides/hello-world-spark/) | `build.spark` | `main.ts` or configured `.ts` or `.wasm` entrypoint |
-| `cottontail` | `build.cottontail` | `src/bun/index.ts` |
+| `cottontail` | `build.cottontail` | `src/main.ts` |
 | `bun` | `build.bun` | `src/bun/index.ts` |
 | `zig` | `build.zig` | project `build.zig` |
 | `rust` | `build.rust` | `Cargo.toml`, binary target `main` |
 | `go` | `build.go` | `go.mod`, package `./src/go` |
 | `odin` | `build.odin` | package containing `src/odin/main.odin` |
+
+For Spark desktop apps, `build.spark.managedUpdateControls` is an optional
+boolean. New desktop Spark templates set it to `true` to offer a native
+[Updates command](/electrobun/guides/spark-updates/#built-in-update-controls)
+in installed managed Canary and Stable builds with direct update authority.
+Omitting it or setting it to `false` leaves the UI to your app.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -266,11 +340,23 @@ and propagate its target to every compiled module and native dependency.
 Rust, Go, and Odin still require builds on their target architecture. See
 [Cross-Platform Development](/electrobun/guides/cross-platform-development/#build-both-architectures-on-one-os).
 
+## `build.sidecars`
+
+Declare named helpers in a desktop app with Electrobun `2.0.9-beta.58`
+and Hutch `0.32.0-canary.9` or later. Each helper can use its own
+`mainProcess`, source directory and build options, or a prebuilt binary.
+For example, a Spark app can run a Rust indexer. Each helper has its own
+argument and environment permissions. Apps without helpers omit the
+supervisor library.
+
+See [Sidecar](/electrobun/apis/sidecar/) for configuration examples, launch
+permissions and how to read output from a running helper.
+
 ## `build.cottontail`
 
 | Field | Type | Default | Purpose |
 | --- | --- | --- | --- |
-| `entrypoint` | `string` | `"src/bun/index.ts"` | Main-process source entrypoint. |
+| `entrypoint` | `string` | `"src/main.ts"` | Main-process source entrypoint. Existing apps can also inherit `build.main.entrypoint` or `build.bun.entrypoint` when omitted. |
 | `capabilities` | `string[]` | `[]` | Additional capability modules to package when dynamic usage cannot be found by the bundle scan. |
 | `bytecode` | `false \| true \| "obfuscate"` | `false` | Precompile the main process; this option is declared but not yet wired. |
 

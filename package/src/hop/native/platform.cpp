@@ -20,30 +20,15 @@ struct Job {
 static void *symbol(const char *name) {
     return (void *)GetProcAddress(GetModuleHandleW(L"libNativeWrapper.dll"), name);
 }
-// SetTimer allocates IDs on the current message thread. Use the allocated
-// ID to retrieve the job, including when scheduling from a running callback.
-struct Timer {
-    UINT_PTR id;
-    Job job;
-};
-static Timer timers[32];
-static void CALLBACK runJob(HWND, UINT, UINT_PTR id, DWORD) {
-    KillTimer(nullptr, id);
-    for (auto &timer : timers)
-        if (timer.id == id) {
-            auto job = timer.job;
-            timer = {};
-            job.callback(job.context);
-            return;
-        }
+#include "windows_dispatch.h"
+extern "C" bool hopScheduleApproval(Task fn) {
+    return spark_dispatch::schedule(0, nullptr, fn, true);
+}
+extern "C" bool hopCanPostFromWorker() {
+    return spark_dispatch::canPostFromWorker();
 }
 extern "C" bool hopSchedule(uint32_t ms, void *ctx, Task fn) {
-    for (auto &timer : timers)
-        if (!timer.id) {
-            timer = {SetTimer(nullptr, 0, ms, runJob), {fn, ctx}};
-            return timer.id != 0;
-        }
-    return false;
+    return spark_dispatch::schedule(ms, ctx, fn);
 }
 #include "d3d12_backend.h"
 #else
@@ -89,8 +74,14 @@ extern "C" bool hopRepaintAfterResize(uint32_t id) {
 #endif
 
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
+#include "pointer_passthrough.h"
 using SetHandlers = void (*)(void *, void *, Pointer, SceneKey, void *, void (*)(void *, double));
 using Handle = void *(*)(void *);
+#ifdef _WIN32
+#include "managed_updates_windows.h"
+#else
+#include "managed_updates_linux.h"
+#endif
 static void (*requestFrame)(void *);
 static void (*metrics)(void *, double *, double *, double *);
 #include "software.h"
@@ -101,6 +92,16 @@ static void (*metrics)(void *, double *, double *, double *);
 #include "pass_vulkan.h"
 #endif
 
+extern "C" void thunderPrepareSoftwareUI() {
+#ifndef _WIN32
+    // The root presenter is attached before the first webview. WebKitGTK
+    // can block in EGL initialization on a machine without a GPU driver.
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
+    setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
+    setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
+#endif
+}
+
 struct Presenter {
     Surface gpu;
     SoftwareScene scene;
@@ -110,16 +111,7 @@ struct Presenter {
     void fallback() {
         gpu.close();
         software = true;
-#ifndef _WIN32
-        // WebKitGTK can block in EGL initialization on a driverless system.
-        // The root presenter is attached before the first webview is created.
-        if (!geometry) {
-            // Mesa may otherwise select Zink, which still needs Vulkan.
-            setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
-            setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
-            setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
-        }
-#endif
+        if (!geometry) thunderPrepareSoftwareUI();
     }
 
     bool init(void *win, void *dpy, bool mesh) {
@@ -166,6 +158,27 @@ struct Presenter {
 };
 static Presenter uiSurfaces[sceneSlots];
 static unsigned uiFrames;
+// A standalone UI can still have a separate GPU scene. Its readiness test
+// requires a successful root UI submission as well as two scene frames.
+extern "C" void thunderComponentPresented(unsigned slot, bool software) {
+    if (slot >= sceneSlots) return;
+    if (!slot && ++uiFrames == 1 && !software) {
+        // Identify the presenter only. A GPU API can run on a software adapter
+        // or upload a rasterized frame. Silence from older kits is inconclusive.
+        const char *diagnostics = getenv("ELECTROBUN_SPARK_RENDERER_DIAGNOSTICS");
+        if (diagnostics && !strcmp(diagnostics, "1")) {
+#ifdef _WIN32
+            fprintf(stderr, "[spark-ui] backend=d3d12\n");
+#else
+            fprintf(stderr, "[spark-ui] backend=opengl\n");
+#endif
+        }
+    }
+    if (software && !uiSurfaces[slot].reported) {
+        fprintf(stderr, "Thunder CPU UI\n");
+        uiSurfaces[slot].reported = true;
+    }
+}
 struct NativeScene {
     Presenter scene;
     unsigned frames, count;
@@ -175,7 +188,9 @@ struct NativeScene {
     passgpu::Renderer passRenderer;
     uint8_t *overlayUI, *composite;
     unsigned overlayW, overlayH;
-    bool overlayActive, overlayDirty, hasFrame;
+    unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
+    unsigned sceneW, sceneH;
+    bool overlayActive, overlayDirty, hasFrame, readbackChanged, retrySubmission;
 };
 static NativeScene scenes[sceneSlots];
 static NativeScene &target() { return scenes[currentSlot]; }
@@ -210,6 +225,18 @@ extern "C" bool thunderUIRender(unsigned slot, unsigned w, unsigned h, float, co
     if (slot == 0) uiFrames++;
     return true;
 }
+extern "C" size_t thunderUIBitmapRegions(unsigned slot, unsigned w, unsigned h, const uint8_t *pixels,
+                                          size_t len, const uint32_t (*regions)[4], size_t count) {
+    if (slot >= sceneSlots || !w || !h || w > 16384 || h > 16384 || !pixels || len != size_t(w)*h*4)
+        return 0;
+    SceneScope scope(slot);
+    // A requested pass can fall back to a plain UI when the GPU is unavailable.
+    if (!target().overlayActive)
+        return thunderUIRender(slot, w, h, 1, pixels, len, true) ? len : 0;
+    const auto bytes = overlayUpdateRegions(w, h, pixels, regions, count);
+    if (bytes && !slot) uiFrames++;
+    return bytes;
+}
 extern "C" void thunderUIRelease(unsigned slot) {
     SceneScope scope(slot);
     if (sceneViews[slot]) release(sceneViews[slot]);
@@ -217,6 +244,7 @@ extern "C" void thunderUIRelease(unsigned slot) {
     scenes[slot] = {};
     sceneInput() = {};
     uiSurfaces[slot].close();
+    if (slot == 0) uiFrames = 0;
 }
 extern "C" bool thunderUpload(const void *data, uint32_t n) {
     if (n > 49152 || n % 3)
@@ -239,8 +267,10 @@ static void pointer(void *view, uint32_t kind, double x, double y, double button
     if (kind == 3) sceneInput().wheel -= scroll;
     if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
     auto &state = target();
-    if (kind == 1 && button == 0)
+    if (kind == 1 && button == 0) {
+        if (view) sceneInput().press(x, y);
         state.pressed = true;
+    }
     if (kind == 0 && state.pressed) {
         state.dx += x - state.lastX;
         state.dy += y - state.lastY;
@@ -254,12 +284,9 @@ static void pointer(void *view, uint32_t kind, double x, double y, double button
     sceneInput().moved = true;
 }
 extern "C" void thunderOverlayPointer(unsigned slot,uint32_t kind,double x,double y,double button,double scroll) {
+    if (!thunderOverlayRequestFrame(slot)) return;
     SceneScope scope(slot);
     pointer(nullptr, kind,x,y,button,scroll,0);
-}
-extern "C" bool thunderOverlayKey(unsigned slot,uint32_t code,uint32_t mods,uint32_t down,const char *key) {
-    SceneScope scope(slot);
-    return sceneKey(nullptr,code,mods,down,0,"",key);
 }
 // Sample against the child surface even when the cursor is over another
 // window. Keep drag deltas and button state scoped to actual view events.
@@ -298,8 +325,10 @@ static void draw(void *view, double now) {
         sceneInput().pixelHeight = round(h * scale);
         FrameScope frameScope;
         auto &state = target();
-        if (!thunderFrame(currentSlot,fmin(.05, fmax(0., now - state.lastTime)), w / h, state.dx, state.dy, state.pressed))
+        if (!thunderFrame(currentSlot,fmin(.05, fmax(0., now - state.lastTime)), w / h, state.dx, state.dy,
+                          sceneInput().sampleButton(state.pressed)))
             return;
+        sceneInput().clearPresses();
         sceneInput().wheel = 0;
         state.lastTime = now;
         state.dx = state.dy = 0;
@@ -315,6 +344,8 @@ static void release(void *view) {
     sceneInput() = {};
     retainedScene().close();
     auto &state = target();
+    state.pressed = false;
+    state.dx = state.dy = 0;
     state.scene.close();
     free(state.vertices);
     state.vertices = nullptr;

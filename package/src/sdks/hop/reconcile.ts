@@ -111,7 +111,20 @@ export function lookup(id: i32): Request | null {
 function language(path: string): string {
   const dot = path.lastIndexOf(".")
   if (dot < 0) return ""
-  switch (path.slice(dot + 1).toLowerCase()) {
+  const ext=path.slice(dot + 1)
+  if(ext=="C"||ext=="H")return "cpp"
+  switch (ext.toLowerCase()) {
+    case "go": return "go"
+    case "odin": return "odin"
+    case "c": case "h": return "c"
+    case "cc": case "cxx": case "cpp": case "hh": case "hpp": case "hxx": case "ipp": return "cpp"
+    case "m": return "objective-c"
+    case "mm": return "objective-cpp"
+    case "htm": case "html": case "svg": case "warren": return "html"
+    case "css": return "css"
+    case "py": return "python"
+    case "sh": case "bash": case "zsh": return "shell"
+    case "spark": return "typescript"
     case "ts": case "tsx": case "mts": case "cts": return "typescript"
     case "js": case "jsx": case "mjs": case "cjs": return "javascript"
     case "json": case "jsonc": case "json5": return "json"

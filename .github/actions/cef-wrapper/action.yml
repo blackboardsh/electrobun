@@ -1,0 +1,29 @@
+name: Reuse static CEF wrapper
+description: Restore only an exact wrapper build on GitHub-hosted Intel Mac and Windows ARM
+inputs:
+  image:
+    description: Logical GitHub runner image
+    required: true
+outputs:
+  key:
+    description: Exact CEF distribution, compiler image and wrapper recipe
+    value: ${{ steps.plan.outputs.key }}
+  hit:
+    description: Only exact cache hits can be consumed
+    value: ${{ steps.archive.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: node --test "$GITHUB_ACTION_PATH/cache.test.mjs"
+    - id: plan
+      shell: bash
+      env:
+        CEF_IMAGE: ${{ inputs.image }}
+      run: node "$GITHUB_ACTION_PATH/key.mjs"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      id: archive
+      if: steps.plan.outputs.key != ''
+      with:
+        path: .ci-cef-wrapper
+        key: ${{ steps.plan.outputs.key }}

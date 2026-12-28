@@ -1,0 +1,26 @@
+body { margin: 0; background: #0b3034; color: #fff8da; font-family: Roboto, sans-serif; }
+gpuview { display: block; width: 100%; height: calc(100vh - 64px); }
+.bar { display: flex; align-items: center; height: 64px; padding: 0 20px; gap: 8px; }
+button { background: #235053; color: #f7f6dd; height: 35px; border: 0; border-radius: 18px; padding: 0 16px; font-size: 14px; font-weight: 600; }
+button:hover { background: #316568; }
+button:active { background: #457577; }
+button.hidden { display: none; }
+.modes { display: flex; background: #174144; border-radius: 18px; }
+.modes button { background: transparent; }
+.modes button:hover { background: #316568; }
+.modes button.active { color: #143730; background: #eaff71; }
+.hint { flex: 1; text-align: center; font-size: 14px; color: #f7f6dd; }
+@media (max-width: 820px) {
+  .bar { padding: 0 8px; gap: 4px; }
+  button { padding: 0 10px; font-size: 13px; }
+  .hint { font-size: 12px; }
+}
+@media (max-width: 650px) {
+  gpuview { height: calc(100vh - 86px); }
+  .bar { height: 56px; padding: 0 3px; justify-content: center; }
+  .hint { position: absolute; bottom: 12px; left: 0; width: 100%; }
+  button { font-size: 12px; padding: 0 8px; }
+}
+@media (max-width: 345px) {
+  button { font-size: 11px; padding: 0 6px; }
+}

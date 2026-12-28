@@ -1,11 +1,13 @@
 // Link against the built libNativeWrapper.dylib. Use AppKit's real responder
 // transfers, but never show the test window, activate the app or post input.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <WebKit/WebKit.h>
 #include "../shared/callbacks.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 @interface ElectrobunWindow : NSWindow
@@ -19,6 +21,22 @@
 - (void)addAbstractView:(AbstractView *)view;
 @end
 @interface WGPUInputView : NSView
+@property(nonatomic, readonly) CADisplayLink *uiDisplayLink;
+- (void)uiOnDisplayLink:(id)link;
+@property(nonatomic, readonly) NSTimer *uiFrameTimer;
+@property(nonatomic, readonly) BOOL uiFrameRequested;
+@property(nonatomic, readonly) BOOL uiFrameDeferred;
+@end
+@interface WGPUViewImpl : AbstractView
+@end
+// A hidden window cannot count on receiving actual display refreshes. Use
+// the production fallback pacer for deterministic delivery on CI as well.
+@interface OffscreenPacedView : WGPUInputView
+@end
+@implementation OffscreenPacedView
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector {
+  return nil;
+}
 @end
 @interface WindowDelegate : NSObject <NSWindowDelegate>
 @end
@@ -28,9 +46,16 @@ extern "C" AbstractView *initWebview(
     electrobun::WebviewEventHandler, electrobun::HandlePostMessage,
     electrobun::HandlePostMessage, electrobun::HandlePostMessage, const char *,
     const char *, const char *, bool, bool);
+extern "C" void wgpuViewSetUIHandlers(
+    AbstractView *, void *,
+    void (*)(void *, uint32_t, double, double, double, double, uint32_t),
+    uint32_t (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const char *, const char *),
+    void (*)(void *, uint32_t, const char *, uint32_t), void (*)(void *, double));
+extern "C" bool wgpuViewRequestFrameAfter(AbstractView *, uint32_t);
+extern "C" void wgpuViewRequestFrame(AbstractView *);
 
-// The only synthetic signal here is key-window activation. AppKit would
-// otherwise require bringing a real window in front of the user's work.
+// Simulate key-window activation without bringing a real window in front
+// of the user's work.
 @interface FocusTestWindow : ElectrobunWindow
 @property(nonatomic) BOOL keyForTest;
 @end
@@ -49,7 +74,7 @@ extern "C" AbstractView *initWebview(
 
 static void require(bool ok, const char *message) {
   if (ok) return;
-  fprintf(stderr, "WK focus failure: %s\n", message);
+  fprintf(stderr, "Native focus or frame failure: %s\n", message);
   std::exit(1);
 }
 
@@ -91,6 +116,117 @@ static void drain() {
   require(done, "deferred WebKit operation timed out");
 }
 
+static void onFrame(void *context, double) {
+  require(NSThread.isMainThread, "frame on the main thread");
+  ++*static_cast<int *>(context);
+}
+
+static void awaitFrame(int &frames, int expected) {
+  NSDate *end = [NSDate dateWithTimeIntervalSinceNow:3];
+  while (frames < expected && end.timeIntervalSinceNow > 0) {
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  require(frames == expected, "single paced redraw");
+}
+
+static void checkFrameTimers(ContainerView *container) {
+  WGPUInputView *view = [[OffscreenPacedView alloc] initWithFrame:NSMakeRect(0, 0, 20, 20)];
+  [container addSubview:view];
+  WGPUViewImpl *owner = [WGPUViewImpl new];
+  owner.nsView = view;
+  int old = 0, next = 0;
+  auto attach = [&](int *context) {
+    wgpuViewSetUIHandlers(owner, context, nullptr, nullptr, nullptr, context ? onFrame : nullptr);
+  };
+  require(!wgpuViewRequestFrameAfter(owner, 1), "unattached frame request rejected");
+  attach(&old);
+  require(!wgpuViewRequestFrameAfter(owner, 0), "zero delay rejected");
+  bool accepted = true;
+  std::thread([&]{ accepted = wgpuViewRequestFrameAfter(owner, 1); }).join();
+  require(!accepted && !view.uiFrameTimer, "off-thread timer rejected");
+  require(wgpuViewRequestFrameAfter(owner, 500), "first deadline");
+  NSTimer *prior = view.uiFrameTimer;
+  require(prior.valid && !view.uiFrameRequested, "timer does not run the display link");
+  require(wgpuViewRequestFrameAfter(owner, 1) && !prior.valid, "replacement cancels old delay");
+  awaitFrame(old, 1);
+  require(!view.uiFrameTimer && !view.uiFrameRequested, "one-shot returned to idle");
+
+  require(wgpuViewRequestFrameAfter(owner, 500), "delay before immediate frame");
+  prior = view.uiFrameTimer;
+  wgpuViewRequestFrame(owner);
+  NSTimer *pacer = view.uiFrameTimer;
+  require(!prior.valid && pacer.valid && view.uiFrameRequested, "immediate frame preempts delay");
+  require(wgpuViewRequestFrameAfter(owner, 500) && view.uiFrameTimer == pacer,
+          "a delay cannot replace a pending immediate frame");
+  awaitFrame(old, 2);
+  require(wgpuViewRequestFrameAfter(owner, 500), "delay before live resize");
+  prior = view.uiFrameTimer;
+  [view setFrameSize:NSMakeSize(30, 30)];
+  require(!prior.valid && old == 3, "live resize consumes a delayed request synchronously");
+
+  require(wgpuViewRequestFrameAfter(owner, 500), "delay before hide");
+  prior = view.uiFrameTimer;
+  view.hidden = YES;
+  require(!prior.valid && view.uiFrameDeferred, "suspend delayed frames when hidden");
+  require(wgpuViewRequestFrameAfter(owner, 1) && !view.uiFrameTimer, "hidden timer stays dormant");
+  view.hidden = NO;
+  awaitFrame(old, 4);
+
+  require(wgpuViewRequestFrameAfter(owner, 500), "delay before handler replacement");
+  prior = view.uiFrameTimer;
+  // Hold the main thread until the worker has enqueued its request, then
+  // replace the attachment before the main queue gets to deliver it.
+  auto queueWorkerFrame = [&] {
+    std::thread([&] { wgpuViewRequestFrame(owner); }).join();
+  };
+  auto checkReplacementDeadline = [&] {
+    require(wgpuViewRequestFrameAfter(owner, 500), "replacement deadline");
+    NSTimer *deadline = view.uiFrameTimer;
+    // Check delivery order independent of how long CI takes to drain.
+    deadline.fireDate = NSDate.distantFuture;
+    drain();
+    require(deadline.valid && !view.uiFrameRequested && !next && old == 4,
+            "retired worker cannot preempt the replacement deadline");
+  };
+  queueWorkerFrame();
+  attach(&next);
+  require(!prior.valid && !view.uiFrameTimer, "handler replacement clears deadline");
+  [prior fire];
+  require(!next && old == 4, "stale timer cannot enter replacement");
+  checkReplacementDeadline();
+
+  queueWorkerFrame();
+  attach(nullptr);
+  attach(&next); // Reuse the same context address with a new attachment.
+  checkReplacementDeadline();
+
+  prior = view.uiFrameTimer;
+  queueWorkerFrame();
+  drain();
+  require(!prior.valid, "live worker preempts the deadline");
+  awaitFrame(next, 1);
+
+  require(wgpuViewRequestFrameAfter(owner, 500), "delay before reparent");
+  prior = view.uiFrameTimer;
+  [view removeFromSuperview];
+  require(!prior.valid && !view.uiFrameTimer && !view.uiFrameRequested,
+          "leaving a window suspends pending redraws");
+  [container addSubview:view];
+  awaitFrame(next, 2);
+
+  wgpuViewRequestFrame(owner);
+  prior = view.uiFrameTimer;
+  attach(nullptr);
+  require(!prior.valid && !view.uiFrameRequested, "detach cancels pending fallback");
+  attach(&next);
+  require(wgpuViewRequestFrameAfter(owner, 500), "delay before removal");
+  prior = view.uiFrameTimer;
+  [owner remove];
+  require(!prior.valid && !wgpuViewRequestFrameAfter(owner, 1), "remove cancels frame timer");
+  require(next == 2 && old == 4, "no retired callback");
+}
+
 int main() {
   @autoreleasepool {
     [NSApplication sharedApplication];
@@ -103,6 +239,7 @@ int main() {
     window.releasedWhenClosed = NO;
     ContainerView *container = [[ContainerView alloc] initWithFrame:window.frame];
     window.contentView = container;
+    checkFrameTimers(container);
     WindowDelegate *delegate = [WindowDelegate new];
     WGPUInputView *gpu = [[WGPUInputView alloc] initWithFrame:NSMakeRect(400, 0, 200, 180)];
     [container addSubview:gpu];
@@ -181,14 +318,42 @@ int main() {
     expect({1, -1});
     focus(a.nsView);
     expect({1});
+    // Drive refresh callbacks explicitly while the window is offscreen.
+    // A late refresh from an invalidated link must leave its successor armed.
+    int retired = 0, frames = 0;
+    wgpuViewSetUIHandlers(surface, &retired, nullptr, nullptr, nullptr, onFrame);
+    wgpuViewRequestFrame(surface);
+    CADisplayLink *stale = gpu.uiDisplayLink;
+    wgpuViewSetUIHandlers(surface, &frames, nullptr, nullptr, nullptr, onFrame);
+    require(!gpu.uiDisplayLink && !gpu.uiFrameRequested, "old pacer retired");
+    if (stale) {
+      wgpuViewRequestFrame(surface);
+      CADisplayLink *current = gpu.uiDisplayLink;
+      require(current && current != stale, "fresh display link");
+      [gpu uiOnDisplayLink:stale];
+      require(gpu.uiFrameRequested && !frames && !retired, "stale refresh ignored");
+      [gpu uiOnDisplayLink:current];
+      [gpu uiOnDisplayLink:current];
+      require(!gpu.uiFrameRequested && frames == 1 && current.paused,
+              "single display refresh followed by pause");
+      frames = 0;
+    }
+    require(wgpuViewRequestFrameAfter(surface, 500), "deadline before window close");
+    NSTimer *closing = gpu.uiFrameTimer;
+    require(closing.valid, "pending timer at close");
     [delegate windowWillClose:[NSNotification notificationWithName:
         NSWindowWillCloseNotification object:window]];
+    require(!closing.valid && !gpu.uiFrameTimer && !frames, "window close cancels timer");
+    wgpuViewRequestFrame(surface);
+    require(!wgpuViewRequestFrameAfter(surface, 1) && !gpu.uiFrameRequested,
+            "late request cannot revive a closing window");
+    wgpuViewSetUIHandlers(surface, nullptr, nullptr, nullptr, nullptr, nullptr);
     focus(gpu);
     [a remove];
     drain();
     expect({});
     require(!window.visible, "test window stayed hidden");
     [window close];
-    puts("PASS native system WKWebView focus, split handoff, GPU input and teardown");
+    puts("PASS native system WKWebView focus, split handoff, GPU input, frame timers and teardown");
   }
 }

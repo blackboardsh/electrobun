@@ -1,4 +1,8 @@
+import type { WebviewResources } from "../proc/webviewResources";
+import type { WebviewDownloadHandler } from "../proc/webviewDownloads";
+import type { WebviewPolicy } from "../proc/webviewPolicy";
 import { ffi } from "../proc/native";
+import type { WindowContentLimits } from "../proc/windowDisplay";
 import electrobunEventEmitter from "../events/eventEmitter";
 import { BrowserView } from "./BrowserView";
 import { type Pointer } from "bun:ffi";
@@ -12,6 +16,14 @@ ffi.request.setExitOnLastWindowClosed({
 });
 
 export type WindowOptionsType<T = undefined> = {
+	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
+	policy?: WebviewPolicy;
+	/** Opt into streamed subresources for a single bundled CEF document. Forces sandbox. */
+	resources?: WebviewResources;
+	/** Opt in before navigation. Requested downloads must be accepted or cancelled within 30s. */
+	onDownload?: WebviewDownloadHandler;
+	/** Storage/network partition for the window's initial BrowserView. */
+	partition?: string | null;
 	trafficLightOffset?: {
 		x: number;
 		y: number;
@@ -180,6 +192,11 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 	init(
 		{
 			rpc,
+			policy,
+			resources,
+			onDownload,
+			partition,
+			sandbox,
 			styleMask,
 			titleBarStyle,
 			transparent,
@@ -188,9 +205,14 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		}: Partial<WindowOptionsType<T>>,
 		centered: boolean,
 	) {
+		const strict = policy !== undefined || resources !== undefined;
+		if (policy !== undefined) ffi.webviewPolicy.assertAvailable();
+		if (resources !== undefined) ffi.webviewResources.assertAvailable();
+		if (strict) this.sandbox = true;
+		if (onDownload !== undefined) ffi.downloads.assertAvailable(onDownload);
 		const windowId = ffi.request.createWindow({
 			title: this.title,
-			url: this.url || "",
+			url: !strict && onDownload === undefined ? this.url || "" : "",
 			frame: {
 				width: this.frame.width,
 				height: this.frame.height,
@@ -247,7 +269,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 
 		// todo (yoav): user should be able to override this and pass in their
 		// own webview instance, or instances for attaching to the window.
-		const webview = new BrowserView({
+		const viewOptions = {
 			// TODO: decide whether we want to keep sending url/html
 			// here, if we're manually calling loadURL/loadHTML below
 			// then we can remove it from the api here
@@ -271,12 +293,23 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			// does this mean browserView needs to track the windowId or handle it ephemerally?
 			windowId: this.id,
 			navigationRules: this.navigationRules,
-			sandbox: this.sandbox,
+			sandbox: strict ? sandbox ?? true : this.sandbox,
+			...(resources === undefined ? {} : { resources }),
+			...(policy === undefined ? {} : { policy }),
+			...(onDownload === undefined ? {} : { onDownload }),
+			partition: partition ?? null,
 			startPassthrough: this.passthrough,
 			spellCheck: this.spellCheck,
-		});
+		};
 
-		this.webviewId = webview.id;
+		try {
+			this.webviewId = new BrowserView(viewOptions).id;
+		} catch (error) {
+			delete BrowserWindowMap[this.id];
+			// Older Core versions can only perform the normal forced close.
+			if (!ffi.rollbackWindow(this.id)) ffi.request.closeWindow({ winId: this.id });
+			throw error;
+		}
 	}
 
 	get webview() {
@@ -405,6 +438,20 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		return ffi.request.getWindowButtonPosition({ winId: this.id });
 	}
 
+	/** Replace all limits in logical units. Omitted or zero dimensions clear that limit. */
+	setContentLimits(limits: WindowContentLimits = {}) {
+		ffi.windowControls.setContentLimits(this.id, limits);
+	}
+
+	setResizable(enabled: boolean) {
+		ffi.windowControls.setResizable(this.id, enabled);
+	}
+
+	/** Attach to a browser or GPU window, or pass null to detach. */
+	setParent(parent: { readonly id: number } | null, modal = false) {
+		ffi.windowControls.setParent(this.id, parent, modal);
+	}
+
 	setSize(width: number, height: number) {
 		this.frame.width = width;
 		this.frame.height = height;
@@ -421,6 +468,12 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		// Update internal state
 		this.frame = frame;
 		return frame;
+	}
+
+	/** Content area in window-local logical units, or null if unavailable. */
+	getContentBounds(): { x: number; y: number; width: number; height: number } | null {
+		const { width, height } = ffi.request.getWindowContentSize({ winId: this.id });
+		return width > 0 && height > 0 ? { x: 0, y: 0, width, height } : null;
 	}
 
 	getPosition(): { x: number; y: number } {

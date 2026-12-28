@@ -15,6 +15,10 @@ on:
         description: Run full VM validation only on Linux x64, macOS ARM, and Windows x64
         type: boolean
         default: false
+      callback_tests_in_build:
+        description: The release build checks the Rust, Go and Zig callback fixtures on each target
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       windows_native_ui_only:
@@ -85,6 +89,8 @@ jobs:
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
+      ELECTROBUN_CALLBACK_TESTS_IN_BUILD: ${{ inputs.release_validation && inputs.callback_tests_in_build && '1' || '0' }}
+      ELECTROBUN_WINDOWS_VM_OVERLAP: ${{ inputs.release_validation && matrix.runner == 'windows-2022' && '1' || '0' }}
       # Controlled comparison: phase markers, host probes, and test deadlines
       # remain identical; only the live target-attaching phase sampler changes.
       ELECTROBUN_SAMPLE_WINDOW_STALLS: ${{ inputs.disable_window_phase_sampling && '0' || '1' }}
@@ -288,6 +294,7 @@ jobs:
         working-directory: package
         shell: bash
         env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
           # Match the release template acceptance environment on virtual displays.
           UPDATER_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_updater_only }}
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -312,9 +319,11 @@ jobs:
             gdbus wait --session --timeout 10 org.freedesktop.Notifications
             vulkaninfo --summary
             if [[ "$UPDATER_ONLY" == true ]]; then
-              hutch test:updater-lifecycle
+              hutch build:release
+              node scripts/verify-architecture-devkit.mjs
+              HUTCH_ELECTROBUN_DEVKIT_ROOT="$PWD/dist" node scripts/test-updater-lifecycle.mjs --backend=bun
               hutch test:updater-unit
-              hutch test:updater-lifecycle:zig
+              HUTCH_ELECTROBUN_DEVKIT_ROOT="$PWD/dist" node scripts/test-updater-lifecycle.mjs --backend=zig
               cd src/extractor
               ../../vendors/zig/zig build test
             else
@@ -322,51 +331,35 @@ jobs:
             fi
           '
 
+      # Release builds test the staged wrapper on both Linux architectures.
+      # Direct VM diagnostics build a separate devkit in this job.
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && !inputs.linux_updater_only
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
+
+      # A manually selected older tag may predate this workflow helper.
+      # Keep the tag checkout untouched and use only the pinned helper.
+      - uses: actions/checkout@v6
+        id: legacyDesktop
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && startsWith(inputs.ref, 'refs/tags/') && hashFiles('scripts/prepare-windows-desktop.ps1') == ''
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: .ci-windows-desktop
+          sparse-checkout: /scripts/prepare-windows-desktop.ps1
+          sparse-checkout-cone-mode: false
+
       - name: Prepare Windows desktop shell
         if: runner.os == 'Windows'
         shell: node scripts/ci-desktop-shell.mjs {0} 120
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.runner == 'windows-11-arm' && 'github' || runner.environment == 'self-hosted' && matrix.runner == 'windows-2022' && 'namespace' || 'unsupported' }}
         run: |
-          # Windows ARM images can leave first-sign-in privacy setup covering
-          # all app windows and blocking Shell_NotifyIcon, even with Explorer
-          # running. Suppress that experience on this disposable CI machine.
-          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
-          foreach ($root in @('HKLM:', 'HKCU:')) {
-            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
-            New-Item -Path $policy -Force | Out-Null
-            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
+          if ('${{ steps.legacyDesktop.outcome }}' -eq 'success') {
+            & ./.ci-windows-desktop/scripts/prepare-windows-desktop.ps1
+          } else {
+            & ./scripts/prepare-windows-desktop.ps1
           }
-          $runnerSession = (Get-Process -Id $PID).SessionId
-          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
-          if ($setupProcesses) {
-            $setupProcesses | Stop-Process -Force
-            Start-Sleep -Seconds 3
-          }
-          # First-login setup can leave a Start menu flyout covering the apps.
-          Add-Type -AssemblyName System.Windows.Forms
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          Start-Sleep -Seconds 1
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class DesktopShell {
-            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-            public static extern IntPtr FindWindow(string className, string title);
-          }
-          '@
-          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
-          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            Write-Host 'Starting Explorer for notification-area tests.'
-            Start-Process "$env:WINDIR\explorer.exe"
-          }
-          $deadline = (Get-Date).AddSeconds(30)
-          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            if ((Get-Date) -gt $deadline) {
-              throw 'Windows shell notification area is unavailable in the runner session.'
-            }
-            Start-Sleep -Milliseconds 500
-          }
-          Write-Host 'Windows shell notification area is ready.'
 
       - name: Mark macOS VM crash-report interval
         if: runner.os == 'macOS'
@@ -426,6 +419,8 @@ jobs:
         timeout-minutes: 300
         if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only) && !(github.event_name == 'workflow_dispatch' && inputs.macos_window_only) && !(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only) && !(runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only)
         working-directory: package
+        env:
+          ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD: '1'
         run: hutch test:vm ${{ inputs.release_validation && '--release-validation' || '' }}
 
       - name: Collect actual macOS runtime evidence

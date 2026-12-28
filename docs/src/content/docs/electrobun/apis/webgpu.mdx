@@ -108,6 +108,58 @@ console.log({
 `trafficLightOffset` and `setWindowButtonPosition()` affect macOS windows with
 `titleBarStyle: "hiddenInset"`; they are ignored on Windows and Linux.
 
+## Drag and drop files
+
+In a trusted Bun or Cottontail main process, register a handler on the
+receiving `WGPUView`. A `GpuWindow` exposes its view as `win.wgpuView`.
+The handler receives one event per file. Coordinates are logical units
+from the view's top left. Keep paths in the host and validate each file
+before reading it.
+
+```ts
+import type { FileDropEvent, WGPUView } from "electrobun/main";
+
+function acceptFiles(view: WGPUView, receive: (event: FileDropEvent) => void) {
+  const status = view.setFileDrop(receive, ["copy", "link"]);
+  if (status !== "ok") throw new Error("Cannot accept files (" + status + ")");
+  return () => view.setFileDrop(null);
+}
+
+// Call while the primary pointer is still down on this view.
+async function exportFile(view: WGPUView, authorizedPath: string) {
+  const result = await view.dragFiles([authorizedPath], ["copy"]);
+  if (result.status === "ok") return result.action;
+  if (result.status === "cancelled") return null;
+  throw new Error("Drag failed (" + result.status + ")");
+}
+```
+
+`setFileDrop` replaces the current receiver and takes precedence over
+the GPU UI's default drop handling. Call the cleanup function while that
+registration is current. Passing `null` restores default handling.
+Replacing or detaching the receiver discards unread drops. Keep any
+access you grant to a guest scoped to this view and registration.
+
+`dragFiles` takes 1–64 absolute paths the app is authorized to share.
+A missing gesture can return `denied` and a second drag on the same view
+can return `would_block`. Both methods default to copy. A negotiated
+action is either `"copy"` or `"link"`. Never delete the source.
+
+These methods leave WebView drag behavior unchanged. On Linux they
+require a GTK window using the X11 backend. Handle `unavailable` on
+unsupported backends, including native Wayland.
+
+| Native SDK | Receive drops | Start a drag |
+| --- | --- | --- |
+| Zig and Odin | `setFileDrop` | `dragFiles` |
+| Rust | `set_file_drop` | `drag_files` |
+| Go | `SetFileDrop` | `DragFiles` |
+
+Use the WGPU view ID for native registrations. Drain pending files on
+the owning event loop after a wake and release each outgoing request
+when finished. [Spark file drops](/electrobun/guides/spark-storage/#drag-and-drop-files)
+supply read-only handles to the guest.
+
 ## Embedded GPU Surfaces
 
 Use [`<electrobun-wgpu>`](/electrobun/apis/browser/electrobun-wgpu-tag) when a
@@ -123,9 +175,14 @@ SDK-specific surface bridge and lifecycle.
 
 ## Native WGPU views
 
-The native SDKs create a WGPU view directly with `createWGPUView`, load the
-bundled Dawn library, and bootstrap instance, surface, adapter, and device in
-one call keyed by the WGPU view id.
+The native SDKs create a context from a WGPU view ID. The context owns its
+instance, surface, adapter and device. It borrows the view. If setup fails,
+the SDK releases any handles it acquired. You can retry on the same live view.
+
+The examples use `draw` for your application's rendering code. It borrows the
+context and queue, then releases its frame textures, buffers, pipelines and
+encoders before returning, including on errors. In a long-running app, keep
+the context and queue for the lifetime of the renderer.
 
 <Tabs syncKey="runtime">
 <TabItem label="Zig">
@@ -135,35 +192,41 @@ const wgpu_view_id = try core.createWGPUView(.{
     .window_id = window_id,
     .frame = .{ .x = 0, .y = 0, .width = 640, .height = 420 },
 });
+defer core.removeWGPUView(wgpu_view_id) catch {};
 
 var native = try electrobun.WgpuNative.load(allocator);
 defer native.close();
-const context = try electrobun.WgpuContext.createForWgpuView(core, &native, wgpu_view_id);
-const queue = context.getQueue(&native);
+var context = try electrobun.WgpuContext.createForWgpuView(core, &native, wgpu_view_id);
+defer context.release(core, &native);
+const queue = context.getQueue(&native) orelse return error.MissingQueue;
+defer native.releaseQueue(queue);
 
-// Per-frame surface calls are marshaled to the main thread:
-try core.wgpuSurfaceConfigureMainThread(context.surface_ptr, config_ptr);
-try core.wgpuSurfaceGetCurrentTextureMainThread(context.surface_ptr, surface_texture_ptr);
-_ = try core.wgpuSurfacePresentMainThread(context.surface_ptr);
+try draw(core, context, queue);
 ```
 
 </TabItem>
 <TabItem label="Rust">
 
 ```rust
+let native = WgpuNative::load()?;
 let wgpu_view_id = core.create_wgpu_view(WGPUViewOptions::new(
     window_id,
     Rect::new(0.0, 0.0, 640.0, 420.0),
 ))?;
 
-let native = WgpuNative::load()?;
-let context = WgpuContext::create_for_wgpu_view(core, &native, wgpu_view_id)?;
-let queue = context.get_queue(&native)?;
-
-// Per-frame surface calls are marshaled to the main thread:
-core.wgpu_surface_configure_main_thread(context.surface_ptr, config_ptr)?;
-core.wgpu_surface_get_current_texture_main_thread(context.surface_ptr, surface_texture_ptr)?;
-core.wgpu_surface_present_main_thread(context.surface_ptr)?;
+let rendered = WgpuContext::create_for_wgpu_view(core, &native, wgpu_view_id)
+    .and_then(|mut context| {
+        let result = context.get_queue(&native).and_then(|queue| {
+            let frame = draw(core, context, queue);
+            // draw has released all children and retained no copies.
+            unsafe { native.release_queue(queue) };
+            frame
+        });
+        unsafe { context.release(core, &native) };
+        result
+    });
+let removed = core.remove_wgpu_view(wgpu_view_id);
+rendered.and(removed)?;
 ```
 
 </TabItem>
@@ -174,15 +237,20 @@ wgpuViewID, err := core.CreateWGPUView(electrobun.NewWGPUViewOptions(
     windowID,
     electrobun.NewRect(0, 0, 640, 420),
 ))
+if err != nil { return err }
+defer core.RemoveWGPUView(wgpuViewID)
 
 native, err := electrobun.LoadWgpuNative()
+if err != nil { return err }
+defer native.Close()
 context, err := electrobun.CreateWgpuContextForWGPUView(core, native, wgpuViewID)
+if err != nil { return err }
+defer context.Release(core, native)
 queue, err := context.GetQueue(native)
+if err != nil { return err }
+defer native.ReleaseQueue(queue)
 
-// Per-frame surface calls are marshaled to the main thread:
-_ = core.WgpuSurfaceConfigureMainThread(context.Surface, configPtr)
-_ = core.WgpuSurfaceGetCurrentTextureMainThread(context.Surface, surfaceTexturePtr)
-_, _ = core.WgpuSurfacePresentMainThread(context.Surface)
+return draw(core, context, queue)
 ```
 
 </TabItem>
@@ -191,27 +259,45 @@ _, _ = core.WgpuSurfacePresentMainThread(context.Surface)
 ```odin
 wgpu_view_options := electrobun.defaultWGPUViewOptions(window_id)
 wgpu_view_options.frame = {x = 0, y = 0, width = 640, height = 420}
-wgpu_view_id, view_err := electrobun.createWGPUView(core, wgpu_view_options)
+wgpu_view_id := electrobun.createWGPUView(core, wgpu_view_options) or_return
+defer electrobun.removeWGPUView(core, wgpu_view_id)
 
-native, native_err := electrobun.wgpuNativeLoad()
-ctx, ctx_err := electrobun.createForWgpuView(core, &native, wgpu_view_id)
+native := electrobun.wgpuNativeLoad() or_return
+defer electrobun.wgpuNativeClose(&native)
+ctx := electrobun.createForWgpuView(core, &native, wgpu_view_id) or_return
+defer electrobun.wgpuContextRelease(&ctx, core, &native)
 queue := electrobun.getQueue(ctx, &native)
+if queue == nil { return .ElectrobunCoreFailure }
+defer electrobun.releaseQueue(&native, queue)
 
-// Per-frame surface calls are marshaled to the main thread:
-_ = electrobun.wgpuSurfaceConfigureMainThread(core, ctx.surface_ptr, &config)
-_ = electrobun.wgpuSurfaceGetCurrentTextureMainThread(core, ctx.surface_ptr, &surface_texture)
-_, _ = electrobun.wgpuSurfacePresentMainThread(core, ctx.surface_ptr)
+return draw(core, ctx, queue)
 ```
 
 </TabItem>
 </Tabs>
 
-Surface configure, texture acquisition, and present must go through the
-`Core`'s main-thread-marshaled calls shown above. All other Dawn functions
-(pipelines, encoders, buffers, queue submission) are resolved by the app
-directly from the loaded Dawn library — the native SDKs do not wrap the full
-`webgpu.h` API. A WGPU view id can also come from an `<electrobun-wgpu>`
-element in a webview, sent to the main process over the bridge.
+Use the SDK's main-thread calls for surface operations inside `draw`.
+Resolve other Dawn functions for pipelines, buffers, encoding and queue
+submission from the bundled library, as in the native templates.
+
+| SDK | Configure | Acquire a texture | Present |
+| --- | --- | --- | --- |
+| Zig and Odin | `wgpuSurfaceConfigureMainThread` | `wgpuSurfaceGetCurrentTextureMainThread` | `wgpuSurfacePresentMainThread` |
+| Rust | `wgpu_surface_configure_main_thread` | `wgpu_surface_get_current_texture_main_thread` | `wgpu_surface_present_main_thread` |
+| Go | `WgpuSurfaceConfigureMainThread` | `WgpuSurfaceGetCurrentTextureMainThread` | `WgpuSurfacePresentMainThread` |
+
+Each successful queue lookup owns one reference, even when two lookups
+return the same pointer. Release each reference once. Then release the
+original context while Core, Dawn and the view are still alive. Releasing
+that value again is harmless. Copies borrow its handles and become invalid
+when the owner releases them. The Rust flock template uses `Drop` to keep
+that ordering on early returns and unwinding. Before closing the Dawn
+library, also wait for your pending native callbacks and discard any saved
+function pointers from that load.
+
+When a webview sends an `<electrobun-wgpu>` element's view ID over the bridge,
+use that ID in the context constructor and leave view creation and removal to
+the element. Stop rendering and release the context before removing it.
 
 ## Canvas Shim
 

@@ -9,27 +9,32 @@ const source = readFileSync(
 
 describe("Windows CEF lifecycle", () => {
 	test("waits for every browser to reach OnBeforeClose", () => {
-		const shutdownStart = source.indexOf("static void beginCEFShutdownOnMainThread");
-		const shutdown = source.slice(
-			shutdownStart,
-			source.indexOf("static void releaseCEFReferencesBeforeShutdown", shutdownStart),
-		);
-		const beforeCloseStart = source.indexOf(
-			"void OnBeforeClose(CefRefPtr<CefBrowser> browser) override",
-		);
-		const beforeClose = source.slice(
-			beforeCloseStart,
-			source.indexOf("private:", beforeCloseStart),
-		);
+		const shutdown = source.match(/^static void beginCEFShutdownOnMainThread\(\) \{[\s\S]*?^\}/m)?.[0] ?? "";
+		const drain = source.match(/^static bool drainCEFForShutdownOnMainThread\([\s\S]*?^\}/m)?.[0]
+			.replace(/\s+/g, " ") ?? "";
+		const pump = source.match(/^static void runCEFMessagePump\(\) \{[\s\S]*?^\}/m)?.[0] ?? "";
 
 		expect(shutdown).toContain("host->CloseBrowser(true)");
-		expect(shutdown).toContain("while ((!g_cefBrowsers.empty()");
-		expect(shutdown).toContain("g_pendingCefBrowserCreations.load() != 0");
-		expect(shutdown).toContain("CefDoMessageLoopWork()");
-		expect(beforeClose).toContain(
-			"untrackCEFBrowser(browser)",
+		expect(drain).toContain("beginCEFShutdownOnMainThread();");
+		// Shutdown must keep servicing CEF through the same reentrancy guard as
+		// the main loop until even pending creations have finished closing.
+		expect(drain).toContain(
+			"while ((!g_cefBrowsers.empty() || g_pendingCefBrowserCreations.load() != 0) && " +
+			"std::chrono::steady_clock::now() < deadline) { runCEFMessagePump();",
 		);
-		expect(beforeClose).toContain("quitCEFMessageLoopWhenDrained()");
+		expect(pump).toContain("g_cefPump.run(CefDoMessageLoopWork);");
+		expect(drain).toContain(
+			"return g_cefBrowsers.empty() && g_pendingCefBrowserCreations.load() == 0 && " +
+			"!g_cefShutdownTimedOut.load();",
+		);
+
+		const callbacks = source.match(
+			/^([ \t]*)void OnBeforeClose\(CefRefPtr<CefBrowser> browser\) override \{[\s\S]*?^\1\}/gm,
+		) ?? [];
+		expect(callbacks.length).toBeGreaterThanOrEqual(2); // Browser and DevTools.
+		for (const callback of callbacks) {
+			expect(callback).toMatch(/untrackCEFBrowser\(browser\);[\s\S]*quitCEFMessageLoopWhenDrained\(\);/);
+		}
 	});
 
 	test("tracks all browsers and has an in-loop shutdown deadline", () => {
@@ -44,7 +49,7 @@ describe("Windows CEF lifecycle", () => {
 			source.indexOf("ELECTROBUN_EXPORT void stopEventLoop", loopStart),
 		);
 
-		expect(lifeSpan).toContain("trackCEFBrowser(browser)");
+		expect(lifeSpan).toMatch(/\btrackCEFBrowser\(browser\);/);
 		expect(lifeSpan).toContain(
 			"destroyClosingCEFBrowserWindow(browser)",
 		);
@@ -75,12 +80,12 @@ describe("Windows CEF lifecycle", () => {
 			source.indexOf("ELECTROBUN_EXPORT void stopEventLoop", loopStart),
 		);
 
-		expect(loop.indexOf("drainCEFForShutdownOnMainThread")).toBeLessThan(
-			loop.indexOf("releaseCEFReferencesBeforeShutdown"),
-		);
-		expect(loop.indexOf("releaseCEFReferencesBeforeShutdown")).toBeLessThan(
-			loop.indexOf("CefShutdown()"),
-		);
+		const drain = loop.search(/const bool browsersDrained =\s*drainCEFForShutdownOnMainThread\(CEF_SHUTDOWN_TIMEOUT_MS\);/);
+		const detach = loop.indexOf("g_cefPump.detach(pumpWindow)");
+		expect(drain).toBeGreaterThan(-1);
+		expect(drain).toBeLessThan(detach);
+		expect(detach).toBeLessThan(loop.indexOf("if (browsersDrained)"));
+		expect(loop).toMatch(/if \(browsersDrained\) \{\s*releaseCEFReferencesBeforeShutdown\(\);[^}]*CefShutdown\(\);/);
 		expect(source).toContain("electrobun::partitionContextMap_().clear()");
 		expect(source).toContain("container->ReleaseCEFReferencesForShutdown()");
 		expect(source).toContain("g_retainedAbstractViews");
@@ -125,7 +130,9 @@ describe("Windows CEF lifecycle", () => {
 		expect(browserCreation).toContain('"about:blank"');
 		expect(browserCreation).toContain("MarkInitialBrowserCreationPending()");
 		expect(browserCreation).toContain("SetBrowserCreatedCallback(");
-		expect(browserCreation.indexOf("browserToWebviewMap[browser->GetIdentifier()]")).toBeLessThan(
+		const publish = browserCreation.indexOf("browserAssets.publish(browser->GetIdentifier(), readyView->assetOwner)");
+		expect(publish).toBeGreaterThanOrEqual(0);
+		expect(publish).toBeLessThan(
 			browserCreation.indexOf("readyView->setBrowser(browser)"),
 		);
 		expect(browserCreation.indexOf("view->pendingStartTransparent = startTransparent")).toBeLessThan(

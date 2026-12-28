@@ -72,7 +72,7 @@ fn bind(linker: *zw.Linker, module: []const u8, name: []const u8, comptime callb
 }
 const a = std.heap.c_allocator;
 const Runtime = ui.reactive.Runtime;
-const Item = struct { label: []const u8, action: []const u8, checked: bool = false, enabled: bool = true };
+const Item = managed_updates.TrayItem;
 var core: eb.Core = undefined;
 var paths: eb.BundlePaths = undefined;
 var guest: zw.Instance = undefined;
@@ -81,6 +81,7 @@ var scope: u32 = 0;
 var mount: ui.template.Mounter = undefined;
 var title: []const u8 = "";
 var show: []const u8 = "";
+var tray_show: []const u8 = "";
 var items: std.ArrayList(Item) = .empty;
 var window_id: u32 = 0;
 var tray_id: u32 = 0;
@@ -93,20 +94,10 @@ fn eq(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-// AssemblyScript references point past a little-endian byte length.
-// Copy strings before returning to Wasm, which may grow or reuse memory.
+const guest_string = @import("guest_string.zig");
+
 fn string(c: *Caller, offset: i32) ![]u8 {
-    const mem = c.bytes orelse return error.NoMemory;
-    const p: usize = @as(u32, @bitCast(offset));
-    if (p < 4 or p > mem.len or p % 2 != 0) return error.InvalidPointer;
-    const len = std.mem.readInt(u32, mem[p - 4 ..][0..4], .little);
-    if (len > mem.len - p or len % 2 != 0 or len > 8192) return error.InvalidString;
-    const str = try std.unicode.utf16LeToUtf8Alloc(a, @alignCast(std.mem.bytesAsSlice(u16, mem[p..][0..len])));
-    if (std.mem.indexOfScalar(u8, str, 0) != null) {
-        a.free(str);
-        return error.InvalidString;
-    }
-    return str;
+    return guest_string.owned(a, c.bytes, offset);
 }
 
 fn fail() void {
@@ -117,6 +108,7 @@ const thunder = @import("thunder.zig");
 extern fn thunderUpload(data: [*]const thunder.Vertex, count: u32) bool;
 var accepting_frame = false;
 var animated = false;
+var uses_scene_input = false;
 
 extern fn thunderCreate(data: [*]const u8, bytes: u32, indices: [*]const u32, count: u32, width: u32, height: u32) i32;
 extern fn thunderRelease(handle: i32) bool;
@@ -138,6 +130,7 @@ fn encodePass(c: *Caller, op: i32, slot: i32, ptr: i32, len: i32, x: f32, y: f32
 }
 
 fn gpuInput(_: *Caller, channel: i32) i32 {
+    if (channel == 5) return @bitCast(@as(f32, if (appearance.reducedMotion()) 1 else 0));
     const value = thunderInput(channel);
     return if (channel == 2) @intFromFloat(value) else @bitCast(value);
 }
@@ -293,7 +286,10 @@ fn menu(c: *Caller, p: i32, h: i32) void {
 
 fn checkbox(c: *Caller, p: i32, h: i32, v: i32) void {
     const label = string(c, p) catch return fail();
-    const action = string(c, h) catch return fail();
+    const action = string(c, h) catch {
+        a.free(label);
+        return fail();
+    };
     const item = Item{ .label = label, .action = action, .checked = v != 0 };
     dirty = true;
     for (items.items) |*old| if (eq(old.action, action)) {
@@ -302,7 +298,11 @@ fn checkbox(c: *Caller, p: i32, h: i32, v: i32) void {
         old.* = item;
         return;
     };
-    items.append(a, item) catch fail();
+    items.append(a, item) catch {
+        a.free(label);
+        a.free(action);
+        fail();
+    };
 }
 
 extern fn hopApplicationNames(dest: [*]u8, capacity: u32) i32;
@@ -342,9 +342,15 @@ fn openExternal(c: *Caller, p: i32) void {
 }
 
 fn storageAccess(c: *Caller, op: i32, p: i32, ptr: i32, len: i32) i32 {
-    const path = string(c, p) catch return -1;
+    const path = string(c, p) catch {
+        storage.discardListing();
+        return -1;
+    };
     defer a.free(path);
-    const bytes = destination(c, ptr, len) orelse return -1;
+    const bytes = destination(c, ptr, len) orelse {
+        storage.discardListing();
+        return -1;
+    };
     return storage.access(op, path, bytes) catch -1;
 }
 
@@ -363,6 +369,10 @@ const trays = @import("trays.zig").Trays(Caller, struct {
     pub const read = string;
     pub const output = destination;
     pub const dispatch = handleDispatch;
+    pub const post = @import("loop.zig").tryPost;
+    pub const pair = windowEvent;
+    pub const findPair = pairExport;
+    pub const running = &desktop_running;
 });
 
 const SystemHost = struct {
@@ -402,6 +412,11 @@ fn asset(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
 var window_frame: eb.Rect = .{ .x = 0, .y = 0, .width = 940, .height = 610 };
 var topmost = false;
 var translucent = false;
+var pointer_passthrough = false;
+extern fn hopEnablePointerPassthrough(window: *anyopaque, always_on_top: bool) bool;
+fn pointerPassthrough(_: *Caller, enabled: i32) void {
+    if (window_id == 0) pointer_passthrough = enabled != 0;
+}
 fn alwaysOnTop(_: *Caller, enabled: i32) void {
     topmost = enabled != 0;
 }
@@ -448,7 +463,7 @@ const WindowAction = struct {
                 if (core.isWindowFullScreen(window_id)) try core.setWindowFullScreen(window_id, false);
                 if (core.isWindowMaximized(window_id)) try core.unmaximizeWindow(window_id);
                 try core.restoreWindow(window_id);
-                try core.showWindow(window_id, true);
+                try core.showWindow(window_id, !pointer_passthrough);
             },
             .center => try core.centerWindow(window_id),
             .focus => try core.activateWindow(window_id),
@@ -501,6 +516,75 @@ fn displayRecord(d: eb.Display) [11]f64 {
 }
 
 const updates = @import("updates.zig");
+const managed_updates = @import("managed_updates.zig");
+var managed_controls = false;
+var managed_tray = false;
+var tray_command_visible = std.atomic.Value(bool).init(false);
+const update_menu_supported = switch (@import("builtin").os.tag) {
+    .macos, .windows, .linux => true,
+    else => false,
+};
+extern fn hopInstallUpdates(*anyopaque, *const fn () callconv(.c) void) bool;
+extern fn hopUpdateLabel([*:0]const u8) void;
+var update_controller: managed_updates.Controller = .{};
+var update_action_posted = std.atomic.Value(bool).init(false);
+var update_poll_posted = false;
+
+const UpdateHost = struct {
+    core: *eb.Core,
+
+    pub fn arm(_: @This()) bool {
+        if (!update_poll_posted) update_poll_posted = loop.tryPost(500, null, pollUpdate);
+        return update_poll_posted;
+    }
+    pub fn canRestart(_: @This()) bool {
+        // A secondary window may have its own close guard. Let the app
+        // close those windows itself before authorizing a restart.
+        return !quit_posted and !lifecycle.active() and quit_handler == null and !windows.hasChildren();
+    }
+    pub fn quit(_: @This()) void {
+        // The poll is already on the event thread, outside the guest.
+        deliverQuit(null);
+    }
+};
+
+fn driveUpdate(click: bool) void {
+    if (quit_posted) return;
+    const previous = update_controller.label();
+    update_controller.run(UpdateHost{ .core = &core }, click);
+    const next = update_controller.label();
+    if (update_menu_supported and !eq(previous, next)) {
+        hopUpdateLabel(next.ptr);
+        if (managed_tray) {
+            dirty = true;
+            refresh() catch std.log.warn("Could not refresh the Updates command", .{});
+        }
+    }
+}
+
+fn pollUpdate(_: ?*anyopaque) callconv(.c) void {
+    update_poll_posted = false;
+    driveUpdate(false);
+}
+
+fn openUpdates(_: ?*anyopaque) callconv(.c) void {
+    defer update_action_posted.store(false, .release);
+    driveUpdate(true);
+}
+
+// Defer modal dialogs until the native menu has returned.
+fn queueUpdates() callconv(.c) void {
+    if (update_action_posted.swap(true, .acq_rel)) return;
+    if (!loop.tryPost(0, null, openUpdates)) update_action_posted.store(false, .release);
+}
+
+fn wantsUpdates() bool {
+    if (!updates_ready) return false;
+    const bytes = read("build.json") catch return false;
+    defer a.free(bytes);
+    return managed_updates.enabled(a, bytes, &core);
+}
+
 var updates_ready = false;
 
 fn updater(c: *Caller, action: i32, operation_ptr: i32, approval_ptr: i32, ptr: i32, capacity: i32) i32 {
@@ -535,14 +619,30 @@ fn displays(c: *Caller, ptr: i32, capacity: i32, primary: i32) i32 {
 }
 
 const windows = @import("windows.zig");
+const display_commands = @import("display_commands.zig");
+const display_changes = display_commands.Changes(DesktopHost);
+const power = @import("power.zig").Power(DesktopHost);
+const appearance = @import("appearance.zig").Appearance(DesktopHost);
 const views = @import("views.zig");
 const children_ui = @import("child_ui.zig");
 var handler_names: std.ArrayList(*const []const u8) = .empty;
 
 fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
-    const payload = string(c, arg) catch return 0;
+    const payload = string(c, arg) catch {
+        // A malformed or oversized initial policy must also prevent the
+        // queued first navigation if the guest ignores the false result.
+        if (op == 24) _ = views.command(24, id, "", param);
+        return 0;
+    };
     defer a.free(payload);
     return views.command(op, id, payload, param);
+}
+fn browserViewOutput(c: *Caller, op: i32, id: i32, handler_ptr: i32, settings: i32) i32 {
+    if (!desktop_running) return if (op == 0) 0 else -2;
+    if (op == 0) return views.outputs.capabilities(id);
+    if (op == -1) return views.outputs.cancel(id);
+    const bytes: []const u8 = if (settings == 0) &.{} else destination(c, settings, 48) orelse return -5;
+    return views.outputs.request(id, op, pairName(c, handler_ptr) orelse return -5, bytes, windowEvent);
 }
 fn browserViewEvent(c: *Caller, id: i32, field: i32, ptr: i32, cap: i32) i32 {
     return views.event(id, field, destination(c, ptr, cap) orelse return 0);
@@ -558,24 +658,138 @@ fn handleDispatch(action: []const u8, handle: i32) void {
     refresh() catch |err| fatal(err);
 }
 
+fn powerCommand(c: *Caller, op: i32, arg: i32, text_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    if (op == 0) return power.snapshot(destination(c, arg, 7) orelse return -5);
+    if (op == 3) return power.release(arg);
+    const payload = string(c, text_ptr) catch return -5;
+    defer a.free(payload);
+    if (op == 2) return power.acquire(arg, payload);
+    if (op != 1) return -5;
+    return power.listen(noArgHandler(payload) catch return -5);
+}
+
+fn noArgHandler(payload: []const u8) !?[]const u8 {
+    if (payload.len == 0) return null;
+    for (handler_names.items) |item| {
+        if (eq(payload, item.*) and DesktopHost.validLaunchHandler(item.*)) return item.*;
+    }
+    return error.InvalidArgument;
+}
+
 fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
+    if (op == 33) return appearance.snapshot(destination(c, x, y) orelse return 0);
+    if (op == 24) return windows.listWindowIds(destination(c, x, y) orelse return 0);
+    if (op >= 29 and op <= 31) {
+        const len = display_commands.bufferSize(op, y) orelse return 0;
+        return display_commands.geometry(&core, op, destination(c, x, len) orelse return 0);
+    }
     const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
     defer a.free(payload);
-    return windows.command(op, handle, payload, x, y, if (op == 16 or op == 23) destination(c, x, 32) else if (op == 22) destination(c, x, 16) else null);
+    if (op == 28 or op == 34) {
+        const action = noArgHandler(payload) catch return 0;
+        if (op == 34) {
+            appearance.listen(action) catch return 0;
+        } else display_changes.listen(action) catch return 0;
+        return 1;
+    }
+    if (op >= 25 and op <= 27 and payload.len != 0 and !validPairHandler(payload)) return 0;
+    const data = switch (op) {
+        16, 23 => destination(c, x, 32),
+        22, 25 => destination(c, x, 16),
+        else => null,
+    };
+    return windows.command(op, handle, payload, x, y, data);
 }
 
 fn windowEvent(action: []const u8, handle: i32, event: i32) void {
+    _ = dispatchPair(action, handle, event);
+}
+
+fn dispatchPair(action: []const u8, handle: i32, event: i32) bool {
     ui.capi.lock();
     defer ui.capi.unlock();
     guest.setFuel(50000000);
     guest.typedFunc(fn (i32, i32) void, action).call(.{ handle, event }) catch |err| {
         std.log.err("Spark window callback {s}: {s}", .{ action, @errorName(err) });
+        return false;
+    };
+    refresh() catch |err| fatal(err);
+    return true;
+}
+
+fn pairName(c: *Caller, ptr: i32) ?[]const u8 {
+    const name = string(c, ptr) catch return null;
+    defer a.free(name);
+    return pairExport(name);
+}
+
+fn pairExport(name: []const u8) ?[]const u8 {
+    for (handler_names.items) |item| {
+        if (eq(name, item.*) and validPairHandler(item.*)) return item.*;
+    }
+    return null;
+}
+
+const file_drag = @import("file_drag.zig");
+const drags = file_drag.Drag(struct {
+    pub const backend = &core;
+    pub fn resolve(guest_id: i32) ?file_drag.Owner {
+        const owner = windows.resolve(guest_id) orelse return null;
+        const view = if (guest_id == 0)
+            (if (mounted and window_id == owner and view_id != 0) view_id else return null)
+        else
+            children_ui.mountedView(guest_id, owner) orelse return null;
+        return .{ .guest = guest_id, .window = owner, .view = view };
+    }
+    pub fn currentGuest() i32 {
+        return children_ui.current;
+    }
+    pub fn dispatch(owner: i32, name: []const u8, id: i32, result: i32) bool {
+        const previous = children_ui.current;
+        children_ui.current = owner;
+        defer children_ui.current = previous;
+        return dispatchPair(name, id, result);
+    }
+});
+
+fn fileDrag(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op >= 0 and op <= 7) return drags.enqueue(op, id, pairName(c, handler_ptr) orelse return -5, bytes);
+    return drags.access(op, id, bytes, if (op == 10) pairName(c, handler_ptr) orelse return -5 else "");
+}
+
+const saves = @import("save_as.zig");
+fn saveAs(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op != 0) return saves.command(op, id, bytes);
+    const action = pairName(c, handler_ptr) orelse return -5;
+    return saves.start(&core, saveEvent, id, bytes, action);
+}
+
+fn saveEvent(action: []const u8, id: i32, result: i32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32) void, action).call(.{ id, result }) catch |err| {
+        _ = saves.command(3, id, &.{});
+        std.log.err("Spark save callback: {s}", .{@errorName(err)});
         return;
     };
     refresh() catch |err| fatal(err);
 }
 
+fn validPairHandler(action: []const u8) bool {
+    const sig = guest.exportFuncSig(action) orelse return false;
+    if (aot) return eq(sig, "vii");
+    return sig.results.len == 0 and sig.params.len == 2 and sig.params[0] == .i32 and sig.params[1] == .i32;
+}
+
 fn windowCleanup(native: u32) void {
+    drags.close(native);
+    saves.closeWindow(native);
     if (native == window_id) window_id = 0;
     children_ui.removeForWindow(native);
     @import("views.zig").removeForWindow(native);
@@ -635,18 +849,53 @@ fn httpRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
     return @intCast(req.length);
 }
 
+// Only the local desktop guest imports this function. BrowserView messages
+// and component guests have no sidecar binding.
+const sidecars = @import("sidecars.zig");
+var desktop_running = false;
+
+fn sidecar(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, value: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op == 1) {
+        const action = string(c, value) catch return -5;
+        defer a.free(action);
+        if (guest.exportFuncSig(action) == null) return -5;
+        if (!sidecars.init(&core, sidecarEvent)) return -1;
+        return sidecars.start(bytes, action);
+    }
+    return sidecars.command(op, id, value, bytes);
+}
+
+fn sidecarEvent(action: []const u8, id: i32, event: sidecars.Event, status: i32, kind: u32, code: u32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32, i32, i32, i32) void, action).call(.{ id, @backingInt(event), status, @bitCast(kind), @bitCast(code) }) catch |err| {
+        // A trapped handler cannot drain output. Release its helper off-thread.
+        _ = sidecars.command(3, id, 0, &.{});
+        std.log.err("Spark sidecar callback: {s}", .{@errorName(err)});
+        return;
+    };
+    refresh() catch |err| fatal(err);
+}
+
 const sockets = @import("sockets.zig");
-var polling_sockets = false;
+var socket_wake = sockets.Wake{};
+var socket_stopped = std.atomic.Value(bool).init(false);
+var socket_retry = std.atomic.Value(bool).init(false);
+var checking_socket_posts = false;
+const windows_host = @import("builtin").os.tag == .windows;
 
 fn socketConnect(c: *Caller, p: i32, action: i32) i32 {
     const url = string(c, p) catch return 0;
     defer a.free(url);
     const name = string(c, action) catch return 0;
     defer a.free(name);
-    const id = sockets.connect(eb.defaultIo(), url, name);
-    if (id != 0 and !polling_sockets) {
-        polling_sockets = true;
-        loop.post(10, null, pollSockets);
+    const id = sockets.connectNotifying(eb.defaultIo(), url, name, notifySockets);
+    if (windows_host and id != 0 and !checking_socket_posts) {
+        checking_socket_posts = true;
+        loop.post(1000, null, retrySocketPosts);
     }
     return id;
 }
@@ -670,11 +919,33 @@ fn socketRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
     return @intCast(data.len);
 }
 
+fn notifySockets() void {
+    if (socket_wake.signal()) scheduleSockets();
+}
+
+fn scheduleSockets() void {
+    if (socket_stopped.load(.acquire)) return;
+    if (windows_host) {
+        // A worker must never install a Win32 timer on its own thread.
+        if (!loop.tryPost(0, null, pollSockets)) socket_retry.store(true, .release);
+    } else loop.post(0, null, pollSockets);
+}
+
+fn retrySocketPosts(_: ?*anyopaque) callconv(.c) void {
+    if (socket_stopped.load(.acquire)) return;
+    if (socket_retry.swap(false, .acq_rel)) pollSockets(null);
+    if (sockets.hasConnections() or socket_wake.begin() != 0) {
+        loop.post(1000, null, retrySocketPosts);
+    } else checking_socket_posts = false;
+}
+
 fn pollSockets(_: ?*anyopaque) callconv(.c) void {
+    if (socket_stopped.load(.acquire)) return;
+    const pending = socket_wake.begin();
     ui.capi.lock();
-    defer ui.capi.unlock();
-    polling_sockets = sockets.pump(socketEvent);
-    if (polling_sockets) loop.post(10, null, pollSockets);
+    _ = sockets.pump(socketEvent);
+    ui.capi.unlock();
+    if (socket_wake.finish(pending)) scheduleSockets();
 }
 
 fn socketEvent(action: []const u8, id: i32, event: i32) void {
@@ -688,6 +959,45 @@ fn socketEvent(action: []const u8, id: i32, event: i32) void {
 
 fn httpRelease(_: *Caller, id: i32) void {
     network.release(id);
+}
+
+// Only the local desktop guest can call these imports. The handler name
+// must be a real export, never an address retained from guest memory.
+const lifecycle = @import("lifecycle.zig").Lifecycle(struct {
+    pub const backend = &core;
+    pub const dispatch = DesktopHost.dispatch;
+    pub fn ask() bool {
+        const name = quit_handler orelse return lifecycle.approveQuit();
+        const action = a.dupe(u8, name) catch return false;
+        defer a.free(action);
+        ui.capi.lock();
+        defer ui.capi.unlock();
+        invoke(action) catch return false;
+        return true;
+    }
+});
+fn appLifecycle(c: *Caller, op: i32, ptr: i32, len: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    switch (op) {
+        0...2 => return lifecycle.login(op, destination(c, ptr, len) orelse return -5),
+        3 => {
+            if (quit_posted) return -9;
+            const json = destination(c, ptr, len) orelse return -5;
+            const name = string(c, handler_ptr) catch return -5;
+            defer a.free(name);
+            const action = for (handler_names.items) |item| {
+                if (eq(name, item.*)) break item.*;
+            } else return -5;
+            const sig = guest.exportFuncSig(action) orelse return -5;
+            if (aot) {
+                if (!eq(sig, "vi")) return -5;
+            } else if (sig.results.len != 0 or sig.params.len != 1 or sig.params[0] != .i32) return -5;
+            return lifecycle.request(json, action);
+        },
+        4 => return lifecycle.deferApproval(),
+        5 => return lifecycle.cancel(),
+        else => return -5,
+    }
 }
 
 var quit_handler: ?[]u8 = null;
@@ -706,6 +1016,7 @@ fn requestQuit(_: *Caller) void {
     requestExit();
 }
 fn deliverQuit(_: ?*anyopaque) callconv(.c) void {
+    if (lifecycle.active()) return;
     if (quit_handler) |name| {
         const action = a.dupe(u8, name) catch return fail();
         defer a.free(action);
@@ -765,7 +1076,11 @@ fn dockIcon(_: *Caller, command: i32) i32 {
     return 1;
 }
 
+var quit_posted = false;
 fn quit(_: *Caller) void {
+    if (lifecycle.approveQuit()) return;
+    lifecycle.shutdown();
+    quit_posted = true;
     loop.post(0, null, quitApp);
 }
 fn quitApp(_: ?*anyopaque) callconv(.c) void {
@@ -796,6 +1111,20 @@ fn clipboardImage(c: *Caller, write: i32, ptr: i32, capacity: i32) i32 {
     const copy = core.lib.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "clipboardCopyPNG") orelse return 0;
     return @intCast(copy(if (capacity == 0) null else bytes.ptr, bytes.len));
 }
+var images: @import("images.zig").Images = .{};
+fn nativeImage(c: *Caller, op: i32, id: i32, x: i32, y: i32, width: i32, height: i32) i32 {
+    if (!desktop_running) return -2;
+    return images.command(&core, trays.owns, c.bytes orelse return -5, op, id, x, y, width, height);
+}
+
+const rich_clipboard = @import("clipboard.zig");
+fn clipboardReadHTML(c: *Caller, ptr: i32, capacity: i32) i32 {
+    return rich_clipboard.read(&core, destination(c, ptr, capacity) orelse return -1);
+}
+fn clipboardWriteHTML(c: *Caller, html: i32, html_len: i32, text_ptr: i32, text_len: i32, png: i32, png_len: i32) i32 {
+    return rich_clipboard.write(&core, c.bytes orelse return 0, html, html_len, text_ptr, text_len, png, png_len);
+}
+
 fn clipboardClear(_: *Caller) void {
     core.clipboardClear() catch fail();
 }
@@ -820,6 +1149,12 @@ const DesktopHost = struct {
     pub const output = destination;
     pub const invalid = fail;
 
+    pub fn validLaunchHandler(name: []const u8) bool {
+        const sig = guest.exportFuncSig(name) orelse return false;
+        if (aot) return eq(sig, "v");
+        return sig.params.len == 0 and sig.results.len == 0;
+    }
+
     pub fn dispatch(name: []const u8, value: ?i32) void {
         ui.capi.lock();
         defer ui.capi.unlock();
@@ -839,6 +1174,7 @@ const DesktopHost = struct {
 };
 const desktop = @import("desktop.zig").Desktop(Caller, DesktopHost);
 const sessions = @import("sessions.zig").Sessions(Caller, DesktopHost);
+const launches = @import("launch.zig").Launch(Caller, DesktopHost, desktop);
 
 extern fn hopSampleColor(callback: *const fn (i32) callconv(.c) void) void;
 var sample_action: ?[]u8 = null;
@@ -891,19 +1227,22 @@ fn reload(_: *Caller) void {
 var mounted = false;
 fn setValue(c: *Caller, p: i32, v: i32) void {
     if (!mounted or accepting_frame) return;
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
     const id = mount.ui.doc.elementById(name);
     if (id == ui.dom.null_id) return;
-    const value = string(c, v) catch return fail();
-    defer a.free(value);
+    var input: guest_string.Temporary = .{};
+    defer input.deinit(a);
+    const value = input.decode(a, c.bytes, v) catch return fail();
     mount.ui.ix.setValue(id, value) catch fail();
 }
 
 fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
     if (!mounted or accepting_frame or dest < 0 or capacity < 0) return 0;
-    const name = string(c, p) catch return 0;
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return 0;
     const id = mount.ui.doc.elementById(name);
     if (id == ui.dom.null_id) return 0;
     const bytes = mount.ui.ix.value(id);
@@ -916,18 +1255,21 @@ fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
 // Frame exports can change reactive values outside the GPU UI event loop.
 // The outermost unlock schedules a repaint when the document changed.
 fn text(c: *Caller, p: i32, v: i32) void {
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
-    const value = string(c, v) catch return fail();
-    defer a.free(value);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
+    var input: guest_string.Temporary = .{};
+    defer input.deinit(a);
+    const value = input.decode(a, c.bytes, v) catch return fail();
     ui.capi.lock();
     defer ui.capi.unlock();
     _ = rt.defineValue(scope, name, .{ .string = value }) catch return fail();
 }
 
 fn signal(c: *Caller, p: i32, v: f64) void {
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
     ui.capi.lock();
     defer ui.capi.unlock();
     _ = rt.defineValue(scope, name, .{ .number = v }) catch return fail();
@@ -941,13 +1283,12 @@ fn abortGuest(_: *Caller, _: i32, _: i32, _: i32, _: i32) void {
 fn refresh() !void {
     if (tray_id == 0 or !dirty) return;
     const set = core.lib.lookup(*const fn (u32, [*:0]const u8) callconv(.c) void, "setTrayMenu") orelse return error.NoTrayMenu;
-    const json = try std.json.Stringify.valueAlloc(a, items.items, .{});
-    defer a.free(json);
-    const z = try std.fmt.allocPrintSentinel(a, "{s}", .{json}, 0);
-    defer a.free(z);
-    set(tray_id, z.ptr);
+    const menu_data = try managed_updates.trayMenu(a, items.items, tray_show, if (managed_tray) update_controller.label() else null);
+    defer a.free(menu_data.json);
+    tray_command_visible.store(menu_data.has_update, .release);
+    set(tray_id, menu_data.json.ptr);
     dirty = false;
-    if (smoke) std.debug.print("menu {s}\n", .{json});
+    if (smoke) std.debug.print("menu {s}\n", .{menu_data.json});
 }
 
 fn invoke(name: []const u8) !void {
@@ -964,6 +1305,7 @@ fn handler(ctx: ?*anyopaque, _: *Runtime, _: u32, _: ?*anyopaque) void {
 
 fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
     const name = std.mem.span(action);
+    if (eq(name, managed_updates.tray_action) and tray_command_visible.load(.acquire)) return queueUpdates();
     if (eq(name, "@quit")) {
         if (quit_handler != null) return requestExit();
         // The native loop schedules shutdown on this same main queue.
@@ -975,7 +1317,7 @@ fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
         // Activating a visible HWND does not restore it from the taskbar.
         if (@import("builtin").os.tag == .windows and core.isWindowMinimized(window_id))
             core.restoreWindow(window_id) catch |e| fatal(e);
-        core.showWindow(window_id, true) catch |e| fatal(e);
+        core.showWindow(window_id, !pointer_passthrough) catch |e| fatal(e);
         return;
     }
     ui.capi.lock();
@@ -985,6 +1327,7 @@ fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
 
 fn fatal(e: anyerror) noreturn {
     std.debug.print("Hop failed: {s}\n", .{@errorName(e)});
+    sidecars.abortHelpers();
     std.process.exit(1);
 }
 
@@ -993,16 +1336,29 @@ fn resource(name: []const u8) ![:0]u8 {
 }
 
 fn read(name: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), try resource(name), a, .limited(16 << 20));
+    const path = try resource(name);
+    defer a.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), path, a, .limited(16 << 20));
 }
 
 fn installTray() !void {
-    if (show.len > 0) {
-        if (title.len > 0) try items.insert(a, 0, .{ .label = show, .action = "@show" });
-        try items.append(a, .{ .label = "Quit", .action = "@quit" });
-        const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
-        tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
+    const os = @import("builtin").os.tag;
+    const label = managed_updates.trayLabel(os, managed_controls, title.len != 0 and translucent, show, trays.hasTrays());
+    if (label.len > 0) {
+        if (title.len > 0) tray_show = label;
+        const icon = try resource(if (os == .windows) "icon.ico" else "icon.png");
+        defer a.free(icon);
+        var icon_present = true;
+        if (os == .macos and managed_controls) {
+            std.Io.Dir.cwd().access(eb.defaultIo(), icon, .{}) catch {
+                icon_present = false;
+            };
+        }
+        const tooltip = try a.dupeSentinel(u8, managed_updates.trayTitle(os, managed_controls, icon_present, app_info.name), 0);
+        defer a.free(tooltip);
+        tray_id = core.symbols.create_tray(tooltip.ptr, icon.ptr, false, 22, 22, onTray);
         if (tray_id == 0 and (title.len == 0 or @import("builtin").os.tag == .macos)) return error.NoTray;
+        managed_tray = managed_controls and tray_id != 0 and (title.len == 0 or translucent);
         dirty = true;
         try refresh();
     }
@@ -1010,10 +1366,12 @@ fn installTray() !void {
 
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
+    if (uses_scene_input and animated) appearance.watchMotion();
     surfaces.init(&core);
-    windows.init(&core, windowEvent, windowCleanup);
+    windows.init(&core, windowEvent, windowCleanup, if (@import("hop_options").thunder) presenter.blurSceneInput else null);
     views.init(&core, handleDispatch);
     try invoke("start");
+    if (quit_posted and launches.forwarded) return; // Secondary callers can exit before creating a primary window.
     const tray_app = show.len != 0 or trays.hasTrays();
     if (title.len == 0 and (tray_app or windows.hasChildren())) {
         if (tray_app and last_window_override == null) try core.setExitOnLastWindowClosed(false);
@@ -1024,9 +1382,19 @@ fn launch() !void {
         return;
     }
     const frame = window_frame;
-    window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
+    window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .hidden = pointer_passthrough, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
     windows.attachPrimary(window_id);
-    if (topmost) try core.setWindowAlwaysOnTop(window_id, true);
+    if (pointer_passthrough) {
+        // Never show a click-blocking overlay if a platform lacks support.
+        const GetWindow = *const fn (u32) callconv(.c) ?*anyopaque;
+        const get = core.lib.lookup(GetWindow, "getWindowPointer") orelse return error.PointerPassthroughUnavailable;
+        const native = get(window_id) orelse return error.NoWindow;
+        if (!hopEnablePointerPassthrough(native, topmost)) return error.PointerPassthroughUnavailable;
+        try core.showWindow(window_id, false);
+    }
+    // The Win32 passthrough path sets the level without activating the overlay.
+    if (topmost and !(pointer_passthrough and @import("builtin").os.tag == .windows))
+        try core.setWindowAlwaysOnTop(window_id, true);
     view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
     // NativeWrapper queues CAMetalLayer creation on the main queue.
@@ -1039,26 +1407,41 @@ fn attach(view: ?*anyopaque) callconv(.c) void {
 }
 
 const presenter = @import("presenter.zig");
+const view_sources = @import("view_sources.zig");
 export fn thunderOverlayEnabled() bool {
     return presenter.overlay;
 }
 fn mountView(view: *anyopaque) !void {
-    const id = ui.capi.ebui_create();
-    if (id == 0 or !presenter.attach(id, view)) return error.AttachFailed;
-    if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
+    if (@import("builtin").os.tag == .linux) presenter.linux_update_menu = managed_controls;
     {
+        // Compilation uses a private document. Do both reads and compile
+        // before taking the shared UI lock or installing frame callbacks.
+        const tpl = try view_sources.compileOwned(a, try read("view.html"));
+        errdefer tpl.destroy(); // Live reactive bindings retain this template.
+        const css = try read("style.css");
+        const id = ui.capi.ebui_create();
+        if (id == 0 or !presenter.attach(id, view)) {
+            a.free(css);
+            return error.AttachFailed;
+        }
+        if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
         ui.capi.lock();
         defer ui.capi.unlock();
-        const engine = ui.capi.engine(id) orelse return error.NoUI;
-        _ = try engine.doc.addStylesheet(try read("style.css"));
-        const tpl = try ui.template.compile(a, try read("view.html"), null);
+        const engine = try view_sources.styleOwned(a, css, ui.capi.engine(id));
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
-        _ = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
-        mounted = true;
+        const instance = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
+        errdefer instance.destroy();
         try surfaces.watch(&core, window_id, view_id, id, smoke);
+        mounted = true;
     }
     try installTray();
     desktop.didMount();
+    // On macOS the default Quit action must exist before adding Updates.
+    // A transparent app with a tray uses that command. Keep Linux F10
+    // available even if this desktop does not display its tray indicator.
+    if (update_menu_supported and managed_controls and (!managed_tray or @import("builtin").os.tag == .linux)) {
+        if (!hopInstallUpdates(view, queueUpdates)) std.log.warn("Managed update menu unavailable", .{});
+    }
     std.debug.print("Hop ready\n", .{});
     if (smoke) loop.post(1000, null, testWindow);
 }
@@ -1101,7 +1484,9 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
     ui.capi.lock();
     checkView("Sparks: 0", true) catch |e| fatal(e);
     ui.capi.unlock();
-    if (!items.items[1].checked) fatal(error.Unchecked);
+    for (items.items) |item| {
+        if (eq(item.action, "toggleDark") and item.checked) break;
+    } else fatal(error.Unchecked);
     original_width = surfaces.testPanes() catch |e| fatal(e);
     core.setWindowSize(window_id, 760, 520) catch |e| fatal(e);
     loop.post(1500, null, finish);
@@ -1162,7 +1547,10 @@ pub fn main(init: std.process.Init) !void {
     var imports = try mod.imports(a);
     defer imports.deinit();
 
+    var app_owns_updates = false;
     for (imports.items) |item| {
+        if (eq(item.module, "hop") and eq(item.name, "input")) uses_scene_input = true;
+        if (managed_updates.conflicts(item.module, item.name)) app_owns_updates = true;
         if (eq(item.module, "hop") and eq(item.name, "pass")) {
             if (!@import("hop_options").thunder) return error.ProgrammablePassesUnavailable;
             presenter.overlay = true;
@@ -1189,12 +1577,16 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "httpStatus", httpStatus },
         .{ "hop", "httpRead", httpRead },
         .{ "hop", "httpRelease", httpRelease },
+        .{ "hop", "sidecar", sidecar },
         .{ "hop", "socketConnect", socketConnect },
         .{ "hop", "socketRead", socketRead },
         .{ "hop", "socketWrite", socketWrite },
         .{ "hop", "socketClose", socketClose },
         .{ "hop", "quit", quit },
         .{ "hop", "requestQuit", requestQuit },
+        .{ "hop", "appLifecycle", appLifecycle },
+        .{ "hop", "saveAs", saveAs },
+        .{ "hop", "fileDrag", fileDrag },
         .{ "hop", "onQuitRequested", onQuitRequested },
         .{ "hop", "setExitOnLastWindowClosed", exitOnLastWindow },
         .{ "hop", "buildInfo", buildInfo },
@@ -1222,6 +1614,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "scheduleTimer", desktop.scheduleTimer },
         .{ "hop", "cancelTimer", desktop.cancelTimer },
         .{ "hop", "onOpenURL", desktop.onOpenURL },
+        .{ "hop", "claimInstance", launches.claim },
+        .{ "hop", "releaseInstance", launches.releaseInstance },
+        .{ "hop", "onLaunch", launches.listen },
+        .{ "hop", "launchEventJSON", launches.payload },
         .{ "hop", "onReopen", desktop.onReopen },
         .{ "hop", "openedURL", desktop.openedURL },
         .{ "hop", "windowState", desktop.windowState },
@@ -1230,12 +1626,16 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "unregisterShortcut", desktop.unregisterShortcut },
         .{ "hop", "unregisterAllShortcuts", desktop.unregisterAllShortcuts },
         .{ "hop", "clipboardReadText", clipboardReadText },
+        .{ "hop", "nativeImage", nativeImage },
         .{ "hop", "clipboardImage", clipboardImage },
+        .{ "hop", "clipboardReadHTML", clipboardReadHTML },
+        .{ "hop", "clipboardWriteHTML", clipboardWriteHTML },
         .{ "hop", "clipboardClear", clipboardClear },
         .{ "hop", "show", showApp },
         .{ "hop", "hide", hideApp },
         .{ "hop", "alwaysOnTop", alwaysOnTop },
         .{ "hop", "transparent", transparent },
+        .{ "hop", "pointerPassthrough", pointerPassthrough },
         .{ "hop", "size", setSize },
         .{ "hop", "shortcut", desktop.shortcut },
         .{ "hop", "sampleColor", sampleColor },
@@ -1250,9 +1650,11 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "appDataPath", system_api.appDataPath },
         .{ "hop", "systemPath", system_api.systemPath },
         .{ "hop", "shellPath", system_api.shellPath },
+        .{ "hop", "powerCommand", powerCommand },
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
         .{ "hop", "createTray", trays.create },
+        .{ "hop", "trayControl", trays.control },
         .{ "hop", "trayAction", trays.action },
         .{ "hop", "trayFrame", trays.frame },
         .{ "hop", "trayEventAction", trays.eventAction },
@@ -1268,6 +1670,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "setValue", setValue },
         .{ "hop", "browserView", browserView },
         .{ "hop", "browserViewEvent", browserViewEvent },
+        .{ "hop", "browserViewOutput", browserViewOutput },
         .{ "hop", "navigate", navigate },
         .{ "hop", "back", back },
         .{ "hop", "forward", forward },
@@ -1292,16 +1695,43 @@ pub fn main(init: std.process.Init) !void {
         try handler_names.append(a, &item.name);
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
+    managed_controls = update_menu_supported and !app_owns_updates and wantsUpdates();
     loop.post(0, null, begin);
+    // Keep decoded identity and version from one bounded read alive through
+    // the event loop. In particular, escaped strings belong to the parser.
+    var metadata = std.heap.ArenaAllocator.init(a);
+    defer metadata.deinit();
     if (launched) {
-        const info = try eb.resolveAppInfoFromBundle(a, &paths);
-        app_info = info.borrowed();
-        const metadata = try read("version.json");
-        defer a.free(metadata);
-        const parsed = try std.json.parseFromSlice(struct { version: []const u8 = "" }, a, metadata, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        app_version = try a.dupe(u8, parsed.value.version);
+        const path = try resource("version.json");
+        defer a.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), path, a, .limited(1 << 20));
+        defer a.free(bytes);
+        const info = try std.json.parseFromSliceLeaky(struct {
+            identifier: []const u8,
+            name: []const u8,
+            channel: []const u8,
+            version: []const u8 = "",
+        }, metadata.allocator(), bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        app_info = .{ .identifier = info.identifier, .name = info.name, .channel = info.channel };
+        app_version = info.version;
     }
+    launches.configure(app_info, args[first..]);
+    defer launches.shutdown();
+    defer lifecycle.shutdown();
+    defer saves.shutdown();
+    defer views.outputs.shutdown();
+    defer drags.shutdown();
+    defer display_changes.listen(null) catch {};
+    defer images.shutdown();
+    defer power.shutdown();
+    defer appearance.shutdown();
     storage.configure(app_info);
+    defer storage.shutdown();
+    defer desktop.shutdownPicker();
+    defer system_api.shutdownPicker();
+    defer socket_stopped.store(true, .release);
+    desktop_running = true;
+    defer sidecars.shutdown();
+    defer desktop_running = false;
     try core.runMainThread(app_info);
 }

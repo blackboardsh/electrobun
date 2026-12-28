@@ -40,8 +40,10 @@ test("diagnostic uses repository pins and the full suite's exact native harness 
   assert.deepEqual(identity, { platform: "win32", arch: "arm64", bun: BUN_VERSION });
   assert.equal(calls[2].command, process.execPath);
   assert.deepEqual(calls[2].args, ["scripts/run-bun-test.js",
-    "src/shared/native-cpp-harness.test.ts", "src/shared/cef-response-filter.test.ts", "src/shared/menu-commands.test.ts"]);
-  assert.equal(nativeHarnessTests.length, 3);
+    "src/shared/native-cpp-harness.test.ts", "src/shared/cef-response-filter.test.ts", "src/shared/menu-commands.test.ts",
+    "src/shared/ui-ime.test.ts", "src/shared/windows-save-as.test.ts", "src/shared/windows-secret.test.ts",
+    "src/shared/windows-power.test.ts", "src/shared/windows-tray.test.ts"]);
+  assert.equal(nativeHarnessTests.length, 8);
   for (const call of calls) {
     assert.equal(call.options.env.HUTCH_RUNTIME, "bun");
     assert.equal(call.options.env.HUTCH_NO_UPDATE_CHECK, "1");
@@ -111,9 +113,23 @@ test("manual workflow selects both native Windows hosts and needs no SDK build o
   assert.match(workflow, /uses: \.\/\.github\/actions\/install-hutch\n\s+with:\n\s+channel: canary/);
   assert.deepEqual([...workflow.matchAll(/^\s+run: (?!\|)(.+)$/gm)].map(match => match[1]), [
     "node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs",
+    "node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs",
     "node scripts/test-windows-native-harness.mjs",
+    "node scripts/test-windows-ui-native.js",
   ]);
   assert.doesNotMatch(workflow, /submodules:|actions\/cache@|npm (?:ci|install)|build\.ts|dev:matrix|setup-zig|msvc-dev-cmd/);
   assert.match(workflow, /name: Retain native harness diagnostics\n\s+if: always\(\)/);
   assert.match(workflow, /path: \$\{\{ runner.temp \}\}\/electrobun-native-harness\/\*\*/);
+});
+
+test("the diagnostic installs a temporary test certificate only with both signing opt-ins", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/windows-native-harness.yml", import.meta.url), "utf8");
+  const guard = workflow.match(/name: Test Windows signing certificate lifecycle\n\s+if: (.+)/)?.[1];
+  assert.ok(guard);
+  for (const signing of [false, true]) {
+    for (const enabled of ["", "0", "1"]) {
+      const allowed = runInNewContext(guard, { inputs: { signing }, vars: { ELECTROBUN_WINDOWS_SIGNING_TESTS: enabled } });
+      assert.equal(allowed, signing && enabled === "1");
+    }
+  }
 });

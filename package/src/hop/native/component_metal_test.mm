@@ -3,17 +3,41 @@
 //   python3 shader.py "$out"
 //   xcrun clang++ -std=c++20 -fobjc-arc -I"$out" -framework Cocoa -framework Metal -framework QuartzCore component_metal_test.mm -o "$out/test"
 //   "$out/test"
-#include "component_metal.h"
+#include "component_presenter.mm"
+#include "component_opacity_test.h"
+
+// Host just the Spark UI bridge. The scene view is never mounted here.
+@protocol SparkHostView
+@property (readonly) NSView *nsView;
+@end
+static struct { __weak NSView *rootUI; } scenes[33];
+static void *sceneViews[33];
+static void releaseScene(void *) { abort(); }
+static unsigned uiFrames;
+#include "presenter.mm"
 
 @interface TestLayer : CAMetalLayer
 @property(nonatomic,strong) id<MTLTexture> result;
+@property(nonatomic) unsigned acquisitions;
+@property(nonatomic) BOOL unavailable;
 @end
 @implementation TestLayer
 -(id<CAMetalDrawable>)nextDrawable {
+    self.acquisitions++;
+    if (self.unavailable) return nil;
     auto d=[super nextDrawable];
     self.result=d.texture;
     return d;
 }
+@end
+
+// The queue and drawable are valid, but texture creation through the layer's
+// nil device returns nil. Exercise failure without exhausting system memory.
+@interface MissingUploadLayer : CAMetalLayer
+@property(nonatomic,strong) id<CAMetalDrawable> drawable;
+@end
+@implementation MissingUploadLayer
+-(id<CAMetalDrawable>)nextDrawable { return self.drawable; }
 @end
 
 // Read the drawable, not the backing texture. This also checks that the
@@ -30,8 +54,185 @@ static NSData *readback(MetalUI &m, TestLayer *layer) {
     return cmd.error ? nil : [NSData dataWithBytes:frame.contents length:w*h*4];
 }
 
+// Drive both native bridges through a real layer, withholding selected
+// drawables. A retry must never acquire again during the failed frame.
+static int checkDrawableRecovery(id<MTLDevice> device, bool sdk) {
+    constexpr unsigned slot=1, side=256;
+    MetalUI &m=sdk ? presenters[slot] : uiSurfaces[slot];
+    ComponentBitmap &grid=sdk ? bitmaps[slot] : uiBitmaps[slot];
+    auto layer=[TestLayer layer];
+    layer.frame=CGRectMake(0,0,side,side);
+    layer.device=device;
+    layer.framebufferOnly=NO;
+    m.uiLayer=layer;
+    if (!m.initMetalUI()) return 35;
+    uint8_t pixels[side*side*4]={};
+    const uint32_t dirty[][4]={{0,0,1,1}};
+    float red[56]={};
+    red[2]=red[3]=red[42]=red[43]=side;
+    red[4]=red[5]=-1; red[6]=red[7]=1e6;
+    red[12]=red[15]=red[32]=red[35]=1;
+    auto software=[&] { return sdk ? componentMetalSoftware(&m) : thunderUISoftware(slot); };
+    auto present=[&](bool invalid=false) {
+        const uint32_t bad[][2]={{0,3}};
+        return sdk ? componentMetalRender(&m,side,side,1,red,sizeof red,false,nullptr,0,invalid?bad:nullptr,invalid)
+                   : thunderUIMetalRender(slot,side,side,1,red,sizeof red,nullptr,0,invalid?bad:nullptr,invalid);
+    };
+    auto tile=[&] {
+        return sdk ? componentMetalRasterRegions(&m,side,side,pixels,sizeof pixels,dirty,1)
+                   : thunderUIBitmapRegions(slot,side,side,pixels,sizeof pixels,dirty,1);
+    };
+    auto raster=[&] {
+        return sdk ? componentMetalRender(&m,side,side,1,pixels,sizeof pixels,true,nullptr,0,nullptr,0)
+                   : thunderUIRender(slot,side,side,1,pixels,sizeof pixels,true);
+    };
+    auto close=[&] { if (sdk) componentMetalDestroy(&m); else thunderUIRelease(slot); };
+
+    layer.unavailable=YES;
+    if (software() || present()) return 36;
+    auto bitmap=m.uiBitmap;
+    for (int i=0;i<8;++i) if (!software()) return 37;
+    if (tile()!=sizeof pixels || software() || layer.acquisitions!=1) return 38;
+    if (present() || !tile() || !software() || !tile() || software() || layer.acquisitions!=2) return 39;
+    if (bitmap.superlayer!=layer || bitmap.sublayers.count!=4 || !grid.tiles) return 40;
+
+    // Acquire, then fail during encoding. Keep the old tiles until commit.
+    layer.unavailable=NO;
+    @autoreleasepool {
+        if (present(true) || m.uiBitmap!=bitmap || bitmap.superlayer!=layer || !grid.tiles) return 41;
+    }
+    if (!present() || m.uiBitmap || bitmap.superlayer || grid.tiles || grid.sparse) return 42;
+    const uint8_t bgra[]={0,0,255,255};
+    auto frame=readback(m,layer);
+    if (frame.length!=sizeof pixels || memcmp(frame.bytes,bgra,4)) return 43;
+
+    // A second outage at identical dimensions needs a fresh, complete grid.
+    layer.unavailable=YES;
+    if (present() || tile()!=sizeof pixels || m.uiBitmap==bitmap || software()) return 44;
+    if (sdk ? m.uiBitmap.sublayers.count!=4 : !m.uiBitmap.contents) return 45;
+    const auto before=layer.acquisitions;
+    if (!raster() || layer.acquisitions!=before) return 46;
+    layer.unavailable=NO;
+    if (!present() || m.uiBitmap) return 47;
+
+    // Persistent loss probes at 1,2,4,8,16,32,64,96. No extra polling.
+    layer.unavailable=YES;
+    const auto start=layer.acquisitions;
+    // The initial failure can also occur during an unsupported-frame upload.
+    if (!raster() || !m.uiBitmap || layer.acquisitions!=start+1) return 54;
+    for (int i=1;i<96;++i) @autoreleasepool {
+        if (!software() && present()) return 48;
+        if (!software() || !tile()) return 49;
+    }
+    if (layer.acquisitions!=start+8) return 50;
+    bitmap=m.uiBitmap;
+    close();
+    if (m.uiLayer || m.uiBitmap || bitmap.superlayer || grid.tiles) return 51;
+
+    // Reuse the slot in the same state as forced or unavailable software.
+    m.uiLayer=layer;
+    m.uiBitmap=bitmapLayer(layer);
+    layer.unavailable=NO;
+    for (int i=0;i<34;++i) @autoreleasepool {
+        if (!software() || !tile() || present()) return 52;
+    }
+    if (layer.acquisitions!=start+8) return 53;
+    close();
+    return 0;
+}
+
+static int checkBitmapFailure(MetalUI &m, TestLayer *layer) {
+    uint8_t pixels[64*64*4] = {};
+    for (size_t i=0; i<sizeof(pixels); i+=4) pixels[i]=pixels[i+3]=255;
+    const auto before=m.frames;
+    @autoreleasepool {
+        auto missing=[MissingUploadLayer layer];
+        missing.device=nil;
+        missing.drawable=[layer nextDrawable];
+        if (!missing.drawable || missing.device) return 26;
+        m.uiLayer=missing;
+        bool ok=m.thunderUIRender(64,64,1,pixels,sizeof(pixels),true);
+        m.uiLayer=layer;
+        if (ok || m.frames!=before || m.uiBitmap) return 27;
+    }
+    // A failed bitmap upload must not poison later submissions.
+    if (!m.thunderUIRender(64,64,1,pixels,sizeof(pixels),true) || m.frames!=before+1) return 28;
+    auto actual=readback(m,layer);
+    const uint8_t red[]={0,0,255,255};
+    if (!actual || memcmp(actual.bytes,red,sizeof red)!=0) return 29;
+    return 0;
+}
+
+// Compare the folded image parameters emitted by gpu.zig with the original
+// full-size opacity layer, including the intermediate UNORM rounding.
+static int compareImageOpacity(MetalUI &m, TestLayer *layer) {
+    uint8_t texels[]={128,0,0,128, 0,192,0,192, 0,0,255,255, 0,0,0,0};
+    const uintptr_t images[][6]={{1,2,1,2,2,(uintptr_t)texels}};
+    const uint32_t ops[][2]={{1,1},{2,0}};
+    for (int i=0;i<4;++i) @autoreleasepool {
+        float p[3][56]={};
+        for (auto &r:p) {
+            r[2]=r[3]=r[6]=r[7]=64;
+            r[32]=r[35]=1;
+            r[42]=r[43]=64;
+        }
+        p[0][15]=1; // black
+        auto &img=p[1];
+        img[38]=6;
+        img[28]=.75f;
+        img[29]=i%2;
+        img[54]=img[55]=1;
+        img[8]=img[9]=img[10]=img[11]=11.5f;
+        p[2][38]=7;
+        p[2][28]=i<2 ? .5f : .0625f;
+        if (!m.thunderUIRender(64,64,1,p,sizeof(p),false,images,1,ops,2) || !m.layers[0]) return 30;
+        auto expected=readback(m,layer);
+        img[30]=img[28];
+        img[31]=p[2][28];
+        img[28]*=img[31];
+        if (!m.thunderUIRender(64,64,1,p,2*sizeof(*p),false,images,1) || m.layers[0]) return 31;
+        auto actual=readback(m,layer);
+        if (expected.length!=64*64*4 || actual.length!=expected.length) return 32;
+        const auto *a=static_cast<const uint8_t *>(actual.bytes);
+        const auto *b=static_cast<const uint8_t *>(expected.bytes);
+        if (!b[(16*64+16)*4+2] || b[2]) return 33; // visible image and clear rounded corner
+        for (NSUInteger j=0;j<expected.length;++j) if (abs(a[j]-b[j])>1) return 34;
+    }
+    return 0;
+}
+
+// Compare the two encodings at fractional edges on clear and opaque backgrounds.
+// HOP_UI_METAL_TIMING=1 repeats each variant at desktop size. Use the stream
+// and frame ranges to match GPU timestamps, excluding readback and first use.
+static int compareRectOpacity(MetalUI &m, TestLayer *layer) {
+    const unsigned w=m.timingID ? 1280 : 64, h=m.timingID ? 720 : 64;
+    const unsigned repeats=m.timingID ? 8 : 1;
+    for (unsigned i=0;i<RectOpacityScene::cases;++i) @autoreleasepool {
+        RectOpacityScene scene(i,w,h);
+        auto draw=[&]() {
+            if (m.timingID) fprintf(stderr,"rect-opacity stream=%u case=%u folded=%d frames=%u..%u\n",
+                                    m.timingID,i,!scene.layerCount,m.frames+1,m.frames+repeats);
+            for (unsigned k=0;k<repeats;++k) @autoreleasepool {
+                if (!m.thunderUIRender(w,h,1,scene.prim,scene.bytes,false,nullptr,0,
+                                       scene.layerCount ? scene.ops : nullptr,scene.layerCount)) return false;
+            }
+            return true;
+        };
+        if (!draw() || !m.layers[0]) return 55;
+        auto expected=readback(m,layer);
+        scene.fold();
+        if (!draw() || m.layers[0]) return 56;
+        auto actual=readback(m,layer);
+        if (expected.length!=w*h*4 || actual.length!=expected.length) return 57;
+        const auto *a=static_cast<const uint8_t *>(actual.bytes);
+        const auto *b=static_cast<const uint8_t *>(expected.bytes);
+        if (!scene.matches(b,a,2)) return 58; // BGRA8 drawable
+    }
+    return 0;
+}
+
 static int compareRetained(id<MTLDevice> device) {
-    MetalUI m{}, ref{};
+    MetalUI &m = uiSurfaces[0], ref{};
     MetalUI *presenters[]={&m,&ref};
     for (MetalUI *ui : presenters) {
         auto layer=[TestLayer layer];
@@ -70,8 +271,12 @@ static int compareRetained(id<MTLDevice> device) {
             ref.history={}; // always render a full frame
             for (MetalUI *ui : presenters) {
                 ui->thunderAtlas(2,0,0,256,1,lut);
-                if (!ui->thunderUIRender(p[0][2],128,1,p,sizeof(p),false,images,1,ops,2)) return false;
             }
+            // Compare Spark's primary slot with direct full-frame component rendering.
+            const unsigned before = uiFrames;
+            if (!thunderUIMetalRender(0,p[0][2],128,1,p,sizeof(p),images,1,ops,2) ||
+                uiFrames != before+1 ||
+                !ref.thunderUIRender(p[0][2],128,1,p,sizeof(p),false,images,1,ops,2)) return false;
             auto actual=readback(m,(TestLayer *)m.uiLayer);
             auto expected=readback(ref,(TestLayer *)ref.uiLayer);
             if (!!m.history.texture!=retained || ![actual isEqualToData:expected] ||
@@ -110,7 +315,8 @@ static int compareRetained(id<MTLDevice> device) {
     if (!compare(true)) return 23;
     p[0][15]=.5;
     if (!compare(false)) return 24;
-    m.thunderUIRelease();
+    thunderUIRelease(0);
+    if (uiFrames) return 25;
     ref.thunderUIRelease();
     return 0;
 }
@@ -184,7 +390,12 @@ int main() {
         if (!m.layers[0] || m.layers[1]) return 8;
         // The retained texture must be released after dismissing the scrim.
         if (!m.thunderUIRender(64,64,1,scene,sizeof(scene),false) || m.layers[0]) return 9;
+        if (int code=checkBitmapFailure(m,layer)) return code;
+        if (int code=compareImageOpacity(m,layer)) return code;
+        if (int code=compareRectOpacity(m,layer)) return code;
         m.thunderUIRelease();
+        if (int code=checkDrawableRecovery(layer.device,false)) return code;
+        if (int code=checkDrawableRecovery(layer.device,true)) return code;
         return compareRetained(layer.device);
     }
 }

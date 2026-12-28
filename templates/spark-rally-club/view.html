@@ -1,0 +1,13 @@
+<main>
+  <gpuview id="court"></gpuview>
+  <div class="bar">
+    <div class="modes">
+      <button class:active={solo} onclick={onePlayer}>Solo</button>
+      <button class:active={duo} onclick={twoPlayers}>2 players</button>
+    </div>
+    <button class:hidden={duo} onclick={difficulty}>{level}</button>
+    <span class="hint">{hint}</span>
+    <button onclick={toggle}>{action}</button>
+    <button onclick={reset}>Reset</button>
+  </div>
+</main>

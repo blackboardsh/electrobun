@@ -216,7 +216,58 @@ select a path. Every option is optional; current defaults allow files,
 directories, and multiple selections. In Zig and Odin, `openFileDialogPaths`
 returns a parsed path list (release it with `freeDialogPaths`); Rust and Go
 return the raw JSON array string from `open_file_dialog` / `OpenFileDialog`.
-None of the native SDKs currently exposes a save dialog.
+
+## Save As
+
+Call `Utils.saveAs` in the trusted Bun or Cottontail main process with
+the ID of the live `BrowserWindow` or `GpuWindow` that owns the dialog.
+The OS prompts before replacing an existing file. A successful selection
+returns an absolute path. The app still needs to write the data and
+handle any errors.
+
+```ts
+import { Utils, type BrowserWindow } from "electrobun/main";
+
+async function chooseReportPath(owner: BrowserWindow, signal?: AbortSignal) {
+  const result = await Utils.saveAs({
+    windowId: owner.id,
+    filename: "report.csv",
+    extensions: ["csv"],
+    signal,
+  });
+  if (result.status === "cancelled") return null;
+  if (result.status !== "ok") throw new Error("Save As failed (" + result.status + ")");
+  return result.path;
+}
+```
+
+- `filename` is a suggested name without directories. Set `folder` to
+  an absolute starting directory if needed. Supply up to 32 extension
+  hints without leading dots. Check the chosen filename before writing.
+- Dismissing the dialog or aborting while it is pending returns
+  `cancelled`. A selection that already completed wins the race.
+  Closing the owner can return `invalid_handle`. Allow only one active
+  dialog per owner and handle `would_block` if another is already open.
+- Linux requires a GTK owner. A raw X11 window used by CEF returns
+  `unavailable`. Older builds can also lack the dialog.
+- Keep the path in the trusted process. A file may change between the
+  prompt and the write. Recheck the destination before replacing data.
+  For a new file, use exclusive creation to avoid an unexpected overwrite.
+
+Native SDKs start the dialog asynchronously. Keep the request until you
+read a terminal result. Cancel a pending request before releasing it.
+A wake can arrive before the start call returns, so schedule the read on
+the owning event loop. Avoid waiting on the UI thread.
+
+| SDK | Start | Read | Cancel and release |
+| --- | --- | --- | --- |
+| Zig and Odin | `saveAs` | `readSaveAs` | `cancelSaveAs`, `releaseSaveAs` |
+| Rust | `save_as` | `request.read()` | `request.cancel()`, `request.release()` |
+| Go | `SaveAs` | `request.Read()` | `request.Cancel()`, `request.Release()` |
+
+[Spark's Save As API](/electrobun/guides/spark-storage/#save-a-new-file)
+gives the guest a write handle for a new file. For native file drops and
+outgoing drags, see [WGPU views](/electrobun/apis/webgpu/#drag-and-drop-files).
 
 ## Message boxes
 
@@ -476,12 +527,26 @@ Windows routes balloon clicks while the transient icon is active, for up
 to 30 seconds. Linux needs a notification service with action support.
 `Utils.notificationCapabilities.clickEvents` and
 `Utils.notificationCapabilities.foregroundPresentation` report whether these
-features are implemented on the current platform, rather than whether the user
-has granted permission. The additional options and callback helpers above are
-available in TypeScript. For Spark, see
-[Handle notification clicks](/electrobun/guides/spark-system/#handle-notification-clicks).
+features are implemented on the current platform. OS permission is separate.
+
+Native SDKs also expose options and a process-wide click handler. Set the
+handler before showing the notification and detach it before shutdown.
+Copy borrowed click JSON before returning from a native callback if you
+need it later.
+
+| SDK | Submit options | Register or detach |
+| --- | --- | --- |
+| Zig and Odin | `showNotificationWithOptions` | `setNotificationHandler` |
+| Rust | `show_notification_with_options_json` | `set_notification_handler` |
+| Go | `ShowNotificationWithOptions` | `SetNotificationHandler` |
+
+For Spark, see [Handle notification clicks](/electrobun/guides/spark-system/#handle-notification-clicks).
 
 ## Clipboard
+
+Use [multi-format clipboard access](/electrobun/apis/desktop/#copy-and-paste-multiple-formats)
+to copy HTML with a text fallback, publish a file list or handle explicit
+read and write statuses. The single-format helpers below remain available.
 
 <Tabs syncKey="runtime">
 <TabItem label="Cottontail">
@@ -492,8 +557,10 @@ import { Utils } from "electrobun/main";
 Utils.clipboardWriteText("Hello from Electrobun");
 const text = Utils.clipboardReadText();
 
-const png = new Uint8Array();
-Utils.clipboardWriteImage(png);
+// Pass encoded PNG data when copying an image.
+function copyImage(png: Uint8Array) {
+  Utils.clipboardWriteImage(png);
+}
 const image = Utils.clipboardReadImage();
 
 const formats = Utils.clipboardAvailableFormats();
@@ -513,8 +580,10 @@ import { Utils } from "electrobun/main";
 Utils.clipboardWriteText("Hello from Electrobun");
 const text = Utils.clipboardReadText();
 
-const png = new Uint8Array();
-Utils.clipboardWriteImage(png);
+// Pass encoded PNG data when copying an image.
+function copyImage(png: Uint8Array) {
+  Utils.clipboardWriteImage(png);
+}
 const image = Utils.clipboardReadImage();
 
 const formats = Utils.clipboardAvailableFormats();
@@ -572,13 +641,21 @@ _ = electrobun.clipboardClear(core)
 </TabItem>
 </Tabs>
 
-Image methods read and write PNG bytes. Reads return `null` when the requested
-clipboard representation is unavailable.
+The image methods use encoded PNG bytes. In TypeScript,
+`Utils.clipboardReadImage()` returns `null` if no image is available.
+The four native SDKs below accept up to 16 MiB per PNG with these
+single-format helpers. Check for an
+absent image or an error, especially if another app changed the clipboard
+during a read.
 
-<Aside type="note">
-`clipboardWriteImage` and `clipboardReadImage` are TypeScript-only; the native
-SDKs expose text read/write, clear, and the available-formats list (as CSV).
-</Aside>
+| SDK | Read | Write | Ownership of a successful read |
+| --- | --- | --- | --- |
+| Zig | `clipboardReadPNG` | `clipboardWritePNG` | Free the slice with `core.allocator.free(png)`. |
+| Rust | `clipboard_read_png` | `clipboard_write_png` | The returned `Vec<u8>` belongs to the caller. |
+| Go | `ClipboardReadPNG` | `ClipboardWritePNG` | Check the error and presence flag before using the Go byte slice. |
+| Odin | `clipboardReadPNG` | `clipboardWritePNG` | Call `delete(png, core.allocator)`. |
+
+See also [Spark clipboard images](/electrobun/guides/spark-desktop/#clipboard-images).
 
 ## Dock icon
 

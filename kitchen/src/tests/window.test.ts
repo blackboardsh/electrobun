@@ -1058,6 +1058,13 @@ export const windowTests = [
       expect(Math.abs(newFrame.width - 500)).toBeLessThan(50);
       expect(Math.abs(newFrame.height - 400)).toBeLessThan(50);
 
+      const bounds = win.window.getContentBounds();
+      if (!bounds) throw new Error("No content bounds after setFrame");
+      expect(bounds.x).toBe(0);
+      expect(bounds.y).toBe(0);
+      expect(Number.isFinite(bounds.width) && bounds.width > 0).toBe(true);
+      expect(Number.isFinite(bounds.height) && bounds.height > 0).toBe(true);
+
       log("Window frame updated successfully");
     },
   }),

@@ -2794,6 +2794,12 @@ fn runWindowSetFrameTest(state: *AppState) !void {
     });
 
     try waitForWindowSize(state, window_id, 640, 480, 0);
+    const bounds = try state.core.getWindowContentBounds(window_id);
+    if (bounds.x != 0 or bounds.y != 0 or !(bounds.width > 0 and bounds.height > 0) or
+        !std.math.isFinite(bounds.width) or !std.math.isFinite(bounds.height))
+    {
+        return error.InvalidWindowContentBounds;
+    }
 }
 
 fn runWindowGetFrameTest(state: *AppState) !void {
@@ -3850,13 +3856,20 @@ fn runWgpuAdapterContextDeviceTest(state: *AppState) !void {
     var native = try electrobun.WgpuNative.load(state.allocator);
     defer native.close();
 
-    const context = try electrobun.WgpuContext.createForWgpuView(state.core, &native, wgpu_view_id);
-    if (context.instance_ptr == null or context.surface_ptr == null or context.device_ptr == null) {
-        return error.WgpuContextMissingPointers;
-    }
+    // Recreate on the same view. Retiring a context must leave its view live.
+    for (0..2) |_| {
+        var context = try electrobun.WgpuContext.createForWgpuView(state.core, &native, wgpu_view_id);
+        defer context.release(state.core, &native);
+        if (context.view_ptr == null or context.instance_ptr == null or context.surface_ptr == null or
+            context.adapter_ptr == null or context.device_ptr == null)
+            return error.WgpuContextMissingPointers;
 
-    if (context.getQueue(&native) == null) {
-        return error.WgpuQueueMissing;
+        const queue = context.getQueue(&native) orelse return error.WgpuQueueMissing;
+        native.releaseQueue(queue);
+        context.release(state.core, &native);
+        if (context.view_ptr != null or context.instance_ptr != null or context.surface_ptr != null or
+            context.adapter_ptr != null or context.device_ptr != null or context.getQueue(&native) != null)
+            return error.WgpuContextStillLive;
     }
 }
 
@@ -3895,6 +3908,34 @@ fn runUtilsClipboardRoundTripTest(state: *AppState) !void {
     if (!std.mem.eql(u8, read_text.?, test_text)) {
         return error.ClipboardRoundTripMismatch;
     }
+
+    const disposable = getEnvVarOwned(state.allocator, "ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return,
+        else => return err,
+    };
+    defer state.allocator.free(disposable);
+    if (!std.mem.eql(u8, disposable, "1")) return;
+
+    // The OS may re-encode the PNG. Check the two opaque pixels after decoding.
+    const png = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+        0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    try state.core.clipboardWritePNG(&png);
+    const read_png = (try state.core.clipboardReadPNG()) orelse return error.MissingClipboardPNG;
+    defer state.core.allocator.free(read_png);
+    if (!std.mem.startsWith(u8, read_png, png[0..8])) return error.InvalidClipboardPNG;
+    const image = try state.core.decodeImage(read_png, .{});
+    defer image.release() catch {};
+    const info = try image.info();
+    if (info.width != 2 or info.height != 1) return error.ClipboardPNGSizeMismatch;
+    const pixels = try image.copy(.rgba);
+    defer state.core.allocator.free(pixels);
+    if (!std.mem.eql(u8, pixels, &.{ 255, 0, 0, 255, 0, 0, 255, 255 })) return error.ClipboardPNGPixelsMismatch;
 }
 
 fn runUtilsClipboardAvailableFormatsTest(state: *AppState) !void {

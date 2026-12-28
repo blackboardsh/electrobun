@@ -7,58 +7,47 @@
 #ifndef ELECTROBUN_NAVIGATION_RULES_H
 #define ELECTROBUN_NAVIGATION_RULES_H
 
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "glob_match.h"
 
 namespace electrobun {
 
-// Represents a single navigation rule
-// Rules starting with "^" are block rules (inverts the match)
-struct NavigationRule {
-    std::string pattern;
-    bool isBlockRule;
-
-    NavigationRule(const std::string& ruleString) {
-        if (!ruleString.empty() && ruleString[0] == '^') {
-            isBlockRule = true;
-            pattern = ruleString.substr(1);
-        } else {
-            isBlockRule = false;
-            pattern = ruleString;
-        }
+// Preserve the legacy Windows and Linux serialized rule spelling, including
+// JSON escapes. macOS decodes these with NSJSONSerialization instead.
+// Validation belongs to Core and the SDK, before the wrapper receives rules.
+inline void setSerializedNavigationRules(std::vector<std::string>& rules, const char* json) {
+    rules.clear();
+    if (!json) return;
+    std::string_view input(json);
+    auto pos = input.find('[');
+    if (pos == std::string_view::npos) return;
+    while ((pos = input.find('"', pos + 1)) != std::string_view::npos) {
+        const auto start = ++pos;
+        while (pos < input.size() && (input[pos] != '"' || input[pos - 1] == '\\')) ++pos;
+        if (pos == input.size()) break;
+        rules.emplace_back(input.substr(start, pos - start));
     }
-};
+}
 
-// Check if a URL should be allowed based on navigation rules
-// Uses "last match wins" semantics
-// Returns true if navigation should be allowed, false if blocked
-//
-// Rules are processed in order:
-// - Normal rules (no ^ prefix): if URL matches, allow navigation
-// - Block rules (^ prefix): if URL matches, block navigation
-// - Last matching rule determines the outcome
-// - If no rules match, returns defaultAllow
+// No match leaves the decision to an earlier rule. A leading ^ blocks.
+inline std::optional<bool> navigationDecision(std::string_view rule, std::string_view url) {
+    const bool block = !rule.empty() && rule.front() == '^';
+    if (block) rule.remove_prefix(1);
+    if (globMatch(rule, url)) return !block;
+    return std::nullopt;
+}
+
+// Last match wins, so walk backwards and stop at the first hit.
 inline bool checkNavigationRulesForUrl(const std::vector<std::string>& rules,
-                                       const std::string& url,
+                                       std::string_view url,
                                        bool defaultAllow = true) {
-    bool shouldAllow = defaultAllow;
-    bool anyMatch = false;
-
-    for (const auto& ruleString : rules) {
-        if (ruleString.empty()) continue;
-
-        NavigationRule rule(ruleString);
-
-        if (globMatch(rule.pattern, url)) {
-            anyMatch = true;
-            // If it's a block rule, matching means we should NOT allow
-            // If it's a normal rule, matching means we SHOULD allow
-            shouldAllow = !rule.isBlockRule;
-        }
+    for (auto it = rules.rbegin(); it != rules.rend(); ++it) {
+        if (auto decision = navigationDecision(*it, url)) return *decision;
     }
-
-    return shouldAllow;
+    return defaultAllow;
 }
 
 // Overload that takes a comma-separated rules string

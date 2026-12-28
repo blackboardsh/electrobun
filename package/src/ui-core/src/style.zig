@@ -25,6 +25,7 @@ const Selector = sel_mod.Selector;
 const Compound = sel_mod.Compound;
 const Declaration = props.Declaration;
 const PropId = props.PropId;
+const running_play_states: []const props.AnimationPlayState = &.{.running};
 
 pub const ua_css = @embedFile("ua.css");
 
@@ -236,6 +237,9 @@ pub const Style = struct {
     // animation
     transitions: []const props.Transition = &.{},
     animations: []const props.Animation = &.{},
+    // Keep the winning list intact for explicit inheritance, including values
+    // beyond this element's animation count. Null means use the shorthand.
+    animation_play_states: ?*const []const props.AnimationPlayState = null,
     // misc
     app_region: props.AppRegion = .none,
     resize: props.Resize = .none,
@@ -1288,7 +1292,7 @@ pub fn applyDeclsTo(e: *Engine, doc: *Document, id: NodeId, base: *const Style, 
     inline for (.{ Computer.Pass.font, Computer.Pass.rest }) |pass| {
         for (decls) |*d| try c.applyDecl(d, pass);
     }
-    c.finish();
+    try c.finish();
     return c.s;
 }
 
@@ -1340,7 +1344,7 @@ const Computer = struct {
             for (inline_decls) |*d| if (d.important) try c.applyDecl(d, pass);
             if (pass == .custom) try c.finishCustoms();
         }
-        c.finish();
+        try c.finish();
         return c.s;
     }
 
@@ -1383,7 +1387,7 @@ const Computer = struct {
         if (d.value == .raw) {
             const substituted = (try c.substitute(d.value.raw, 0)) orelse {
                 // invalid at computed-value time: behaves as unset
-                for (longhandsOrSelf(d.prop)) |lp| c.applyKeyword(lp, .unset);
+                for (longhandsOrSelf(d.prop)) |lp| try c.applyKeyword(lp, .unset);
                 return;
             };
             // Only computed values outlive this pass. Keeping temporary
@@ -1398,7 +1402,7 @@ const Computer = struct {
             props.parseDeclarationInto(c.arena, scratch, name, toks.items[0 .. toks.items.len - 1], substituted, d.important, &list) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Invalid => {
-                    for (longhandsOrSelf(d.prop)) |lp| c.applyKeyword(lp, .unset);
+                    for (longhandsOrSelf(d.prop)) |lp| try c.applyKeyword(lp, .unset);
                     return;
                 },
             };
@@ -1523,7 +1527,7 @@ const Computer = struct {
         };
     }
 
-    fn applyKeyword(c: *Computer, p: PropId, k: props.Keyword) void {
+    fn applyKeyword(c: *Computer, p: PropId, k: props.Keyword) Allocator.Error!void {
         const inherit = switch (k) {
             .inherit => true,
             .initial => false,
@@ -1537,6 +1541,21 @@ const Computer = struct {
             };
         }
         const src: *const Style = if (inherit) (c.parent orelse &default_style) else &initial_style;
+        if (p == .animation_play_state) {
+            // An inherited shorthand contributes only its play states.
+            if (src.animation_play_states) |states| {
+                c.s.animation_play_states = states;
+            } else if (src.animations.len == 0) {
+                c.s.animation_play_states = &running_play_states;
+            } else {
+                const list = try c.arena.alloc(props.AnimationPlayState, src.animations.len);
+                for (list, src.animations) |*state, animation| state.* = animation.play_state;
+                const states = try c.arena.create([]const props.AnimationPlayState);
+                states.* = list;
+                c.s.animation_play_states = states;
+            }
+            return;
+        }
         copyProp(&c.s, src, p);
         switch (p) {
             .border_top_color => c.border_cc[0] = !inherit,
@@ -1554,7 +1573,7 @@ const Computer = struct {
         if (v == .keyword) {
             switch (v.keyword) {
                 .initial, .inherit, .unset, .revert => {
-                    for (longhandsOrSelf(d.prop)) |lp| c.applyKeyword(lp, v.keyword);
+                    for (longhandsOrSelf(d.prop)) |lp| try c.applyKeyword(lp, v.keyword);
                     return;
                 },
                 else => {},
@@ -1718,7 +1737,11 @@ const Computer = struct {
             .transition_duration => c.t_durs = v.times,
             .transition_delay => c.t_delays = v.times,
             .transition_timing_function => c.t_timings = v.timings,
-            .animation => s.animations = v.animations,
+            .animation => {
+                s.animations = v.animations;
+                s.animation_play_states = null;
+            },
+            .animation_play_state => s.animation_play_states = v.animation_play_states,
             .app_region => s.app_region = @fromBackingInt(@intCast(v.enum_val)),
             .resize => s.resize = @fromBackingInt(@intCast(v.enum_val)),
             .scroll_behavior => s.scroll_behavior = @fromBackingInt(@intCast(v.enum_val)),
@@ -1833,13 +1856,25 @@ const Computer = struct {
         return out.items;
     }
 
-    fn finish(c: *Computer) void {
+    fn finish(c: *Computer) Allocator.Error!void {
         const s = &c.s;
         for (0..4) |i| if (c.border_cc[i]) {
             s.border_color[i] = s.color;
         };
         if (c.outline_cc) s.outline_color = s.color;
         if (c.deco_cc) s.text_decoration_color = s.color;
+        // Stylesheet animation lists are shared. Copy once, only when the
+        // final longhand actually changes a state, never during frame ticks.
+        if (s.animation_play_states) |stored| {
+            const states = stored.*;
+            for (s.animations, 0..) |animation, i| {
+                if (animation.play_state == states[i % states.len]) continue;
+                const list = try c.arena.dupe(props.Animation, s.animations);
+                for (list[i..], i..) |*item, j| item.play_state = states[j % states.len];
+                s.animations = list;
+                break;
+            }
+        }
         // assemble transitions from longhand lists (lists repeat to the longest)
         if (c.t_props) |tp| {
             if (tp.len > 0) {
@@ -2087,7 +2122,10 @@ fn copyProp(dst: *Style, src: *const Style, p: PropId) void {
         .list_style_type => dst.list_style_type = src.list_style_type,
         .content => dst.content = src.content,
         .transition_property, .transition_duration, .transition_delay, .transition_timing_function, .transition => dst.transitions = src.transitions,
-        .animation => dst.animations = src.animations,
+        .animation => {
+            dst.animations = src.animations;
+            dst.animation_play_states = src.animation_play_states;
+        },
         .app_region => dst.app_region = src.app_region,
         .resize => dst.resize = src.resize,
         .scroll_behavior => dst.scroll_behavior = src.scroll_behavior,
@@ -2192,6 +2230,66 @@ test "cascade, specificity, inheritance" {
     const missing = t.styleOf(".missing");
     try std.testing.expect(missing.width == .auto);
     try std.testing.expectEqual(@as(f32, 33), missing.height.len.px);
+}
+
+fn expectPlayStates(s: *const Style, expected: []const props.AnimationPlayState) !void {
+    try std.testing.expectEqual(expected.len, s.animations.len);
+    for (s.animations, expected) |animation, state| try std.testing.expectEqual(state, animation.play_state);
+}
+
+test "animation-play-state cascades over a shared shorthand without mutating other elements" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\  div { animation: fade 2s linear infinite, slide 3s, spin 1s; }
+        \\  #toggle { --modes: PAUSED, running; animation-play-state: var(--modes); }
+        \\  #reset { animation-play-state: paused; animation: spin 1s; }
+        \\  #strong { animation-play-state: paused !important; }
+        \\  #bad { animation-play-state: paused; animation-play-state: running,;
+        \\         animation-play-state: running paused; animation-play-state: running, unknown; }
+        \\  #initial { animation: spin 2s paused; animation-play-state: initial; }
+        \\  #missing { animation: spin 2s paused; animation-play-state: var(--missing); }
+        \\</style>
+        \\<div id="toggle"></div><div id="plain"></div><div id="bad"></div>
+        \\<div id="reset"></div><div id="strong" style="animation: slide 2s"></div>
+        \\<div id="initial"></div><div id="missing"></div>
+    );
+    defer t.deinit();
+    const toggle = t.styleOf("#toggle");
+    try expectPlayStates(toggle, &.{ .paused, .running, .paused });
+    try std.testing.expectEqualStrings("slide", toggle.animations[1].name);
+    try std.testing.expectEqual(@as(f32, 3), toggle.animations[1].duration);
+    try expectPlayStates(t.styleOf("#plain"), &.{ .running, .running, .running });
+    try expectPlayStates(t.styleOf("#reset"), &.{.running});
+    try expectPlayStates(t.styleOf("#strong"), &.{.paused});
+    try expectPlayStates(t.styleOf("#bad"), &.{ .paused, .paused, .paused });
+    try expectPlayStates(t.styleOf("#initial"), &.{.running});
+    try expectPlayStates(t.styleOf("#missing"), &.{.running});
+    try t.doc.setAttribute(t.doc.elementById("toggle"), "style", "animation-play-state: running");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(t.styleOf("#toggle").animations.ptr == t.styleOf("#plain").animations.ptr);
+}
+
+test "animation-play-state inherits the original list even when the parent has fewer animations" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\  #parent { animation: fade 1s; animation-play-state: paused, running; }
+        \\  span { animation: one 1s, two 2s, three 3s; }
+        \\  #child { animation-play-state: inherit; }
+        \\</style>
+        \\<div id="parent"><span id="child"></span><span id="sibling"></span></div>
+    );
+    defer t.deinit();
+    try expectPlayStates(t.styleOf("#child"), &.{ .paused, .running, .paused });
+    try expectPlayStates(t.styleOf("#sibling"), &.{ .running, .running, .running });
+    const parent = t.doc.elementById("parent");
+    try t.doc.setAttribute(parent, "style", "animation: fade 1s running, spin 2s paused");
+    _ = try t.engine.update(t.doc);
+    try expectPlayStates(t.styleOf("#child"), &.{ .running, .paused, .running });
+    try std.testing.expectEqualStrings("three", t.styleOf("#child").animations[2].name);
+    try t.doc.setAttribute(parent, "style", "animation: none; animation-play-state: paused");
+    _ = try t.engine.update(t.doc);
+    try expectPlayStates(t.styleOf("#parent"), &.{});
+    try expectPlayStates(t.styleOf("#child"), &.{ .paused, .paused, .paused });
 }
 
 test "dynamic restyle and state" {

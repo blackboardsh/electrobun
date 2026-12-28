@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: '24.22.1'
           package-manager-cache: false
-      - run: node --test .github/actions/managed-compiler/cache.test.mjs .github/actions/vendor-compiler/archive.test.mjs
+      - run: node --test .github/actions/managed-compiler/cache.test.mjs .github/actions/vendor-compiler/archive.test.mjs .github/actions/windows-arm-desktop-python/cache.test.mjs
       - uses: ./.github/actions/vendor-compiler
         with:
           seed: 'true'
@@ -40,5 +40,9 @@ jobs:
           channel: canary
       - if: inputs.vendor_only != true
         uses: ./.github/actions/managed-compiler
+        with:
+          seed: 'true'
+      - if: inputs.vendor_only != true && matrix.runner == 'windows-11-arm' && runner.environment == 'github-hosted'
+        uses: ./.github/actions/windows-arm-desktop-python
         with:
           seed: 'true'

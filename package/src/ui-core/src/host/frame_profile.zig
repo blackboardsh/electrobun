@@ -96,3 +96,80 @@ test "draw time is aggregate wall time and max, separate from actual submissions
     try std.testing.expectEqual(1, c.cpu_samples);
     try std.testing.expectEqual(1, c.cpu + c.gpu);
 }
+
+/// Deadline state for one attached view. Native alarms never retain a view
+/// or slot pointer. A late wake only processes deadlines which are due now.
+pub const Deadlines = struct {
+    caret: ?f64 = null,
+    interval: ?f64 = null,
+
+    pub fn next(d: Deadlines) ?f64 {
+        if (d.interval) |start| return @min(start + 1, d.caret orelse (start + 1));
+        return d.caret;
+    }
+
+    pub fn schedule(d: *Deadlines, now: f64, blink_ms: ?u32, profile: bool) bool {
+        const before = d.next();
+        if (profile and d.interval == null) d.interval = now;
+        // Input can restart the blink clock. The pending alarm can safely
+        // check again then, without resetting a native timer on each key.
+        if (blink_ms) |ms| {
+            if (d.caret == null) d.caret = now + @as(f64, @floatFromInt(ms)) / 1000;
+        } else d.caret = null;
+        return d.next() != before;
+    }
+
+    pub fn takeCaret(d: *Deadlines, now: f64) bool {
+        if (now < (d.caret orelse return false)) return false;
+        d.caret = null;
+        return true;
+    }
+
+    // After an active interval, report one idle interval and stop.
+    pub fn takeInterval(d: *Deadlines, now: f64, active: bool) ?f64 {
+        const start = d.interval orelse return null;
+        if (now < start + 1) return null;
+        d.interval = if (active) now else null;
+        return now - start;
+    }
+};
+
+test "a caret wake rechecks the blink clock after typing and cannot target a replaced view" {
+    var d: Deadlines = .{};
+    try std.testing.expect(!d.schedule(0, null, false));
+    try std.testing.expect(d.schedule(0, 500, false));
+    try std.testing.expect(!d.schedule(0.25, 500, false));
+    try std.testing.expect(d.takeCaret(0.5));
+    try std.testing.expect(d.schedule(0.5, 250, false));
+    try std.testing.expectEqual(0.75, d.next().?);
+    // Blur, detach, and reuse the same presenter slot before the wake.
+    try std.testing.expect(d.schedule(0.6, null, false));
+    try std.testing.expectEqual(null, d.next());
+    d = .{};
+    try std.testing.expect(d.schedule(0.625, 500, true));
+    try std.testing.expect(!d.takeCaret(0.75));
+    try std.testing.expect(d.takeCaret(1.125));
+    try std.testing.expect(!d.takeCaret(1.125));
+    try std.testing.expectEqual(null, d.takeInterval(1.125, true));
+    try std.testing.expectEqual(1, d.takeInterval(1.625, true).?);
+    try std.testing.expectEqual(1, d.takeInterval(2.625, false).?);
+    try std.testing.expectEqual(null, d.next());
+}
+
+extern "kernel32" fn GetCurrentThread() callconv(.winapi) *anyopaque;
+extern "kernel32" fn GetThreadTimes(*anyopaque, *u64, *u64, *u64, *u64) callconv(.winapi) c_int;
+
+pub fn threadTime() ?f64 {
+    if (@import("builtin").os.tag == .windows) {
+        // FILETIME is a pair of little-endian DWORDs, in 100 ns units.
+        var creation: u64 = undefined;
+        var exit: u64 = undefined;
+        var kernel: u64 = undefined;
+        var user: u64 = undefined;
+        if (GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user) == 0) return null;
+        return @as(f64, @floatFromInt(kernel + user)) * 1e-7;
+    }
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return null;
+    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
+}

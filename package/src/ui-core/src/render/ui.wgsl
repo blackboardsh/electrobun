@@ -126,7 +126,12 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
   switch kind {
     case 0u: { // rect
       let d = sdRoundRect(lp, p.rect, p.radii) * s;
-      color = p.color * clamp(0.5 - d, 0.0, 1.0);
+      let coverage = clamp(0.5 - d, 0.0, 1.0);
+      if (p.params.w > 0.0) {
+        // The former RGBA8 group stored the clipped, antialiased fill.
+        return unpack4x8unorm(pack4x8unorm((p.c1 * coverage) * cov)) * p.params.w;
+      }
+      color = p.color * coverage;
     }
     case 1u: { // border
       let w = p.params;

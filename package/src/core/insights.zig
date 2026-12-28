@@ -96,7 +96,7 @@ pub const Reporter = struct {
     last_real_ms: i64,
     last_snapshot_ms: i64,
     dirty: bool = false,
-    flush_requested: bool = true,
+    idle_wake: Io.Event = .unset,
     future: ?Io.Future(void) = null,
     stopped: std.atomic.Value(bool) = .init(false),
     // Injectable transport is private to same-file tests.
@@ -197,6 +197,7 @@ pub const Reporter = struct {
     /// network acknowledgement; the final duration snapshot remains on disk.
     pub fn stop(self: *Reporter) void {
         if (self.stopped.swap(true, .acq_rel)) return;
+        self.idle_wake.set(self.io);
         if (self.future) |*future| future.cancel(self.io);
         self.future = null;
         self.mutex.lockUncancelable(self.io);
@@ -290,6 +291,7 @@ pub const Reporter = struct {
         if (allowed) self.beginSession() catch {};
         self.dirty = true;
         self.persist() catch {};
+        if (allowed) self.idle_wake.set(self.io);
     }
 
     pub fn flush(self: *Reporter) void {
@@ -300,7 +302,6 @@ pub const Reporter = struct {
             self.checkpoint(self.last_real_ms) catch {};
         }
         self.persist() catch {};
-        self.flush_requested = true;
     }
 
     fn rotateSession(self: *Reporter) void {
@@ -613,6 +614,9 @@ pub const Reporter = struct {
 
     fn persist(self: *Reporter) !void {
         if (!self.dirty) return;
+        // A synchronous write (including identify while opted out) may have
+        // failed while the worker was parked. Keep retrying on its normal timer.
+        errdefer if (!self.enabled) self.idle_wake.set(self.io);
         const state = try std.json.Stringify.valueAlloc(self.allocator, Stored{
             .installationId = &self.installation_id,
             .userId = self.user_id,
@@ -734,8 +738,17 @@ pub const Reporter = struct {
             }
             // flush() persists data but must not bypass failure backoff or a
             // server's Retry-After deadline, including after process restarts.
-            self.flush_requested = false;
             const persisted = if (self.persist()) |_| true else |_| false;
+            if (!self.enabled and persisted and self.queue.items.len == 0) {
+                // No session clock, pending delivery, or local write. Only this
+                // worker resets the event, under the lock shared with opt-in and
+                // persistence. A signal before wait() therefore stays latched.
+                self.idle_wake.reset();
+                self.mutex.unlock(self.io);
+                if (self.stopped.load(.acquire)) return;
+                self.idle_wake.wait(self.io) catch return;
+                continue;
+            }
             const pending = if (persisted and now >= next_send and Io.Clock.real.now(self.io).toMilliseconds() >= self.retry_after_ms)
                 self.batch() catch null
             else
@@ -1918,6 +1931,82 @@ const SuccessfulTransport = struct {
         return .{};
     }
 };
+
+fn waitForIdleWorker(reporter: *Reporter) !void {
+    for (0..500) |_| {
+        if (@atomicLoad(Io.Event, &reporter.idle_wake, .acquire) == .waiting) return;
+        try Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+    }
+    return error.InsightsWorkerDidNotPark;
+}
+
+test "disabled worker parks, resumes on consent and parks again after opt out" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const a = std.testing.allocator;
+    const path = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var options = fixtureOptions(path);
+    options.enabled = null;
+    var transport: SuccessfulTransport = .{};
+    var reporter = try Reporter.init(a, std.testing.io, options);
+    defer reporter.deinit();
+    reporter.send_context = &transport;
+    reporter.send_fn = SuccessfulTransport.send;
+    try reporter.start();
+    try waitForIdleWorker(&reporter);
+    reporter.flush();
+    try reporter.identify("local-user");
+    reporter.setEnabled(false);
+    try std.testing.expect(@atomicLoad(Io.Event, &reporter.idle_wake, .acquire) == .waiting);
+    try std.testing.expectEqual(0, transport.calls.load(.acquire));
+
+    reporter.setEnabled(true);
+    for (0..500) |_| {
+        if (transport.calls.load(.acquire) > 0) break;
+        try Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(1, transport.calls.load(.acquire));
+    reporter.setEnabled(false);
+    try waitForIdleWorker(&reporter);
+    reporter.stop();
+    try std.testing.expect(reporter.future == null and !reporter.session_active);
+    try std.testing.expectEqual(0, reporter.queue.items.len);
+    try std.testing.expectEqual(1, transport.calls.load(.acquire));
+}
+
+test "disabled worker retries a failed consent write before parking again" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const a = std.testing.allocator;
+    const path = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var options = fixtureOptions(path);
+    options.enabled = false;
+    const missing = try std.fs.path.join(a, &.{ path, "missing", "identity.json" });
+    defer a.free(missing);
+    var reporter = try Reporter.init(a, std.testing.io, options);
+    defer reporter.deinit();
+    try reporter.start();
+    try waitForIdleWorker(&reporter);
+
+    // Target a missing directory to make the synchronous write fail. Restore
+    // the path without flushing, so only the worker can repair the state.
+    reporter.mutex.lockUncancelable(reporter.io);
+    const original = reporter.state_path;
+    reporter.state_path = missing;
+    reporter.mutex.unlock(reporter.io);
+    reporter.setEnabled(false);
+    reporter.mutex.lockUncancelable(reporter.io);
+    reporter.state_path = original;
+    reporter.mutex.unlock(reporter.io);
+    try waitForIdleWorker(&reporter);
+    const bytes = try spool_storage.read(a, std.testing.io, original, 4096);
+    defer a.free(bytes);
+    const saved = try std.json.parseFromSlice(Stored, a, bytes, .{});
+    defer saved.deinit();
+    try std.testing.expect(saved.value.enabled == false);
+}
 
 test "worker checkpoints and explicit flush persist duration without periodic network delivery" {
     var temp = std.testing.tmpDir(.{});

@@ -104,6 +104,13 @@ function software(canvas) {
   }
 }
 
+// Keep all renderers on the same Key mask as electrobun/thunder.
+const keyMask = {
+  ArrowLeft: 1, ArrowRight: 2, ArrowUp: 4, ArrowDown: 8, ' ': 16,
+  w: 32, a: 64, s: 128, d: 256, q: 512, e: 1024, Shift: 2048,
+  o: 4096, l: 8192, g: 16384, r: 32768, n: 65536,
+}
+
 export function thunder(host, graphics, tick, passes = false) {
   let canvas = document.createElement('canvas'), renderer
   if (passes) renderer = fullscreen(canvas)
@@ -117,14 +124,13 @@ export function thunder(host, graphics, tick, passes = false) {
   if (!renderer) renderer = software(canvas)
   canvas.style.cssText = 'width:100%;height:100%;display:block'
   host.append(canvas)
+  if (!tick) return renderer
   let frame, last = 0, dx = 0, dy = 0, drag
   let pointerX = 0, pointerY = 0, keys = 0
+  let pressX = 0, pressY = 0
   const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')
-  const keyMask = { ArrowLeft: 1, ArrowRight: 2, ArrowUp: 4, ArrowDown: 8, ' ': 16 }
   let pressedKeys = 0, wheel = 0, secondary = false, press = false, secondaryPress = false
   if (passes) {
-    Object.assign(keyMask, { w:32, a:64, s:128, d:256, q:512, e:1024, Shift:2048,
-      o:4096, l:8192, g:16384, r:32768, n:65536 })
     host.onwheel = e => {
       e.preventDefault()
       e.stopPropagation()
@@ -134,16 +140,27 @@ export function thunder(host, graphics, tick, passes = false) {
   }
   host.tabIndex = 0
   host.onkeydown = host.onkeyup = e => {
-    if (e.type === 'keydown' && (e.metaKey || e.ctrlKey)) return
+    const down = e.type === 'keydown'
+    if (down && (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey ||
+        (e.target && e.target !== host))) return
     const bit = keyMask[e.key.length === 1 ? e.key.toLowerCase() : e.key]
-    if (!bit) return
-    if (passes && e.type === 'keydown' && !e.repeat) pressedKeys |= bit
-    keys = e.type === 'keydown' ? keys | bit : keys & ~bit
+    if (typeof bit !== 'number' || ((!down || e.repeat) && !(keys & bit))) return
+    if (down && !(keys & bit)) pressedKeys |= bit
+    keys = down ? keys | bit : keys & ~bit
+    if (bit === keyMask.Shift) return
     e.preventDefault()
     e.stopPropagation()
   }
-  host.onblur = () => { keys = pressedKeys = 0; drag = null; secondary = press = secondaryPress = false }
+  function reset() {
+    dx = dy = wheel = keys = pressedKeys = 0
+    drag = null
+    secondary = press = secondaryPress = false
+  }
+  host.onblur = reset
+  const owner = host.ownerDocument?.defaultView
+  owner?.addEventListener('blur', reset)
   function track(e) {
+    if (drag && e.pointerId !== drag.pointerId) return
     const rect = host.getBoundingClientRect?.()
     if (rect?.width && rect.height) {
       pointerX = 2*(e.clientX - rect.left)/rect.width - 1
@@ -156,14 +173,14 @@ export function thunder(host, graphics, tick, passes = false) {
   host.style.touchAction = 'none'
   host.onpointerdown = e => {
     if (drag || (e.button !== 0 && !(passes && e.button === 2))) return
-    if (passes) {
-      secondary = e.button === 2 || e.altKey
-      press = true
-      secondaryPress = secondary
-    }
     track(e)
     host.focus?.({ preventScroll: true })
     host.setPointerCapture(e.pointerId)
+    press = true
+    pressX = pointerX
+    pressY = pointerY
+    secondary = passes && (e.button === 2 || e.altKey)
+    secondaryPress = secondary
     drag = e
   }
   host.onpointermove = e => {
@@ -174,25 +191,47 @@ export function thunder(host, graphics, tick, passes = false) {
     dy += e.clientY - drag.clientY
     drag = e
   }
-  host.onpointerup = host.onlostpointercapture = host.onpointercancel = () => { drag = null; secondary = false }
+  function releasePointer(e, cancelled) {
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return
+    if (cancelled) {
+      dx = dy = 0
+      press = secondaryPress = false
+    }
+    drag = null
+    secondary = false
+  }
+  host.onpointerup = e => releasePointer(e, false)
+  host.onlostpointercapture = host.onpointercancel = e => releasePointer(e, true)
   function animate(now) {
     frame = requestAnimationFrame(animate)
     const w = host.clientWidth, h = host.clientHeight
-    if (!w || !h || host.closest('[inert]')) return
+    if (!w || !h) return reset()
+    if (host.closest('[inert]')) {
+      // A click-through desktop panel still animates, without owning input.
+      // A disabled ancestor outside that panel still suspends the scene.
+      reset()
+      if (host.closest('[inert]:not(.spark-pointer-passthrough)')) return
+    }
     const scale = Math.min(devicePixelRatio, passes ? Math.sqrt(1e6/(w*h)) : 2, 2048 / Math.max(w,h))
     const width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale))
     if (width !== canvas.width) canvas.width = width
     if (height !== canvas.height) canvas.height = height
-    if (tick(Math.min(passes ? .1 : .05,(now-last)/1000), w/h, dx, dy, +(!!drag || press), pointerX, pointerY, keys | pressedKeys, w, h, +!!reducedMotion?.matches, width, height, wheel, +(secondary || secondaryPress))) {
+    // A busy worker can reject several frames. Deliver even a complete tap
+    // at its original position once the guest accepts the next input sample.
+    const tap = press && !drag
+    if (tick(Math.min(passes ? .1 : .05,(now-last)/1000), w/h, dx, dy, +(!!drag || press),
+        tap ? pressX : pointerX, tap ? pressY : pointerY, keys | pressedKeys, w, h,
+        +!!reducedMotion?.matches, width, height, wheel, +(secondary || secondaryPress))) {
       last = now
       dx = dy = wheel = pressedKeys = 0
       press = secondaryPress = false
     }
   }
-  if (tick) frame = requestAnimationFrame(animate)
+  frame = requestAnimationFrame(animate)
   return {
     draw: renderer.draw,
     dispose() {
+      owner?.removeEventListener('blur', reset)
       desktop?.removeEventListener('pointermove', track, true)
       cancelAnimationFrame(frame)
       renderer.dispose()

@@ -1516,6 +1516,53 @@ test "native prepare rejects a symlink request and unmatched integrity metadata"
     }
 }
 
+test "delta preparation adds a sidecar only to the staged application" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try TestServer.init();
+    defer server.deinit();
+    const base = try server.baseUrl(a);
+    defer a.free(base);
+    var fixture = try TestFixture.init(base);
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+
+    const resources = if (builtin.os.tag == .macos) "Contents/Resources" else "Resources";
+    const executable = if (builtin.os.tag == .windows) "reader/tool.exe" else "reader/tool";
+    const manifest = try std.json.Stringify.valueAlloc(arena, .{
+        .schemaVersion = 1,
+        .target = try std.fmt.allocPrint(arena, "{s}-{s}", .{ nativePlatform(), nativeArch() }),
+        .sidecars = .{ .reader = .{ .runtime = "binary", .executable = executable, .launch = .{ .allowArgs = false, .env = &[_][]const u8{} } } },
+    }, .{});
+    const path = try std.fmt.allocPrint(arena, "{s}/{s}/sidecars", .{ fixture.root_name, resources });
+    var extra: Io.Writer.Allocating = .init(arena);
+    try testTarEntry(&extra.writer, path, '5', "");
+    try testTarEntry(&extra.writer, try std.fmt.allocPrint(arena, "{s}/reader", .{path}), '5', "");
+    try testTarEntry(&extra.writer, try std.fmt.allocPrint(arena, "{s}/sidecars.json", .{path}), '0', manifest);
+    try testTarEntry(&extra.writer, try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, executable }), '0', "helper bytes");
+    try extra.writer.splatByteAll(0, 1024);
+    fixture.new_tar = try std.mem.concat(arena, u8, &.{ fixture.new_tar[0 .. fixture.new_tar.len - 1024], extra.written() });
+    fixture.request.tar_size = fixture.new_tar.len;
+    fixture.request.tar_sha256 = try arena.dupe(u8, &sha256(fixture.new_tar));
+    try fixture.writeRequest();
+
+    server.responses = &.{.{
+        .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }),
+        .body = try testDiffPatch(arena, fixture.old_tar, fixture.new_tar),
+    }};
+    var serving = try io.concurrent(TestServer.serveAndClose, .{&server});
+    defer serving.cancel(io) catch {};
+    try run(a, io, &fixture.environment, fixture.request_path);
+    try serving.await(io);
+    try fixture.expectPrepared();
+    const installed = try std.fs.path.join(arena, &.{ fixture.request.app_bundle_path, resources, "sidecars" });
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, installed, .{}));
+    var staged = try Io.Dir.openDirAbsolute(io, try std.fs.path.join(arena, &.{ fixture.stage_path, path }), .{});
+    defer staged.close(io);
+    try std.testing.expectEqualStrings(manifest, try readFile(arena, io, staged, "sidecars.json", 4096));
+    try std.testing.expectEqualStrings("helper bytes", try readFile(arena, io, staged, executable, 32));
+}
+
 test "native preparation follows patches through an intermediate staged app" {
     const a = std.testing.allocator;
     const io = std.testing.io;

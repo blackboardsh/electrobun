@@ -162,12 +162,16 @@ export async function mountSpark(host,{instantiate,guest,runtime,css,init,effect
     send('viewport','',String(h))
   })
   try{
+    // A reduced-motion frame may have no scheduled successor. Wake only the
+    // renderer, which samples the current preference just before painting.
+    motion.addEventListener?.('change',surface.invalidate)
     init?.(app,app.workspace(),schedule)
     observer.observe(surface.root)
     frame()
   }catch(e){dispose();throw e}
   function dispose(){
     stopped=true
+    motion.removeEventListener?.('change',surface.invalidate)
     clearTimeout(blink)
     observer.disconnect()
     for(const timer of timers)clearTimeout(timer)

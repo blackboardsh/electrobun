@@ -50,14 +50,63 @@ static bool ownsFocus(HWND child, HWND window) {
     HWND focus = keyboardFocus(window);
     return focus == child || (child && IsChild(child, focus));
 }
+// Thread-local focus does not imply foreground access. Diagnose the actual
+// desktop of the UI thread without switching desktops, attaching input queues
+// or reading another window's title. A failed query is distinct from FALSE.
+static void reportDesktop() {
+    DWORD session = 0;
+    const BOOL haveSession = ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    USEROBJECTFLAGS flags{};
+    const BOOL haveFlags = GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS,
+                                                     &flags, sizeof(flags), nullptr);
+    const DWORD uiThread = GetWindowThreadProcessId(commandWindow, nullptr);
+    const HDESK desktop = GetThreadDesktop(uiThread);
+    BOOL receivesInput = FALSE;
+    const BOOL haveInput = desktop && GetUserObjectInformationW(desktop, UOI_IO,
+                                                                &receivesInput, sizeof(receivesInput), nullptr);
+    const DWORD inputError = haveInput ? 0 : GetLastError();
+    const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    const DWORD openError = input ? 0 : GetLastError();
+    if (input) CloseDesktop(input);
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    GetStartupInfoW(&startup);
+    LASTINPUTINFO last{sizeof(last)};
+    DWORD lockMs = 0;
+    const bool haveLock = SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &lockMs, 0) &&
+                          GetLastInputInfo(&last);
+    HWND foreground = GetForegroundWindow();
+    DWORD owner = 0;
+    if (foreground) GetWindowThreadProcessId(foreground, &owner);
+    std::fprintf(stderr, "Focus desktop: pid=%lu uiThread=%lu session=%lu consoleSession=%lu "
+                "stationVisible=%d receivesInput=%d inputQueryError=%lu openInputDesktopError=%lu "
+                "startupShow=%d foreground=%p foregroundPid=%lu shell=%d foregroundTimeoutExpired=%d\n",
+                GetCurrentProcessId(), uiThread, haveSession ? session : MAXDWORD, WTSGetActiveConsoleSessionId(),
+                haveFlags ? int((flags.dwFlags & WSF_VISIBLE) != 0) : -1, haveInput ? int(!!receivesInput) : -1,
+                inputError, openError, (startup.dwFlags & STARTF_USESHOWWINDOW) ? int(startup.wShowWindow) : -1,
+                foreground, owner, int(foreground && foreground == GetShellWindow()),
+                haveLock ? int(GetTickCount() - last.dwTime >= lockMs) : -1);
+}
 static void activate(HWND window) {
+    BOOL accepted = FALSE;
+    HWND active = nullptr;
     onUI([&] {
         ShowWindow(window, SW_SHOWNOACTIVATE);
-        SetForegroundWindow(window);
+        accepted = SetForegroundWindow(window);
         SetActiveWindow(window);
+        active = GetActiveWindow();
     });
-    until([&] { return GetForegroundWindow() == window; },
-        "Test requires an interactive desktop that allows test-window activation", 3000);
+    try {
+        until([&] { return GetForegroundWindow() == window; },
+            "Test requires an interactive desktop that allows test-window activation", 3000);
+    } catch (...) {
+        std::fprintf(stderr, "Activation failed: requested=%p visible=%d SetForegroundWindow=%d "
+                             "threadActiveAfterRequest=%p\n", window, int(!!IsWindowVisible(window)),
+                     int(!!accepted), active);
+        reportDesktop();
+        throw;
+    }
 }
 // Native callbacks are a separate channel from the document focus probe.
 static std::atomic<uint32_t> nativeFocused{0}, lastBlurred{0}, retiring{0};
@@ -117,6 +166,7 @@ int wmain(int argc, wchar_t** argv) {
         WS_OVERLAPPEDWINDOW, 510, 60, 300, 200, nullptr, nullptr, controlClass.hInstance, nullptr);
     require(commandWindow != nullptr, "Create UI command window");
     HWND originalForeground = localOnly ? nullptr : GetForegroundWindow();
+    if (!localOnly) reportDesktop();
     std::atomic<int> failures{0};
     std::thread worker([&] {
         try {

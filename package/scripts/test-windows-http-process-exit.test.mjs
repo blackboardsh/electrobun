@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -39,9 +39,15 @@ test("requires clean exits from unique executable copies and retains verified im
 test("a success line followed by a stuck shutdown still times out and fails", async t => {
   const output = directory(t);
   const started = Date.now();
-  await assert.rejects(verifyHttpProcessExit(process.execPath, {
+  // macOS can spend the entire watchdog interval validating a fresh copy
+  // of a universal Node binary. Use a small fixture and keep the same PID.
+  const mac = process.platform === "darwin";
+  const fixture = mac ? join(output, "hang.sh") : process.execPath;
+  if (mac) writeFileSync(fixture, `#!/bin/sh\necho '${success}'\nexec sleep 60\n`, { mode: 0o700 });
+  await assert.rejects(verifyHttpProcessExit(fixture, {
     directory: output, repetitions: 1, timeoutMs: 2000,
-    args: ["-e", `console.log(${JSON.stringify(success)}); setInterval(() => {}, 1000)`],
+    args: mac ? []
+      : ["-e", `console.log(${JSON.stringify(success)}); setInterval(() => {}, 1000)`],
   }), /timed out after 2000ms/);
   assert.ok(Date.now() - started < 15_000, "The external watchdog must terminate the owned process");
   assert.ok(readFileSync(join(output, "https-1.log"), "utf8").includes(success));

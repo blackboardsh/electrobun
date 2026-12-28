@@ -32,7 +32,7 @@ fn inlineEdit(a: Allocator, text: S, anchor: u32, caret: u32, left: S, right: S,
     return .{ .start = start, .end = end, .replacement = replacement, .anchor = if (anchor > caret) finish else begin, .caret = if (anchor > caret) begin else finish };
 }
 
-fn prefixLen(cmd: Command, s: S) usize {
+pub fn prefixLen(cmd: Command, s: S) usize {
     return switch (cmd) {
         .quote => if (std.mem.startsWith(u8, s, "> ")) 2 else 0,
         .heading2 => if (std.mem.startsWith(u8, s, "## ")) 3 else 0,

@@ -305,7 +305,9 @@ pub fn resolveInstalledChannelRootForPlatform(a: A, io: std.Io, info: LocalInfo,
     var candidates: [3][]const u8 = .{ modern, "", "" };
     var count: usize = 1;
     defer for (candidates[1..count]) |candidate| a.free(candidate);
-    if (validIdentity(info.name, .macos)) {
+    // The bundle name often already includes the channel suffix. Probe
+    // each spelling once, retaining case distinctions on case-sensitive disks.
+    if (validIdentity(info.name, .macos) and !std.mem.eql(u8, info.name, info.channel)) {
         candidates[count] = try resolveFor(a, .macos, &.{ identifier_root, info.name });
         count += 1;
     }
@@ -313,7 +315,9 @@ pub fn resolveInstalledChannelRootForPlatform(a: A, io: std.Io, info: LocalInfo,
         if (validIdentity(display, .macos)) {
             const name = if (std.mem.eql(u8, info.channel, "stable")) try a.dupe(u8, display) else try std.fmt.allocPrint(a, "{s}-{s}", .{ display, info.channel });
             defer a.free(name);
-            if (validIdentity(name, .macos)) {
+            if (validIdentity(name, .macos) and !std.mem.eql(u8, name, info.channel) and
+                !std.mem.eql(u8, name, info.name))
+            {
                 candidates[count] = try resolveFor(a, .macos, &.{ identifier_root, name });
                 count += 1;
             }
@@ -706,7 +710,7 @@ pub const Config = struct {
     }
 };
 
-fn inheritedEnvironment(a: A) !std.process.Environ.Map {
+pub fn inheritedEnvironment(a: A) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(a);
     errdefer env.deinit();
     // Copy only known keys: runtimes may change unrelated environment entries.
@@ -754,29 +758,34 @@ pub fn loadConfigForRuntime(a: A, io: Io, json: []const u8, env: *const std.proc
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const own = arena.allocator();
-    const input_shape = try std.json.parseFromSlice(std.json.Value, own, json, .{});
-    if (input_shape.value != .object) return error.InvalidUpdaterConfiguration;
-    const input_schema = input_shape.value.object.get("schemaVersion") orelse return error.MissingField;
+    // Only the canonical paths and typed local identity live with the engine.
+    // Drop both validation trees, file bytes and other temporary paths at return.
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    const input_shape = try std.json.parseFromSliceLeaky(std.json.Value, temp, json, .{});
+    if (input_shape != .object) return error.InvalidUpdaterConfiguration;
+    const input_schema = input_shape.object.get("schemaVersion") orelse return error.MissingField;
     if (!jsonNumberEquals(input_schema, 1)) return error.UnsupportedUpdaterConfiguration;
-    const input = try std.json.parseFromSlice(struct { schemaVersion: u32, exeDir: []const u8, resourcesDir: []const u8 }, own, json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-    if (input.value.schemaVersion != 1) return error.UnsupportedUpdaterConfiguration;
-    if (!std.fs.path.isAbsolute(input.value.exeDir) or !std.fs.path.isAbsolute(input.value.resourcesDir) or std.mem.indexOfScalar(u8, input.value.exeDir, 0) != null or std.mem.indexOfScalar(u8, input.value.resourcesDir, 0) != null) return error.InvalidUpdaterConfiguration;
-    const exe = try Dir.cwd().realPathFileAlloc(io, input.value.exeDir, own);
-    const resources = try Dir.cwd().realPathFileAlloc(io, input.value.resourcesDir, own);
-    const runtime = try Dir.cwd().realPathFileAlloc(io, runtime_exe_dir, own);
+    const input = try std.json.parseFromSliceLeaky(struct { schemaVersion: u32, exeDir: []const u8, resourcesDir: []const u8 }, temp, json, .{ .ignore_unknown_fields = true });
+    if (input.schemaVersion != 1) return error.UnsupportedUpdaterConfiguration;
+    if (!std.fs.path.isAbsolute(input.exeDir) or !std.fs.path.isAbsolute(input.resourcesDir) or std.mem.indexOfScalar(u8, input.exeDir, 0) != null or std.mem.indexOfScalar(u8, input.resourcesDir, 0) != null) return error.InvalidUpdaterConfiguration;
+    const exe = try Dir.cwd().realPathFileAlloc(io, input.exeDir, own);
+    const resources = try Dir.cwd().realPathFileAlloc(io, input.resourcesDir, own);
+    const runtime = try Dir.cwd().realPathFileAlloc(io, runtime_exe_dir, temp);
     if (!pathEqual(native_platform, exe, runtime)) return error.UpdaterRuntimePathMismatch;
-    const expected_resources = try std.fs.path.resolve(own, &.{ exe, "..", "Resources" });
+    const expected_resources = try std.fs.path.resolve(temp, &.{ exe, "..", "Resources" });
     if (!pathEqual(native_platform, resources, expected_resources)) return error.InvalidUpdaterResourcesDirectory;
     const exe_leaf = if (native_platform == .macos) "MacOS" else "bin";
     if (!pathEqual(native_platform, std.fs.path.basename(exe), exe_leaf)) return error.InvalidUpdaterExecutableDirectory;
-    const version_path = try std.fs.path.join(own, &.{ resources, "version.json" });
-    const bytes = try readBounded(own, io, resources, version_path, max_document_bytes);
-    const local_shape = try std.json.parseFromSlice(std.json.Value, own, bytes, .{});
-    if (local_shape.value != .object) return error.InvalidInstalledUpdateIdentity;
-    if (local_shape.value.object.get("updateAuthority")) |authority| {
+    const version_path = try std.fs.path.join(temp, &.{ resources, "version.json" });
+    const bytes = try readBounded(temp, io, resources, version_path, max_document_bytes);
+    const local_shape = try std.json.parseFromSliceLeaky(std.json.Value, temp, bytes, .{});
+    if (local_shape != .object) return error.InvalidInstalledUpdateIdentity;
+    if (local_shape.object.get("updateAuthority")) |authority| {
         if (authority != .string or (!std.mem.eql(u8, authority.string, "direct") and !std.mem.eql(u8, authority.string, "external") and !std.mem.eql(u8, authority.string, "none"))) return error.InvalidInstalledUpdateIdentity;
     }
-    if (local_shape.value.object.get("managed")) |managed| {
+    if (local_shape.object.get("managed")) |managed| {
         if (managed != .object) return error.InvalidManagedUpdateConfig;
         const app_id = managed.object.get("appId") orelse return error.InvalidManagedUpdateConfig;
         if (app_id != .string) return error.InvalidManagedUpdateConfig;
@@ -784,14 +793,13 @@ pub fn loadConfigForRuntime(a: A, io: Io, json: []const u8, env: *const std.proc
             if (managed.object.get(key)) |value| if (value != .string) return error.InvalidManagedUpdateConfig;
         }
     }
-    const parsed = try std.json.parseFromSlice(LocalInfo, own, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-    const local = parsed.value;
+    const local = try std.json.parseFromSliceLeaky(LocalInfo, own, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     try validateLocal(local, native_platform);
-    const data = try appDataRoot(own, env, native_platform);
-    const executable = try std.fs.path.join(own, &.{ exe, if (native_platform == .win) "main.exe" else "main" });
-    var root = resolveInstalledChannelRootForPlatform(own, io, local, native_platform, executable, data) catch |err| blk: {
+    const data = try appDataRoot(temp, env, native_platform);
+    const executable = try std.fs.path.join(temp, &.{ exe, if (native_platform == .win) "main.exe" else "main" });
+    var root = resolveInstalledChannelRootForPlatform(temp, io, local, native_platform, executable, data) catch |err| blk: {
         if (err != error.UnmanagedUpdateDirectory or local.updateAuthority == .direct) return err;
-        break :blk try std.fs.path.resolve(own, &.{ data, local.identifier, local.channel });
+        break :blk try std.fs.path.resolve(temp, &.{ data, local.identifier, local.channel });
     };
     if (env.get("ELECTROBUN_INSTALL_ROOT_NAME")) |name| {
         if (!validIdentity(name, native_platform) or std.mem.indexOfScalar(u8, name, '\\') != null) return error.InvalidInstalledRootOverride;
@@ -799,14 +807,14 @@ pub fn loadConfigForRuntime(a: A, io: Io, json: []const u8, env: *const std.proc
         // Older launchers considered tar files but not archive-free recipes.
         // Their marker-derived hint can therefore name a stale modern root.
         // Keep the root proved by the running hash before honoring that hint.
-        if (native_platform != .macos or !try hasCurrentArchiveEvidence(own, io, root, local.hash)) {
-            root = try std.fs.path.resolve(own, &.{ data, local.identifier, name });
+        if (native_platform != .macos or !try hasCurrentArchiveEvidence(temp, io, root, local.hash)) {
+            root = try std.fs.path.resolve(temp, &.{ data, local.identifier, name });
         }
     }
-    try requireCanonicalPath(own, root);
+    try requireCanonicalPath(temp, root);
     const bundle = try std.fs.path.resolve(own, &.{ exe, "..", if (native_platform == .macos) ".." else "." });
     if (native_platform != .macos and local.updateAuthority == .direct and !std.mem.eql(u8, local.channel, "dev")) {
-        const expected = try std.fs.path.join(own, &.{ root, "app" });
+        const expected = try std.fs.path.join(temp, &.{ root, "app" });
         if (!pathEqual(native_platform, expected, bundle)) return error.InvalidInstalledBundlePath;
     }
     const enabled = local.updateAuthority == .direct and !std.mem.eql(u8, local.channel, "dev");
@@ -815,7 +823,10 @@ pub fn loadConfigForRuntime(a: A, io: Io, json: []const u8, env: *const std.proc
         if (local.baseUrl.len != 0) _ = try checkedUpdateUri(local.baseUrl, false);
         break :blk local.baseUrl;
     } else local.baseUrl;
-    return .{ .arena = arena, .local = local, .exe_dir = exe, .resources_dir = resources, .channel_root = root, .app_bundle_path = bundle, .storage_path = try std.fs.path.join(own, &.{ root, "insights" }), .base_url = base };
+    // Finish allocating before transferring ownership of the arena state.
+    const channel_root = try own.dupe(u8, root);
+    const storage_path = try std.fs.path.join(own, &.{ root, "insights" });
+    return .{ .arena = arena, .local = local, .exe_dir = exe, .resources_dir = resources, .channel_root = channel_root, .app_bundle_path = bundle, .storage_path = storage_path, .base_url = base };
 }
 
 test "managed update URL is app scoped or explicit custom origin" {
@@ -939,6 +950,70 @@ test "configuration derives identity and paths from the physical running bundle"
     try std.testing.expectError(error.InvalidInstalledRootOverride, loadConfigForRuntime(a, io, bundle.json, &bundle.env, bundle.exe));
 }
 
+test "configuration owns decoded metadata without retaining ignored fields and parse trees" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const physical = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(physical);
+    var local = fixture;
+    local.name = "App \"Snow\"";
+    local.managed = .{ .appId = "My App+1", .apiUrl = "https://api.example.test" };
+    var bundle = try TestBundle.init(a, io, physical, local);
+    defer bundle.deinit();
+    const version = try std.fs.path.join(a, &.{ bundle.resources, "version.json" });
+    defer a.free(version);
+    const padding = try a.alloc(u8, 128 * 1024);
+    defer a.free(padding);
+    @memset(padding, 'x');
+    const extension = try a.alloc(u32, 1024);
+    defer a.free(extension);
+    @memset(extension, 1);
+    var retained: [2]usize = undefined;
+    for (&retained, 0..) |*size, i| {
+        const list = extension[0..if (i == 0) 0 else extension.len];
+        const extended = try std.json.Stringify.valueAlloc(a, .{
+            .identifier = local.identifier,
+            .name = local.name,
+            .channel = local.channel,
+            .version = local.version,
+            .hash = local.hash,
+            .baseUrl = local.baseUrl,
+            .managed = local.managed,
+            .future = if (i == 0) padding[0..0] else padding,
+            .list = list,
+        }, .{ .emit_null_optional_fields = false });
+        defer a.free(extended);
+        try Dir.cwd().writeFile(io, .{ .sub_path = version, .data = extended });
+        const input = try std.json.Stringify.valueAlloc(a, .{
+            .schemaVersion = 1,
+            .exeDir = bundle.exe,
+            .resourcesDir = bundle.resources,
+            .extra = list,
+        }, .{});
+        defer a.free(input);
+        // Make arena growth independent of opportunistic in-place resizing.
+        var counter = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        {
+            var config = try loadConfigForRuntime(counter.allocator(), io, input, &bundle.env, bundle.exe);
+            defer config.deinit();
+            @memset(input, 0);
+            size.* = counter.allocated_bytes - counter.freed_bytes;
+            try t.expectEqualStrings(bundle.exe, config.exe_dir);
+            try t.expectEqualStrings(bundle.resources, config.resources_dir);
+            try t.expectEqualStrings(bundle.root, config.channel_root);
+            try t.expectEqualStrings(local.identifier, config.local.identifier);
+            try t.expectEqualStrings(local.name, config.local.name);
+            try t.expectEqualStrings(local.managed.?.appId, config.local.managed.?.appId);
+            try t.expectEqualStrings("https://api.example.test/v1/electrobun/apps/My%20App%2B1/updates", config.base_url);
+        }
+        try t.expectEqual(counter.allocated_bytes, counter.freed_bytes);
+    }
+    try t.expectEqual(retained[0], retained[1]);
+}
+
 test "prepared schemas retain archive and archive-free transactions and reject path escapes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -984,6 +1059,40 @@ test "prepared schemas retain archive and archive-free transactions and reject p
     const plan = Plan{ .schema_version = 2, .transaction_id = "00000000000000000000000000000000", .identifier = fixture.identifier, .channel = fixture.channel, .platform = native_platform, .arch = native_arch, .version = "1.1", .hash = "new123", .channel_root = config.channel_root, .app_bundle_path = config.app_bundle_path, .staging_path = stage, .recipe_path = recipe, .recipe_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .parent_pid = 42, .result_path = try std.fmt.allocPrint(a, "{s}{s}.electrobun-update-{s}.result.json", .{ config.channel_root, std.fs.path.sep_str, "00000000000000000000000000000000" }) };
     defer a.free(plan.result_path);
     try validatePlan(a, plan);
+}
+
+test "macOS updater probes each exact channel root only once per evidence type" {
+    if (native_platform == .win) return error.SkipZigTest;
+    const Probe = struct {
+        fn open(ctx: ?*anyopaque, _: Dir, _: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
+            const calls: *usize = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(!options.follow_symlinks);
+            calls.* += 1;
+            return error.FileNotFound;
+        }
+    };
+    // Fail the first directory open of every managed walk. With no matches,
+    // each distinct candidate needs a recipe, tar and installer marker probe.
+    var vtable = Io.failing.vtable.*;
+    vtable.dirOpenDir = Probe.open;
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8, []const u8, usize }{
+        .{ "canary", "Editor-canary", "Editor", 6 },
+        .{ "stable", "stable", "stable", 3 },
+        .{ "stable", "Editor", "editor", 9 },
+    }) |case| {
+        const channel, const name, const display_name, const expected = case;
+        var calls: usize = 0;
+        const io = Io{ .userdata = &calls, .vtable = &vtable };
+        var info = fixture;
+        info.channel = channel;
+        info.name = name;
+        info.displayName = display_name;
+        const selected = try resolveInstalledChannelRootForPlatform(a, io, info, .macos, "/Applications/Editor.app/Contents/MacOS/main", "/data");
+        defer a.free(selected);
+        try std.testing.expectEqualStrings(info.channel, std.fs.path.basename(selected));
+        try std.testing.expectEqual(expected, calls);
+    }
 }
 
 test "macOS legacy recipes select the root before modern installer markers" {

@@ -5,6 +5,9 @@
  */
 
 #include "dawn/webgpu.h"
+#include "../shared/wgpu_cube.h"
+#include "../shared/wgpu_request.h"
+#include "../shared/wgpu_readback.h"
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -27,19 +30,34 @@ static bool wgpuDebugEnabled() {
   return cached == 1;
 }
 #include "pending_resize_queue.h"
+#include "url_open_queue.h"
 #include "frame_policy.h"
+#include "webview_lifecycle.h"
+#include "webview_creation.h"
+#include "webview_downloads.h"
 #include "cookie_properties.h"
-#include "partition_data_store.h"
+#include "session_network.h"
 #include "global_shortcuts.h"
 #include "inspector_layout.h"
 #include "mirror_geometry.h"
 #include "overlay_mask.h"
 #include "spell_check.h"
 #include "notifications.h"
+#include "login_item.h"
+#include "secret.h"
 #include "screen_api.h"
+#include "system_appearance.h"
+#include "ui_motion.h"
+#include "power.h"
+#include "clipboard.h"
+#include "native_image.h"
 #include "menu_builder.h"
+#include "tray.h"
 #include "dock.h"
 #include "window_geometry.h"
+#include "window_controls.h"
+#include "save_as.h"
+#include "webview_output.h"
 #include "window_input.h"
 #include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
@@ -76,6 +94,7 @@ static bool wgpuDebugEnabled() {
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -99,11 +118,15 @@ static bool wgpuDebugEnabled() {
 #include "../shared/partition_context.h"
 #include "../shared/permissions.h"
 #include "../shared/permissions_cef.h"
+#include "../shared/cef_capture_consent.h"
 #include "../shared/preload_script.h"
 #include "../shared/shutdown_guard.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/views_url.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
+#include "../shared/webview_init.h"
+#include "../shared/webview_output_cef.h"
+#include "../shared/webview_resources_cef.h"
 
 using namespace electrobun;
 
@@ -118,11 +141,6 @@ extern "C" void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dis
  * 2. CONSTANTS, GLOBAL VARIABLES, FORWARD DECLARATIONS & TYPE DEFINITIONS
  * =============================================================================
  */
-
-// Global ASAR archive handle (lazy-loaded) with thread-safe initialization
-// ASAR C FFI declarations are in shared/asar.h
-static AsarArchive *g_asarArchive = nullptr;
-static std::once_flag g_asarArchiveInitFlag;
 
 BOOL useCEF = false;
 std::string g_electrobunChannel = "";
@@ -406,9 +424,8 @@ typedef void (*callAsyncJavascriptCompletionHandler)(const char *messageId,
 
 static dispatch_queue_t jsWorkerQueue = NULL;
 
-// Webview content storage (replaces JSCallback approach)
-static NSMutableDictionary<NSNumber *, NSString *> *webviewHTMLContent = nil;
-static NSLock *webviewHTMLLock = nil;
+static electrobun::WebviewHTML webviewHTML;
+static std::atomic<bool> webviewHTMLReady{false};
 
 // Forward declarations for HTML content management
 extern "C" const char *getWebviewHTMLContent(uint32_t webviewId);
@@ -423,7 +440,7 @@ static NSMutableArray *queuedCallbacks = nil;
 
 // this lets you call non-threadsafe JSCallbacks on the bun worker thread, from
 // the main thread and wait for the response. use it like: REMOVED:
-// jsUtils.getHTMLForWebviewSync callback (now using webviewHTMLContent map)
+// jsUtils.getHTMLForWebviewSync callback (now using webviewHTML)
 // });
 //
 // DEADLOCK PREVENTION: If called recursively (e.g., during URL scheme
@@ -662,18 +679,19 @@ static void applyWindowButtonPosition(NSWindow *window, double x, double y) {
 // Platform-specific aliases
 typedef SnapshotCallback zigSnapshotCallback;
 typedef StatusItemHandler ZigStatusItemHandler;
-static URLOpenHandler g_urlOpenHandler = nullptr;
-// Buffer for URLs received before the handler is registered (cold-launch race).
-// The NSApp delegate fires on the main thread as soon as the event loop starts,
-// but the Bun Worker thread may not have registered its handler yet.
-// NOTE: This buffering fixes a pre-existing race in URL handling (not just file
-// handling).
-static std::vector<std::string> g_pendingUrlOpenPaths;
-static std::mutex g_urlOpenMutex;
+static MacURLOpenQueue g_urlOpens;
 static AppReopenHandler g_appReopenHandler = nullptr;
 static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
+extern "C" void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handler) {
+  electrobun::lifecycle::setHandler(handler);
+}
+
 static std::atomic<bool> g_eventLoopStopping{false};
+static electrobun::MacDisplayChanges g_displayChanges(g_eventLoopStopping);
+static electrobun::MacAppearanceChanges g_appearanceChanges(g_eventLoopStopping);
+static electrobun::MacPowerChanges g_powerChanges(g_eventLoopStopping);
+static const electrobun::MacSleepAssertions g_sleepAssertions;
 
 typedef struct {
 } MenuItemConfig;
@@ -788,14 +806,14 @@ static NSString *canonicalContainedPath(NSString *root,
   return candidate;
 }
 
-static NSString *appDataRootPath(void) {
+static NSString *appDataRootPath(const std::string& identifier, const std::string& channel) {
   NSString *appSupportPath = [NSSearchPathForDirectoriesInDomains(
       NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
   if (!appSupportPath)
     return nil;
 
   std::string root = electrobun::buildAppDataPath(
-      [appSupportPath UTF8String], g_electrobunIdentifier, g_electrobunChannel);
+      [appSupportPath UTF8String], identifier, channel);
   NSString *rootPath = [NSString stringWithUTF8String:root.c_str()];
   [[NSFileManager defaultManager] createDirectoryAtPath:rootPath
                             withIntermediateDirectories:YES
@@ -804,12 +822,10 @@ static NSString *appDataRootPath(void) {
   return rootPath;
 }
 
-static NSData *readAppDataFile(const char *appDataUrl) {
-  if (!appDataUrl)
-    return nil;
-  NSString *urlString = [NSString stringWithUTF8String:appDataUrl];
-  NSString *relativePath = normalizeAppDataRelativePath(urlString);
-  NSString *candidate = canonicalContainedPath(appDataRootPath(), relativePath);
+static NSData *readAppDataPath(NSString *relativePath, const std::string& identifier,
+                               const std::string& channel) {
+  if (!relativePath) return nil;
+  NSString *candidate = canonicalContainedPath(appDataRootPath(identifier, channel), relativePath);
   if (!candidate)
     return nil;
 
@@ -822,63 +838,128 @@ static NSData *readAppDataFile(const char *appDataUrl) {
   return [NSData dataWithContentsOfFile:candidate];
 }
 
-NSData *readViewsFile(const char *viewsUrl) {
-  if (!viewsUrl)
-    return nil;
+static NSData *readAppDataFile(const char *appDataUrl) {
+  if (!appDataUrl) return nil;
+  return readAppDataPath(normalizeAppDataRelativePath([NSString stringWithUTF8String:appDataUrl]),
+                         g_electrobunIdentifier, g_electrobunChannel);
+}
 
-  NSString *urlString = [NSString stringWithUTF8String:viewsUrl];
-  NSString *relativePath = normalizeViewsRelativePath(urlString);
-  if (!relativePath) {
-    return nil;
+// libasar allocates each result for the caller, but the archive carries
+// mutable read state. Give CEF workers their own lazily opened handle so
+// WebKit and preload work on the UI thread never wait for a CEF read.
+class __attribute__((visibility("hidden"))) MacViewsArchive {
+public:
+  ~MacViewsArchive() {
+    if (archive_) asar_close(archive_);
   }
 
-  // Get the current working directory and Resources path
-  NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
-  NSString *resourcesDir = [cwd stringByAppendingPathComponent:@"../Resources"];
-  NSString *asarPath =
-      [resourcesDir stringByAppendingPathComponent:@"app.asar"];
+  template <typename Copy>
+  bool read(NSString *resources, NSString *relative, Copy copy) {
+    NSString *path = [resources stringByAppendingPathComponent:@"app.asar"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return false;
+    NSString *entry = [@"views/" stringByAppendingString:relative];
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (![path_ isEqualToString:path]) {
+      if (archive_) asar_close(archive_);
+      archive_ = asar_open(path.UTF8String);
+      path_ = path;
+    }
+    if (!archive_) return false;
+    size_t size = 0;
+    const uint8_t *bytes = asar_read_file(archive_, entry.UTF8String, &size);
+    if (!bytes) return false;
+    auto release = [size](const uint8_t *p) { asar_free_buffer(p, size); };
+    std::unique_ptr<const uint8_t, decltype(release)> buffer(bytes, release);
+    // Empty archive entries historically fall back to the loose file.
+    if (size) copy(buffer.get(), size);
+    return size != 0;
+  }
 
-  // Check if ASAR archive exists
-  if ([[NSFileManager defaultManager] fileExistsAtPath:asarPath]) {
-    // Thread-safe lazy-load ASAR archive on first use
-    std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-      const char *asarPathCStr = [asarPath UTF8String];
-      g_asarArchive = asar_open(asarPathCStr);
-      if (!g_asarArchive) {
-        NSLog(@"ERROR readViewsFile: Failed to open ASAR archive at %@",
-              asarPath);
-      }
-    });
+private:
+  std::mutex mutex_;
+  AsarArchive *archive_ = nullptr;
+  NSString *path_ = nil;
+};
 
-    // If ASAR archive is loaded, try to read from it
-    if (g_asarArchive) {
-      // The ASAR contains the entire app directory, so prepend "views/" to the
-      // relativePath
-      NSString *asarFilePath =
-          [NSString stringWithFormat:@"views/%@", relativePath];
-      const char *asarFilePathCStr = [asarFilePath UTF8String];
+static MacViewsArchive uiViewsArchive;
+static MacViewsArchive cefViewsArchive;
 
-      size_t fileSize = 0;
-      const uint8_t *fileData =
-          asar_read_file(g_asarArchive, asarFilePathCStr, &fileSize);
+static NSString *packagedResources() {
+  return [NSFileManager.defaultManager.currentDirectoryPath
+      stringByAppendingPathComponent:@"../Resources"];
+}
 
-      if (fileData && fileSize > 0) {
-        // Create NSData that copies the buffer (we'll free it after)
-        NSData *data = [NSData dataWithBytes:fileData length:fileSize];
-        // Free the ASAR buffer
-        asar_free_buffer(fileData, fileSize);
-        return data;
-      }
+static NSData *readLooseView(NSString *resources, NSString *relative) {
+  NSString *viewsDir = [resources stringByAppendingPathComponent:@"app/views"];
+  return [NSData dataWithContentsOfFile:[viewsDir stringByAppendingPathComponent:relative]];
+}
+
+static NSData *readPackagedView(const char *viewsUrl, NSString *resources) {
+  if (!viewsUrl) return nil;
+  NSString *relative = normalizeViewsRelativePath([NSString stringWithUTF8String:viewsUrl]);
+  if (!relative) return nil;
+  NSData *data = nil;
+  if (uiViewsArchive.read(resources, relative, [&](const uint8_t *bytes, size_t size) {
+        data = [NSData dataWithBytes:bytes length:size];
+      })) return data;
+  return readLooseView(resources, relative);
+}
+
+NSData *readViewsFile(const char *viewsUrl) {
+  return readPackagedView(viewsUrl, packagedResources());
+}
+
+// A browser owns one immutable grant. A handler keeps that generation, not
+// just the numeric WebView ID which another view may later claim.
+struct __attribute__((visibility("hidden"))) MacCEFAssets {
+  const uint32_t view;
+  const bool views, appData;
+  const void *const owner;
+  const std::string identifier, channel;
+  NSString *const resources;
+  std::atomic<bool> live{true};
+
+  MacCEFAssets(uint32_t id, bool allowViews, bool allowAppData, const void *identity)
+      : view(id), views(allowViews), appData(allowAppData), owner(identity),
+        identifier(g_electrobunIdentifier), channel(g_electrobunChannel),
+        resources(packagedResources()) {}
+};
+
+using MacCEFGrant = std::shared_ptr<MacCEFAssets>;
+static std::map<int, MacCEFGrant> browserAssets;
+static std::mutex browserAssetsMutex;
+
+static void publishBrowserAssets(int browser, const MacCEFGrant& grant) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto& entry = browserAssets[browser];
+  if (entry) entry->live.store(false);
+  entry = grant;
+}
+
+static MacCEFGrant assetsForBrowser(int browser) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto it = browserAssets.find(browser);
+  return it == browserAssets.end() ? nullptr : it->second;
+}
+
+static void revokeBrowserAssets(int browser) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto it = browserAssets.find(browser);
+  if (it == browserAssets.end()) return;
+  it->second->live.store(false);
+  browserAssets.erase(it);
+}
+
+static void revokeViewAssets(uint32_t id, const void *owner = nullptr) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  for (auto it = browserAssets.begin(); it != browserAssets.end();) {
+    if (it->second->view == id && (!owner || it->second->owner == owner)) {
+      it->second->live.store(false);
+      it = browserAssets.erase(it);
+    } else {
+      ++it;
     }
   }
-
-  // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-  NSString *viewsDir =
-      [resourcesDir stringByAppendingPathComponent:@"app/views"];
-  NSString *filePath = [viewsDir stringByAppendingPathComponent:relativePath];
-
-  // Read the file
-  return [NSData dataWithContentsOfFile:filePath];
 }
 
 NSData *readViewsFileWithRoot(const char *viewsUrl, NSString *viewsRoot) {
@@ -938,6 +1019,9 @@ void releaseObjCObject(id objcObject) {
 @property(nonatomic, copy) NSArray *overlayCutouts;
 @property(nonatomic, strong) NSArray<NSString *> *navigationRules;
 @property(atomic, assign) uint32_t resizeGeneration;
+// Only the main thread writes this. Workers can sample the attachment
+// without accessing nsView or a borrowed callback context.
+@property(atomic, assign) uint64_t uiFrameGeneration;
 
 - (void)loadURL:(const char *)urlString;
 - (void)loadHTML:(const char *)htmlString;
@@ -1001,9 +1085,12 @@ void releaseObjCObject(id objcObject) {
 - (void)applyPendingResizeIfNeeded;
 @end
 
-// Global map to track all AbstractView instances by their webviewId
+// Core allocates browser and WGPU IDs independently, even within one window.
+// Keep this registry exclusive to WebKit and CEF.
 static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
     nil;
+
+static void trackBrowserView(AbstractView *view);
 
 // OSR (Off-Screen Rendering) View for transparent CEF windows
 @interface CEFOSRView : NSView {
@@ -1028,7 +1115,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 /// An reverse ordered array of abstractViews (newest first)
 @property(nonatomic, strong) NSMutableArray<AbstractView *> *abstractViews;
 - (void)addAbstractView:(AbstractView *)webview;
-- (void)removeAbstractViewWithId:(uint32_t)webviewId;
+- (void)removeAbstractView:(AbstractView *)view;
 - (void)updateActiveWebviewForMousePosition:(NSPoint)mouseLocation;
 @end
 
@@ -1042,22 +1129,23 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @end
 
 @class WKWebViewImpl;
-@interface MyNavigationDelegate
-    : NSObject <WKNavigationDelegate, WKDownloadDelegate>
+@interface MyNavigationDelegate : EBOutputNavigation <WKDownloadDelegate>
 @property(nonatomic, weak) WKWebViewImpl *focusOwner;
 - (BOOL)isLiveFocusSource;
 @property(nonatomic, assign) DecideNavigationCallback zigCallback;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
-@property(nonatomic, assign) uint32_t webviewId;
 @property(nonatomic, strong)
     NSMutableDictionary<NSValue *, NSString *> *downloadPaths;
 @property(nonatomic, strong) NSMutableSet<WKDownload *> *observedDownloads;
+- (void)retireLegacyDownloads;
 @property(nonatomic, assign) BOOL spellCheckConfigured;
 @property(nonatomic, assign) BOOL spellCheckEnabled;
 @property(nonatomic, assign) BOOL hasFinishedNavigation;
 @end
 
 @interface MyWebViewUIDelegate : NSObject <WKUIDelegate>
+@property(nonatomic) BOOL restricted;
+@property(nonatomic) BOOL guarded;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
 @property(nonatomic, assign) uint32_t webviewId;
 @end
@@ -1079,6 +1167,14 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
+@property(nonatomic, strong) EBDownloads *downloads;
+@property(nonatomic) BOOL downloadsClosed;
+- (BOOL)canDownload;
+- (void)closeDownloads;
+@property(nonatomic) BOOL policyEligible;
+@property(nonatomic, copy) BOOL (^navigationGuard)(NSString *url);
+@property(nonatomic, strong) EBWebviewPolicy *strictPolicy;
+- (void)attachPolicy;
 @property(nonatomic, strong) WKWebView *webView;
 
 - (void)loadURLOnMainThread:(NSString *)urlString;
@@ -1116,14 +1212,38 @@ static void syncWKWebFocus(NSWindow *window) {
 
 typedef void (*UIViewDestroyCallback)(void *);
 
+@class WGPUInputView;
 @interface WGPUViewImpl : AbstractView
+@property(nonatomic, weak) WGPUInputView *cubeTarget;
+@property(nonatomic, assign) unsigned activeCubeCalls;
+@property(nonatomic, assign) uint64_t registration;
+@property(nonatomic, strong) EBFileReceiver *pendingFileReceiver;
 @property(nonatomic, assign) void *uiDestroyCtx;
 @property(nonatomic, assign) UIViewDestroyCallback uiDestroy;
+- (void)detachDrawable;
 - (instancetype)initWithWebviewId:(uint32_t)webviewId
                            window:(NSWindow *)window
                             frame:(NSRect)frame
                        autoResize:(bool)autoResize;
 @end
+
+// Main-thread ownership also covers the deferred interval before attachment.
+static NSMutableDictionary<NSNumber *, WGPUViewImpl *> *globalWGPUViews = nil;
+// Off-thread demo calls receive a borrowed pointer. A newer registration
+// at the same address must not inherit a command waiting on the main queue.
+static std::atomic<uint64_t> g_wgpuRegistration{0};
+static void stopCubeForView(WGPUInputView *view);
+
+// Only resolve borrowed FFI addresses on the main thread. In particular a
+// queued remove for a displaced registration must never message its object.
+static WGPUViewImpl *registeredWGPUView(void *address, uint64_t generation) {
+  for (NSNumber *key in globalWGPUViews) {
+    WGPUViewImpl *owner = globalWGPUViews[key];
+    if ((__bridge void *)owner == address && owner.registration <= generation &&
+        !owner.isRemoved) return owner;
+  }
+  return nil;
+}
 
 // ----------------------- Application & Window Delegates
 // -----------------------
@@ -1187,10 +1307,8 @@ static void traceFullscreenState(const char *event, WindowDelegate *delegate,
 }
 
 @interface StatusItemTarget : NSObject
-@property(nonatomic, assign) NSStatusItem *statusItem;
 @property(nonatomic, assign) ZigStatusItemHandler zigHandler;
 @property(nonatomic, assign) uint32_t trayId;
-- (void)statusItemClicked:(id)sender;
 - (void)menuItemClicked:(id)sender;
 @end
 
@@ -1459,24 +1577,14 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 }
 
 - (BOOL)shouldAllowNavigationToURL:(NSString *)url {
-  if (!self.navigationRules || self.navigationRules.count == 0) {
-    return YES; // Default allow if no rules
+  NSArray<NSString *> *rules = self.navigationRules;
+  if (!rules.count) return YES;
+  std::string_view urlStr = url.UTF8String ?: "";
+  for (NSString *rule in rules.reverseObjectEnumerator) {
+    if (auto decision = electrobun::navigationDecision(rule.UTF8String ?: "", urlStr))
+      return *decision;
   }
-
-  BOOL allowed = YES; // Default allow if no rules match
-  std::string urlStr = [url UTF8String] ?: "";
-
-  for (NSString *rule in self.navigationRules) {
-    BOOL isBlockRule = [rule hasPrefix:@"^"];
-    NSString *pattern = isBlockRule ? [rule substringFromIndex:1] : rule;
-    std::string patternStr = [pattern UTF8String] ?: "";
-
-    if (electrobun::globMatch(patternStr, urlStr)) {
-      allowed = !isBlockRule; // Last match wins
-    }
-  }
-
-  return allowed;
+  return YES;
 }
 
 - (void)findInPage:(const char *)searchText
@@ -1680,16 +1788,12 @@ static void schedulePendingResizeDrain() {
   [self.abstractViews insertObject:abstractView atIndex:0];
 }
 
-- (void)removeAbstractViewWithId:(uint32_t)webviewId {
-  for (NSInteger i = 0; i < self.abstractViews.count; i++) {
-    AbstractView *candidate = self.abstractViews[i];
-    if (candidate.webviewId == webviewId) {
-      [candidate cancelPendingResize];
-      g_pendingResizeQueue.remove(candidate);
-      [self.abstractViews removeObjectAtIndex:i];
-      break;
-    }
-  }
+- (void)removeAbstractView:(AbstractView *)view {
+  NSUInteger index = [self.abstractViews indexOfObjectIdenticalTo:view];
+  if (index == NSNotFound) return;
+  [view cancelPendingResize];
+  g_pendingResizeQueue.remove(view);
+  [self.abstractViews removeObjectAtIndex:index];
 }
 
 - (void)dealloc {
@@ -2138,87 +2242,40 @@ static void schedulePendingResizeDrain() {
 // ----------------------- URL Scheme & Navigation Delegates
 // -----------------------
 
+static NSData *inlineHTMLData(uint32_t webviewId) {
+  const auto html = webviewHTML.snapshot(webviewId);
+  if (!html) return [@"<html><body>No content set</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
+  // WebKit may retain the response after replacement or removal. Capture the
+  // immutable document in NSData's deallocator to keep its bytes alive.
+  return [[NSData alloc] initWithBytesNoCopy:(void *)html->data() length:html->size()
+      deallocator:^(void *, NSUInteger) { (void)html; }];
+}
+
 @implementation MyURLSchemeHandler
 - (void)webView:(WKWebView *)webView
     startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
   NSURL *url = urlSchemeTask.request.URL;
-  NSData *bodyData = urlSchemeTask.request.HTTPBody;
-  NSString *bodyString =
-      bodyData ? [[NSString alloc] initWithData:bodyData
-                                       encoding:NSUTF8StringEncoding]
-               : @"";
-
-  NSData *data = nil;
-  size_t contentLength = 0;
-  const char *contentPtr = NULL;
-
   NSString *urlString = url.absoluteString;
+  NSString *relativePath = nil;
+  NSData *data = nil;
 
   if ([urlString hasPrefix:@"views://"] && self.allowViews) {
-    NSString *relativePath = normalizeViewsRelativePath(urlString);
-
+    relativePath = normalizeViewsRelativePath(urlString);
     if ([relativePath isEqualToString:@"internal/index.html"]) {
-      // For internal content, call the native HTML resolver.
-      // Use stored HTML content instead of JSCallback
-      contentPtr = getWebviewHTMLContent(self.webviewId);
-      if (!contentPtr) {
-        // Fallback to default if no content set
-        contentPtr = strdup("<html><body>No content set</body></html>");
-      }
-      if (contentPtr) {
-        contentLength = strlen(contentPtr);
-        data = [NSData dataWithBytes:contentPtr length:contentLength];
-      } else {
-        // Handle NULL content gracefully
-        NSError *error =
-            [NSError errorWithDomain:@"MyURLSchemeHandler"
-                                code:404
-                            userInfo:@{
-                              NSLocalizedDescriptionKey :
-                                  @"Failed to load internal content"
-                            }];
-        [urlSchemeTask didFailWithError:error];
-        return;
-      }
+      data = inlineHTMLData(self.webviewId);
     } else {
       data = readViewsFileWithRoot(urlString.UTF8String, self.viewsRoot);
-
-      if (data) {
-        contentPtr = (const char *)data.bytes;
-        contentLength = data.length;
-      }
     }
   } else if ([urlString hasPrefix:@"appdata://"] && self.allowAppData) {
+    relativePath = normalizeAppDataRelativePath(urlString);
     data = readAppDataFile(urlString.UTF8String);
-    if (data) {
-      contentPtr = (const char *)data.bytes;
-      contentLength = data.length;
-    }
   } else {
     NSLog(@"Unknown URL format: %@", urlString);
   }
 
-  if (contentPtr && contentLength > 0) {
-    // Determine MIME type using shared function
-    std::string urlStr = [urlString UTF8String];
-    std::string detectedMimeType = getMimeTypeFromUrl(urlStr);
-    const char *mimeTypePtr = strdup(detectedMimeType.c_str());
-
-    NSString *rawMimeType = mimeTypePtr
-                                ? [NSString stringWithUTF8String:mimeTypePtr]
-                                : @"application/octet-stream";
-
-    NSString *mimeType;
-    NSString *encodingName = nil;
-    if ([rawMimeType hasPrefix:@"text/html"]) {
-      mimeType = @"text/html";
-      encodingName = @"UTF-8"; // Set encoding explicitly
-    } else {
-      // For non-text content or text content that doesn't need explicit
-      // encoding
-      mimeType = rawMimeType;
-    }
-
+  if (relativePath && data.length > 0) {
+    NSString *mimeType = [NSString stringWithUTF8String:
+        electrobun::mimeTypeForPath(relativePath.UTF8String)];
     NSDictionary *headers = @{
       @"Content-Type" : mimeType,
       @"Access-Control-Allow-Origin" : @"*",
@@ -2232,11 +2289,6 @@ static void schedulePendingResizeDrain() {
     [urlSchemeTask didReceiveResponse:response];
     [urlSchemeTask didReceiveData:data];
     [urlSchemeTask didFinish];
-
-    // Clean up memory
-    if (mimeTypePtr) {
-      free((void *)mimeTypePtr);
-    }
   } else {
     // Missing and rejected paths are normal URL failures. In particular,
     // traversal tests intentionally reach this branch.
@@ -2254,8 +2306,11 @@ static void schedulePendingResizeDrain() {
 
 @implementation MyNavigationDelegate
 - (BOOL)isLiveFocusSource {
+  return self.zigEventHandler && self.isLiveLifecycleSource;
+}
+- (BOOL)isLiveLifecycleSource {
   WKWebViewImpl *owner = self.focusOwner;
-  return self.zigEventHandler && owner && !owner.isRemoved &&
+  return owner && !owner.isRemoved &&
          owner.webView.navigationDelegate == self &&
          (!globalAbstractViews || globalAbstractViews[@(self.webviewId)] == owner) &&
          !g_eventLoopStopping.load();
@@ -2264,6 +2319,12 @@ static void schedulePendingResizeDrain() {
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:
                         (void (^)(WKNavigationActionPolicy))decisionHandler {
+  self.focusOwner.policyEligible = NO;
+  if (![self guardAllowsAction:navigationAction]) {
+    [self blockedNavigation:navigationAction];
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
   NSURL *newURL = navigationAction.request.URL;
 
   // Check if cmd key is held - if so, fire event and block navigation
@@ -2277,8 +2338,9 @@ static void schedulePendingResizeDrain() {
             @"{\"url\":\"%@\",\"isCmdClick\":true,\"modifierFlags\":%lu}",
             newURL.absoluteString,
             (unsigned long)navigationAction.modifierFlags];
-    self.zigEventHandler(self.webviewId, strdup("new-window-open"),
-                         strdup([eventData UTF8String]));
+    if (self.zigEventHandler)
+      self.zigEventHandler(self.webviewId, strdup("new-window-open"),
+                           strdup([eventData UTF8String]));
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
   }
@@ -2303,51 +2365,39 @@ static void schedulePendingResizeDrain() {
   NSString *eventData = [NSString
       stringWithFormat:@"{\"url\":\"%@\",\"allowed\":%@}",
                        newURL.absoluteString, shouldAllow ? @"true" : @"false"];
-  self.zigEventHandler(self.webviewId, strdup("will-navigate"),
-                       strdup([eventData UTF8String]));
+  if (self.zigEventHandler)
+    self.zigEventHandler(self.webviewId, strdup("will-navigate"),
+                         strdup([eventData UTF8String]));
 
   // Check if this navigation action should trigger a download
   if (navigationAction.shouldPerformDownload) {
     decisionHandler(WKNavigationActionPolicyDownload);
   } else {
+    if (!shouldAllow) [self blockedNavigation:navigationAction];
     decisionHandler(shouldAllow ? WKNavigationActionPolicyAllow
                                 : WKNavigationActionPolicyCancel);
   }
 }
 
 - (void)webView:(WKWebView *)webView
-    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
-                      decisionHandler:(void (^)(WKNavigationResponsePolicy))
-                                          decisionHandler {
-  // If the response cannot be shown (e.g., binary file, attachment), trigger
-  // download
-  if (!navigationResponse.canShowMIMEType) {
-    NSLog(@"DEBUG WKWebView Download: Cannot show MIME type, triggering "
-          @"download for %@",
-          navigationResponse.response.URL.absoluteString);
-    decisionHandler(WKNavigationResponsePolicyDownload);
-  } else {
-    decisionHandler(WKNavigationResponsePolicyAllow);
-  }
-}
-
-- (void)webView:(WKWebView *)webView
     didFinishNavigation:(WKNavigation *)navigation {
+  [super webView:webView didFinishNavigation:navigation];
   self.hasFinishedNavigation = YES;
   if (self.spellCheckConfigured) {
     electrobun::setContinuousSpellChecking(webView, self.spellCheckEnabled);
   }
 
   NSString *urlString = webView.URL.absoluteString ?: @"";
-  if (urlString.length > 0) {
+  if (urlString.length > 0 && self.zigEventHandler) {
     self.zigEventHandler(self.webviewId, strdup("did-navigate"),
                          strdup(urlString.UTF8String));
   }
 }
 - (void)webView:(WKWebView *)webView
     didCommitNavigation:(WKNavigation *)navigation {
+  [super webView:webView didCommitNavigation:navigation];
   NSString *urlString = webView.URL.absoluteString ?: @"";
-  if (urlString.length > 0) {
+  if (urlString.length > 0 && self.zigEventHandler) {
     self.zigEventHandler(self.webviewId, strdup("did-commit-navigation"),
                          strdup(urlString.UTF8String));
   }
@@ -2357,16 +2407,18 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
      navigationAction:(WKNavigationAction *)navigationAction
     didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+  if (!self.focusOwner.canDownload) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation action became download");
-  download.delegate = self;
+  download.delegate = self.focusOwner.downloads ?: (id<WKDownloadDelegate>)self;
 }
 
 // Called when navigationResponse policy returns .download
 - (void)webView:(WKWebView *)webView
     navigationResponse:(WKNavigationResponse *)navigationResponse
      didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+  if (!self.focusOwner.canDownload) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation response became download");
-  download.delegate = self;
+  download.delegate = self.focusOwner.downloads ?: (id<WKDownloadDelegate>)self;
 }
 
 // WKDownloadDelegate methods
@@ -2376,6 +2428,14 @@ static void schedulePendingResizeDrain() {
                  completionHandler:
                      (void (^)(NSURL *_Nullable destination))completionHandler
     API_AVAILABLE(macos(11.3)) {
+  WKWebViewImpl *owner = self.focusOwner;
+  if (!owner.canDownload) return completionHandler(nil);
+  // The host may have opted in between navigation and the response.
+  if (owner.downloads) {
+    [owner.downloads download:download decideDestinationUsingResponse:response
+            suggestedFilename:suggestedFilename completionHandler:completionHandler];
+    return;
+  }
   NSLog(@"DEBUG WKWebView Download: Deciding destination for %@",
         suggestedFilename);
 
@@ -2442,11 +2502,21 @@ static void schedulePendingResizeDrain() {
                            strdup([eventData UTF8String]));
     }
 
-    completionHandler(destinationURL);
+    completionHandler(owner.canDownload ? destinationURL : nil);
   } else {
     NSLog(@"ERROR WKWebView Download: Could not find Downloads directory");
     completionHandler(nil);
   }
+}
+
+- (void)retireLegacyDownloads {
+  for (WKDownload *download in self.observedDownloads) {
+    download.delegate = nil;
+    [download.progress removeObserver:self forKeyPath:@"fractionCompleted"];
+    [download cancel:nil];
+  }
+  [self.observedDownloads removeAllObjects];
+  [self.downloadPaths removeAllObjects];
 }
 
 - (void)downloadDidFinish:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
@@ -2542,6 +2612,7 @@ static void schedulePendingResizeDrain() {
                forNavigationAction:(WKNavigationAction *)navigationAction
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
 
+  if (self.guarded) return nil;
   // Check if this is a cmd+click or a traditional popup window request
   BOOL isCmdClick =
       (navigationAction.modifierFlags & NSEventModifierFlagCommand) != 0;
@@ -2575,6 +2646,10 @@ static void schedulePendingResizeDrain() {
              completionHandler:
                  (void (^)(NSArray<NSURL *> *_Nullable URLs))completionHandler {
 
+  if (self.guarded) {
+    completionHandler(nil);
+    return;
+  }
   NSOpenPanel *openPanel = [NSOpenPanel openPanel];
 
   // Configure the panel based on parameters
@@ -2604,6 +2679,10 @@ static void schedulePendingResizeDrain() {
                                (void (^)(WKPermissionDecision decision))
                                    decisionHandler {
 
+  if (self.restricted) {
+    decisionHandler(WKPermissionDecisionDeny);
+    return;
+  }
   NSString *originString =
       [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host];
   std::string originStd = [originString UTF8String];
@@ -2699,6 +2778,10 @@ static void schedulePendingResizeDrain() {
                               (void (^)(WKPermissionDecision decision))
                                   decisionHandler {
 
+  if (self.restricted) {
+    decisionHandler(WKPermissionDecisionDeny);
+    return;
+  }
   NSString *originString =
       [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host];
   std::string originStd = [originString UTF8String];
@@ -2812,7 +2895,57 @@ static void schedulePendingResizeDrain() {
 
 // ----------------------- WKWebViewImpl -----------------------
 
+static NSArray<NSString *> *ebGuardRules(const char *json) {
+  if (!json || strnlen(json, 16385) > 16384) return nil;
+  NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+  NSArray *rules = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+  if (![rules isKindOfClass:NSArray.class] || rules.count > 128) return nil;
+  for (NSString *rule in rules) {
+    if (![rule isKindOfClass:NSString.class] || !rule.UTF8String ||
+        strlen(rule.UTF8String) != [rule lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
+  }
+  return rules;
+}
+
 @implementation WKWebViewImpl
+
+- (BOOL)canDownload {
+  return !self.downloadsClosed && !self.isRemoved && !self.strictPolicy &&
+         !self.navigationGuard && !g_eventLoopStopping.load() &&
+         globalAbstractViews[@(self.webviewId)] == self;
+}
+
+- (void)closeDownloads {
+  if (self.downloadsClosed) return;
+  self.downloadsClosed = YES;
+  [self.downloads close];
+  MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+  [navigation retireLegacyDownloads];
+}
+
+- (void)setNavigationRulesFromJSON:(const char *)json {
+  if (!self.navigationGuard) return [super setNavigationRulesFromJSON:json];
+  NSArray *rules = ebGuardRules(json);
+  if (rules) self.navigationRules = rules;
+}
+
+- (void)attachPolicy {
+  if (!self.webView || (!self.strictPolicy && !self.navigationGuard)) return;
+  MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+  MyWebViewUIDelegate *ui = (MyWebViewUIDelegate *)self.webView.UIDelegate;
+  ui.restricted = YES;
+  if (self.navigationGuard) {
+    ui.guarded = YES;
+    navigation.navigationGuard = self.navigationGuard;
+    return;
+  }
+  navigation.policy = self.strictPolicy;
+  [self.strictPolicy attach:self.webView];
+  // WebKit caches optional callbacks at delegate assignment. The lifecycle
+  // observer may be installed after an empty sandbox view was created.
+  self.webView.navigationDelegate = nil;
+  self.webView.navigationDelegate = navigation;
+}
 - (void)setHidden:(BOOL)hidden {
   [super setHidden:hidden];
   syncWKWebFocus(self.webView.window);
@@ -2844,10 +2977,13 @@ static void schedulePendingResizeDrain() {
   if (self) {
     self.webviewId = webviewId;
     self.isSandboxed = sandbox;
+    self.policyEligible = sandbox && (!url || !*url);
     NSString *viewsRootString = (viewsRoot && strlen(viewsRoot) > 0)
                                     ? [NSString stringWithUTF8String:viewsRoot]
                                     : nil;
 
+    auto inputs = electrobun::WebviewCreationStrings::capture(
+        url, partitionIdentifier, electrobunPreloadScript, customPreloadScript);
     // TODO: rewrite this so we can return a reference to the AbstractRenderer
     // and then call init from zig after the handle is added to the webviewMap
     // then we don't need this async stuff
@@ -2860,7 +2996,7 @@ static void schedulePendingResizeDrain() {
           [[WKWebViewConfiguration alloc] init];
 
       configuration.websiteDataStore =
-          createDataStoreForPartition(partitionIdentifier);
+          createDataStoreForPartition(inputs->partition.c_str());
 
       [configuration.preferences setValue:@YES
                                    forKey:@"developerExtrasEnabled"];
@@ -3056,13 +3192,14 @@ static void schedulePendingResizeDrain() {
         [self setPassthrough:YES];
       }
 
-      [self addPreloadScriptToWebView:electrobunPreloadScript];
+      [self addPreloadScriptToWebView:inputs->preload.c_str()];
 
       // Note: For custom preload scripts we support either inline js or a
       // views:// style url to a js file in the bundled views folder.
-      if (strncmp(customPreloadScript, "views://", 8) == 0) {
+      const char *customScript = inputs->custom.c_str();
+      if (strncmp(customScript, "views://", 8) == 0) {
         NSData *scriptData =
-            readViewsFileWithRoot(customPreloadScript, viewsRootString);
+            readViewsFileWithRoot(customScript, viewsRootString);
         if (scriptData) {
           NSString *scriptString =
               [[NSString alloc] initWithData:scriptData
@@ -3071,14 +3208,15 @@ static void schedulePendingResizeDrain() {
           [self updateCustomPreloadScript:scriptCString];
         }
       } else {
-        [self updateCustomPreloadScript:customPreloadScript];
+        [self updateCustomPreloadScript:customScript];
       }
 
+      [self attachPolicy];
       // Only load URL if it's provided and no HTML content exists
-      if (url && strlen(url) > 0) {
+      if (!inputs->url.empty()) {
         // Initialization already owns the main queue. Start this navigation
         // before any loadURL/loadHTML calls queued immediately after creation.
-        [self loadURLOnMainThread:[NSString stringWithUTF8String:url]];
+        [self loadURLOnMainThread:[NSString stringWithUTF8String:inputs->url.c_str()]];
       }
 
       // associate
@@ -3089,7 +3227,7 @@ static void schedulePendingResizeDrain() {
 
   // Add to global tracking map
   if (globalAbstractViews) {
-    globalAbstractViews[@(self.webviewId)] = self;
+    trackBrowserView(self);
   }
 
   return self;
@@ -3132,6 +3270,11 @@ static void schedulePendingResizeDrain() {
 }
 
 - (void)loadURLOnMainThread:(NSString *)urlString {
+  self.policyEligible = NO;
+  if (self.navigationGuard) {
+    MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+    if (![navigation allowGuardedHostURL:urlString]) return;
+  }
   if (!self.webView) {
     NSLog(@"ERROR: WKWebView loadURL called but webview is nil for webview "
           @"ID: %u",
@@ -3171,8 +3314,10 @@ static void schedulePendingResizeDrain() {
       return;
     }
 
+    if (self.navigationGuard) return;
     NSLog(@"DEBUG WKWebView: Loading HTML content for webview %u: %.50s...",
           self.webviewId, htmlNSString.UTF8String);
+    self.policyEligible = NO;
     [self.webView loadHTMLString:htmlNSString baseURL:nil];
     NSLog(@"DEBUG WKWebView: loadHTMLString completed for webview ID: %u",
           self.webviewId);
@@ -3192,20 +3337,22 @@ static void schedulePendingResizeDrain() {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  webviewHTML.retire(self.webviewId, (__bridge const void *)self);
+  [self closeDownloads];
+  [self.strictPolicy detach];
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
+  // Direct removal may precede deferred creation or follow ID reuse.
+  if (globalAbstractViews[@(self.webviewId)] == self) {
+    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
+  }
   if (!self.webView) {
     return;
   }
 
-  uint32_t webviewIdForLogging = self.webviewId;
   WKWebView *webViewToClean = self.webView;
-
-  // Keep native tracking consistent even if this remove path is called
-  // directly instead of going through webviewRemove().
-  if (globalAbstractViews) {
-    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
-  }
+  if ([webViewToClean.navigationDelegate isKindOfClass:EBOutputNavigation.class])
+    [(EBOutputNavigation *)webViewToClean.navigationDelegate invalidateOutput];
 
   // Dispatch all cleanup to main queue since WKWebView operations require it
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -3249,7 +3396,7 @@ static void schedulePendingResizeDrain() {
     if (webViewToClean.superview &&
         [webViewToClean.superview isKindOfClass:[ContainerView class]]) {
       ContainerView *containerView = (ContainerView *)webViewToClean.superview;
-      [containerView removeAbstractViewWithId:webviewIdForLogging];
+      [containerView removeAbstractView:self];
     }
 
     // Remove from view hierarchy immediately
@@ -3541,116 +3688,6 @@ extern "C" void setWGPUKeyHandler(WGPUKeyHandler handler) {
   g_wgpuKeyHandler = handler;
 }
 
-// ----------------------- Text measurement & rasterization -----------------
-// CoreText-backed text for the UI runtime: measure a single-line string and
-// rasterize it (white glyphs on transparent, alpha = coverage) at a given
-// scale so the GPU can tint it with the text color.
-
-static CTFontRef uiCreateFont(const char *fontName, double size) {
-  if (fontName && fontName[0] != '\0') {
-    CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, fontName,
-                                                 kCFStringEncodingUTF8);
-    if (name) {
-      CTFontRef font = CTFontCreateWithName(name, size, NULL);
-      CFRelease(name);
-      if (font)
-        return font;
-    }
-  }
-  return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, NULL);
-}
-
-static CTLineRef uiCreateLine(const char *text, CTFontRef font) {
-  CFStringRef string = CFStringCreateWithCString(
-      kCFAllocatorDefault, text ? text : "", kCFStringEncodingUTF8);
-  if (!string)
-    return NULL;
-  CGColorRef white = CGColorCreateGenericRGB(1, 1, 1, 1);
-  const void *keys[] = {kCTFontAttributeName, kCTForegroundColorAttributeName};
-  const void *values[] = {font, white};
-  CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, values,
-                                             2, &kCFTypeDictionaryKeyCallBacks,
-                                             &kCFTypeDictionaryValueCallBacks);
-  CFAttributedStringRef attributed =
-      CFAttributedStringCreate(kCFAllocatorDefault, string, attrs);
-  CTLineRef line = CTLineCreateWithAttributedString(attributed);
-  CFRelease(attributed);
-  CFRelease(attrs);
-  CGColorRelease(white);
-  CFRelease(string);
-  return line;
-}
-
-extern "C" void uiMeasureText(const char *text, const char *fontName,
-                              double size, double *outWidth, double *outHeight,
-                              double *outAscent) {
-  CTFontRef font = uiCreateFont(fontName, size);
-  CTLineRef line = uiCreateLine(text, font);
-  CGFloat ascent = 0, descent = 0, leading = 0;
-  double width = 0;
-  if (line) {
-    width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-    CFRelease(line);
-  } else {
-    ascent = CTFontGetAscent(font);
-    descent = CTFontGetDescent(font);
-  }
-  if (outWidth)
-    *outWidth = width;
-  if (outHeight)
-    *outHeight = (double)(ascent + descent);
-  if (outAscent)
-    *outAscent = (double)ascent;
-  CFRelease(font);
-}
-
-// Rasterize at `scale` device pixels per point. Returns a malloc'd RGBA
-// buffer (premultiplied white-on-transparent); caller frees with
-// uiFreeTextBitmap.
-extern "C" uint8_t *uiRasterizeText(const char *text, const char *fontName,
-                                    double size, double scale,
-                                    int32_t *outWidth, int32_t *outHeight) {
-  CTFontRef font = uiCreateFont(fontName, size);
-  CTLineRef line = uiCreateLine(text, font);
-  if (!line) {
-    CFRelease(font);
-    if (outWidth)
-      *outWidth = 0;
-    if (outHeight)
-      *outHeight = 0;
-    return NULL;
-  }
-  CGFloat ascent = 0, descent = 0, leading = 0;
-  double width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-  int32_t w = (int32_t)ceil(width * scale);
-  int32_t h = (int32_t)ceil((ascent + descent) * scale);
-  if (w <= 0)
-    w = 1;
-  if (h <= 0)
-    h = 1;
-  uint8_t *pixels = (uint8_t *)calloc((size_t)w * (size_t)h * 4, 1);
-  CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-  CGContextRef ctx =
-      CGBitmapContextCreate(pixels, w, h, 8, (size_t)w * 4, colorSpace,
-                            kCGImageAlphaPremultipliedLast);
-  CGColorSpaceRelease(colorSpace);
-  if (ctx) {
-    CGContextScaleCTM(ctx, scale, scale);
-    CGContextSetTextPosition(ctx, 0, descent);
-    CTLineDraw(line, ctx);
-    CGContextRelease(ctx);
-  }
-  CFRelease(line);
-  CFRelease(font);
-  if (outWidth)
-    *outWidth = w;
-  if (outHeight)
-    *outHeight = h;
-  return pixels;
-}
-
-extern "C" void uiFreeTextBitmap(uint8_t *pixels) { free(pixels); }
-
 // Per-view hooks used by the native UI core (ElectrobunCore ebui_*). When a
 // view has UI handlers they take precedence over the global WGPU handlers, the
 // view becomes an NSTextInputClient (text input + IME), and frames are driven
@@ -3698,9 +3735,13 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) void *uiCtx;
 @property(nonatomic, assign) UIViewPointerCallback uiPointer;
 @property(nonatomic, assign) UIViewKeyCallback uiKey;
+@property(nonatomic, assign) BOOL uiSceneShiftDown;
 @property(nonatomic, assign) UIViewTextCallback uiText;
 @property(nonatomic, assign) UIViewFrameCallback uiFrame;
+@property(nonatomic, strong) EBUIMotionObserver *uiMotion;
 @property(nonatomic, strong) id uiDisplayLink;
+@property(nonatomic, strong) NSTimer *uiFrameTimer;
+@property(nonatomic, assign) BOOL uiFrameDeferred;
 @property(nonatomic, assign) NSRect uiImeRect;
 @property(nonatomic, assign) BOOL uiComposing;
 @property(nonatomic, assign) UIViewImeEdit uiImeEdit;
@@ -3708,6 +3749,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) NSRange uiMarkedSelection;
 @property(nonatomic, assign) NSUInteger uiMarkedLength;
 - (void)uiFinishComposition;
+- (void)uiReleaseSceneShift;
 @property(nonatomic, assign) BOOL uiFrameRequested;
 @property(nonatomic, assign) UIViewA11yRequestCallback uiA11yRequest;
 @property(nonatomic, assign) UIViewA11yActionCallback uiA11yAction;
@@ -3715,6 +3757,9 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, strong) NSMutableDictionary *uiA11yElements;
 @property(nonatomic, assign) BOOL uiA11yBuilt;
 - (void)uiRequestFrame;
+- (BOOL)uiRequestFrameAfter:(uint32_t)milliseconds;
+- (void)uiResetFrames;
+- (void)uiRetireFrames;
 @end
 
 @implementation EBAXElement
@@ -3817,6 +3862,15 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   default:
     return;
   }
+  // The aggregate flag stays set until both Shift keys are up. Keep the
+  // window delegate's existing modifier notifications below.
+  if (self.uiKey && ([event keyCode] == 0x38 || [event keyCode] == 0x3C)) {
+    const uint32_t mods = [self modifierMaskFromEvent:event];
+    if (isDown != self.uiSceneShiftDown && (!isDown || (!(mods & 14) && !self.uiComposing))) {
+      self.uiSceneShiftDown = isDown;
+      self.uiKey(self.uiCtx, (uint32_t)[event keyCode], mods, isDown, 0, "", "Shift");
+    }
+  }
   if (self.uiKey && ([event keyCode] == 0x3A || [event keyCode] == 0x3D)) {
     self.uiKey(self.uiCtx, (uint32_t)[event keyCode],
                [self modifierMaskFromEvent:event], isDown, 0, "Alt", "Alt");
@@ -3833,7 +3887,14 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 - (BOOL)becomeFirstResponder {
   return YES;
 }
+- (void)uiReleaseSceneShift {
+  if (self.uiSceneShiftDown) {
+    self.uiSceneShiftDown = NO;
+    if (self.uiKey) self.uiKey(self.uiCtx, 0x38, 0, 0, 0, "", "Shift");
+  }
+}
 - (BOOL)resignFirstResponder {
+  [self uiReleaseSceneShift];
   [self uiFinishComposition];
   return [super resignFirstResponder];
 }
@@ -3945,6 +4006,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [self emitPointer:0 event:event dx:0 dy:0];
 }
 - (void)mouseDown:(NSEvent *)event {
+  self.ebFileMouseDown = event;
   [self emitPointer:1 event:event dx:0 dy:0];
 }
 - (void)rightMouseDown:(NSEvent *)event {
@@ -3954,6 +4016,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [self emitPointer:1 event:event dx:2 dy:0];
 }
 - (void)mouseUp:(NSEvent *)event {
+  self.ebFileMouseDown = nil;
   [self emitPointer:2 event:event dx:0 dy:0];
 }
 - (void)rightMouseUp:(NSEvent *)event {
@@ -4000,9 +4063,68 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 
 // ---- UI core: frames ----
 
+- (void)uiCancelFrameTimer {
+  if (!_uiFrameTimer && !_uiFrameDeferred) return;
+  [self.uiFrameTimer invalidate];
+  self.uiFrameTimer = nil;
+  self.uiFrameDeferred = NO;
+}
+
+- (void)uiResetFrames {
+  [self uiCancelFrameTimer];
+  [(CADisplayLink *)self.uiDisplayLink invalidate];
+  self.uiDisplayLink = nil;
+  self.uiFrameRequested = NO;
+}
+
+// Closure may race a queued frame request from the app thread.
+- (void)uiRetireFrames {
+  self.uiMotion = nil;
+  stopCubeForView(self);
+  WGPUViewImpl *owner = globalWGPUViews[@(self.wgpuViewId)];
+  if (owner.cubeTarget == self) owner.cubeTarget = nil;
+  self.uiFrame = nullptr;
+  [self uiResetFrames];
+}
+
+// At most one one-shot belongs to a view. An immediate request takes
+// precedence over a blink deadline. Neither timer holds the attachment.
+- (BOOL)uiArmFrameTimer:(NSTimeInterval)delay {
+  [self uiCancelFrameTimer];
+  __weak WGPUInputView *weakView = self;
+  NSTimer *timer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *fired) {
+    WGPUInputView *view = weakView;
+    if (view.uiFrameTimer != fired) return;
+    view.uiFrameTimer = nil;
+    if (view.uiFrameRequested) {
+      // The ordinary 8 ms fallback when no display link is available.
+      [view uiOnDisplayLink:nil];
+    } else {
+      // A delayed request still goes through the normal frame pacer.
+      [view uiRequestFrame];
+    }
+  }];
+  if (!timer) return NO;
+  self.uiFrameTimer = timer;
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+  return YES;
+}
+
+- (BOOL)uiRequestFrameAfter:(uint32_t)milliseconds {
+  if (!self.uiFrame) return NO;
+  if (self.uiFrameRequested) return YES;
+  if (!self.window || self.isHiddenOrHasHiddenAncestor) {
+    [self uiCancelFrameTimer];
+    self.uiFrameDeferred = YES;
+    return YES;
+  }
+  return [self uiArmFrameTimer:milliseconds / 1000.0];
+}
+
 - (void)uiRequestFrame {
   if (!self.uiFrame || self.uiFrameRequested)
     return;
+  [self uiCancelFrameTimer];
   self.uiFrameRequested = YES;
   if (!self.uiDisplayLink && [self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
     CADisplayLink *link = [self displayLinkWithTarget:self selector:@selector(uiOnDisplayLink:)];
@@ -4013,21 +4135,23 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
     // If drawing takes longer than a refresh interval, immediately rearming
     // from the display callback can starve the main queue indefinitely.
     // Give pending window commands, timers and webview events a turn.
+    __weak WGPUInputView *weakView = self;
+    __weak CADisplayLink *weakLink = self.uiDisplayLink;
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self.uiFrameRequested && self.uiFrame)
-        ((CADisplayLink *)self.uiDisplayLink).paused = NO;
+      WGPUInputView *view = weakView;
+      CADisplayLink *link = weakLink;
+      if (view.uiFrameRequested && view.uiDisplayLink == link)
+        link.paused = NO;
     });
-  } else {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-                     [self uiOnDisplayLink:nil];
-                   });
+  } else if (![self uiArmFrameTimer:0.008]) {
+    self.uiFrameRequested = NO;
   }
 }
 
 - (void)uiOnDisplayLink:(id)link {
-  if (self.uiDisplayLink)
-    ((CADisplayLink *)self.uiDisplayLink).paused = YES;
+  if (link != self.uiDisplayLink) return;
+  ((CADisplayLink *)link).paused = YES;
+  if (!self.uiFrameRequested) return;
   self.uiFrameRequested = NO;
   if (self.uiFrame)
     self.uiFrame(self.uiCtx, CACurrentMediaTime());
@@ -4037,8 +4161,38 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [super setFrameSize:newSize];
   if (self.uiFrame) {
     // render synchronously so live resize never shows stale content
+    if (!self.uiFrameRequested) [self uiCancelFrameTimer];
     self.uiFrame(self.uiCtx, CACurrentMediaTime());
   }
+}
+
+- (void)viewDidHide {
+  [super viewDidHide];
+  if (self.uiFrameTimer && !self.uiFrameRequested) {
+    [self uiCancelFrameTimer];
+    self.uiFrameDeferred = YES;
+  }
+}
+
+- (void)viewDidUnhide {
+  [super viewDidUnhide];
+  if (self.uiFrameDeferred && self.window) [self uiRequestFrame];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+  if (self.window && self.window != window) {
+    stopCubeForView(self);
+    const BOOL resume = self.uiFrameRequested || self.uiFrameTimer || self.uiFrameDeferred;
+    [self uiResetFrames];
+    self.uiFrameDeferred = resume;
+  }
+  [super viewWillMoveToWindow:window];
+}
+
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  if (self.window && self.uiFrameDeferred && !self.isHiddenOrHasHiddenAncestor)
+    [self uiRequestFrame];
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -4159,8 +4313,16 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   self = [super init];
   if (self) {
     self.webviewId = webviewId;
+    if (!globalWGPUViews) globalWGPUViews = [NSMutableDictionary new];
+    WGPUViewImpl *previous = globalWGPUViews[@(webviewId)];
+    self.registration = ++g_wgpuRegistration;
+    globalWGPUViews[@(webviewId)] = self;
+    // Publish first. A destroy callback can re-enter creation for this ID.
+    [previous remove];
+    if (self.isRemoved || globalWGPUViews[@(webviewId)] != self) return nil;
 
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (self.isRemoved || globalWGPUViews[@(webviewId)] != self) return;
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       WGPUInputView *view = [[WGPUInputView alloc] initWithFrame:frame];
       view.wgpuViewId = webviewId;
@@ -4217,6 +4379,9 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
       [containerView addAbstractView:self];
 
       self.nsView = view;
+      self.cubeTarget = view;
+      view.ebReceiver = self.pendingFileReceiver;
+      self.pendingFileReceiver = nil;
 
       if (self.pendingStartTransparent) {
         [self setTransparent:YES];
@@ -4225,10 +4390,6 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
         [self setPassthrough:YES];
       }
     });
-  }
-
-  if (globalAbstractViews) {
-    globalAbstractViews[@(self.webviewId)] = self;
   }
 
   return self;
@@ -4296,8 +4457,14 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
 
+  self.pendingFileReceiver = nil;
+  if (globalWGPUViews[@(self.webviewId)] == self) {
+    [globalWGPUViews removeObjectForKey:@(self.webviewId)];
+  }
   // Native window closure does not wait for a threadsafe JS close callback.
   // Retire the UI attachment while its view and Metal layer are still alive.
+  [(WGPUInputView *)self.nsView uiRetireFrames];
+  self.cubeTarget = nil;
   UIViewDestroyCallback destroy = self.uiDestroy;
   void *destroyCtx = self.uiDestroyCtx;
   self.uiDestroy = nullptr;
@@ -4305,19 +4472,18 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   if (destroy)
     destroy(destroyCtx);
 
-  uint32_t webviewIdForLogging = self.webviewId;
+  if (!self.activeCubeCalls) [self detachDrawable];
+}
+
+- (void)detachDrawable {
   NSView *viewToRemove = self.nsView;
   self.nsView = nil;
   if (viewToRemove.superview &&
       [viewToRemove.superview isKindOfClass:[ContainerView class]]) {
     ContainerView *containerView = (ContainerView *)viewToRemove.superview;
-    [containerView removeAbstractViewWithId:webviewIdForLogging];
+    [containerView removeAbstractView:self];
   }
   [viewToRemove removeFromSuperview];
-
-  if (globalAbstractViews) {
-    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
-  }
 }
 @end
 
@@ -4338,11 +4504,6 @@ typedef WGPUWaitStatus (*PFN_wgpuInstanceWaitAny)(WGPUInstance instance,
                                                   size_t futureCount,
                                                   WGPUFutureWaitInfo *futures,
                                                   uint64_t timeoutNS);
-typedef void *(*PFN_wgpuBufferGetMappedRange)(WGPUBuffer buffer, size_t offset,
-                                              size_t size);
-typedef void *(*PFN_wgpuBufferGetConstMappedRange)(WGPUBuffer buffer,
-                                                   size_t offset, size_t size);
-typedef void (*PFN_wgpuBufferUnmap)(WGPUBuffer buffer);
 
 static void *wgpuLibHandle = nullptr;
 static PFN_wgpuInstanceCreateSurface p_wgpuInstanceCreateSurface = nullptr;
@@ -4354,12 +4515,11 @@ static PFN_wgpuQueueOnSubmittedWorkDone p_wgpuQueueOnSubmittedWorkDone =
     nullptr;
 static PFN_wgpuBufferMapAsync p_wgpuBufferMapAsync = nullptr;
 static PFN_wgpuInstanceWaitAny p_wgpuInstanceWaitAny = nullptr;
-static PFN_wgpuBufferGetMappedRange p_wgpuBufferGetMappedRange = nullptr;
-static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange =
-    nullptr;
-static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
 
 static void *loadWgpuLibrary() {
+  // A worker requesting a device can race UI initialization.
+  static std::mutex loadMutex;
+  std::lock_guard<std::mutex> lock(loadMutex);
   if (wgpuLibHandle)
     return wgpuLibHandle;
   NSString *execDir =
@@ -4378,13 +4538,12 @@ static void *loadWgpuLibrary() {
 }
 
 static bool ensureWgpuSymbols() {
-  if (p_wgpuInstanceCreateSurface && p_wgpuSurfaceConfigure &&
-      p_wgpuSurfaceGetCurrentTexture && p_wgpuSurfacePresent &&
-      p_wgpuQueueOnSubmittedWorkDone && p_wgpuBufferMapAsync &&
-      p_wgpuInstanceWaitAny && p_wgpuBufferGetMappedRange &&
-      p_wgpuBufferUnmap) {
-    return true;
-  }
+  // Publish the entire table together. Failed loads remain retryable.
+  static std::atomic<bool> ready{false};
+  if (ready.load(std::memory_order_acquire)) return true;
+  static std::mutex initMutex;
+  std::lock_guard<std::mutex> lock(initMutex);
+  if (ready.load(std::memory_order_relaxed)) return true;
   void *handle = loadWgpuLibrary();
   if (!handle)
     return false;
@@ -4402,22 +4561,17 @@ static bool ensureWgpuSymbols() {
       (PFN_wgpuBufferMapAsync)dlsym(handle, "wgpuBufferMapAsync");
   p_wgpuInstanceWaitAny =
       (PFN_wgpuInstanceWaitAny)dlsym(handle, "wgpuInstanceWaitAny");
-  p_wgpuBufferGetMappedRange =
-      (PFN_wgpuBufferGetMappedRange)dlsym(handle, "wgpuBufferGetMappedRange");
-  p_wgpuBufferGetConstMappedRange = (PFN_wgpuBufferGetConstMappedRange)dlsym(
-      handle, "wgpuBufferGetConstMappedRange");
-  p_wgpuBufferUnmap = (PFN_wgpuBufferUnmap)dlsym(handle, "wgpuBufferUnmap");
   if (!p_wgpuInstanceCreateSurface || !p_wgpuSurfaceConfigure ||
       !p_wgpuSurfaceGetCurrentTexture || !p_wgpuSurfacePresent ||
       !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync ||
-      !p_wgpuInstanceWaitAny || !p_wgpuBufferGetMappedRange ||
-      !p_wgpuBufferUnmap) {
+      !p_wgpuInstanceWaitAny) {
     NSLog(@"WGPU: missing symbols (create=%p configure=%p getTexture=%p "
           @"present=%p)",
           p_wgpuInstanceCreateSurface, p_wgpuSurfaceConfigure,
           p_wgpuSurfaceGetCurrentTexture, p_wgpuSurfacePresent);
     return false;
   }
+  ready.store(true, std::memory_order_release);
   return true;
 }
 
@@ -4614,899 +4768,74 @@ extern "C" int32_t wgpuInstanceWaitAnyShim(void *instance, uint64_t futureId,
   return 0;
 }
 
+static WGPUProc lookupWgpuSymbol(const char *name) {
+  void *handle = loadWgpuLibrary();
+  if (!handle) return nullptr;
+  auto proc = reinterpret_cast<WGPUProc>(dlsym(handle, name));
+  if (!proc) NSLog(@"WGPU: missing symbol %s", name);
+  return proc;
+}
+
+static const electrobun::wgpu::ReadbackApi &readbackApi() {
+  // Retry after a missing library, but resolve a loaded library only once.
+  static const electrobun::wgpu::ReadbackApi unavailable{};
+  if (!loadWgpuLibrary()) return unavailable;
+  static const auto api = electrobun::wgpu::ReadbackApi::resolve(lookupWgpuSymbol);
+  return api;
+}
+
 extern "C" uint8_t *wgpuBufferReadSyncShim(void *instance, void *buffer,
                                            uint64_t offset, uint64_t size,
                                            uint64_t timeoutNS,
                                            uint64_t *outSize) {
-  if (!ensureWgpuSymbols())
-    return nullptr;
-  if (!instance || !buffer || size == 0)
-    return nullptr;
-
-  WGPUBufferMapCallbackInfo mapInfo = {};
-  mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-  mapInfo.callback = nullptr;
-  mapInfo.userdata1 = nullptr;
-  mapInfo.userdata2 = nullptr;
-
-  WGPUFuture mapFuture =
-      p_wgpuBufferMapAsync((WGPUBuffer)buffer, WGPUMapMode_Read, (size_t)offset,
-                           (size_t)size, mapInfo);
-
-  WGPUFutureWaitInfo waitInfo;
-  waitInfo.future = mapFuture;
-  waitInfo.completed = WGPU_FALSE;
-  WGPUWaitStatus status =
-      p_wgpuInstanceWaitAny((WGPUInstance)instance, 1, &waitInfo, timeoutNS);
-
-  if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-    return nullptr;
-  }
-
-  void *mapped = nullptr;
-  if (p_wgpuBufferGetConstMappedRange) {
-    mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset,
-                                             (size_t)size);
-  }
-  if (!mapped) {
-    mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset,
-                                        (size_t)size);
-  }
-  if (!mapped)
-    return nullptr;
-
-  uint8_t *out = (uint8_t *)malloc((size_t)size);
-  if (!out)
-    return nullptr;
-  memcpy(out, mapped, (size_t)size);
-  p_wgpuBufferUnmap((WGPUBuffer)buffer);
-
-  if (outSize)
-    *outSize = size;
-  return out;
+  return electrobun::wgpu::readSync(readbackApi(), instance, buffer, offset, size, timeoutNS, outSize);
 }
 
 extern "C" int32_t wgpuBufferReadSyncIntoShim(void *instance, void *buffer,
                                               uint64_t offset, uint64_t size,
                                               uint64_t timeoutNS, void *dst) {
-  if (!ensureWgpuSymbols())
-    return 0;
-  if (!instance || !buffer || !dst || size == 0)
-    return 0;
+  if (!instance || !buffer || !size || !dst) return 0;
   __block int32_t result = 0;
   runOnMainThreadSyncVoid(^{
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture =
-        p_wgpuBufferMapAsync((WGPUBuffer)buffer, WGPUMapMode_Read,
-                             (size_t)offset, (size_t)size, mapInfo);
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status =
-        p_wgpuInstanceWaitAny((WGPUInstance)instance, 1, &waitInfo, timeoutNS);
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-      result = 0;
-      return;
-    }
-
-    void *mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-      mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer,
-                                               (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-      mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset,
-                                          (size_t)size);
-    }
-    if (!mapped) {
-      result = 0;
-      return;
-    }
-    memcpy(dst, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-    result = 1;
+    result = electrobun::wgpu::readSyncInto(readbackApi(), instance, buffer, offset, size, timeoutNS, dst);
   });
   return result;
 }
 
-struct WGPUReadbackJob {
-  std::atomic<int> done;
-  std::atomic<int> ok;
-  std::atomic<int> status;
-  uint8_t *dst;
-  size_t size;
-  WGPUBuffer buffer;
-  size_t offset;
-};
-
-static void wgpuReadbackCallback(WGPUMapAsyncStatus status,
-                                 WGPUStringView /*message*/, void *userdata1,
-                                 void * /*userdata2*/
-) {
-  WGPUReadbackJob *job = (WGPUReadbackJob *)userdata1;
-  if (!job)
-    return;
-  if (status != WGPUMapAsyncStatus_Success) {
-    job->ok.store(0);
-    job->status.store(2);
-    job->done.store(1);
-    return;
-  }
-  void *mapped = nullptr;
-  if (p_wgpuBufferGetConstMappedRange) {
-    mapped =
-        p_wgpuBufferGetConstMappedRange(job->buffer, job->offset, job->size);
-  }
-  if (!mapped) {
-    mapped = p_wgpuBufferGetMappedRange(job->buffer, job->offset, job->size);
-  }
-  if (mapped && job->dst) {
-    memcpy(job->dst, mapped, job->size);
-    job->ok.store(1);
-    job->status.store(1);
-  } else {
-    job->ok.store(0);
-    job->status.store(3);
-  }
-  p_wgpuBufferUnmap(job->buffer);
-  job->done.store(1);
-}
-
 extern "C" void *wgpuBufferReadbackBeginShim(void *buffer, uint64_t offset,
                                              uint64_t size, void *dst) {
-  if (!ensureWgpuSymbols())
-    return nullptr;
-  if (!buffer || !dst || size == 0)
-    return nullptr;
+  return electrobun::wgpu::beginReadback(readbackApi(), buffer, offset, size, dst);
+}
 
-  WGPUReadbackJob *job = (WGPUReadbackJob *)malloc(sizeof(WGPUReadbackJob));
-  if (!job)
-    return nullptr;
-  job->done.store(0);
-  job->ok.store(0);
-  job->status.store(0);
-  job->dst = (uint8_t *)dst;
-  job->size = (size_t)size;
-  job->buffer = (WGPUBuffer)buffer;
-  job->offset = (size_t)offset;
+extern "C" void *wgpuBufferReadbackBeginCopyShim(void *buffer, uint64_t offset,
+                                                 uint64_t size) {
+  return electrobun::wgpu::beginReadbackCopy(readbackApi(), buffer, offset, size);
+}
 
-  WGPUBufferMapCallbackInfo mapInfo = {};
-  mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-  mapInfo.callback = wgpuReadbackCallback;
-  mapInfo.userdata1 = job;
-  mapInfo.userdata2 = nullptr;
-
-  p_wgpuBufferMapAsync((WGPUBuffer)buffer, WGPUMapMode_Read, (size_t)offset,
-                       (size_t)size, mapInfo);
-
-  return job;
+extern "C" int32_t wgpuBufferReadbackCopyShim(void *jobPtr, void *dst,
+                                               uint64_t capacity) {
+  return electrobun::wgpu::copyReadback(jobPtr, dst, capacity);
 }
 
 extern "C" int32_t wgpuBufferReadbackStatusShim(void *jobPtr) {
-  if (!jobPtr)
-    return 2;
-  WGPUReadbackJob *job = (WGPUReadbackJob *)jobPtr;
-  if (job->done.load() == 0)
-    return 0;
-  return job->status.load();
+  return electrobun::wgpu::readbackStatus(jobPtr);
 }
 
 extern "C" void wgpuBufferReadbackFreeShim(void *jobPtr) {
-  if (!jobPtr)
-    return;
-  WGPUReadbackJob *job = (WGPUReadbackJob *)jobPtr;
-  free(job);
+  electrobun::wgpu::freeReadback(jobPtr);
 }
 
-// ----------------------- WGPU Native Test (macOS) -----------------------
-
-typedef WGPUInstance (*PFN_wgpuCreateInstance)(
-    WGPUInstanceDescriptor const *descriptor);
-typedef WGPUFuture (*PFN_wgpuInstanceRequestAdapter)(
-    WGPUInstance instance, WGPURequestAdapterOptions const *options,
-    WGPURequestAdapterCallbackInfo callbackInfo);
-typedef WGPUFuture (*PFN_wgpuAdapterRequestDevice)(
-    WGPUAdapter adapter, WGPUDeviceDescriptor const *descriptor,
-    WGPURequestDeviceCallbackInfo callbackInfo);
-typedef WGPUQueue (*PFN_wgpuDeviceGetQueue)(WGPUDevice device);
-typedef void (*PFN_wgpuSurfaceGetCapabilities)(
-    WGPUSurface surface, WGPUAdapter adapter,
-    WGPUSurfaceCapabilities *capabilities);
-typedef void (*PFN_wgpuSurfaceCapabilitiesFreeMembers)(
-    WGPUSurfaceCapabilities capabilities);
-typedef WGPUShaderModule (*PFN_wgpuDeviceCreateShaderModule)(
-    WGPUDevice device, WGPUShaderModuleDescriptor const *descriptor);
-typedef WGPURenderPipeline (*PFN_wgpuDeviceCreateRenderPipeline)(
-    WGPUDevice device, WGPURenderPipelineDescriptor const *descriptor);
-typedef void (*PFN_wgpuDeviceSetLabel)(WGPUDevice device, WGPUStringView label);
-typedef WGPUBuffer (*PFN_wgpuDeviceCreateBuffer)(
-    WGPUDevice device, WGPUBufferDescriptor const *descriptor);
-typedef void (*PFN_wgpuQueueWriteBuffer)(WGPUQueue queue, WGPUBuffer buffer,
-                                         uint64_t bufferOffset,
-                                         void const *data, size_t size);
-typedef WGPUCommandEncoder (*PFN_wgpuDeviceCreateCommandEncoder)(
-    WGPUDevice device, WGPUCommandEncoderDescriptor const *descriptor);
-typedef WGPURenderPassEncoder (*PFN_wgpuCommandEncoderBeginRenderPass)(
-    WGPUCommandEncoder encoder, WGPURenderPassDescriptor const *descriptor);
-typedef void (*PFN_wgpuRenderPassEncoderSetPipeline)(
-    WGPURenderPassEncoder pass, WGPURenderPipeline pipeline);
-typedef void (*PFN_wgpuRenderPassEncoderSetVertexBuffer)(
-    WGPURenderPassEncoder pass, uint32_t slot, WGPUBuffer buffer,
-    uint64_t offset, uint64_t size);
-typedef void (*PFN_wgpuRenderPassEncoderDraw)(WGPURenderPassEncoder pass,
-                                              uint32_t vertexCount,
-                                              uint32_t instanceCount,
-                                              uint32_t firstVertex,
-                                              uint32_t firstInstance);
-typedef void (*PFN_wgpuRenderPassEncoderEnd)(WGPURenderPassEncoder pass);
-typedef WGPUCommandBuffer (*PFN_wgpuCommandEncoderFinish)(
-    WGPUCommandEncoder encoder, WGPUCommandBufferDescriptor const *descriptor);
-typedef void (*PFN_wgpuQueueSubmit)(WGPUQueue queue, size_t commandCount,
-                                    WGPUCommandBuffer const *commands);
-typedef WGPUTextureView (*PFN_wgpuTextureCreateView)(
-    WGPUTexture texture, WGPUTextureViewDescriptor const *descriptor);
-typedef void (*PFN_wgpuTextureViewRelease)(WGPUTextureView view);
-typedef void (*PFN_wgpuTextureRelease)(WGPUTexture texture);
-typedef void (*PFN_wgpuCommandBufferRelease)(WGPUCommandBuffer buffer);
-typedef void (*PFN_wgpuCommandEncoderRelease)(WGPUCommandEncoder encoder);
-
-static PFN_wgpuCreateInstance p_wgpuCreateInstance = nullptr;
-static PFN_wgpuInstanceRequestAdapter p_wgpuInstanceRequestAdapter = nullptr;
-static PFN_wgpuAdapterRequestDevice p_wgpuAdapterRequestDevice = nullptr;
-static PFN_wgpuDeviceGetQueue p_wgpuDeviceGetQueue = nullptr;
-static PFN_wgpuSurfaceGetCapabilities p_wgpuSurfaceGetCapabilities = nullptr;
-static PFN_wgpuSurfaceCapabilitiesFreeMembers
-    p_wgpuSurfaceCapabilitiesFreeMembers = nullptr;
-static PFN_wgpuDeviceCreateShaderModule p_wgpuDeviceCreateShaderModule =
-    nullptr;
-static PFN_wgpuDeviceCreateRenderPipeline p_wgpuDeviceCreateRenderPipeline =
-    nullptr;
-static PFN_wgpuDeviceSetLabel p_wgpuDeviceSetLabel = nullptr;
-static PFN_wgpuDeviceCreateBuffer p_wgpuDeviceCreateBuffer = nullptr;
-static PFN_wgpuQueueWriteBuffer p_wgpuQueueWriteBuffer = nullptr;
-static PFN_wgpuDeviceCreateCommandEncoder p_wgpuDeviceCreateCommandEncoder =
-    nullptr;
-static PFN_wgpuCommandEncoderBeginRenderPass
-    p_wgpuCommandEncoderBeginRenderPass = nullptr;
-static PFN_wgpuRenderPassEncoderSetPipeline p_wgpuRenderPassEncoderSetPipeline =
-    nullptr;
-static PFN_wgpuRenderPassEncoderSetVertexBuffer
-    p_wgpuRenderPassEncoderSetVertexBuffer = nullptr;
-static PFN_wgpuRenderPassEncoderDraw p_wgpuRenderPassEncoderDraw = nullptr;
-static PFN_wgpuRenderPassEncoderEnd p_wgpuRenderPassEncoderEnd = nullptr;
-static PFN_wgpuCommandEncoderFinish p_wgpuCommandEncoderFinish = nullptr;
-static PFN_wgpuQueueSubmit p_wgpuQueueSubmit = nullptr;
-static PFN_wgpuTextureCreateView p_wgpuTextureCreateView = nullptr;
-static PFN_wgpuTextureViewRelease p_wgpuTextureViewRelease = nullptr;
-static PFN_wgpuTextureRelease p_wgpuTextureRelease = nullptr;
-static PFN_wgpuCommandBufferRelease p_wgpuCommandBufferRelease = nullptr;
-static PFN_wgpuCommandEncoderRelease p_wgpuCommandEncoderRelease = nullptr;
-
-static void uncapturedErrorCallback(WGPUDevice const *device,
-                                    WGPUErrorType type, WGPUStringView message,
-                                    void *userdata1, void *userdata2);
-
-static bool ensureWgpuTestSymbols() {
-  if (!ensureWgpuSymbols())
-    return false;
-  void *handle = loadWgpuLibrary();
-  if (!handle)
-    return false;
-#define LOAD_SYM(name)                                                         \
-  p_##name = (decltype(p_##name))dlsym(handle, #name);                         \
-  if (!p_##name) {                                                             \
-    NSLog(@"WGPU: missing symbol %s", #name);                                  \
-    return false;                                                              \
-  }
-  LOAD_SYM(wgpuCreateInstance);
-  LOAD_SYM(wgpuInstanceRequestAdapter);
-  LOAD_SYM(wgpuAdapterRequestDevice);
-  LOAD_SYM(wgpuDeviceGetQueue);
-  LOAD_SYM(wgpuSurfaceGetCapabilities);
-  LOAD_SYM(wgpuSurfaceCapabilitiesFreeMembers);
-  LOAD_SYM(wgpuDeviceCreateShaderModule);
-  LOAD_SYM(wgpuDeviceCreateRenderPipeline);
-  LOAD_SYM(wgpuDeviceSetLabel);
-  LOAD_SYM(wgpuDeviceCreateBuffer);
-  LOAD_SYM(wgpuQueueWriteBuffer);
-  LOAD_SYM(wgpuDeviceCreateCommandEncoder);
-  LOAD_SYM(wgpuCommandEncoderBeginRenderPass);
-  LOAD_SYM(wgpuRenderPassEncoderSetPipeline);
-  LOAD_SYM(wgpuRenderPassEncoderSetVertexBuffer);
-  LOAD_SYM(wgpuRenderPassEncoderDraw);
-  LOAD_SYM(wgpuRenderPassEncoderEnd);
-  LOAD_SYM(wgpuCommandEncoderFinish);
-  LOAD_SYM(wgpuQueueSubmit);
-  LOAD_SYM(wgpuTextureCreateView);
-  LOAD_SYM(wgpuTextureViewRelease);
-  LOAD_SYM(wgpuTextureRelease);
-  LOAD_SYM(wgpuCommandBufferRelease);
-  LOAD_SYM(wgpuCommandEncoderRelease);
-#undef LOAD_SYM
-  return true;
-}
+// ----------------------- WGPU adapter and capability shims -----------------------
 
 extern "C" void wgpuSurfaceCapabilitiesFreeMembersShim(void *capabilitiesPtr) {
-  if (!capabilitiesPtr || !ensureWgpuTestSymbols())
-    return;
-  WGPUSurfaceCapabilities *capabilities =
-      (WGPUSurfaceCapabilities *)capabilitiesPtr;
-  p_wgpuSurfaceCapabilitiesFreeMembers(*capabilities);
+  if (!capabilitiesPtr) return;
+  auto freeMembers = reinterpret_cast<WGPUProcSurfaceCapabilitiesFreeMembers>(
+      lookupWgpuSymbol("wgpuSurfaceCapabilitiesFreeMembers"));
+  if (!freeMembers) return;
+  auto *capabilities = static_cast<WGPUSurfaceCapabilities *>(capabilitiesPtr);
+  freeMembers(*capabilities);
   *capabilities = {};
 }
-
-extern "C" void wgpuCreateAdapterDeviceMainThread(void *instancePtr,
-                                                  void *surfacePtr,
-                                                  void *outAdapterDevice) {
-  if (!ensureWgpuTestSymbols())
-    return;
-  runOnMainThreadSyncVoid(^{
-    WGPUInstance instance = (WGPUInstance)instancePtr;
-    WGPUSurface surface = (WGPUSurface)surfacePtr;
-
-    __block WGPUAdapter adapter = nullptr;
-    __block WGPUDevice device = nullptr;
-
-    dispatch_semaphore_t adapterSem = dispatch_semaphore_create(0);
-    dispatch_semaphore_t deviceSem = dispatch_semaphore_create(0);
-
-    WGPURequestAdapterOptions opts = {};
-    opts.compatibleSurface = surface;
-    WGPURequestAdapterCallbackInfo adapterInfo = {};
-    adapterInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    adapterInfo.callback = [](WGPURequestAdapterStatus status,
-                              WGPUAdapter cbAdapter, WGPUStringView message,
-                              void *userdata1, void *userdata2) {
-      (void)message;
-      (void)userdata2;
-      struct {
-        WGPUAdapter *adapter;
-        dispatch_semaphore_t sem;
-      } *ctx = (decltype(ctx))userdata1;
-      if (status == WGPURequestAdapterStatus_Success) {
-        *(ctx->adapter) = cbAdapter;
-      }
-      dispatch_semaphore_signal(ctx->sem);
-    };
-    struct {
-      WGPUAdapter *adapter;
-      dispatch_semaphore_t sem;
-    } adapterCtx = {&adapter, adapterSem};
-    adapterInfo.userdata1 = &adapterCtx;
-    p_wgpuInstanceRequestAdapter(instance, &opts, adapterInfo);
-
-    dispatch_semaphore_wait(adapterSem, DISPATCH_TIME_FOREVER);
-    if (!adapter) {
-      return;
-    }
-
-    WGPURequestDeviceCallbackInfo deviceInfo = {};
-    deviceInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    deviceInfo.callback = [](WGPURequestDeviceStatus status,
-                             WGPUDevice cbDevice, WGPUStringView message,
-                             void *userdata1, void *userdata2) {
-      (void)message;
-      (void)userdata2;
-      struct {
-        WGPUDevice *device;
-        dispatch_semaphore_t sem;
-      } *ctx = (decltype(ctx))userdata1;
-      if (status == WGPURequestDeviceStatus_Success) {
-        *(ctx->device) = cbDevice;
-      }
-      dispatch_semaphore_signal(ctx->sem);
-    };
-    struct {
-      WGPUDevice *device;
-      dispatch_semaphore_t sem;
-    } deviceCtx = {&device, deviceSem};
-    deviceInfo.userdata1 = &deviceCtx;
-    WGPUDeviceDescriptor deviceDesc = {};
-    deviceDesc.uncapturedErrorCallbackInfo.callback = uncapturedErrorCallback;
-    deviceDesc.uncapturedErrorCallbackInfo.userdata1 = &deviceCtx;
-    p_wgpuAdapterRequestDevice(adapter, &deviceDesc, deviceInfo);
-
-    dispatch_semaphore_wait(deviceSem, DISPATCH_TIME_FOREVER);
-
-    if (outAdapterDevice) {
-      uint64_t *out = (uint64_t *)outAdapterDevice;
-      out[0] = (uint64_t)adapter;
-      out[1] = (uint64_t)device;
-    }
-  });
-}
-
-struct GPUTestState {
-  WGPUInstance instance = nullptr;
-  WGPUSurface surface = nullptr;
-  WGPUAdapter adapter = nullptr;
-  WGPUDevice device = nullptr;
-  WGPUQueue queue = nullptr;
-  WGPURenderPipeline pipelineA = nullptr;
-  WGPURenderPipeline pipelineB = nullptr;
-  WGPUBuffer vertexBuffer = nullptr;
-  WGPUTextureFormat surfaceFormat = WGPUTextureFormat_BGRA8UnormSrgb;
-  WGPUCompositeAlphaMode alphaMode = WGPUCompositeAlphaMode_Opaque;
-  CAMetalLayer *layer = nil;
-  NSView *nsView = nil;
-  dispatch_source_t timer = nullptr;
-  float angle = 0.0f;
-  CGSize lastDrawable = {0, 0};
-  bool useAlt = false;
-  bool running = false;
-};
-
-static GPUTestState g_gpuTest;
-
-static const float kCubeVertices[] = {
-    // front
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    // back
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    // left
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    // right
-    0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    // top
-    -0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    0.5f,
-    -0.5f,
-    // bottom
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    0.5f,
-    -0.5f,
-    -0.5f,
-    0.5f,
-};
-
-static constexpr size_t kCubeFloatCount = sizeof(kCubeVertices) / sizeof(float);
-static constexpr size_t kCubeVertexCount = kCubeFloatCount / 3;
-static constexpr size_t kGpuTestStrideFloats = 7;
-
-static void buildRotatedVertices(float angle, float *out, size_t count) {
-  const float sinY = sinf(angle);
-  const float cosY = cosf(angle);
-  const float sinX = sinf(angle * 0.7f);
-  const float cosX = cosf(angle * 0.7f);
-  for (size_t i = 0; i < count; i += 3) {
-    float x = kCubeVertices[i];
-    float y = kCubeVertices[i + 1];
-    float z = kCubeVertices[i + 2];
-    float x1 = x * cosY + z * sinY;
-    float z1 = -x * sinY + z * cosY;
-    float y1 = y * cosX - z1 * sinX;
-    float z2 = y * sinX + z1 * cosX;
-    float depth = z2 + 2.5f;
-    float proj = 1.2f / depth;
-    out[i] = x1 * proj;
-    out[i + 1] = y1 * proj;
-    out[i + 2] = 0.0f;
-  }
-}
-
-static float clamp01f(float value) {
-  if (value < 0.0f)
-    return 0.0f;
-  if (value > 1.0f)
-    return 1.0f;
-  return value;
-}
-
-static void getMouseState(GPUTestState *state, float *outX, float *outY,
-                          float *outDown) {
-  if (outX)
-    *outX = 0.5f;
-  if (outY)
-    *outY = 0.5f;
-  if (outDown)
-    *outDown = 0.0f;
-  if (!state || !state->nsView)
-    return;
-
-  NSWindow *window = state->nsView.window;
-  if (!window)
-    return;
-
-  NSPoint windowPoint = [window mouseLocationOutsideOfEventStream];
-  NSPoint localPoint = [state->nsView convertPoint:windowPoint fromView:nil];
-  const CGFloat width = MAX(state->lastDrawable.width, 1.0);
-  const CGFloat height = MAX(state->lastDrawable.height, 1.0);
-
-  if (outX)
-    *outX = clamp01f((float)(localPoint.x / width));
-  if (outY)
-    *outY = clamp01f((float)(localPoint.y / height));
-  if (outDown)
-    *outDown = ([NSEvent pressedMouseButtons] & 1) ? 1.0f : 0.0f;
-}
-
-static void buildInterleavedVertices(float angle, float mouseX, float mouseY,
-                                     float mouseDown, float timeValue,
-                                     float *out) {
-  float positions[kCubeFloatCount];
-  buildRotatedVertices(angle, positions, kCubeFloatCount);
-  for (size_t vertexIndex = 0; vertexIndex < kCubeVertexCount; vertexIndex++) {
-    const size_t positionIndex = vertexIndex * 3;
-    const size_t outputIndex = vertexIndex * kGpuTestStrideFloats;
-    out[outputIndex] = positions[positionIndex];
-    out[outputIndex + 1] = positions[positionIndex + 1];
-    out[outputIndex + 2] = positions[positionIndex + 2];
-    out[outputIndex + 3] = mouseX;
-    out[outputIndex + 4] = mouseY;
-    out[outputIndex + 5] = mouseDown;
-    out[outputIndex + 6] = timeValue;
-  }
-}
-
-static void configureSurface(GPUTestState *state) {
-  if (!state->surface || !state->device || !state->layer)
-    return;
-  WGPUSurfaceCapabilities caps = {};
-  p_wgpuSurfaceGetCapabilities(state->surface, state->adapter, &caps);
-  if (caps.formatCount > 0 && caps.formats) {
-    state->surfaceFormat = caps.formats[0];
-  }
-  if (caps.alphaModeCount > 0 && caps.alphaModes) {
-    state->alphaMode = caps.alphaModes[0];
-  }
-  p_wgpuSurfaceCapabilitiesFreeMembers(caps);
-
-  CGSize drawable = state->layer.drawableSize;
-  state->lastDrawable = drawable;
-
-  WGPUSurfaceConfiguration config = {};
-  config.device = state->device;
-  config.format = state->surfaceFormat;
-  config.usage = WGPUTextureUsage_RenderAttachment;
-  config.width = (uint32_t)drawable.width;
-  config.height = (uint32_t)drawable.height;
-  config.presentMode = WGPUPresentMode_Fifo;
-  config.alphaMode = state->alphaMode;
-  p_wgpuSurfaceConfigure(state->surface, &config);
-}
-
-static WGPURenderPipeline createTestPipeline(GPUTestState *state,
-                                             const char *shaderSrc) {
-  if (!state->device)
-    return nullptr;
-  WGPUShaderSourceWGSL wgsl = {};
-  wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
-  wgsl.code.data = shaderSrc;
-  wgsl.code.length = WGPU_STRLEN;
-
-  WGPUShaderModuleDescriptor shaderDesc = {};
-  shaderDesc.nextInChain = reinterpret_cast<WGPUChainedStruct *>(&wgsl);
-
-  WGPUShaderModule shader =
-      p_wgpuDeviceCreateShaderModule(state->device, &shaderDesc);
-  if (!shader) {
-    NSLog(@"WGPU test: failed to create shader module");
-    return nullptr;
-  }
-
-  WGPUStringView vsEntry = {"vs_main", WGPU_STRLEN};
-  WGPUStringView fsEntry = {"fs_main", WGPU_STRLEN};
-
-  WGPUVertexAttribute attrs[2] = {};
-  attrs[0].format = WGPUVertexFormat_Float32x3;
-  attrs[0].offset = 0;
-  attrs[0].shaderLocation = 0;
-  attrs[1].format = WGPUVertexFormat_Float32x4;
-  attrs[1].offset = sizeof(float) * 3;
-  attrs[1].shaderLocation = 1;
-
-  WGPUVertexBufferLayout vbuf = {};
-  vbuf.arrayStride = sizeof(float) * kGpuTestStrideFloats;
-  vbuf.attributeCount = 2;
-  vbuf.attributes = attrs;
-  vbuf.stepMode = WGPUVertexStepMode_Vertex;
-
-  WGPUVertexState vstate = {};
-  vstate.module = shader;
-  vstate.entryPoint = vsEntry;
-  vstate.bufferCount = 1;
-  vstate.buffers = &vbuf;
-
-  WGPUColorTargetState colorTarget = {};
-  colorTarget.format = state->surfaceFormat;
-  colorTarget.writeMask = WGPUColorWriteMask_All;
-
-  WGPUFragmentState fstate = {};
-  fstate.module = shader;
-  fstate.entryPoint = fsEntry;
-  fstate.targetCount = 1;
-  fstate.targets = &colorTarget;
-
-  WGPUPrimitiveState prim = {};
-  prim.topology = WGPUPrimitiveTopology_TriangleList;
-  prim.stripIndexFormat = WGPUIndexFormat_Undefined;
-  prim.frontFace = WGPUFrontFace_CCW;
-  prim.cullMode = WGPUCullMode_None;
-  prim.unclippedDepth = false;
-
-  WGPUMultisampleState ms = {};
-  ms.count = 1;
-  ms.mask = 0xFFFFFFFF;
-  ms.alphaToCoverageEnabled = false;
-
-  WGPURenderPipelineDescriptor rpDesc = {};
-  rpDesc.vertex = vstate;
-  rpDesc.primitive = prim;
-  rpDesc.multisample = ms;
-  rpDesc.fragment = &fstate;
-
-  WGPURenderPipeline pipeline =
-      p_wgpuDeviceCreateRenderPipeline(state->device, &rpDesc);
-  if (!pipeline) {
-    NSLog(@"WGPU test: failed to create render pipeline");
-  }
-  return pipeline;
-}
-
-static void setupPipeline(GPUTestState *state) {
-  if (!state->device)
-    return;
-  const char *shaderSrcA = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-};
-
-@vertex
-fn vs_main(@location(0) position: vec3<f32>) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  return out;
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.1, 0.9, 0.4, 1.0);
-}
-)WGSL";
-
-  const char *shaderSrcB = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-  @location(0) local_pos : vec3<f32>,
-  @location(1) mouse_state : vec4<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) position: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  out.local_pos = position;
-  out.mouse_state = mouse_state;
-  return out;
-}
-
-@fragment
-fn fs_main(
-  @location(0) local_pos: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> @location(0) vec4<f32> {
-  let cursor = vec2<f32>(mouse_state.x * 2.0 - 1.0, (1.0 - mouse_state.y) * 2.0 - 1.0);
-  let dist = distance(local_pos.xy, cursor);
-  let wave = 0.5 + 0.5 * sin(mouse_state.w * 3.0 - dist * 14.0);
-  let pulse = select(wave, 1.0 - wave, mouse_state.z > 0.5);
-  let base = vec3<f32>(0.25 + cursor.x * 0.35, 0.35 + cursor.y * 0.25, 0.75);
-  let highlight = vec3<f32>(1.0, 0.45, 0.15);
-  let color = max(mix(base, highlight, pulse), vec3<f32>(0.05));
-  let alpha = 0.7 + 0.3 * pulse;
-  return vec4<f32>(color, alpha);
-}
-)WGSL";
-
-  state->pipelineA = createTestPipeline(state, shaderSrcA);
-  state->pipelineB = createTestPipeline(state, shaderSrcB);
-
-  WGPUBufferDescriptor bufDesc = {};
-  bufDesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-  bufDesc.size = kCubeVertexCount * kGpuTestStrideFloats * sizeof(float);
-  bufDesc.mappedAtCreation = false;
-  state->vertexBuffer = p_wgpuDeviceCreateBuffer(state->device, &bufDesc);
-
-  float initialVerts[kCubeVertexCount * kGpuTestStrideFloats];
-  buildInterleavedVertices(0.0f, 0.5f, 0.5f, 0.0f, 0.0f, initialVerts);
-  p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, initialVerts,
-                         sizeof(initialVerts));
-}
-
-static void renderFrame(GPUTestState *state) {
-  if (!state->device || !state->surface || !state->queue)
-    return;
-  if (!state->layer)
-    return;
-  WGPURenderPipeline pipeline =
-      state->useAlt && state->pipelineB ? state->pipelineB : state->pipelineA;
-  if (!pipeline)
-    return;
-
-  CGSize drawable = state->layer.drawableSize;
-  if (drawable.width <= 1 || drawable.height <= 1)
-    return;
-  if (drawable.width != state->lastDrawable.width ||
-      drawable.height != state->lastDrawable.height) {
-    configureSurface(state);
-  }
-
-  state->angle += 0.02f;
-  float mouseX = 0.5f;
-  float mouseY = 0.5f;
-  float mouseDown = 0.0f;
-  getMouseState(state, &mouseX, &mouseY, &mouseDown);
-  float verts[kCubeVertexCount * kGpuTestStrideFloats];
-  buildInterleavedVertices(state->angle, mouseX, mouseY, mouseDown,
-                           state->angle * 1.5f, verts);
-  p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, verts,
-                         sizeof(verts));
-
-  static bool loggedDrawable = false;
-  if (!loggedDrawable && wgpuDebugEnabled()) {
-    id<CAMetalDrawable> drawable = [state->layer nextDrawable];
-    if (drawable) {
-      NSLog(@"WGPU test: CAMetalLayer nextDrawable OK");
-    } else {
-      NSLog(@"WGPU test: CAMetalLayer nextDrawable is NULL");
-    }
-    loggedDrawable = true;
-  }
-
-  WGPUSurfaceTexture surfaceTexture = {};
-  p_wgpuSurfaceGetCurrentTexture(state->surface, &surfaceTexture);
-  if (surfaceTexture.status !=
-          WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
-      surfaceTexture.status !=
-          WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
-    return;
-  }
-  if (!surfaceTexture.texture)
-    return;
-
-  WGPUTextureView view =
-      p_wgpuTextureCreateView(surfaceTexture.texture, nullptr);
-
-  WGPURenderPassColorAttachment colorAtt = {};
-  colorAtt.view = view;
-  colorAtt.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-  colorAtt.loadOp = WGPULoadOp_Clear;
-  colorAtt.storeOp = WGPUStoreOp_Store;
-  colorAtt.clearValue = {0.05, 0.05, 0.1, 1.0};
-
-  WGPURenderPassDescriptor passDesc = {};
-  passDesc.colorAttachmentCount = 1;
-  passDesc.colorAttachments = &colorAtt;
-
-  WGPUCommandEncoder encoder =
-      p_wgpuDeviceCreateCommandEncoder(state->device, nullptr);
-  WGPURenderPassEncoder pass =
-      p_wgpuCommandEncoderBeginRenderPass(encoder, &passDesc);
-  p_wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-  p_wgpuRenderPassEncoderSetVertexBuffer(
-      pass, 0, state->vertexBuffer, 0,
-      kCubeVertexCount * kGpuTestStrideFloats * sizeof(float));
-  p_wgpuRenderPassEncoderDraw(pass, (uint32_t)kCubeVertexCount, 1, 0, 0);
-  p_wgpuRenderPassEncoderEnd(pass);
-
-  WGPUCommandBuffer cmd = p_wgpuCommandEncoderFinish(encoder, nullptr);
-  p_wgpuQueueSubmit(state->queue, 1, &cmd);
-  p_wgpuSurfacePresent(state->surface);
-
-  p_wgpuTextureViewRelease(view);
-  p_wgpuTextureRelease(surfaceTexture.texture);
-  p_wgpuCommandBufferRelease(cmd);
-  p_wgpuCommandEncoderRelease(encoder);
-}
-
-static void requestDeviceCallback(WGPURequestDeviceStatus status,
-                                  WGPUDevice device, WGPUStringView message,
-                                  void *userdata1, void *userdata2);
 
 static void logStringView(const char *prefix, WGPUStringView view) {
   if (!view.data) {
@@ -5530,120 +4859,157 @@ static void uncapturedErrorCallback(WGPUDevice const *device,
   logStringView(buf, message);
 }
 
-static void requestAdapterCallback(WGPURequestAdapterStatus status,
-                                   WGPUAdapter adapter, WGPUStringView message,
-                                   void *userdata1, void *userdata2) {
-  if (status != WGPURequestAdapterStatus_Success) {
-    logStringView("WGPU test: adapter error:", message);
-  }
-  (void)userdata2;
-  GPUTestState *state = (GPUTestState *)userdata1;
-  if (!state || status != WGPURequestAdapterStatus_Success || !adapter) {
-    NSLog(@"WGPU test: adapter request failed (%d)", status);
-    return;
-  }
-  state->adapter = adapter;
-  WGPURequestDeviceCallbackInfo cbInfo = {};
-  cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-  cbInfo.callback = requestDeviceCallback;
-  cbInfo.userdata1 = state;
-  WGPUDeviceDescriptor deviceDesc = {};
-  deviceDesc.uncapturedErrorCallbackInfo.callback = uncapturedErrorCallback;
-  deviceDesc.uncapturedErrorCallbackInfo.userdata1 = state;
-  p_wgpuAdapterRequestDevice(adapter, &deviceDesc, cbInfo);
+extern "C" void wgpuCreateAdapterDeviceMainThread(void *instancePtr,
+                                                  void *surfacePtr,
+                                                  void *outAdapterDevice) {
+  auto dispatch = [](electrobun::wgpu::Task task, void *context) {
+    if (g_eventLoopStopping.load()) return;
+    runOnMainThreadSyncVoid(^{
+      if (!g_eventLoopStopping.load()) task(context);
+    });
+  };
+  electrobun::wgpu::createAdapterDevice(lookupWgpuSymbol, dispatch, instancePtr,
+                                        surfacePtr, outAdapterDevice, uncapturedErrorCallback);
 }
 
-static void requestDeviceCallback(WGPURequestDeviceStatus status,
-                                  WGPUDevice device, WGPUStringView message,
-                                  void *userdata1, void *userdata2) {
-  if (status != WGPURequestDeviceStatus_Success) {
-    logStringView("WGPU test: device error:", message);
+// ----------------------- WGPU native cube (macOS) -----------------------
+
+// The demo has one active target. Only the main queue touches its session.
+// The timer never keeps the input view or its owner alive.
+static __weak WGPUInputView *g_cubeView;
+static dispatch_source_t g_cubeTimer;
+static uint64_t g_cubeGeneration;
+using CubeSession = std::shared_ptr<electrobun::cube::Session>;
+static CubeSession g_cubeSession;
+
+// Keep the layer attached across driver calls. Registration and input are
+// revoked immediately on removal, even when the driver calls back into us.
+struct CubeCall {
+  WGPUViewImpl *__strong owner;
+  explicit CubeCall(WGPUViewImpl *view) : owner(view) { ++owner.activeCubeCalls; }
+  ~CubeCall() {
+    if (--owner.activeCubeCalls == 0 && owner.isRemoved) [owner detachDrawable];
   }
-  (void)userdata2;
-  GPUTestState *state = (GPUTestState *)userdata1;
-  if (!state || status != WGPURequestDeviceStatus_Success || !device) {
-    NSLog(@"WGPU test: device request failed (%d)", status);
+};
+
+static void stopCube() {
+  if (g_cubeTimer) dispatch_source_cancel(g_cubeTimer);
+  g_cubeTimer = nil;
+  g_cubeView = nil;
+  g_cubeSession.reset();
+}
+
+static void stopCubeForView(WGPUInputView *view) {
+  if (view && view == g_cubeView) stopCube();
+}
+
+static electrobun::cube::Frame cubeFrame(CGSize drawable, NSRect bounds,
+                                         NSPoint point, BOOL flipped, bool pressed) {
+  electrobun::cube::Frame frame{0, 0, 0.5f, 0.5f, pressed ? 1.0f : 0.0f};
+  if (!(drawable.width > 1 && drawable.width <= UINT32_MAX &&
+        drawable.height > 1 && drawable.height <= UINT32_MAX)) return frame;
+  frame.width = static_cast<uint32_t>(drawable.width);
+  frame.height = static_cast<uint32_t>(drawable.height);
+  // AppKit event coordinates and bounds are points. The shader expects a
+  // normalized top-left origin regardless of the layer's backing scale.
+  if (bounds.size.width > 0 && bounds.size.height > 0) {
+    const CGFloat x = (point.x - NSMinX(bounds)) / bounds.size.width;
+    const CGFloat y = (point.y - NSMinY(bounds)) / bounds.size.height;
+    frame.mouseX = fmin(1, fmax(0, x));
+    frame.mouseY = fmin(1, fmax(0, flipped ? y : 1 - y));
+  }
+  return frame;
+}
+
+static void tickCube(CAMetalLayer *layer) {
+  // A driver call can synchronously re-enter window teardown. Retire the
+  // timer immediately, but keep this frame's surface alive until it returns.
+  WGPUInputView *view = g_cubeView;
+  WGPUViewImpl *owner = globalWGPUViews[@(view.wgpuViewId)];
+  NSWindow *window = view.window;
+  if (g_eventLoopStopping.load() || !window || !layer || view.layer != layer ||
+      owner.cubeTarget != view) {
+    stopCube();
     return;
   }
-  state->device = device;
-  if (p_wgpuDeviceSetLabel) {
-    WGPUStringView label = {"Electrobun WGPU Device", WGPU_STRLEN};
-    p_wgpuDeviceSetLabel(device, label);
-  }
-  state->queue = p_wgpuDeviceGetQueue(device);
-  configureSurface(state);
-  setupPipeline(state);
+  CubeCall call(owner);
+  auto session = g_cubeSession;
+  if (!session) return;
 
-  if (state->timer) {
-    dispatch_source_cancel(state->timer);
-    state->timer = nullptr;
+  NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+  auto frame = cubeFrame(layer.drawableSize, view.bounds, point, view.isFlipped,
+                         ([NSEvent pressedMouseButtons] & 1) != 0);
+  if (session != g_cubeSession) return;
+  const bool running = electrobun::cube::tick(session.get(), frame);
+  if (!running && session == g_cubeSession) stopCube();
+}
+
+static void startCube(WGPUViewImpl *owner, WGPUInputView *view, CAMetalLayer *layer) {
+  if (!loadWgpuLibrary()) return;
+  stopCube();
+  if (owner.isRemoved || owner.cubeTarget != view || !view.window || view.layer != layer) return;
+  // Register the target before entering Dawn. A nested close can revoke
+  // this start even before the session and timer are ready for publication.
+  CubeCall call(owner);
+  const uint64_t generation = ++g_cubeGeneration;
+  g_cubeView = view;
+  WGPUSurfaceSourceMetalLayer source = {};
+  source.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
+  source.layer = (__bridge void *)layer;
+  WGPUSurfaceDescriptor descriptor = {};
+  descriptor.nextInChain = &source.chain;
+  CubeSession session(electrobun::cube::start(lookupWgpuSymbol, descriptor, false),
+                      electrobun::cube::stop);
+  if (generation != g_cubeGeneration || g_cubeView != view) return;
+  if (!session || g_eventLoopStopping.load() || owner.isRemoved ||
+      owner.cubeTarget != view || !view.window || view.layer != layer) {
+    stopCube();
+    return;
   }
-  state->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                        dispatch_get_main_queue());
-  dispatch_source_set_timer(state->timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                            (uint64_t)(16 * NSEC_PER_MSEC),
-                            (uint64_t)(1 * NSEC_PER_MSEC));
-  dispatch_source_set_event_handler(state->timer, ^{
-    renderFrame(state);
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                   dispatch_get_main_queue());
+  if (!timer) {
+    stopCube();
+    return;
+  }
+
+  g_cubeSession = std::move(session);
+  g_cubeTimer = timer;
+  __weak CAMetalLayer *weakLayer = layer;
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                            16 * NSEC_PER_MSEC, NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(timer, ^{
+    if (g_cubeSession && generation == g_cubeGeneration) tickCube(weakLayer);
   });
-  dispatch_resume(state->timer);
+  dispatch_resume(timer);
 }
 
-extern "C" void wgpuRunGPUTest(AbstractView *abstractView) {
-  if (!abstractView)
-    return;
-  if (!ensureWgpuTestSymbols())
-    return;
+// initWGPUView queues attachment. Always enqueue commands behind it, even on
+// the main thread. Compare the opaque address without retaining an FFI pointer.
+static void queueCubeCommand(void *address, bool toggle) {
+  if (!address || g_eventLoopStopping.load()) return;
+  const uint64_t registration = g_wgpuRegistration.load();
   dispatch_async(dispatch_get_main_queue(), ^{
-    NSView *nsView = [abstractView nsView];
-    if (!nsView || ![nsView.layer isKindOfClass:[CAMetalLayer class]]) {
-      NSLog(@"WGPU test: no CAMetalLayer found");
-      return;
+    if (g_eventLoopStopping.load()) return;
+    WGPUViewImpl *owner = registeredWGPUView(address, registration);
+    WGPUInputView *view = owner.cubeTarget;
+    NSWindow *window = view.window;
+    if (!window || ([window isKindOfClass:ElectrobunWindow.class] &&
+                    ((ElectrobunWindow *)window).webFocusClosing)) return;
+    if (toggle) {
+      if (g_cubeSession && view == g_cubeView) electrobun::cube::toggle(g_cubeSession.get());
+    } else if ([view.layer isKindOfClass:CAMetalLayer.class]) {
+      startCube(owner, view, (CAMetalLayer *)view.layer);
     }
-    CAMetalLayer *layer = (CAMetalLayer *)nsView.layer;
-    g_gpuTest.layer = layer;
-    g_gpuTest.nsView = nsView;
-    g_gpuTest.useAlt = false;
-    if (!g_gpuTest.instance) {
-      g_gpuTest.instance = p_wgpuCreateInstance(nullptr);
-    }
-    if (!g_gpuTest.instance) {
-      NSLog(@"WGPU test: failed to create instance");
-      return;
-    }
-    WGPUSurfaceSourceMetalLayer metalSource = {};
-    metalSource.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
-    metalSource.layer = (__bridge void *)layer;
-    WGPUSurfaceDescriptor surfaceDesc = {};
-    surfaceDesc.nextInChain =
-        reinterpret_cast<WGPUChainedStruct *>(&metalSource);
-    g_gpuTest.surface = (WGPUSurface)p_wgpuInstanceCreateSurface(
-        g_gpuTest.instance, &surfaceDesc);
-    if (!g_gpuTest.surface) {
-      NSLog(@"WGPU test: failed to create surface");
-      return;
-    }
-    WGPURequestAdapterOptions opts = {};
-    opts.compatibleSurface = g_gpuTest.surface;
-    WGPURequestAdapterCallbackInfo cbInfo = {};
-    cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    cbInfo.callback = requestAdapterCallback;
-    cbInfo.userdata1 = &g_gpuTest;
-    p_wgpuInstanceRequestAdapter(g_gpuTest.instance, &opts, cbInfo);
   });
 }
 
-extern "C" void wgpuToggleGPUTestShader(AbstractView *abstractView) {
-  if (!abstractView)
-    return;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    NSView *nsView = [abstractView nsView];
-    if (!nsView)
-      return;
-    if (g_gpuTest.nsView == nsView) {
-      g_gpuTest.useAlt = !g_gpuTest.useAlt;
-    }
-  });
+extern "C" void wgpuRunGPUTest(AbstractView *__unsafe_unretained abstractView) {
+  queueCubeCommand((__bridge void *)abstractView, false);
+}
+
+extern "C" void wgpuToggleGPUTestShader(AbstractView *__unsafe_unretained abstractView) {
+  queueCubeCommand((__bridge void *)abstractView, true);
 }
 
 // ----------------------- CEF and NSApplication Setup (C++ and ObjC)
@@ -5663,11 +5029,6 @@ extern "C" void wgpuToggleGPUTestShader(AbstractView *abstractView) {
 @end
 
 @implementation StatusItemTarget
-- (void)statusItemClicked:(id)sender {
-  if (self.zigHandler) {
-    dispatchMenuCallback(self.zigHandler, self.trayId, "");
-  }
-}
 - (void)menuItemClicked:(id)sender {
   NSMenuItem *menuItem = (NSMenuItem *)sender;
   NSString *action = menuItem.representedObject;
@@ -5850,6 +5211,8 @@ private:
   // separate from Chromium's current origin value and restore it after loads.
   double requested_page_zoom_ = 0;
   bool owner_detached_ = false;
+  bool IsLiveLifecycleSource() const;
+  electrobun::lifecycle::CefNavigation lifecycle_;
 
   // OSR (Off-Screen Rendering) support
   CEFOSRView *osr_view_ = nullptr;
@@ -6142,6 +5505,11 @@ public:
     }
   }
 
+  CefWebviewOutput output;
+  electrobun::CefWebviewResources resources;
+  bool bootstrapPending = true;
+  bool requestedBeforeBootstrap = false;
+
   ElectrobunClient(uint32_t webviewId, HandlePostMessage eventBridgeHandler,
                    HandlePostMessage bunBridgeHandler,
                    HandlePostMessage internalBridgeHandler,
@@ -6188,6 +5556,8 @@ public:
 
   void PrepareForBrowserClose() {
     owner_detached_ = true;
+    output.retire();
+    resources.revoke();
     SetOSRView(nil);
   }
 
@@ -6383,6 +5753,11 @@ public:
                       bool is_redirect) override {
     std::string url = request->GetURL().ToString();
 
+    if (frame->IsMain() && !browser->IsPopup()) {
+      requestedBeforeBootstrap = bootstrapPending && !url.empty() && url != "about:blank";
+      resources.begin(browser, url);
+      output.beginNavigation(browser);
+    }
     // Check if cmd key is held - if so, fire new-window-open event and block
     // navigation Use NSEvent to get current modifier flags since CEF doesn't
     // provide them in OnBeforeBrowse Note: We don't check user_gesture because
@@ -6485,6 +5860,8 @@ public:
       webview_event_handler_(webview_id_, strdup("will-navigate"),
                              strdup(eventData.c_str()));
     }
+    if (frame->IsMain() && IsLiveLifecycleSource())
+      lifecycle_.before(webview_id_, url, shouldAllow, is_redirect);
     return !shouldAllow; // Return true to cancel the navigation
   }
 
@@ -6493,6 +5870,9 @@ public:
       CefRefPtr<CefRequest> request, bool is_navigation, bool is_download,
       const CefString &request_initiator,
       bool &disable_default_handling) override {
+    if (auto stream = resources.intercept(browser, frame, request, is_navigation,
+                                          is_download, request_initiator, disable_default_handling))
+      return stream;
     // Return this object as the resource request handler
     return this;
   }
@@ -6512,12 +5892,26 @@ public:
     return nullptr;
   }
 
+  void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) override {
+    if (!loading) output.settled(browser);
+  }
+
   virtual void OnLoadStart(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefFrame> frame,
                            TransitionType transition_type) override {
-    if (frame->IsMain()) ApplyRequestedPageZoom(browser);
-    if (frame->IsMain() && webview_event_handler_) {
-      std::string url = frame->GetURL().ToString();
+    if (!frame->IsMain()) return;
+    ApplyRequestedPageZoom(browser);
+    std::string url = frame->GetURL().ToString();
+    // CreateBrowserSync's implicit about:blank can commit after the first
+    // requested URL starts. Do not mistake it for a server redirect.
+    const bool bootstrap = !browser->IsPopup() && std::exchange(bootstrapPending, false)
+                           && requestedBeforeBootstrap && (url.empty() || url == "about:blank");
+    if (!bootstrap && IsLiveLifecycleSource()) {
+      output.commit(browser, frame);
+      lifecycle_.commit(webview_id_, url);
+      resources.commit(browser, frame);
+    }
+    if (webview_event_handler_) {
       char *eventCopy = strdup("did-commit-navigation");
       char *urlCopy = strdup(url.c_str());
       webview_event_handler_(webview_id_, eventCopy, urlCopy);
@@ -6535,12 +5929,12 @@ public:
 
   void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                  int httpStatusCode) override {
-    if (frame->IsMain()) ApplyRequestedPageZoom(browser);
-    if (frame->IsMain() && webview_event_handler_) {
-      // Create a persistent copy of the URL string using strdup
-      // The callback is invoked asynchronously and the local std::string would
-      // be destroyed
-      std::string url = frame->GetURL().ToString();
+    if (!frame->IsMain()) return;
+    ApplyRequestedPageZoom(browser);
+    std::string url = frame->GetURL().ToString();
+    output.loaded(browser, frame, httpStatusCode);
+    if (IsLiveLifecycleSource()) lifecycle_.finish(webview_id_, url, httpStatusCode);
+    if (webview_event_handler_) {
       char *urlCopy = strdup(url.c_str());
       webview_event_handler_(webview_id_, "did-navigate", urlCopy);
 
@@ -6551,6 +5945,24 @@ public:
             free((void *)urlCopy);
           });
     }
+  }
+
+  void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                   ErrorCode error, const CefString &text, const CefString &url) override {
+    if (frame->IsMain()) output.failed(browser);
+    if (frame->IsMain() && !browser->IsPopup()) resources.revoke();
+    if (frame->IsMain() && IsLiveLifecycleSource())
+      lifecycle_.fail(webview_id_, url.ToString(), error, error == ERR_ABORTED);
+  }
+
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
+                                 int error, const CefString &text) override {
+    output.invalidate(browser);
+    if (!browser->IsPopup()) resources.revoke();
+    if (!IsLiveLifecycleSource()) return;
+    const char *reason = status == TS_PROCESS_OOM ? "out-of-memory" :
+                         status == TS_PROCESS_WAS_KILLED ? "killed" : "crashed";
+    lifecycle_.rendererGone(webview_id_, error ? error : (int32_t)status, reason);
   }
 
   virtual bool
@@ -6567,7 +5979,7 @@ public:
 
     // eventBridge - event-only bridge (always process for all webviews,
     // including sandboxed)
-    if (messageName == "EventBridgeMessage") {
+    if (messageName == "EventBridgeMessage" && event_bridge_handler_) {
       event_bridge_handler_(webview_id_, messageContent.c_str());
       result = true;
     }
@@ -6627,6 +6039,10 @@ public:
 
   // Life Span Handler
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    output.attach(browser);
+    resources.attach(browser);
+  }
 
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
@@ -6653,6 +6069,9 @@ public:
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    output.close(browser);
+    revokeBrowserAssets(browser->GetIdentifier());
+    if (!browser->IsPopup()) resources.revoke();
     NSLog(@"[CEF] OnBeforeClose: browser %d, webview %u",
           browser->GetIdentifier(), webview_id_);
   }
@@ -6730,6 +6149,7 @@ public:
       CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
       const CefString &requesting_origin, uint32_t requested_permissions,
       CefRefPtr<CefMediaAccessCallback> callback) override {
+    if (electrobun::rejectNonDeviceMedia(requested_permissions, callback)) return true;
 
     std::string origin = requesting_origin.ToString();
     NSLog(@"CEF: Media access permission requested for %s (permissions: %u)",
@@ -6800,6 +6220,7 @@ public:
       CefRefPtr<CefBrowser> browser, uint64_t prompt_id,
       const CefString &requesting_origin, uint32_t requested_permissions,
       CefRefPtr<CefPermissionPromptCallback> callback) override {
+    if (electrobun::rejectCapturedSurfaceControl(requested_permissions, callback)) return true;
 
     std::string origin = requesting_origin.ToString();
     NSLog(@"CEF: Permission prompt requested for %s (permissions: %u)",
@@ -7146,6 +6567,7 @@ void RemoteDevToolsClosed(void *ctx, int target_id) {
 }
 
 @interface CEFWebViewImpl : AbstractView
+@property(nonatomic) BOOL resourceEligible;
 // @property (nonatomic, strong) WKWebView *webView;
 
 @property(nonatomic, assign) CefRefPtr<CefBrowser> browser;
@@ -7179,6 +6601,32 @@ void RemoteDevToolsClosed(void *ctx, int target_id) {
              allowAppDataProtocol:(bool)allowAppDataProtocol;
 
 @end
+
+static void trackBrowserView(AbstractView *view) {
+  NSNumber *key = @(view.webviewId);
+  AbstractView *previous = globalAbstractViews[key];
+  if (previous) revokeViewAssets(view.webviewId);
+  webviewHTML.attach(view.webviewId, (__bridge const void *)view);
+  globalAbstractViews[key] = view;
+  // Worker decode can still be pending when the host reuses an ID, even
+  // across renderers. Publish the new owner before invoking cancellation.
+  if (previous != view && [previous isKindOfClass:CEFWebViewImpl.class]) {
+    auto client = ((CEFWebViewImpl *)previous).client;
+    if (client) client->output.retire();
+  }
+}
+
+bool ElectrobunClient::IsLiveLifecycleSource() const {
+  if (owner_detached_ || g_eventLoopStopping.load()) return false;
+  AbstractView *owner = globalAbstractViews[@(webview_id_)];
+  return [owner isKindOfClass:CEFWebViewImpl.class] && !owner.isRemoved &&
+         ((CEFWebViewImpl *)owner).client.get() == this;
+}
+
+static void closeAllWebviewOutputs() {
+  CefWebviewOutput::stop();
+  electrobun::closeWebviewOutputs();
+}
 
 bool initializeCEF() {
   static bool initialized = false;
@@ -7339,144 +6787,53 @@ bool initializeCEF() {
   return true;
 }
 
-struct WebviewAllowedProtocols {
-  bool views;
-  bool appData;
-};
-static std::map<uint32_t, WebviewAllowedProtocols> webviewAllowedProtocols;
-static std::mutex webviewAllowedProtocolsMutex;
-
-static WebviewAllowedProtocols getWebviewAllowedProtocols(uint32_t webviewId) {
-  std::lock_guard<std::mutex> lock(webviewAllowedProtocolsMutex);
-  auto it = webviewAllowedProtocols.find(webviewId);
-  return it == webviewAllowedProtocols.end()
-             ? WebviewAllowedProtocols{true, false}
-             : it->second;
-}
-
-// The main scheme handler class
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
-  ElectrobunSchemeHandler(uint32_t webviewId)
-      : webviewId_(webviewId), hasResponse_(false), offset_(0) {}
+  explicit ElectrobunSchemeHandler(MacCEFGrant grant) : grant_(std::move(grant)) {}
 
   bool Open(CefRefPtr<CefRequest> request, bool &handle_request,
             CefRefPtr<CefCallback> callback) override {
-
-    std::string urlStr = request->GetURL().ToString();
-
-    // CEF calls Open from a worker thread, so we need to handle this on the
-    // main thread to avoid threading issues with Bun's JS runtime
-    __block std::string responseDataBlock;
-    __block std::string mimeTypeBlock;
-    __block bool hasResponseBlock = false;
-
-    dispatch_sync(dispatch_get_main_queue(), ^{
-      responseData_.clear();
-      hasResponse_ = false;
-      offset_ = 0;
-
-      WebviewAllowedProtocols allowed = getWebviewAllowedProtocols(webviewId_);
-      if (urlStr.find("views://") == 0 && allowed.views) {
-        NSLog(@"DEBUG CEF: Processing views:// URL: %s", urlStr.c_str());
-        NSString *normalizedPath = normalizeViewsRelativePath(
-            [NSString stringWithUTF8String:urlStr.c_str()]);
-        std::string relativePath =
-            normalizedPath ? std::string([normalizedPath UTF8String])
-                           : std::string();
-        NSLog(@"DEBUG CEF FIXED: relativePath = '%s'", relativePath.c_str());
-
-        // Check if this is the internal HTML request.
-        NSLog(@"DEBUG CEF: Comparing relativePath '%s' with "
-              @"'internal/index.html'",
-              relativePath.c_str());
-        if (relativePath == "internal/index.html") {
-          NSLog(
-              @"DEBUG CEF: Handling views://internal/index.html for webview %u",
-              webviewId_);
-          // Use stored HTML content instead of JSCallback
-          const char *htmlContent = getWebviewHTMLContent(webviewId_);
-          if (!htmlContent) {
-            // Fallback to default if no content set
-            NSLog(@"DEBUG CEF: No HTML content found for webview %u, using "
-                  @"fallback",
-                  webviewId_);
-            htmlContent = strdup("<html><body>No content set</body></html>");
-          } else {
-            NSLog(@"DEBUG CEF: Retrieved HTML content for webview %u",
-                  webviewId_);
-          }
-
-          if (htmlContent) {
-            size_t len = strlen(htmlContent);
-            NSLog(
-                @"DEBUG CEF: HTML content length: %zu, content preview: %.100s",
-                len, htmlContent);
-            mimeTypeBlock = "text/html";
-            responseDataBlock.assign(htmlContent, htmlContent + len);
-            hasResponseBlock = true;
-            free((void *)htmlContent); // Free the strdup'd memory
-          } else {
-            NSLog(@"DEBUG CEF: No HTML content to load");
-          }
-        } else {
-          NSLog(@"DEBUG CEF: Attempting to read views file: %s",
-                urlStr.c_str());
-          NSData *data = readViewsFile(urlStr.c_str());
-          if (data) {
-            NSLog(@"DEBUG CEF: Successfully read views file, length: %lu",
-                  (unsigned long)data.length);
-            // Determine MIME type using shared function
-            std::string mimeType = getMimeTypeFromUrl(relativePath);
-            const char *mimeTypePtr = strdup(mimeType.c_str());
-            NSLog(@"DEBUG CEF: Set MIME type '%s' for file: %s",
-                  mimeType.c_str(), relativePath.c_str());
-            // REMOVED: jsUtils.getMimeType callback (now using file extension
-            // detection)
-
-            if (mimeTypePtr) {
-              mimeTypeBlock = std::string(mimeTypePtr);
-              free((void *)mimeTypePtr); // Free the strdup'd memory
-            } else {
-              mimeTypeBlock = "text/html"; // Fallback
-            }
-
-            responseDataBlock.assign((const char *)data.bytes,
-                                     (const char *)data.bytes + data.length);
-            hasResponseBlock = true;
-          } else {
-            NSLog(@"DEBUG CEF: Failed to read views file: %s", urlStr.c_str());
-          }
-        }
-      } else if (urlStr.find("appdata://") == 0 && allowed.appData) {
-        NSString *normalizedPath = normalizeAppDataRelativePath(
-            [NSString stringWithUTF8String:urlStr.c_str()]);
-        NSData *data = normalizedPath ? readAppDataFile(urlStr.c_str()) : nil;
-        if (data) {
-          mimeTypeBlock =
-              getMimeTypeFromUrl(std::string([normalizedPath UTF8String]));
-          responseDataBlock.assign((const char *)data.bytes,
-                                   (const char *)data.bytes + data.length);
-          hasResponseBlock = true;
-        }
-      } else {
-        NSLog(@"Unknown URL format: %s", urlStr.c_str());
-      }
-    });
-
-    // Copy the results back to the member variables
-    mimeType_ = mimeTypeBlock;
-    responseData_.assign(responseDataBlock.begin(), responseDataBlock.end());
-    hasResponse_ = hasResponseBlock;
+    // CEF calls Open on a worker. The immutable grant is captured on the UI
+    // thread; no AppKit objects, JS callbacks or dispatch to main are needed.
     handle_request = true;
-
+    hasResponse_ = false;
+    auto& file = body_.startFile();
+    if (!allowed()) return false;
+    @autoreleasepool {
+      const auto url = request->GetURL().ToString();
+      const bool appData = url.starts_with("appdata://");
+      if (appData && !grant_->appData) return false;
+      if (!appData && (!grant_->views || !url.starts_with("views://"))) return false;
+      NSString *urlString = [NSString stringWithUTF8String:url.c_str()];
+      NSString *path = appData ? normalizeAppDataRelativePath(urlString)
+                               : normalizeViewsRelativePath(urlString);
+      if (!path) return false;
+      if (!appData && [path isEqualToString:@"internal/index.html"]) {
+        body_.startHTML(webviewHTML.snapshot(grant_->view));
+        mimeType_ = "text/html";
+      } else {
+        // Only WebKit uses custom viewsRoot on macOS. CEF serves the
+        // packaged root, with loose files as the fallback for ASAR misses.
+        if (appData || !cefViewsArchive.read(grant_->resources, path,
+              [&](const uint8_t *bytes, size_t size) {
+                file.assign(reinterpret_cast<const char *>(bytes), size);
+              })) {
+          NSData *data = appData ? readAppDataPath(path, grant_->identifier, grant_->channel)
+                                 : readLooseView(grant_->resources, path);
+          if (!data) return false;
+          if (data.length) file.assign((const char *)data.bytes, data.length);
+        }
+        mimeType_ = electrobun::mimeTypeForPath(path.UTF8String);
+      }
+    }
+    hasResponse_ = allowed();
     return hasResponse_;
   }
 
   void GetResponseHeaders(CefRefPtr<CefResponse> response,
                           int64_t &response_length,
                           CefString &redirectUrl) override {
-    if (!hasResponse_) {
+    if (!hasResponse_ || !allowed()) {
       response->SetStatus(404);
       response_length = 0;
       return;
@@ -7484,7 +6841,7 @@ public:
 
     response->SetMimeType(mimeType_);
     response->SetStatus(200);
-    response_length = responseData_.size();
+    response_length = body_.size();
 
     CefResponse::HeaderMap headers;
     headers.insert(std::make_pair("Access-Control-Allow-Origin", "*"));
@@ -7493,81 +6850,40 @@ public:
 
   bool Read(void *data_out, int bytes_to_read, int &bytes_read,
             CefRefPtr<CefResourceReadCallback> callback) override {
-    bytes_read = 0;
-    if (!hasResponse_ || offset_ >= responseData_.size()) {
+    if (!hasResponse_ || !allowed()) {
+      bytes_read = 0;
       return false;
     }
-    size_t remaining = responseData_.size() - offset_;
-    bytes_read = std::min(bytes_to_read, static_cast<int>(remaining));
-    memcpy(data_out, responseData_.data() + offset_, bytes_read);
-    offset_ += bytes_read;
-    return true;
+    return body_.read(data_out, bytes_to_read, bytes_read);
   }
 
-  void Cancel() override {
-    // Optionally log cancellation.
-  }
+  void Cancel() override { cancelled_.store(true); }
 
 private:
-  uint32_t webviewId_;
+  bool allowed() const { return !cancelled_.load() && grant_ && grant_->live.load(); }
+
+  const MacCEFGrant grant_;
+  std::atomic<bool> cancelled_{false};
   std::string mimeType_;
-  std::vector<char> responseData_;
-  bool hasResponse_;
-  size_t offset_;
+  electrobun::WebviewResponseBody body_;
+  bool hasResponse_ = false;
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
   DISALLOW_COPY_AND_ASSIGN(ElectrobunSchemeHandler);
 };
 
-// Global map to track browser to webview ID mapping
-static std::map<int, uint32_t> browserToWebviewMap;
-static std::mutex browserMapMutex;
-
-static void removeBrowserMappingsForWebview(uint32_t webviewId) {
-  std::lock_guard<std::mutex> lock(browserMapMutex);
-  for (auto it = browserToWebviewMap.begin();
-       it != browserToWebviewMap.end();) {
-    if (it->second == webviewId) {
-      it = browserToWebviewMap.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  {
-    std::lock_guard<std::mutex> permissionsLock(webviewAllowedProtocolsMutex);
-    webviewAllowedProtocols.erase(webviewId);
-  }
-}
-
-// The factory class that creates scheme handlers
 class ElectrobunSchemeHandlerFactory : public CefSchemeHandlerFactory {
 public:
-  ElectrobunSchemeHandlerFactory() {}
+  ElectrobunSchemeHandlerFactory() = default;
 
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser,
                                        CefRefPtr<CefFrame> frame,
                                        const CefString &scheme_name,
                                        CefRefPtr<CefRequest> request) override {
-
-    NSLog(@"DEBUG CEF Factory: Create called for URL: %s",
-          request->GetURL().ToString().c_str());
-
-    // Get webview ID from browser ID
-    std::lock_guard<std::mutex> lock(browserMapMutex);
-    int browserId = browser->GetIdentifier();
-    auto it = browserToWebviewMap.find(browserId);
-    uint32_t webviewId = (it != browserToWebviewMap.end()) ? it->second : 0;
-
-    NSLog(@"DEBUG CEF Factory: Creating handler for browser %d -> webview %u",
-          browserId, webviewId);
-
-    // Debug: print all current mappings
-    NSLog(@"DEBUG CEF Factory: Current browser-to-webview mappings:");
-    for (const auto &pair : browserToWebviewMap) {
-      NSLog(@"  Browser %d -> Webview %u", pair.first, pair.second);
-    }
-
-    return new ElectrobunSchemeHandler(webviewId);
+    // An empty handler means default handling. Explicitly deny requests
+    // without a registered browser instead of granting access as view 0.
+    auto grant = browser ? assetsForBrowser(browser->GetIdentifier()) : nullptr;
+    return new ElectrobunSchemeHandler(std::move(grant));
   }
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandlerFactory);
@@ -7636,6 +6952,16 @@ private:
   IMPLEMENT_REFCOUNTING(MacCEFContextReady);
 };
 
+// Defer until creation/removal callbacks unwind. DoClose owns the final
+// native detach; retain the child through the forced close request.
+static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
+  if (!browser) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    (void)child;
+    if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
+  });
+}
+
 @implementation CEFWebViewImpl {
 }
 
@@ -7661,11 +6987,8 @@ private:
   if (self) {
     self.webviewId = webviewId;
     self.isSandboxed = sandbox;
-    {
-      std::lock_guard<std::mutex> lock(webviewAllowedProtocolsMutex);
-      webviewAllowedProtocols[webviewId] = {allowViewsProtocol,
-                                            allowAppDataProtocol};
-    }
+    auto assets = std::make_shared<MacCEFAssets>(webviewId, allowViewsProtocol,
+                                                allowAppDataProtocol, (__bridge const void *)self);
     BOOL windowWasVisible = [window isVisible];
 
     if (autoResize) {
@@ -7676,6 +6999,16 @@ private:
 
     CefRefPtr<CefRequestContext> requestContext =
         CreateRequestContextForPartition(partitionIdentifier, webviewId);
+
+    auto inputs = electrobun::WebviewCreationStrings::capture(
+        url, partitionIdentifier, electrobunPreloadScript, customPreloadScript);
+    // The host may install its resource callbacks immediately, before the
+    // asynchronous profile is ready. Bind only to this view's own client.
+    self.client = new ElectrobunClient(webviewId, eventBridgeHandler, bunBridgeHandler,
+                                       internalBridgeHandler, webviewEventHandler,
+                                       navigationCallback, sandbox);
+    self.resourceEligible = sandbox && allowViewsProtocol && !allowAppDataProtocol &&
+        (!url || !*url) && (!customPreloadScript || !*customPreloadScript) && requestContext;
 
     void (^createCEFBrowser)(void) = ^{
       // remove() may run while CEF initializes the profile. Never attach a
@@ -7723,11 +7056,6 @@ private:
       // Global scheme handler is already registered in
       // getOrCreateRequestContext()
 
-      self.client =
-          new ElectrobunClient(webviewId, eventBridgeHandler, bunBridgeHandler,
-                               internalBridgeHandler, webviewEventHandler,
-                               navigationCallback, sandbox);
-
       // Configure OSR if enabled
       if (transparent && self.osrView) {
         self.client->SetOSRView(self.osrView);
@@ -7735,12 +7063,15 @@ private:
       }
 
       // store the script values
-      [self addPreloadScriptToWebView:electrobunPreloadScript];
+      [self addPreloadScriptToWebView:inputs->preload.c_str()];
 
       // Note: For custom preload scripts we support either inline js or a
       // views:// style url to a js file in the bundled views folder.
-      if (strncmp(customPreloadScript, "views://", 8) == 0) {
-        NSData *scriptData = readViewsFile(customPreloadScript);
+      const char *customScript = inputs->custom.c_str();
+      if (strncmp(customScript, "views://", 8) == 0) {
+        // Profile initialization is asynchronous. Resolve the preload against
+        // the same packaged tree as the browser's subsequent scheme requests.
+        NSData *scriptData = readPackagedView(customScript, assets->resources);
         if (scriptData) {
           NSString *scriptString =
               [[NSString alloc] initWithData:scriptData
@@ -7749,7 +7080,7 @@ private:
           [self updateCustomPreloadScript:scriptCString];
         }
       } else {
-        [self updateCustomPreloadScript:customPreloadScript];
+        [self updateCustomPreloadScript:customScript];
       }
 
       // Note: We must create a browser with about:blank first so that
@@ -7766,23 +7097,35 @@ private:
       CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();
       extra_info->SetBool("sandbox", sandbox);
 
-      self.browser = CefBrowserHost::CreateBrowserSync(
-          window_info, self.client, CefString("about:blank"), browserSettings,
+      // CreateBrowserSync can reenter removal via OnAfterCreated. Keep both
+      // references local until we know this view still owns the result.
+      CefRefPtr<ElectrobunClient> client = self.client;
+      if (!client || self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
+      auto browser = CefBrowserHost::CreateBrowserSync(
+          window_info, client, CefString("about:blank"), browserSettings,
           extra_info, requestContext);
-      NSLog(@"DEBUG CEF: Browser created successfully");
+      if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) {
+        client->PrepareForBrowserClose();
+        NSView *child = nil;
+        if (self.isOSRMode) {
+          [self.osrView removeFromSuperview];
+          self.osrView = nil;
+          self.nsView = nil;
+        } else if (browser && browser->IsValid()) {
+          child = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+          [child setHidden:YES];
+        }
+        closeDetachedBrowser(browser, child);
+        return;
+      }
 
-      if (self.browser) {
+      self.browser = browser;
+      if (browser) {
         if (self.requestedPageZoom > 0) {
-          self.client->SetPageZoom(self.browser, self.requestedPageZoom);
+          client->SetPageZoom(browser, self.requestedPageZoom);
+          if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
         }
-        // Register browser-to-webview mapping for global scheme handler
-        int browserId = self.browser->GetIdentifier();
-        {
-          std::lock_guard<std::mutex> lock(browserMapMutex);
-          browserToWebviewMap[browserId] = self.webviewId;
-        }
-        NSLog(@"DEBUG CEF Mapping: Registered browser %d -> webview %u",
-              browserId, self.webviewId);
+        publishBrowserAssets(browser->GetIdentifier(), assets);
 
         if (self.isOSRMode) {
           // In OSR mode, pass browser reference to the OSR view for event
@@ -7822,14 +7165,14 @@ private:
           NSString *pendingUrl = self.pendingURLString;
           self.pendingURLString = nil;
           [self loadURL:[pendingUrl UTF8String]];
-        } else if (url && url[0] != '\0') {
-          self.browser->GetMainFrame()->LoadURL(CefString(url));
+        } else if (!inputs->url.empty()) {
+          self.browser->GetMainFrame()->LoadURL(CefString(inputs->url.c_str()));
         }
       } else if (!self.browser) {
         NSLog(@"ERROR CEF: CreateBrowserSync returned null for webview %u "
               @"(partition: %s) — initial URL not loaded",
               webviewId,
-              partitionIdentifier ? partitionIdentifier : "(default)");
+              inputs->partition.c_str());
       }
     };
 
@@ -7844,7 +7187,7 @@ private:
 
   // Add to global tracking map
   if (globalAbstractViews) {
-    globalAbstractViews[@(self.webviewId)] = self;
+    trackBrowserView(self);
   } else {
     NSLog(@"CEFWebViewImpl: ERROR - globalAbstractViews is nil when trying to "
           @"add webview %u",
@@ -7872,6 +7215,7 @@ private:
   // the caller's temporary string before crossing from the runtime thread.
   runOnMainThreadAsyncVoid(^{
     if (self.isRemoved) return;
+    self.resourceEligible = NO;
     if (!self.browser) {
       self.pendingHTMLString = nil;
       self.pendingURLString = url;
@@ -7885,11 +7229,13 @@ private:
   NSString *html = [NSString stringWithUTF8String:htmlString ?: ""];
   runOnMainThreadAsyncVoid(^{
     if (self.isRemoved) return;
+    self.resourceEligible = NO;
     if (!self.browser) {
       self.pendingURLString = nil;
       self.pendingHTMLString = html;
       return;
     }
+    if (globalAbstractViews[@(self.webviewId)] != self) return;
     setWebviewHTMLContent(self.webviewId, [html UTF8String]);
     self.browser->GetMainFrame()->LoadURL(CefString("views://internal/index.html"));
   });
@@ -7913,15 +7259,17 @@ private:
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  if (self.client) self.client->output.retire();
+  revokeViewAssets(self.webviewId, (__bridge const void *)self);
+  webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self cancelPendingResize];
   // Deferred CEF creation may not have attached a child to ContainerView yet.
   // Always cancel here rather than relying on removal from that container.
   g_pendingResizeQueue.remove(self);
-  removeBrowserMappingsForWebview(self.webviewId);
 
   NSView *child = self.nsView;
   if ([child.superview isKindOfClass:[ContainerView class]]) {
-    [(ContainerView *)child.superview removeAbstractViewWithId:self.webviewId];
+    [(ContainerView *)child.superview removeAbstractView:self];
   }
   [child setHidden:YES];
   self.nsView = nil;
@@ -7936,14 +7284,7 @@ private:
   CefRefPtr<CefBrowser> browser = self.browser;
   self.browser = nullptr;
   self.client = nullptr;
-  if (browser) {
-    // Explicit removal cannot be cancelled by beforeunload. Keep the native
-    // child alive through the request, then DoClose owns its final detach.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      (void)child;
-      if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
-    });
-  }
+  closeDetachedBrowser(browser, child);
 }
 
 - (BOOL)canGoBack {
@@ -8001,6 +7342,7 @@ private:
   if (!jsString)
     return;
 
+  if (*jsString) self.resourceEligible = NO;
   std::string script(jsString);
   self.client->UpdateCustomPreloadScript(script);
 }
@@ -8083,6 +7425,25 @@ private:
 
 @end
 
+static void closeWebviewDownloads(NSWindow *owner) {
+  for (AbstractView *view in globalAbstractViews.allValues) {
+    if (![view isKindOfClass:WKWebViewImpl.class]) continue;
+    WKWebViewImpl *wk = (WKWebViewImpl *)view;
+    if (!owner || wk.webView.window == owner) [wk closeDownloads];
+  }
+}
+
+static void closeGPUInteractions(NSWindow *owner) {
+  if (!owner || g_cubeView.window == owner) stopCube();
+  for (NSWindow *window in owner ? @[owner] : NSApp.windows) {
+    for (NSView *view in [window.contentView.subviews copy])
+      if ([view isKindOfClass:WGPUInputView.class]) {
+        [(WGPUInputView *)view uiRetireFrames];
+        [(WGPUInputView *)view ebCloseFileDrags];
+      }
+  }
+}
+
 // ----------------------- AppDelegate & WindowDelegate -----------------------
 
 @implementation AppDelegate
@@ -8092,6 +7453,14 @@ private:
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  g_eventLoopStopping.store(true);
+  closeWebviewDownloads(nil);
+  closeGPUInteractions(nil);
+  electrobun::closeSavePanels(nil);
+  g_displayChanges.set(nullptr);
+  g_appearanceChanges.set(nullptr);
+  closeAllWebviewOutputs();
+  g_powerChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
 
@@ -8116,16 +7485,7 @@ private:
 // Handle URLs opened via custom URL schemes (deep linking)
 - (void)application:(NSApplication *)application
            openURLs:(NSArray<NSURL *> *)urls {
-  std::lock_guard<std::mutex> lock(g_urlOpenMutex);
-  for (NSURL *url in urls) {
-    if (g_urlOpenHandler) {
-      g_urlOpenHandler([[url absoluteString] UTF8String]);
-    } else {
-      // Buffer the URL — the Bun Worker hasn't registered its handler yet.
-      g_pendingUrlOpenPaths.push_back(
-          std::string([[url absoluteString] UTF8String]));
-    }
-  }
+  g_urlOpens.enqueue(urls);
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)application
@@ -8208,6 +7568,10 @@ private:
     ElectrobunWindow *host = (ElectrobunWindow *)window;
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
+    closeWebviewDownloads(window);
+    closeGPUInteractions(window);
+    electrobun::closeSavePanels(window);
+    electrobun::windowClosing(window);
   }
   if (self.closeHandler) {
     self.closeHandler(self.windowId);
@@ -8301,7 +7665,10 @@ private:
   syncWKWebFocus(window);
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
-  syncWKWebFocus(notification.object);
+  NSWindow *window = notification.object;
+  if ([window.firstResponder isKindOfClass:[WGPUInputView class]])
+    [(WGPUInputView *)window.firstResponder uiReleaseSceneShift];
+  syncWKWebFocus(window);
   if (self.blurHandler) {
     self.blurHandler(self.windowId);
   }
@@ -8335,16 +7702,12 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
 
   useCEF = isCEFAvailable();
 
-  // Initialize the global AbstractView tracking map
+  // Initialize browser tracking. WGPU tracking starts with its first view.
   if (!globalAbstractViews) {
     globalAbstractViews = [[NSMutableDictionary alloc] init];
   }
 
-  // Initialize webview HTML content storage
-  if (!webviewHTMLContent) {
-    webviewHTMLContent = [[NSMutableDictionary alloc] init];
-    webviewHTMLLock = [[NSLock alloc] init];
-  }
+  webviewHTMLReady.store(true);
 
   // Set up dispatch sources for SIGINT and SIGTERM so they work regardless of
   // which event loop is running (CefRunMessageLoop or [NSApp run]).
@@ -8396,6 +7759,10 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       retainObjCObject(delegate);
       [NSApp finishLaunching];
       CefRunMessageLoop();
+      g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
+      closeAllWebviewOutputs();
+      g_powerChanges.set(nullptr);
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
@@ -8406,6 +7773,10 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     [app setDelegate:delegate];
     retainObjCObject(delegate);
     [app run];
+    g_displayChanges.set(nullptr);
+    g_appearanceChanges.set(nullptr);
+    closeAllWebviewOutputs();
+    g_powerChanges.set(nullptr);
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
@@ -8425,6 +7796,13 @@ extern "C" void stopEventLoop() {
     // CEF's message loop is integrated with the Cocoa run loop.
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
+      g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
+      closeAllWebviewOutputs();
+      closeWebviewDownloads(nil);
+      g_powerChanges.set(nullptr);
+      closeGPUInteractions(nil);
+      electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
       CefQuitMessageLoop();
@@ -8433,6 +7811,13 @@ extern "C" void stopEventLoop() {
     // [NSApp stop:nil] is thread-safe per Apple docs
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
+      g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
+      closeAllWebviewOutputs();
+      closeWebviewDownloads(nil);
+      g_powerChanges.set(nullptr);
+      closeGPUInteractions(nil);
+      electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
       [[NSApplication sharedApplication] stop:nil];
@@ -8483,27 +7868,16 @@ extern "C" void shutdownApplication() {
   stopEventLoop();
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-  bool startTransparent;
-  bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-
-static struct {
-  bool views;
-  bool appData;
-} g_nextWebviewAllowedProtocols = {true, false};
-
 extern "C" void setNextWebviewFlags(bool startTransparent,
                                     bool startPassthrough) {
-  g_nextWebviewFlags.startTransparent = startTransparent;
-  g_nextWebviewFlags.startPassthrough = startPassthrough;
+  electrobun::nextWebviewInit.startTransparent = startTransparent;
+  electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 extern "C" void setNextWebviewAllowedProtocols(bool allowViews,
                                                bool allowAppData) {
-  g_nextWebviewAllowedProtocols.views = allowViews;
-  g_nextWebviewAllowedProtocols.appData = allowAppData;
+  electrobun::nextWebviewInit.views = allowViews;
+  electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 extern "C" AbstractView *initWebview(
@@ -8517,13 +7891,11 @@ extern "C" AbstractView *initWebview(
     const char *electrobunPreloadScript, const char *customPreloadScript,
     const char *viewsRoot, bool transparent, bool sandbox) {
 
-  // Read and clear pre-set flags
-  bool startTransparent = g_nextWebviewFlags.startTransparent;
-  bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-  g_nextWebviewFlags = {false, false};
-  bool allowViewsProtocol = g_nextWebviewAllowedProtocols.views;
-  bool allowAppDataProtocol = g_nextWebviewAllowedProtocols.appData;
-  g_nextWebviewAllowedProtocols = {true, false};
+  const auto options = electrobun::takeWebviewInit();
+  const bool startTransparent = options.startTransparent;
+  const bool startPassthrough = options.startPassthrough;
+  const bool allowViewsProtocol = options.views;
+  const bool allowAppDataProtocol = options.appData;
 
   // Validate frame values - use defaults if NaN or invalid
   if (isnan(x) || isinf(x)) {
@@ -8558,21 +7930,23 @@ extern "C" AbstractView *initWebview(
                           ? [CEFWebViewImpl class]
                           : [WKWebViewImpl class];
 
+    if (!electrobun::macOSBeginNetworkPartition(partitionIdentifier, ImplClass == CEFWebViewImpl.class))
+      return (void *)nullptr;
     AbstractView *created =
         [[ImplClass alloc] initWithWebviewId:webviewId
                                       window:window
-                                         url:strdup(url)
+                                         url:url
                                        frame:frame
                                   autoResize:autoResize
-                         partitionIdentifier:strdup(partitionIdentifier)
+                         partitionIdentifier:partitionIdentifier
                           navigationCallback:navigationCallback
                          webviewEventHandler:webviewEventHandler
                           eventBridgeHandler:eventBridgeHandler
                             bunBridgeHandler:bunBridgeHandler
                        internalBridgeHandler:internalBridgeHandler
-                     electrobunPreloadScript:strdup(electrobunPreloadScript)
-                         customPreloadScript:strdup(customPreloadScript)
-                                   viewsRoot:strdup(viewsRoot)
+                     electrobunPreloadScript:electrobunPreloadScript
+                         customPreloadScript:customPreloadScript
+                                   viewsRoot:viewsRoot
                                  transparent:transparent
                                      sandbox:sandbox
                           allowViewsProtocol:allowViewsProtocol
@@ -8761,11 +8135,13 @@ extern "C" void wgpuViewSetHidden(AbstractView *abstractView, BOOL hidden) {
   });
 }
 
-extern "C" void wgpuViewRemove(AbstractView *abstractView) {
+extern "C" void wgpuViewRemove(AbstractView *__unsafe_unretained abstractView) {
   if (!abstractView)
     return;
+  void *address = (__bridge void *)abstractView;
+  const uint64_t registration = g_wgpuRegistration.load();
   runOnMainThreadAsyncVoid(^{
-    [abstractView remove];
+    [registeredWGPUView(address, registration) remove];
   });
 }
 
@@ -8810,11 +8186,19 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
+    const bool replaceFrames = !frame || view.uiCtx != ctx || view.uiFrame != frame;
+    view.uiMotion = nil;
+    if (replaceFrames)
+      [view uiResetFrames];
+    if (view.uiCtx != ctx || view.uiKey != key) view.uiSceneShiftDown = NO;
     if (view.uiCtx != ctx || !pointer) {
       view.uiImeEdit = nullptr;
       view.uiImeRanges = nullptr;
       view.uiComposing = NO;
+      view.ebFileContext = nullptr;
+      view.ebFileDrop = nullptr;
       [view ebCancelDrag:view.ebTextDrag.token];
+      [view ebUpdateDragTypes];
       view.ebDragEvent = nil;
     }
     view.uiCtx = ctx;
@@ -8822,19 +8206,150 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     view.uiKey = key;
     view.uiText = text;
     view.uiFrame = frame;
-    if (!frame && view.uiDisplayLink) {
-      [(CADisplayLink *)view.uiDisplayLink invalidate];
-      view.uiDisplayLink = nil;
-      view.uiFrameRequested = NO;
-    }
+    if (replaceFrames)
+      abstractView.uiFrameGeneration += 1;
   });
+}
+
+// The UI owner installs this on the event thread after its frame handler.
+extern "C" void wgpuViewSetUIMotionHandler(AbstractView *__unsafe_unretained abstractView,
+                                           void *ctx, void (*callback)(void *, bool)) {
+  if (!abstractView || !NSThread.isMainThread) return;
+  WGPUViewImpl *owner = registeredWGPUView((__bridge void *)abstractView, g_wgpuRegistration.load());
+  WGPUInputView *view = uiInputViewOf(owner);
+  if (!view || view.uiCtx != ctx || !view.uiFrame) return;
+  view.uiMotion = nil;
+  if (!callback || g_eventLoopStopping.load()) return;
+  NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+  if (!workspace) return;
+  __weak WGPUInputView *weakView = view;
+  const uint32_t viewId = owner.webviewId;
+  const uint64_t registration = owner.registration;
+  view.uiMotion = [EBUIMotionObserver new];
+  [view.uiMotion observe:workspace.notificationCenter snapshot:^bool {
+    return workspace.accessibilityDisplayShouldReduceMotion;
+  } change:^(EBUIMotionObserver *observation, bool reduced) {
+    WGPUInputView *current = weakView;
+    WGPUViewImpl *live = globalWGPUViews[@(viewId)];
+    if (!current || live.registration != registration || live.isRemoved || live.nsView != current ||
+        current.uiMotion != observation || current.uiCtx != ctx || !current.uiFrame ||
+        g_eventLoopStopping.load()) return;
+    callback(ctx, reduced);
+  }];
+}
+
+extern "C" void wgpuViewSetUIFileDropHandler(AbstractView *abstractView, void *ctx,
+                                              EBFileDropCallback callback) {
+  runOnMainThreadSyncVoid(^{
+    WGPUInputView *view = uiInputViewOf(abstractView);
+    if (!view || view.uiCtx != ctx || !view.uiPointer) return;
+    view.ebFileContext = ctx;
+    view.ebFileDrop = callback;
+    [view ebUpdateDragTypes];
+  });
+}
+
+// Resolve the borrowed pointer through the UI-thread registry before
+// messaging it. A WebView sharing this window is never a file destination.
+static uint32_t identifyWindow(NSWindow *window);
+static WGPUViewImpl *liveFileView(void *ptr, uint32_t viewId) {
+  WGPUViewImpl *tracked = globalWGPUViews[@(viewId)];
+  if (!ptr || (__bridge void *)tracked != ptr || tracked.isRemoved) return nil;
+  return tracked;
+}
+
+extern "C" uint32_t electrobunNativeSetFileDrop(void *ptr, uint32_t viewId,
+    uint64_t generation, EBDeliverFile deliver) {
+  if (g_eventLoopStopping.load()) return deliver ? 9 : 0;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    WGPUViewImpl *impl = liveFileView(ptr, viewId);
+    if (!impl) return;
+    WGPUInputView *view = uiInputViewOf(impl);
+    if (deliver && (g_eventLoopStopping.load() ||
+        (view && !identifyWindow(view.window)))) { status = 9; return; }
+    EBFileReceiver *receiver = nil;
+    if (deliver) {
+      receiver = [EBFileReceiver new];
+      receiver.viewId = viewId;
+      receiver.generation = generation;
+      receiver.deliver = deliver;
+    }
+    // The WGPU view attaches asynchronously after its handle is returned.
+    if (view) view.ebReceiver = receiver;
+    else impl.pendingFileReceiver = receiver;
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t electrobunNativeDragFiles(void *ptr, uint32_t viewId,
+    const char *const *paths, uint32_t count, uint32_t actions, uint64_t token,
+    EBFileDragDone done) {
+  if (!done || !actions || (actions & ~3u)) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    WGPUInputView *view = uiInputViewOf(liveFileView(ptr, viewId));
+    if (!view) return;
+    ElectrobunWindow *window = (ElectrobunWindow *)view.window;
+    if (g_eventLoopStopping.load() || !identifyWindow(window)) { status = 9; return; }
+    if (view.ebFileDrag.done || view.ebTextDrag) { status = 8; return; }
+    NSEvent *event = view.ebFileMouseDown;
+    if (!event || event != window.electrobunMouseDown || window.electrobunMouseReleased ||
+        ![window electrobunHasPressedMouseButton] || view.isHiddenOrHasHiddenAncestor) {
+      status = 2;
+      return;
+    }
+    NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    EBFileDrag *source = [EBFileDrag new];
+    @try {
+      NSArray *items = ebFileDragItems(paths, count, point);
+      if (!items) { status = 5; return; }
+      source.actions = actions;
+      source.token = token;
+      source.done = done;
+      view.ebFileMouseDown = nil;
+      view.ebFileDrag = source;
+      if ([view beginDraggingSessionWithItems:items event:event source:source] || !source.done) {
+        status = 0;
+        return;
+      }
+    } @catch (NSException *exception) {
+      // If AppKit had already completed reentrantly, Core owns the result.
+      if (view.ebFileDrag == source && !source.done) { status = 0; return; }
+      NSLog(@"File drag failed: %@", exception.name);
+    }
+    source.done = nullptr;
+    if (view.ebFileDrag == source) view.ebFileDrag = nil;
+    status = 4;
+  });
+  return status;
 }
 
 // Request one frame callback at the next display refresh (any thread).
 extern "C" void wgpuViewRequestFrame(AbstractView *abstractView) {
-  runOnMainThreadAsyncVoid(^{
+  if (NSThread.isMainThread) {
     [uiInputViewOf(abstractView) uiRequestFrame];
+    return;
+  }
+  // An old app-thread request must not consume a new attachment's timer,
+  // even if the next attachment reuses the previous context address.
+  const uint64_t generation = abstractView.uiFrameGeneration;
+  __weak AbstractView *weakOwner = abstractView;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    AbstractView *owner = weakOwner;
+    if (owner && owner.uiFrameGeneration == generation)
+      [uiInputViewOf(owner) uiRequestFrame];
   });
+}
+
+// Called synchronously at the end of a native UI frame, with the UI lock
+// held. Never dispatch to another thread or keep the borrowed AbstractView.
+extern "C" bool wgpuViewRequestFrameAfter(AbstractView *abstractView, uint32_t delayMs) {
+  if (!NSThread.isMainThread || !delayMs || delayMs > 500 || abstractView.isRemoved)
+    return false;
+  return [uiInputViewOf(abstractView) uiRequestFrameAfter:delayMs];
 }
 
 // Install only on the attachment that registered the original callbacks.
@@ -8950,6 +8465,7 @@ extern "C" void wgpuViewSetAccessibilityHandlers(AbstractView *abstractView, voi
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
+    if (view.uiCtx != ctx) view.uiMotion = nil;
     view.uiCtx = ctx;
     view.uiA11yRequest = request;
     view.uiA11yAction = action;
@@ -9164,14 +8680,8 @@ extern "C" void webviewRemove(AbstractView *abstractView) {
       return;
     }
 
-    if (trackedView != abstractView) {
-      NSLog(@"webviewRemove: WARNING - tracked view %p != passed view %p for "
-            @"webviewId %u",
-            trackedView, abstractView, abstractView.webviewId);
-    }
-
-    // Remove from global tracking immediately to prevent re-entry
-    [globalAbstractViews removeObjectForKey:webviewKey];
+    // Remove before callbacks, without untracking a replacement owner.
+    if (trackedView == abstractView) [globalAbstractViews removeObjectForKey:webviewKey];
     [abstractView remove];
   });
 }
@@ -9313,6 +8823,149 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
   return runOnMainThreadSyncBool(^bool {
     return [abstractView setSpellCheck:enabled ? YES : NO] == YES;
   });
+}
+
+// WKURLSchemeTask exposes a request, not a verified requesting frame or
+// document. Only CEF can authorize a resource and pull its bytes on demand.
+extern "C" uint32_t electrobunNativeInstallWebviewResources(uint32_t viewId, const char *origin,
+    EBResourceOpen open, EBResourceRead read, EBResourceClose close) {
+  if (!viewId || !origin || !open || !read || !close) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(viewId)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:CEFWebViewImpl.class]) { status = 1; return; }
+    CEFWebViewImpl *owner = (CEFWebViewImpl *)tracked;
+    if (!owner.isSandboxed || !owner.resourceEligible || !owner.client) { status = 2; return; }
+    status = owner.client->resources.install(viewId, origin, open, read, close);
+    if (!status) owner.resourceEligible = NO;
+  });
+  return status;
+}
+
+extern "C" uint32_t installWebviewDownloads(uint32_t viewId, EBDownloadObserver observer) {
+  if (!viewId || !observer) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(viewId)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+    WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+    if (!owner.canDownload || owner.downloads) { status = 2; return; }
+    EBDownloads *downloads = [EBDownloads new];
+    downloads.viewId = viewId;
+    downloads.observer = observer;
+    __weak WKWebViewImpl *weakOwner = owner;
+    downloads.live = ^BOOL{ return weakOwner.canDownload; };
+    owner.downloads = downloads;
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t controlWebviewDownload(uint32_t viewId, uint32_t downloadId,
+                                           uint32_t action, const char *destination) {
+  if (!viewId || !downloadId || action < 1 || action > 4 ||
+      ((action == 1) != (destination != nullptr))) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(viewId)];
+    if (![tracked isKindOfClass:WKWebViewImpl.class] || tracked.isRemoved) return;
+    EBDownloads *downloads = ((WKWebViewImpl *)tracked).downloads;
+    if (!downloads) { status = 2; return; }
+    NSString *path = destination ? [NSString stringWithUTF8String:destination] : nil;
+    status = [downloads control:downloadId action:action path:path];
+  });
+  return status;
+}
+
+// The immutable guard is installed on a new, empty sandbox. Updates through
+// setWebviewNavigationRules can change rule matches but cannot replace it.
+extern "C" uint32_t installWebviewNavigationGuard(void *ptr, const char *rulesJSON,
+                                                   DecideNavigationCallback guard) {
+  if (!ptr || !guard || !rulesJSON) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    for (AbstractView *tracked in globalAbstractViews.allValues) {
+      if ((__bridge void *)tracked != ptr || tracked.isRemoved) continue;
+      if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+      WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+      if (!owner.isSandboxed || !owner.policyEligible || owner.webView.URL ||
+          owner.webView.loading) { status = 2; return; }
+      NSArray *rules = ebGuardRules(rulesJSON);
+      if (!rules) { status = 5; return; }
+      owner.navigationRules = rules;
+      __weak WKWebViewImpl *weakOwner = owner;
+      owner.navigationGuard = ^BOOL(NSString *url) {
+        WKWebViewImpl *live = weakOwner;
+        return live && !live.isRemoved && !g_eventLoopStopping.load() &&
+               globalAbstractViews[@(live.webviewId)] == live && url.length &&
+               url.UTF8String && guard(live.webviewId, url.UTF8String) &&
+               [live shouldAllowNavigationToURL:url];
+      };
+      owner.policyEligible = NO;
+      [owner attachPolicy];
+      status = 0;
+      return;
+    }
+  });
+  return status;
+}
+
+// Only WKWebView exposes document-scoped replies here. Permission delegates
+// lack a durable document identity, so refuse installs requesting any grants
+// and deny all device permissions on RPC-only views before legacy cache lookup.
+extern "C" uint32_t installWebviewPolicy(uint32_t id, const char *origin, uint32_t flags,
+    EBCurrentDocument current, EBGrant grant, EBRequest request) {
+  if (flags != 1) return 1;
+  if (!id || !origin || !*origin || !current || !request) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(id)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+    WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+    if (!owner.isSandboxed || !owner.policyEligible || owner.strictPolicy ||
+        owner.webView.URL || owner.webView.loading) { status = 2; return; }
+    EBWebviewPolicy *policy = [EBWebviewPolicy new];
+    policy.origin = [NSString stringWithUTF8String:origin];
+    if (!policy.origin) { status = 5; return; }
+    policy.viewId = id;
+    policy.current = current;
+    policy.request = request;
+    __weak WKWebViewImpl *weakOwner = owner;
+    policy.live = ^BOOL{
+      WKWebViewImpl *live = weakOwner;
+      return live && !live.isRemoved && globalAbstractViews[@(id)] == live &&
+             !g_eventLoopStopping.load();
+    };
+    owner.strictPolicy = policy;
+    owner.policyEligible = NO;
+    [owner attachPolicy];
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t replyWebviewRequest(uint32_t id, uint64_t epoch,
+    uint64_t nativeRequestId, bool success, const char *resultJSON) {
+  if (!resultJSON || strnlen(resultJSON, 32769) > 32768) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(id)];
+    if (![tracked isKindOfClass:WKWebViewImpl.class] || tracked.isRemoved) return;
+    EBWebviewPolicy *policy = ((WKWebViewImpl *)tracked).strictPolicy;
+    if (!policy) return;
+    NSString *result = [NSString stringWithUTF8String:resultJSON];
+    status = result ? [policy reply:nativeRequestId epoch:epoch success:success result:result] : 5;
+  });
+  return status;
 }
 
 extern "C" void setWebviewNavigationRules(AbstractView *abstractView,
@@ -9600,6 +9253,7 @@ extern "C" void showWindow(NSWindow *window, bool activate) {
     } else {
       [window orderFrontRegardless];
     }
+    electrobun::windowShown(window);
 
     runOnMainThreadAsyncVoid(^{
       WindowDelegate *delegate = (WindowDelegate *)[window delegate];
@@ -9626,6 +9280,7 @@ extern "C" void activateWindow(NSWindow *window) {
 
 extern "C" void hideWindow(NSWindow *window) {
   runOnMainThreadSyncVoid(^{
+    electrobun::suspendOwnership(window);
     [window orderOut:nil];
   });
 }
@@ -9831,6 +9486,50 @@ extern "C" void getWindowButtonPosition(NSWindow *window, double *x,
   });
 }
 
+static uint32_t identifyWindow(NSWindow *window) {
+  if (![window isKindOfClass:ElectrobunWindow.class] ||
+      ((ElectrobunWindow *)window).webFocusClosing ||
+      ![window.delegate isKindOfClass:WindowDelegate.class]) return 0;
+  return ((WindowDelegate *)window.delegate).windowId;
+}
+
+static uint32_t withLiveWindow(void *ptr, uint32_t windowId, uint32_t (^operation)(NSWindow *)) {
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t result = 6;
+  electrobun::runMacOSMainThread(^{
+    NSWindow *window = electrobun::liveWindow(ptr, windowId, identifyWindow);
+    if (window) result = operation(window);
+  });
+  return result;
+}
+
+extern "C" uint32_t electrobunNativeSetWindowContentLimits(void *ptr, uint32_t windowId,
+    double minW, double minH, double maxW, double maxH) {
+  return withLiveWindow(ptr, windowId, ^uint32_t(NSWindow *window) {
+    return electrobun::setContentLimits(window, minW, minH, maxW, maxH);
+  });
+}
+
+extern "C" uint32_t electrobunNativeSetWindowResizable(void *ptr, uint32_t windowId, bool enabled) {
+  return withLiveWindow(ptr, windowId, ^uint32_t(NSWindow *window) {
+    WindowDelegate *delegate = (WindowDelegate *)window.delegate;
+    if (delegate.fullscreenTransitioning) return 8;
+    uint32_t result = electrobun::setResizable(window, enabled);
+    if (result == 0 && delegate.hasCustomButtonPosition)
+      applyWindowButtonPosition(window, delegate.buttonPositionX, delegate.buttonPositionY);
+    return result;
+  });
+}
+
+extern "C" uint32_t electrobunNativeSetWindowParent(void *child, uint32_t childId,
+    void *parent, uint32_t parentId, bool modal) {
+  return withLiveWindow(child, childId, ^uint32_t(NSWindow *window) {
+    NSWindow *owner = electrobun::liveWindow(parent, parentId, identifyWindow);
+    if ((parent || parentId) && !owner) return 6;
+    return electrobun::setOwner(window, owner, modal);
+  });
+}
+
 extern "C" void setWindowSize(NSWindow *window, double width, double height) {
   runOnMainThreadAsyncVoid(^{
     if (!window)
@@ -9842,7 +9541,7 @@ extern "C" void setWindowSize(NSWindow *window, double width, double height) {
     frame.size.height = height;
     // Adjust y to keep top-left corner fixed (macOS uses bottom-left origin)
     frame.origin.y += (oldHeight - height);
-    [window setFrame:frame display:YES animate:NO];
+    [window setFrame:electrobun::constrainWindowFrame(window, frame) display:YES animate:NO];
   });
 }
 
@@ -9856,7 +9555,7 @@ extern "C" void setWindowFrame(NSWindow *window, double x, double y,
     CGFloat screenHeight = [NSScreen screens].firstObject.frame.size.height;
     CGFloat adjustedY = screenHeight - y - height;
     NSRect frame = NSMakeRect(x, adjustedY, width, height);
-    [window setFrame:frame display:YES animate:NO];
+    [window setFrame:electrobun::constrainWindowFrame(window, frame) display:YES animate:NO];
   });
 }
 
@@ -10027,6 +9726,29 @@ static ElectrobunNotificationController *getNotificationController() {
   return notificationController;
 }
 
+extern "C" uint32_t electrobunNativeSecret(uint32_t op, const char *service,
+    const char *account, uint8_t *data, uint32_t dataLen, uint32_t *used) {
+  return electrobun::secrets::perform(op, service, account, data, dataLen, used);
+}
+
+static uint32_t accessLoginItem(electrobun::LoginOperation operation, uint32_t *state) {
+  if (!state) return 5;
+  *state = 3;
+  if (g_eventLoopStopping.load()) return 9;
+  @autoreleasepool {
+    return electrobun::loginItem(electrobun::mainLoginService(), operation, state);
+  }
+}
+
+extern "C" uint32_t electrobunNativeGetLoginItem(uint32_t *state) {
+  return accessLoginItem(electrobun::LoginOperation::Query, state);
+}
+
+extern "C" uint32_t electrobunNativeSetLoginItem(bool enabled, uint32_t *state) {
+  return accessLoginItem(enabled ? electrobun::LoginOperation::Enable
+                                 : electrobun::LoginOperation::Disable, state);
+}
+
 typedef void (*NotificationEventHandler)(const char *);
 extern "C" void setNotificationHandler(NotificationEventHandler handler) {
   runOnMainThreadSyncVoid(^{
@@ -10067,6 +9789,112 @@ extern "C" void showNotification(const char *title, const char *body,
   runOnMainThreadSyncVoid(^{
     if (!g_eventLoopStopping.load()) [getNotificationController() submit:options];
   });
+}
+
+// Trusted host output. Windowless and popup CEF browsers never participate.
+static uint32_t accessOutputWebview(uint32_t viewId,
+    uint32_t (^operation)(WKWebView *, CEFWebViewImpl *)) {
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 9;
+  runOnMainThreadSyncVoid(^{
+    @autoreleasepool {
+      if (g_eventLoopStopping.load()) return;
+      AbstractView *owner = globalAbstractViews[@(viewId)];
+      if (!owner || owner.isRemoved) { status = 6; return; }
+      if ([owner isKindOfClass:WKWebViewImpl.class]) {
+        WKWebView *view = ((WKWebViewImpl *)owner).webView;
+        status = view ? operation(view, nil) : 8;
+        return;
+      }
+      if (![owner isKindOfClass:CEFWebViewImpl.class]) { status = 1; return; }
+      CEFWebViewImpl *cef = (CEFWebViewImpl *)owner;
+      auto client = cef.client;
+      if (cef.isOSRMode || !client) { status = 1; return; }
+      status = client->output.available(cef.browser);
+      if (status) return;
+      auto host = cef.browser->GetHost();
+      NSView *child = cef.nsView;
+      NSWindow *window = child.window;
+      // Recheck the surface before offering output, issuing a document
+      // ticket and starting the operation. A covering window is harmless.
+      if (!host || !child || host->GetWindowHandle() != (__bridge void *)child ||
+          !window.isVisible || window.isMiniaturized || cef.pendingHidden ||
+          child.isHiddenOrHasHiddenAncestor || child.alphaValue <= 0 ||
+          (child.layer && child.layer.opacity <= 0) || NSIsEmptyRect(child.visibleRect)) {
+        status = 1;
+        return;
+      }
+      status = operation(nil, cef);
+    }
+  });
+  return status;
+}
+
+extern "C" uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t viewId, uint32_t *flags) {
+  if (!flags) return 5;
+  *flags = 0;
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *) {
+    *flags = view ? (1 | 2 | 4 | 8) : CefWebviewOutput::capabilities;
+    return 0;
+  });
+}
+
+static uint32_t startViewOutput(uint32_t viewId, uint64_t document, uint32_t kind,
+    const EBPageSettings *settings, uint64_t token, EBWebviewOutputDone done) {
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *cef) {
+    if (view) return electrobun::startWebviewOutput(view, kind, settings, token, done,
+        []() { return NSPrintPanel.printPanel; }, document);
+    auto client = cef.client;
+    auto browser = cef.browser;
+    if (!client || !browser) return 6;
+    NSView *child = cef.nsView;
+    if (kind != CefWebviewOutput::snapshot)
+      return client->output.start(browser, kind, settings, token, done, document, 0, 0);
+    const NSSize pixels = [child convertRectToBacking:child.bounds].size;
+    if (!(pixels.width > 0 && pixels.width <= 16384 &&
+          pixels.height > 0 && pixels.height <= 16384)) return 4;
+    return client->output.start(browser, kind, settings, token, done, document,
+        static_cast<uint32_t>(ceil(pixels.width)), static_cast<uint32_t>(ceil(pixels.height)));
+  });
+}
+
+extern "C" uint32_t electrobunNativeStartWebviewOutput(uint32_t viewId, uint32_t kind,
+    const EBPageSettings *settings, uint64_t token, EBWebviewOutputDone done) {
+  return startViewOutput(viewId, 0, kind, settings, token, done);
+}
+
+extern "C" uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t viewId, uint64_t *document) {
+  if (!document) return 5;
+  *document = 0;
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *cef) {
+    return view ? electrobun::getWebviewOutputDocument(view, document)
+                : cef.client->output.document(cef.browser, document);
+  });
+}
+
+extern "C" uint32_t electrobunNativeStartWebviewOutputForDocument(uint32_t viewId,
+    uint64_t document, uint32_t kind, const EBPageSettings *settings, uint64_t token,
+    EBWebviewOutputDone done) {
+  if (!document) return 5;
+  return startViewOutput(viewId, document, kind, settings, token, done);
+}
+
+extern "C" void electrobunNativeCancelWebviewOutput(uint64_t token) {
+  CefWebviewOutput::cancel(token);
+  runOnMainThreadAsyncVoid(^{ electrobun::cancelWebviewOutput(token); });
+}
+
+extern "C" uint32_t electrobunNativeSaveAs(void *window, uint32_t windowId,
+    const char *folder, const char *filename, const char *extensions,
+    uint64_t token, EBSaveDone done) {
+  return electrobun::saveAs(window, windowId, folder, filename, extensions, token, done,
+    g_eventLoopStopping, [](void *ptr, uint32_t id) {
+      return electrobun::liveWindow(ptr, id, identifyWindow);
+    }, []() -> NSSavePanel * { return [NSSavePanel savePanel]; });
+}
+
+extern "C" void electrobunNativeCancelSaveAs(uint64_t token) {
+  electrobun::cancelSaveAs(token);
 }
 
 extern "C" const char *openFileDialog(const char *startingFolder,
@@ -10177,6 +10005,37 @@ extern "C" int showMessageBox(const char *type, const char *title,
 // ============================================================================
 // Clipboard API
 // ============================================================================
+
+static uint32_t accessClipboard(uint32_t (^operation)(NSPasteboard *)) {
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 9;
+  runOnMainThreadSyncVoid(^{
+    @autoreleasepool {
+      if (g_eventLoopStopping.load()) return;
+      @try {
+        status = operation(NSPasteboard.generalPasteboard);
+      } @catch (NSException *) {
+        status = 4;
+      }
+    }
+  });
+  return status;
+}
+
+extern "C" uint32_t electrobunNativeWriteClipboard(const char *text, const char *html,
+                                                   const uint8_t *png, uint32_t pngLength,
+                                                   const char *const *files, uint32_t fileCount) {
+  return accessClipboard(^uint32_t(NSPasteboard *board) {
+    return electrobun::macClipboard::write(board, text, html, png, pngLength, files, fileCount);
+  });
+}
+
+extern "C" uint32_t electrobunNativeReadClipboard(uint32_t format, void *context,
+                                                  electrobun::macClipboard::Emit emit) {
+  return accessClipboard(^uint32_t(NSPasteboard *board) {
+    return electrobun::macClipboard::read(board, format, context, emit);
+  });
+}
 
 // clipboardReadText - Read text from the system clipboard
 // Returns: UTF-8 string (caller must free) or NULL if no text available
@@ -10326,16 +10185,7 @@ extern "C" const char *clipboardAvailableFormats() {
 // schemes. Flushes any URLs that arrived before the handler was registered
 // (cold-launch).
 extern "C" void setURLOpenHandler(URLOpenHandler handler) {
-  std::vector<std::string> pending;
-  {
-    std::lock_guard<std::mutex> lock(g_urlOpenMutex);
-    g_urlOpenHandler = handler;
-    pending = std::move(g_pendingUrlOpenPaths);
-  }
-  // Deliver outside the lock to avoid holding it during the FFI call into Bun
-  for (const auto &url : pending) {
-    handler(url.c_str());
-  }
+  g_urlOpens.setHandler(handler);
 }
 
 extern "C" void setAppReopenHandler(AppReopenHandler handler) {
@@ -10400,6 +10250,22 @@ extern "C" bool isDockIconVisible() {
   return isVisible;
 }
 
+extern "C" uint32_t electrobunNativeImageDecode(const uint8_t *encoded, uint32_t length,
+    uint32_t maxEdge, void *context, electrobun::macImage::Emit emit) {
+  return electrobun::macImage::decode(encoded, length, maxEdge, context, emit);
+}
+
+extern "C" uint32_t electrobunNativeImageEncode(const uint8_t *rgba, uint32_t width,
+    uint32_t height, uint32_t format, uint32_t quality, void *context, electrobun::macImage::Emit emit) {
+  return electrobun::macImage::encode(rgba, width, height, format, quality, context, emit);
+}
+
+extern "C" uint32_t electrobunNativeSetTrayImage(void *tray, const uint8_t *rgba, uint32_t width,
+    uint32_t height, uint32_t scale, uint32_t isTemplate) {
+  if (g_eventLoopStopping.load()) return 6;
+  return electrobun::macImage::setTray(tray, rgba, width, height, scale, isTemplate);
+}
+
 extern "C" NSStatusItem *createTray(uint32_t trayId, const char *title,
                                     const char *pathToImage, bool isTemplate,
                                     uint32_t width, uint32_t height,
@@ -10426,19 +10292,15 @@ extern "C" NSStatusItem *createTray(uint32_t trayId, const char *title,
       statusItem.button.title = titleString;
     }
 
-    if (zigTrayItemHandler) {
-      StatusItemTarget *target = [[StatusItemTarget alloc] init];
-      target.statusItem = statusItem;
-      target.zigHandler = zigTrayItemHandler;
-      target.trayId = trayId;
-      objc_setAssociatedObject(statusItem.button, "statusItemTarget", target,
-                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-      [statusItem.button setTarget:target];
-      [statusItem.button setAction:@selector(statusItemClicked:)];
-      [statusItem.button
-          sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
-    }
+    EBTrayTarget *target = [EBTrayTarget new];
+    target.item = statusItem;
+    target.legacy = zigTrayItemHandler;
+    target.trayId = trayId;
+    target.roles = getMenuRoleToSelectorMap();
+    objc_setAssociatedObject(statusItem, &trayTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [target configure];
 
+    electrobun::macImage::traySizes()[(__bridge void *)statusItem] = NSMakeSize(width, height);
     retainObjCObject(statusItem);
 
     trayPtr = statusItem;
@@ -10473,28 +10335,10 @@ extern "C" void setTrayImage(NSStatusItem *statusItem, const char *image) {
 
 extern "C" void setTrayMenuFromJSON(NSStatusItem *statusItem,
                                     const char *jsonString) {
-  // Copy the string before dispatch_async since the JS-side buffer may be GC'd
-  char *jsonCopy = strdup(jsonString);
+  if (!statusItem || !jsonString) return;
+  NSData *data = [NSData dataWithBytes:jsonString length:strlen(jsonString)];
   runOnMainThreadAsyncVoid(^{
-    if (statusItem) {
-      StatusItemTarget *target =
-          objc_getAssociatedObject(statusItem.button, "statusItemTarget");
-      NSData *jsonData = [NSData dataWithBytes:jsonCopy
-                                        length:strlen(jsonCopy)];
-      NSError *error;
-      NSArray *menuArray = [NSJSONSerialization JSONObjectWithData:jsonData
-                                                           options:0
-                                                             error:&error];
-      free(jsonCopy);
-      if (error) {
-        NSLog(@"Failed to parse JSON: %@", error);
-        return;
-      }
-      NSMenu *menu = createMenuFromConfig(menuArray, target);
-      [statusItem setMenu:menu];
-    } else {
-      free(jsonCopy);
-    }
+    [macTrayTarget(statusItem) replace:data live:NO];
   });
 }
 
@@ -10507,6 +10351,11 @@ extern "C" void setTrayMenu(NSStatusItem *statusItem, const char *menuConfig) {
 extern "C" void removeTray(NSStatusItem *statusItem) {
   if (statusItem) {
     runOnMainThreadAsyncVoid(^{
+      EBTrayTarget *target = macTrayTarget(statusItem);
+      target.item = nil;
+      if (target.tracking) [target.menu cancelTracking];
+      objc_setAssociatedObject(statusItem, &trayTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      electrobun::macImage::traySizes().erase((__bridge void *)statusItem);
       [[NSStatusBar systemStatusBar] removeStatusItem:statusItem];
       releaseObjCObject(statusItem);
     });
@@ -10642,45 +10491,16 @@ extern "C" void setJSUtils(GetMimeType getMimeType,
   jsWorkerQueue = dispatch_queue_create("com.electrobun.jsworker", attr);
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" void setWebviewHTMLContent(uint32_t webviewId,
                                       const char *htmlContent) {
-  if (!webviewHTMLContent) {
-    NSLog(@"ERROR: setWebviewHTMLContent called before initialization");
-    return;
-  }
-
-  [webviewHTMLLock lock];
-  NSNumber *key = @(webviewId);
-  if (htmlContent) {
-    webviewHTMLContent[key] = [NSString stringWithUTF8String:htmlContent];
-    NSLog(@"setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-  } else {
-    [webviewHTMLContent removeObjectForKey:key];
-    NSLog(@"setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-  }
-  [webviewHTMLLock unlock];
+  if (!webviewHTMLReady.load()) return;
+  // Match Foundation's handling of a leading BOM and malformed UTF-8.
+  NSString *html = htmlContent ? [[NSString alloc] initWithUTF8String:htmlContent] : nil;
+  webviewHTML.set(webviewId, html.UTF8String);
 }
 
-const char *getWebviewHTMLContent(uint32_t webviewId) {
-  if (!webviewHTMLContent) {
-    NSLog(@"ERROR: getWebviewHTMLContent called before initialization");
-    return NULL;
-  }
-
-  [webviewHTMLLock lock];
-  NSString *htmlContent = webviewHTMLContent[@(webviewId)];
-  const char *result = NULL;
-  if (htmlContent) {
-    result = strdup([htmlContent UTF8String]);
-    NSLog(@"getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-  } else {
-    NSLog(@"getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-  }
-  [webviewHTMLLock unlock];
-
-  return result;
+extern "C" const char *getWebviewHTMLContent(uint32_t webviewId) {
+  return webviewHTMLReady.load() ? webviewHTML.copyForFFI(webviewId) : nullptr;
 }
 
 /*
@@ -10724,6 +10544,48 @@ extern "C" const char *getAllDisplays(void) {
 
 extern "C" const char *getPrimaryDisplay(void) {
   return electrobun::copyMacOSDisplaysJSON(true);
+}
+
+extern "C" void freeDisplayJSON(const char *json) {
+  electrobun::freeMacOSDisplayJSON(json);
+}
+
+extern "C" uint32_t getPowerState(uint32_t *available, uint32_t *flags, uint32_t *percent) {
+  return g_powerChanges.get(available, flags, percent);
+}
+
+extern "C" uint32_t setPowerEventHandler(electrobun::MacPowerChanges::Handler handler) {
+  return g_powerChanges.set(handler);
+}
+
+extern "C" uint32_t acquireSleepInhibitor(uint32_t kind, const char *reason, uint64_t *token) {
+  if (g_eventLoopStopping.load()) return 9;
+  return g_sleepAssertions.acquire(kind, reason, token);
+}
+
+extern "C" uint32_t releaseSleepInhibitor(uint64_t token) {
+  return g_sleepAssertions.drop(token);
+}
+
+extern "C" uint32_t getSystemAppearance(uint32_t *available, uint32_t *flags, uint32_t *accentRGBA) {
+  return g_appearanceChanges.get(available, flags, accentRGBA);
+}
+
+extern "C" uint32_t setSystemAppearanceChangeHandler(electrobun::MacAppearanceChanges::Handler handler) {
+  return g_appearanceChanges.set(handler);
+}
+
+extern "C" uint32_t setDisplayChangeHandler(electrobun::MacDisplayChanges::Wake handler) {
+  if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+  __block uint32_t result = 0;
+  electrobun::runMacOSMainThread(^{
+    if (g_eventLoopStopping.load()) {
+      if (handler) result = 9;
+      return;
+    }
+    g_displayChanges.set(handler);
+  });
+  return result;
 }
 
 extern "C" const char *getCursorScreenPoint(void) {
@@ -10861,6 +10723,12 @@ static NSDictionary *cookieToDictionary(NSHTTPCookie *cookie) {
   }
   dict[@"sameSite"] = electrobunCookieSameSite(cookie);
   return dict;
+}
+
+extern "C" uint32_t installSessionNetwork(const char *partition, const char *proxy,
+    const ElectrobunNetworkRule *, uint32_t count, uint32_t, ElectrobunNetworkHit) {
+  if (g_eventLoopStopping.load()) return 9;
+  return electrobun::macOSInstallSessionNetwork(partition, proxy, count);
 }
 
 // Get cookies for a partition (WKWebView)

@@ -244,6 +244,7 @@ pub const Store = struct {
         s.releaseLevels(img);
         s.gpa.free(img.px);
         s.images.items[entry.value] = null;
+        s.generation +%= 1; // Invalidate retained frames referencing the removed slot.
         s.changed(entry.key);
     }
 

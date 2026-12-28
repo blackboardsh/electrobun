@@ -12,6 +12,7 @@ package electrobun
 import "base:runtime"
 import "core:c"
 import "core:dynlib"
+import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math"
@@ -19,7 +20,9 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:reflect"
+import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 
 INSTALL_ROOT_NAME_ENVIRONMENT_VARIABLE :: "ELECTROBUN_INSTALL_ROOT_NAME"
 
@@ -43,6 +46,29 @@ Error :: enum {
 	UpdaterUnavailable,
 	UpdaterRejected,
 	UpdaterSchemaMismatch,
+	InvalidPNG,
+	InvalidNotification,
+	InvalidTrayValue,
+}
+
+// Additive Core statuses (core/api.zig). These are distinct from legacy Error.
+CoreStatus :: enum u32 {
+	Ok              = 0,
+	Unavailable     = 1,
+	Denied          = 2,
+	Cancelled       = 3,
+	Failed          = 4,
+	InvalidArgument = 5,
+	InvalidHandle   = 6,
+	BufferTooSmall  = 7,
+	WouldBlock      = 8,
+	Closed          = 9,
+}
+
+@(private = "file")
+core_status :: proc(code: u32) -> CoreStatus {
+	if code > u32(CoreStatus.Closed) { return .Failed }
+	return CoreStatus(code)
 }
 
 // ---------------------------------------------------------------------------
@@ -57,11 +83,14 @@ WindowFocusHandler :: proc "c" (u32)
 WindowBlurHandler :: proc "c" (u32)
 WindowKeyHandler :: proc "c" (u32, u32, u32, u32, u32)
 DecideNavigationHandler :: proc "c" (u32, cstring) -> u32
+WebviewRequestWakeHandler :: proc "c" (webview_id: u32)
+WebviewLifecycleWakeHandler :: proc "c" (webview_id: u32)
 WebviewEventHandler :: proc "c" (u32, cstring, cstring)
 WebviewPostMessageHandler :: proc "c" (u32, cstring)
 StatusItemHandler :: proc "c" (u32, cstring)
 GlobalShortcutHandler :: proc "c" (cstring)
 QuitRequestedHandler :: proc "c" ()
+LaunchWakeHandler :: proc "c" ()
 URLOpenHandler :: proc "c" (cstring)
 AppReopenHandler :: proc "c" ()
 
@@ -371,6 +400,27 @@ NotificationOptions :: struct {
 	body:     string,
 	subtitle: string,
 	silent:   bool,
+}
+
+// Use defaultInteractiveNotificationOptions for foreground presentation. The click
+// identifier is supplied by the app. Data is borrowed through submission.
+InteractiveNotificationOptions :: struct {
+	id:              string,
+	title:           string,
+	body:            string,
+	subtitle:        string,
+	silent:          bool,
+	showWhenFocused: bool,
+	data:            json.Value,
+}
+
+defaultInteractiveNotificationOptions :: proc(id, title: string) -> InteractiveNotificationOptions {
+	return {id = id, title = title, showWhenFocused = true}
+}
+
+NotificationCapabilities :: struct {
+	click_events:            bool,
+	foreground_presentation: bool,
 }
 
 Cookie :: struct {
@@ -714,6 +764,10 @@ getFrame :: proc(self: BrowserWindowRef) -> (Rect, Error) {
 	return getWindowFrame(self.registry.core, self.id)
 }
 
+getContentBounds :: proc(self: BrowserWindowRef) -> (Rect, Error) {
+	return getWindowContentBounds(self.registry.core, self.id)
+}
+
 windowSetWindowButtonPosition :: proc(self: BrowserWindowRef, x: f64, y: f64) -> Error {
 	return coreSetWindowButtonPosition(self.registry.core, self.id, x, y)
 }
@@ -854,6 +908,17 @@ deviceGetQueue :: proc(self: ^WgpuNative, device: rawptr) -> rawptr {
 	return self.symbols.wgpuDeviceGetQueue(device)
 }
 
+// Drop one reference per successful getQueue or deviceGetQueue, even
+// when repeated calls return the same pointer.
+releaseQueue :: proc(self: ^WgpuNative, queue: rawptr) {
+	if queue == nil || self.symbols.__handle == nil { return }
+	address, found := dynlib.symbol_address(self.symbols.__handle, "wgpuQueueRelease", context.allocator)
+	if found {
+		release := cast(proc "c" (rawptr))address
+		release(queue)
+	}
+}
+
 WgpuContext :: struct {
 	view_ptr:     rawptr,
 	instance_ptr: rawptr,
@@ -862,30 +927,71 @@ WgpuContext :: struct {
 	device_ptr:   rawptr,
 }
 
+@(private)
+WgpuReleases :: struct {
+	wgpuReleaseSurfaceForView: proc "c" (rawptr) -> bool,
+	wgpuSurfaceUnconfigure:    proc "c" (rawptr),
+	wgpuSurfaceRelease:        proc "c" (rawptr),
+	wgpuDeviceRelease:         proc "c" (rawptr),
+	wgpuAdapterRelease:        proc "c" (rawptr),
+	wgpuInstanceRelease:       proc "c" (rawptr),
+}
+
+// Resolve cleanup only on failure or explicit retirement. Older cores
+// may omit wgpuReleaseSurfaceForView and defer to Dawn.
+@(private)
+load_wgpu_releases :: proc(core: ^Core, native: ^WgpuNative) -> (api: WgpuReleases) {
+	for field in reflect.struct_fields_zipped(WgpuReleases) {
+		lib := native.symbols.__handle
+		if field.name == "wgpuReleaseSurfaceForView" { lib = core.symbols.__handle }
+		if lib == nil { continue }
+		address, found := dynlib.symbol_address(lib, field.name, context.allocator)
+		if found { (^rawptr)(uintptr(&api) + field.offset)^ = address }
+	}
+	return api
+}
+
+@(private)
+release_wgpu_owned :: proc(ctx: ^WgpuContext, api: WgpuReleases) {
+	owned := ctx^
+	ctx^ = {}
+	// Retire the Windows presentation bridge and HWND mapping before the device.
+	if owned.surface_ptr != nil {
+		if api.wgpuSurfaceUnconfigure != nil { api.wgpuSurfaceUnconfigure(owned.surface_ptr) }
+		retired := api.wgpuReleaseSurfaceForView != nil && api.wgpuReleaseSurfaceForView(owned.surface_ptr)
+		if !retired && api.wgpuSurfaceRelease != nil { api.wgpuSurfaceRelease(owned.surface_ptr) }
+	}
+	if owned.device_ptr != nil && api.wgpuDeviceRelease != nil { api.wgpuDeviceRelease(owned.device_ptr) }
+	if owned.adapter_ptr != nil && api.wgpuAdapterRelease != nil { api.wgpuAdapterRelease(owned.adapter_ptr) }
+	if owned.instance_ptr != nil && api.wgpuInstanceRelease != nil { api.wgpuInstanceRelease(owned.instance_ptr) }
+}
+
 createForView :: proc(core: ^Core, native: ^WgpuNative, view_ptr: rawptr) -> (ctx: WgpuContext, err: Error) {
-	instance_ptr := createInstance(native)
-	if instance_ptr == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-	surface_ptr := wgpuCreateSurfaceForView(core, instance_ptr, view_ptr) or_return
+	return create_for_view_with(core, native, view_ptr, load_wgpu_releases)
+}
 
-	adapter_device := [2]uintptr{0, 0}
-	wgpuCreateAdapterDeviceMainThread(core, instance_ptr, surface_ptr, &adapter_device) or_return
+@(private)
+create_for_view_with :: proc(
+	core: ^Core,
+	native: ^WgpuNative,
+	view_ptr: rawptr,
+	resolve: proc(^Core, ^WgpuNative) -> WgpuReleases,
+) -> (ctx: WgpuContext, err: Error) {
+	owned := WgpuContext{view_ptr = view_ptr, instance_ptr = createInstance(native)}
+	if owned.instance_ptr == nil { return {}, .ElectrobunCoreFailure }
+	transferred := false
+	defer if !transferred { release_wgpu_owned(&owned, resolve(core, native)) }
+	owned.surface_ptr = wgpuCreateSurfaceForView(core, owned.instance_ptr, view_ptr) or_return
+	if owned.surface_ptr == nil { return {}, .ElectrobunCoreFailure }
 
-	adapter_ptr := rawptr(adapter_device[0])
-	device_ptr := rawptr(adapter_device[1])
-	if device_ptr == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-
-	return WgpuContext{
-			view_ptr = view_ptr,
-			instance_ptr = instance_ptr,
-			surface_ptr = surface_ptr,
-			adapter_ptr = adapter_ptr,
-			device_ptr = device_ptr,
-		},
-		.None
+	pair: [2]uintptr
+	status := wgpuCreateAdapterDeviceMainThread(core, owned.instance_ptr, owned.surface_ptr, &pair)
+	owned.adapter_ptr = rawptr(pair[0])
+	owned.device_ptr = rawptr(pair[1])
+	if status != .None { return {}, status }
+	if owned.adapter_ptr == nil || owned.device_ptr == nil { return {}, .ElectrobunCoreFailure }
+	transferred = true
+	return owned, .None
 }
 
 createForWgpuView :: proc(core: ^Core, native: ^WgpuNative, wgpu_view_id: u32) -> (ctx: WgpuContext, err: Error) {
@@ -893,7 +999,18 @@ createForWgpuView :: proc(core: ^Core, native: ^WgpuNative, wgpu_view_id: u32) -
 	return createForView(core, native, view_ptr)
 }
 
+// Release once on the owning value and clear its handles. Keep the borrowed
+// view, Core and Dawn alive until this returns. Stop rendering and release
+// every frame, pipeline, buffer and queue reference first. Copies borrow
+// these handles and must never be released separately or used afterwards.
+wgpuContextRelease :: proc(self: ^WgpuContext, core: ^Core, native: ^WgpuNative) {
+	if self == nil || self.instance_ptr == nil { return }
+	release_wgpu_owned(self, load_wgpu_releases(core, native))
+}
+
+// Returns an owned reference. Balance each call with releaseQueue.
 getQueue :: proc(self: WgpuContext, native: ^WgpuNative) -> rawptr {
+	if self.device_ptr == nil { return nil }
 	return deviceGetQueue(native, self.device_ptr)
 }
 
@@ -933,15 +1050,72 @@ WebviewFindInPageFn :: proc "c" (u32, cstring, bool, bool)
 GetViewPointerFn :: proc "c" (u32) -> rawptr
 CreateTrayFn :: proc "c" (cstring, cstring, bool, u32, u32, StatusItemHandler) -> u32
 GetTrayBoundsFn :: proc "c" (u32) -> cstring
+TrayTextFn :: proc "c" (u32, cstring) -> u32
+SetTrayClickHandlerFn :: proc "c" (u32, StatusItemHandler) -> u32
+SetTrayMenuTriggerFn :: proc "c" (u32, u32) -> u32
+PopupTrayMenuFn :: proc "c" (u32, u32, f64, f64) -> u32
+GetTrayScreenBoundsFn :: proc "c" (u32, ^Rect) -> u32
+GetTrayPopupBoundsFn :: proc "c" (u32, f64, f64, f64, ^Rect) -> u32
 SetBoolFn :: proc "c" (bool)
 GetBoolFn :: proc "c" () -> bool
 GetCstringFn :: proc "c" () -> cstring
 CaptureScreenRegionFn :: proc "c" (f64, f64, u32, u32, rawptr, u64) -> bool
 CstringToBoolFn :: proc "c" (cstring) -> bool
 CstringVoidFn :: proc "c" (cstring)
+SidecarStartFn :: proc "c" ([^]u8, u32, ^u64) -> u32
+SidecarReadyFn :: proc "c" (u64, u32) -> u32
+SidecarReadFn :: proc "c" (u64, u32, [^]u8, u32, ^u32) -> u32
+SidecarWriteFn :: proc "c" (u64, [^]u8, u32, ^u32) -> u32
+SidecarCommandFn :: proc "c" (u64) -> u32
+SidecarWaitFn :: proc "c" (u64, u32, ^u32, ^u32) -> u32
+SetWindowContentLimitsFn :: proc "c" (u32, f64, f64, f64, f64) -> u32
+SetWindowResizableFn :: proc "c" (u32, bool) -> u32
+SetWindowParentFn :: proc "c" (u32, u32, bool) -> u32
+PowerEventHandler :: proc "c" (event: PowerEvent, available, flags, battery_percent: u32)
+GetPowerStateFn :: proc "c" (^u32, ^u32, ^u32) -> u32
+SetPowerEventHandlerFn :: proc "c" (PowerEventHandler) -> u32
+AcquireSleepInhibitorFn :: proc "c" (u32, cstring, ^u64) -> u32
+ReleaseSleepInhibitorFn :: proc "c" (u64) -> u32
+ReleaseAllSleepInhibitorsFn :: proc "c" () -> u32
+SystemAppearanceChangeHandler :: proc "c" (available, flags, accent_rgba: u32)
+GetSystemAppearanceFn :: proc "c" (^u32, ^u32, ^u32) -> u32
+SetSystemAppearanceChangeHandlerFn :: proc "c" (SystemAppearanceChangeHandler) -> u32
+DisplayChangeHandler :: proc "c" ()
+SetDisplayChangeHandlerFn :: proc "c" (DisplayChangeHandler) -> u32
+CopyDisplayJSONFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
+BestDisplayFn :: proc "c" ([^]DisplayGeometry, u32, ^Rect, ^u32) -> u32
+ConvertDisplayRectFn :: proc "c" (^DisplayGeometry, ^Rect, ^Rect) -> u32
+ListWindowIdsFn :: proc "c" ([^]u32, u32, ^u32) -> u32
+WriteClipboardFn :: proc "c" (cstring, cstring, [^]u8, u32, [^]cstring, u32) -> u32
+ReadClipboardFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
+ClipboardCopyPNGFn :: proc "c" ([^]u8, uintptr) -> uintptr
+ClipboardWriteImageFn :: proc "c" (rawptr, u64)
+NotificationCapabilitiesFn :: proc "c" () -> i32
+NotificationHandler :: proc "c" (u32, cstring)
+SetNotificationHandlerFn :: proc "c" (NotificationHandler) -> bool
 ShowNotificationFn :: proc "c" (cstring, cstring, cstring, bool)
 VoidFn :: proc "c" ()
 SetMenuFn :: proc "c" (cstring, StatusItemHandler)
+FileDropWakeHandler :: proc "c" (view_id: u32)
+DragFilesWakeHandler :: proc "c" (token: u64)
+SetFileDropFn :: proc "c" (u32, u32, FileDropWakeHandler) -> u32
+ReadFileDropFn :: proc "c" (u32, [^]u8, u32, ^u32, ^f64, ^f64, ^u32) -> u32
+DragFilesFn :: proc "c" (u32, [^]cstring, u32, u32, DragFilesWakeHandler, ^u64) -> u32
+ReadDragFilesFn :: proc "c" (u32, u64, ^u32) -> u32
+ReleaseDragFilesFn :: proc "c" (u32, u64) -> u32
+WebviewDownloadWakeHandler :: proc "c" (webview_id: u32)
+ConfigureWebviewDownloadsFn :: proc "c" (u32, WebviewDownloadWakeHandler) -> u32
+ControlWebviewDownloadFn :: proc "c" (u32, u32, u32, cstring) -> u32
+WebviewOutputWakeHandler :: proc "c" (token: u64)
+WebviewOutputCapabilitiesFn :: proc "c" (u32, ^u32) -> u32
+GetWebviewOutputDocumentFn :: proc "c" (u32, ^u64) -> u32
+StartWebviewOutputForDocumentFn :: proc "c" (u32, u64, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
+StartWebviewOutputFn :: proc "c" (u32, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
+WebviewOutputCommandFn :: proc "c" (u32, u64) -> u32
+SaveAsWakeHandler :: proc "c" (token: u64)
+SaveAsFn :: proc "c" (u32, cstring, cstring, cstring, SaveAsWakeHandler, ^u64) -> u32
+ReadSaveAsFn :: proc "c" (u32, u64, [^]u8, u32, ^u32) -> u32
+SaveAsCommandFn :: proc "c" (u32, u64) -> u32
 OpenFileDialogFn :: proc "c" (cstring, cstring, c.int, c.int, c.int) -> cstring
 ShowMessageBoxFn :: proc "c" (cstring, cstring, cstring, cstring, cstring, c.int, c.int) -> c.int
 SetGlobalShortcutCallbackFn :: proc "c" (GlobalShortcutHandler)
@@ -949,6 +1123,23 @@ SessionGetCookiesFn :: proc "c" (cstring, cstring) -> cstring
 SessionSetCookieFn :: proc "c" (cstring, cstring) -> bool
 InsightsTrackFn :: proc "c" (cstring, cstring) -> bool
 SessionRemoveCookieFn :: proc "c" (cstring, cstring, cstring) -> bool
+SetLaunchWakeHandlerFn :: proc "c" (LaunchWakeHandler) -> u32
+SetWebviewLifecycleWakeHandlerFn :: proc "c" (WebviewLifecycleWakeHandler) -> u32
+WebviewResourceWakeHandler :: WebviewRequestWakeHandler
+BeginWebviewResourceResponseFn :: proc "c" (u32, u64, u32, cstring, u64, ^u64, ^u64) -> u32
+WriteWebviewResourceFn :: proc "c" (u32, u64, [^]u8, u32) -> u32
+CancelWebviewResourceFn :: proc "c" (u32, u64) -> u32
+ConfigureSessionNetworkFn :: proc "c" (cstring, cstring) -> u32
+ReadSessionNetworkFn :: proc "c" (cstring, [^]u8, u32, ^u32) -> u32
+ConfigureWebviewPolicyFn :: proc "c" (u32, cstring, WebviewRequestWakeHandler) -> u32
+ReplyWebviewRequestFn :: proc "c" (u32, u64, bool, cstring) -> u32
+ReadWebviewLifecycleEventFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
+ReadLaunchEventFn :: proc "c" ([^]u8, u32, ^u32) -> u32
+GetLoginItemFn :: proc "c" (^u32) -> u32
+SetLoginItemFn :: proc "c" (bool, ^u32) -> u32
+RelaunchApprovedFn :: proc "c" ([^]u8, u32) -> u32
+ClaimInstanceFn :: proc "c" ([^]u8, u32, ^u32) -> u32
+ReleaseInstanceFn :: proc "c" () -> u32
 SetURLOpenHandlerFn :: proc "c" (URLOpenHandler)
 SetAppReopenHandlerFn :: proc "c" (AppReopenHandler)
 SetQuitRequestedHandlerFn :: proc "c" (QuitRequestedHandler)
@@ -993,6 +1184,32 @@ Symbols :: struct {
 	centerWindow:                           WindowIdFn,
 	setWindowSize:                          SetWindowXYFn,
 	setWindowFrame:                         SetWindowFrameFn,
+	electrobunSidecarStart:                 SidecarStartFn,
+	electrobunSidecarReady:                 SidecarReadyFn,
+	electrobunSidecarRead:                  SidecarReadFn,
+	electrobunSidecarWrite:                 SidecarWriteFn,
+	electrobunSidecarCloseInput:            SidecarCommandFn,
+	electrobunSidecarWait:                  SidecarWaitFn,
+	electrobunSidecarCancel:                SidecarCommandFn,
+	electrobunSidecarRelease:               SidecarCommandFn,
+	electrobunSetWindowContentLimits:        SetWindowContentLimitsFn,
+	electrobunSetWindowResizable:            SetWindowResizableFn,
+	electrobunSetWindowParent:               SetWindowParentFn,
+	electrobunGetPowerState:                GetPowerStateFn,
+	electrobunSetPowerEventHandler:          SetPowerEventHandlerFn,
+	electrobunAcquireSleepInhibitor:        AcquireSleepInhibitorFn,
+	electrobunReleaseSleepInhibitor:        ReleaseSleepInhibitorFn,
+	electrobunReleaseAllSleepInhibitors:    ReleaseAllSleepInhibitorsFn,
+	electrobunGetSystemAppearance:          GetSystemAppearanceFn,
+	electrobunSetSystemAppearanceChangeHandler: SetSystemAppearanceChangeHandlerFn,
+	electrobunSetDisplayChangeHandler:       SetDisplayChangeHandlerFn,
+	electrobunCopyDisplayJSON:               CopyDisplayJSONFn,
+	electrobunBestDisplay:                   BestDisplayFn,
+	electrobunLogicalToPhysical:             ConvertDisplayRectFn,
+	electrobunPhysicalToLogical:             ConvertDisplayRectFn,
+	electrobunListWindowIds:                ListWindowIdsFn,
+	getWindowContentSize:                   GetWindowPointFn,
+	getWindowContentOrigin:                 GetWindowPointFn,
 	getWindowFrame:                         GetWindowFrameFn,
 	closeWindow:                            WindowIdFn,
 	requestWindowClose:                     WindowIdFn,
@@ -1004,6 +1221,7 @@ Symbols :: struct {
 	webviewCanGoForward:                    WindowIdBoolFn,
 	webviewGoBack:                          WindowIdFn,
 	webviewGoForward:                       WindowIdFn,
+	webviewFocus:                           WindowIdFn,
 	webviewReload:                          WindowIdFn,
 	webviewRemove:                          WindowIdFn,
 	setWebviewHTMLContent:                  IdCstringFn,
@@ -1052,8 +1270,17 @@ Symbols :: struct {
 	createTray:                             CreateTrayFn,
 	showTray:                               WindowIdBoolFn,
 	hideTray:                               WindowIdFn,
+	setTrayImage:                           IdCstringFn,
+	setTrayMenu:                            IdCstringFn,
 	setTrayTitle:                           IdCstringFn,
 	removeTray:                             WindowIdFn,
+	electrobunSetTrayTooltip:               TrayTextFn,
+	electrobunUpdateTrayMenu:               TrayTextFn,
+	electrobunSetTrayClickHandler:          SetTrayClickHandlerFn,
+	electrobunSetTrayMenuTrigger:           SetTrayMenuTriggerFn,
+	electrobunPopupTrayMenu:                PopupTrayMenuFn,
+	electrobunGetTrayBounds:                GetTrayScreenBoundsFn,
+	electrobunGetTrayPopupBounds:           GetTrayPopupBoundsFn,
 	getTrayBounds:                          GetTrayBoundsFn,
 	setDockIconVisible:                     SetBoolFn,
 	isDockIconVisible:                      GetBoolFn,
@@ -1065,6 +1292,13 @@ Symbols :: struct {
 	showItemInFolder:                       CstringVoidFn,
 	openExternal:                           CstringToBoolFn,
 	openPath:                               CstringToBoolFn,
+	notificationCapabilities:               NotificationCapabilitiesFn,
+	setNotificationHandler:                 SetNotificationHandlerFn,
+	showNotificationWithOptions:            CstringToBoolFn,
+	electrobunWriteClipboard:               WriteClipboardFn,
+	electrobunReadClipboard:                ReadClipboardFn,
+	clipboardCopyPNG:                       ClipboardCopyPNGFn,
+	clipboardWriteImage:                    ClipboardWriteImageFn,
 	showNotification:                       ShowNotificationFn,
 	clipboardReadText:                      GetCstringFn,
 	clipboardWriteText:                     CstringVoidFn,
@@ -1072,6 +1306,25 @@ Symbols :: struct {
 	clipboardAvailableFormats:              GetCstringFn,
 	setApplicationMenu:                     SetMenuFn,
 	showContextMenu:                        SetMenuFn,
+	electrobunSetFileDrop:                  SetFileDropFn,
+	electrobunReadFileDrop:                 ReadFileDropFn,
+	electrobunDragFiles:                    DragFilesFn,
+	electrobunReadDragFiles:                ReadDragFilesFn,
+	electrobunReleaseDragFiles:             ReleaseDragFilesFn,
+	electrobunConfigureWebviewDownloads:    ConfigureWebviewDownloadsFn,
+	electrobunReadWebviewDownload:          ReadWebviewLifecycleEventFn,
+	electrobunControlWebviewDownload:       ControlWebviewDownloadFn,
+	electrobunWebviewOutputCapabilities:    WebviewOutputCapabilitiesFn,
+	electrobunGetWebviewOutputDocument:     GetWebviewOutputDocumentFn,
+	electrobunStartWebviewOutputForDocument: StartWebviewOutputForDocumentFn,
+	electrobunStartWebviewOutput:           StartWebviewOutputFn,
+	electrobunReadWebviewOutput:            WebviewOutputCommandFn,
+	electrobunCancelWebviewOutput:          WebviewOutputCommandFn,
+	electrobunReleaseWebviewOutput:         WebviewOutputCommandFn,
+	electrobunSaveAs:                       SaveAsFn,
+	electrobunReadSaveAs:                   ReadSaveAsFn,
+	electrobunCancelSaveAs:                 SaveAsCommandFn,
+	electrobunReleaseSaveAs:                SaveAsCommandFn,
 	openFileDialog:                         OpenFileDialogFn,
 	showMessageBox:                         ShowMessageBoxFn,
 	setGlobalShortcutCallback:              SetGlobalShortcutCallbackFn,
@@ -1083,7 +1336,27 @@ Symbols :: struct {
 	sessionSetCookie:                       SessionSetCookieFn,
 	sessionRemoveCookie:                    SessionRemoveCookieFn,
 	sessionClearCookies:                    CstringVoidFn,
+	electrobunConfigureSessionNetwork:      ConfigureSessionNetworkFn,
+	electrobunReadSessionNetwork:           ReadSessionNetworkFn,
 	sessionClearStorageData:                proc "c" (cstring, cstring),
+	electrobunSetLaunchWakeHandler:         SetLaunchWakeHandlerFn,
+	electrobunSetWebviewLifecycleWakeHandler: SetWebviewLifecycleWakeHandlerFn,
+	electrobunInstallWebviewResources:      ConfigureWebviewPolicyFn,
+	electrobunReadWebviewResourceEvent:     ReadWebviewLifecycleEventFn,
+	electrobunBeginWebviewResourceResponse: BeginWebviewResourceResponseFn,
+	electrobunWriteWebviewResource:         WriteWebviewResourceFn,
+	electrobunCancelWebviewResource:        CancelWebviewResourceFn,
+	electrobunConfigureWebviewPolicy:        ConfigureWebviewPolicyFn,
+	electrobunReadWebviewRequest:           ReadWebviewLifecycleEventFn,
+	electrobunReplyWebviewRequest:          ReplyWebviewRequestFn,
+	electrobunReadWebviewLifecycleEvent:    ReadWebviewLifecycleEventFn,
+	electrobunGetWebviewLifecycleState:     ReadWebviewLifecycleEventFn,
+	electrobunReadLaunchEvent:              ReadLaunchEventFn,
+	electrobunGetLoginItem:                  GetLoginItemFn,
+	electrobunSetLoginItem:                  SetLoginItemFn,
+	electrobunRelaunchApproved:              RelaunchApprovedFn,
+	electrobunClaimInstance:                ClaimInstanceFn,
+	electrobunReleaseInstance:              ReleaseInstanceFn,
 	setURLOpenHandler:                      SetURLOpenHandlerFn,
 	setAppReopenHandler:                    SetAppReopenHandlerFn,
 	setQuitRequestedHandler:                SetQuitRequestedHandlerFn,
@@ -1106,6 +1379,14 @@ Symbols :: struct {
 Core :: struct {
 	allocator: runtime.Allocator,
 	symbols:   Symbols,
+	display_registration: u64,
+	appearance_registration: u64,
+	power_registration: u64,
+	sleep_inhibitor_owner: bool,
+	launch_registration: u64,
+	webview_lifecycle_registration: u64,
+	instance_primary: bool,
+	notification_registration: u64,
 	updater_configured: bool,
 }
 
@@ -1146,6 +1427,30 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 }
 
 coreClose :: proc(self: ^Core) {
+	if self.power_registration != 0 && self.power_registration == power_generation {
+		setPowerEventHandler(self, nil)
+	}
+	if self.sleep_inhibitor_owner {
+		self.symbols.electrobunReleaseAllSleepInhibitors()
+		self.sleep_inhibitor_owner = false
+	}
+	if self.appearance_registration != 0 && self.appearance_registration == appearance_generation {
+		setSystemAppearanceChangeHandler(self, nil)
+	}
+	if self.display_registration != 0 && self.display_registration == display_generation {
+		setDisplayChangeHandler(self, nil)
+	}
+	if self.webview_lifecycle_registration != 0 && self.webview_lifecycle_registration == webview_lifecycle_generation {
+		setWebviewLifecycleWakeHandler(self, nil)
+	}
+	if self.launch_registration != 0 && self.launch_registration == launch_generation {
+		setLaunchWakeHandler(self, nil)
+	}
+	if self.instance_primary {
+		self.symbols.electrobunReleaseInstance()
+		self.instance_primary = false
+	}
+	release_notification_handler(self)
 	// Join workers started through this application handle before unloading.
 	// Normal applications use one Core handle; an unused secondary handle
 	// must not shut down the process-wide updater.
@@ -1162,6 +1467,136 @@ coreClose :: proc(self: ^Core) {
 	g_quit_requested_user_handler = nil
 	dynlib.unload_library(self.symbols.__handle)
 	self.symbols.__handle = nil
+}
+
+SidecarHandle :: distinct u64
+SidecarStream :: enum u32 { Stdin = 0, Stdout = 1, Stderr = 2 }
+SidecarExitKind :: enum u32 { None = 0, Exited = 1, Signal = 2, Stopped = 3, Unknown = 4 }
+SidecarExit :: struct {
+	kind: SidecarExitKind,
+	code: u32,
+}
+
+SidecarOptions :: struct {
+	name: string,
+	args: []string          `json:"args,omitempty"`,
+	env:  map[string]string `json:"env,omitempty"`,
+}
+
+// Require the entire lifecycle before starting a child. A partial or older
+// Core must never leave the caller with a handle that cannot be released.
+hasSidecarBindings :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunSidecarStart != nil && s.electrobunSidecarRead != nil &&
+	       s.electrobunSidecarWrite != nil && s.electrobunSidecarCloseInput != nil &&
+	       s.electrobunSidecarWait != nil && s.electrobunSidecarCancel != nil &&
+	       s.electrobunSidecarRelease != nil && s.electrobunSidecarReady != nil
+}
+
+@(private = "file")
+SIDECAR_REQUEST_LIMIT :: 64 * 1024
+
+@(private = "file")
+valid_sidecar_string :: proc(s: string) -> bool {
+	return len(s) <= SIDECAR_REQUEST_LIMIT && !strings.contains(s, "\x00") && utf8.valid_string(s)
+}
+
+// Worker only. Core resolves a declared helper name and enforces the manifest.
+// The caller owns one handle on success and must release it exactly once.
+startSidecar :: proc(self: ^Core, options: SidecarOptions) -> (SidecarHandle, CoreStatus) {
+	if !hasSidecarBindings(self) { return 0, .Unavailable }
+	if len(options.name) == 0 || !valid_sidecar_string(options.name) ||
+	   len(options.args) > 1024 || len(options.env) > 256 {
+		return 0, .InvalidArgument
+	}
+	for arg in options.args {
+		if !valid_sidecar_string(arg) { return 0, .InvalidArgument }
+	}
+	for key, value in options.env {
+		if !valid_sidecar_string(key) || !valid_sidecar_string(value) { return 0, .InvalidArgument }
+	}
+	// Use the calling worker's allocator. The application allocator may be
+	// thread-confined. Bound the encoded request including all JSON escapes.
+	storage, alloc_err := make([]u8, SIDECAR_REQUEST_LIMIT, context.allocator)
+	if alloc_err != nil { return 0, .Failed }
+	defer delete(storage)
+	builder := strings.builder_from_bytes(storage)
+	format := json.Marshal_Options{spec = .JSON}
+	if json.marshal_to_builder(&builder, options, &format) != nil { return 0, .InvalidArgument }
+
+	id: u64
+	status := core_status(self.symbols.electrobunSidecarStart(raw_data(storage), u32(len(builder.buf)), &id))
+	if status != .Ok { return 0, status }
+	if id == 0 { return 0, .Failed }
+	return SidecarHandle(id), .Ok
+}
+
+@(private = "file")
+sidecar_transfer :: proc(code, used: u32, size: int) -> (int, CoreStatus) {
+	status := core_status(code)
+	if status != .Ok { return 0, status }
+	if used == 0 || used > u32(size) { return 0, .Failed }
+	return int(used), .Ok
+}
+
+// Worker only. Sleep until a read or write can progress, or the stream ends.
+// Readiness does not reserve bytes. Retry the nonblocking operation on Ok.
+sidecarReady :: proc(self: ^Core, id: SidecarHandle, stream: SidecarStream) -> CoreStatus {
+	if self.symbols.electrobunSidecarReady == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarReady(u64(id), u32(stream)))
+}
+
+// Nonblocking. Read stdout and stderr independently until each reports Closed,
+// including after the process exits. WouldBlock means no bytes are ready yet.
+sidecarRead :: proc(self: ^Core, id: SidecarHandle, output: SidecarStream, dst: []u8) -> (int, CoreStatus) {
+	read := self.symbols.electrobunSidecarRead
+	if read == nil { return 0, .Unavailable }
+	if len(dst) == 0 || u64(len(dst)) > u64(max(u32)) || (output != .Stdout && output != .Stderr) {
+		return 0, .InvalidArgument
+	}
+	used: u32
+	code := read(u64(id), u32(output), raw_data(dst), u32(len(dst)), &used)
+	return sidecar_transfer(code, used, len(dst))
+}
+
+// Nonblocking. Retain any unwritten suffix for a later call. Core never keeps
+// the caller's buffer. A full input stream returns WouldBlock without spinning.
+sidecarWrite :: proc(self: ^Core, id: SidecarHandle, data: []u8) -> (int, CoreStatus) {
+	write := self.symbols.electrobunSidecarWrite
+	if write == nil { return 0, .Unavailable }
+	if len(data) == 0 || u64(len(data)) > u64(max(u32)) { return 0, .InvalidArgument }
+	used: u32
+	code := write(u64(id), raw_data(data), u32(len(data)), &used)
+	return sidecar_transfer(code, used, len(data))
+}
+
+sidecarCloseInput :: proc(self: ^Core, id: SidecarHandle) -> CoreStatus {
+	if self.symbols.electrobunSidecarCloseInput == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarCloseInput(u64(id)))
+}
+
+// Only a zero timeout is nonblocking. Positive timeouts are for workers.
+// WouldBlock means the process has not exited within this timeout.
+sidecarWait :: proc(self: ^Core, id: SidecarHandle, timeout_ms: u32) -> (SidecarExit, CoreStatus) {
+	wait := self.symbols.electrobunSidecarWait
+	if wait == nil { return {}, .Unavailable }
+	kind, code: u32
+	status := core_status(wait(u64(id), timeout_ms, &kind, &code))
+	if status != .Ok { return {}, status }
+	if kind < 1 || kind > 4 { return {}, .Failed }
+	return {SidecarExitKind(kind), code}, .Ok
+}
+
+// Cancel discards buffered output. The caller still owns the handle.
+sidecarCancel :: proc(self: ^Core, id: SidecarHandle) -> CoreStatus {
+	if self.symbols.electrobunSidecarCancel == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarCancel(u64(id)))
+}
+
+// Worker only. Stops a running process and joins its workers.
+sidecarRelease :: proc(self: ^Core, id: SidecarHandle) -> CoreStatus {
+	if self.symbols.electrobunSidecarRelease == nil { return .Unavailable }
+	return core_status(self.symbols.electrobunSidecarRelease(u64(id)))
 }
 
 // The native core owns update I/O, preparation, and helper handoff. These
@@ -2122,6 +2557,72 @@ getWindowFrame :: proc(self: ^Core, window_id: u32) -> (frame: Rect, err: Error)
 	return Rect{x = x, y = y, width = width, height = height}, .None
 }
 
+// Return the client area in window-local logical coordinates.
+getWindowContentBounds :: proc(self: ^Core, window_id: u32) -> (bounds: Rect, err: Error) {
+	if self.symbols.getWindowContentSize == nil { return {}, .MissingCoreSymbol }
+	self.symbols.getWindowContentSize(window_id, &bounds.width, &bounds.height)
+	ensure_last_call_succeeded(self) or_return
+	if !(bounds.width > 0 && bounds.height > 0) { return {}, .ElectrobunCoreFailure }
+	return bounds, .None
+}
+
+// The content origin is a separate desktop-coordinate query.
+getWindowContentOrigin :: proc(self: ^Core, window_id: u32) -> (origin: Point, err: Error) {
+	if self.symbols.getWindowContentOrigin == nil { return {}, .MissingCoreSymbol }
+	self.symbols.getWindowContentOrigin(window_id, &origin.x, &origin.y)
+	ensure_last_call_succeeded(self) or_return
+	return origin, .None
+}
+
+// Caller owns the slice and calls delete(ids, core.allocator). The sorted IDs
+// are borrowed snapshots. Closing a window can invalidate its ID at any time.
+listWindowIds :: proc(self: ^Core) -> ([]u32, Error) {
+	list := self.symbols.electrobunListWindowIds
+	if list == nil { return nil, .MissingCoreSymbol }
+	BUFFER_TOO_SMALL :: 7
+	count: u32
+	status := list(nil, 0, &count)
+	if status == 0 && count == 0 { return nil, .None }
+	if status != BUFFER_TOO_SMALL { return nil, .ElectrobunCoreFailure }
+
+	// Windows can open and close between calls. Bound retries and return an
+	// exact allocation so the caller can free it with any Odin allocator.
+	for _ in 0..<3 {
+		if count == 0 || u64(count) > u64(max(int)) / size_of(u32) {
+			return nil, .ElectrobunCoreFailure
+		}
+		ids, alloc_err := make([]u32, int(count), self.allocator)
+		if alloc_err != nil { return nil, .AllocationFailed }
+		status = list(raw_data(ids), count, &count)
+		if status == 0 && count == u32(len(ids)) { return ids, .None }
+		delete(ids, self.allocator)
+		if status == 0 && count == 0 { return nil, .None }
+		if status != 0 && status != BUFFER_TOO_SMALL { break }
+	}
+	return nil, .ElectrobunCoreFailure
+}
+
+// Limits are logical content units. Zero clears the corresponding constraint.
+// Core validates finite values, min/max ordering and the live window ID.
+setWindowContentLimits :: proc(self: ^Core, window_id: u32, min_width, min_height, max_width, max_height: f64) -> CoreStatus {
+	set := self.symbols.electrobunSetWindowContentLimits
+	if set == nil { return .Unavailable }
+	return core_status(set(window_id, min_width, min_height, max_width, max_height))
+}
+
+setWindowResizable :: proc(self: ^Core, window_id: u32, enabled: bool) -> CoreStatus {
+	set := self.symbols.electrobunSetWindowResizable
+	if set == nil { return .Unavailable }
+	return core_status(set(window_id, enabled))
+}
+
+// Parent 0 with modal=false detaches. Only one modal child may own a parent.
+setWindowParent :: proc(self: ^Core, child, parent: u32, modal := false) -> CoreStatus {
+	set := self.symbols.electrobunSetWindowParent
+	if set == nil { return .Unavailable }
+	return core_status(set(child, parent, modal))
+}
+
 closeWindow :: proc(self: ^Core, window_id: u32) -> Error {
 	self.symbols.closeWindow(window_id)
 	return ensure_last_call_succeeded(self)
@@ -2238,6 +2739,12 @@ webviewGoBack :: proc(self: ^Core, webview_id: u32) -> Error {
 
 webviewGoForward :: proc(self: ^Core, webview_id: u32) -> Error {
 	self.symbols.webviewGoForward(webview_id)
+	return ensure_last_call_succeeded(self)
+}
+
+webviewFocus :: proc(self: ^Core, webview_id: u32) -> Error {
+	if self.symbols.webviewFocus == nil { return .MissingCoreSymbol }
+	self.symbols.webviewFocus(webview_id)
 	return ensure_last_call_succeeded(self)
 }
 
@@ -2459,12 +2966,22 @@ sendInternalMessageToWebview :: proc(self: ^Core, webview_id: u32, message: any)
 }
 
 createTray :: proc(self: ^Core, options: TrayOptions) -> (tray_id: u32, err: Error) {
+	return createTrayWithHandler(self, options, nil)
+}
+
+// The action string is borrowed for the duration of the callback.
+createTrayWithHandler :: proc(self: ^Core, options: TrayOptions, handler: StatusItemHandler) -> (tray_id: u32, err: Error) {
+	if strings.contains(options.image, "\x00") || strings.contains(options.title, "\x00") {
+		return 0, .InvalidTrayValue
+	}
 	title_z := dupe_cstring(self, options.title)
+	if title_z == nil { return 0, .AllocationFailed }
 	defer delete(title_z, self.allocator)
 	image_z := dupe_cstring(self, options.image)
+	if image_z == nil { return 0, .AllocationFailed }
 	defer delete(image_z, self.allocator)
 
-	tray_id = self.symbols.createTray(title_z, image_z, options.is_template, options.width, options.height, nil)
+	tray_id = self.symbols.createTray(title_z, image_z, options.is_template, options.width, options.height, handler)
 	if tray_id == 0 {
 		return 0, error_from_last_error(last_error_string(self))
 	}
@@ -2504,6 +3021,125 @@ setTrayTitle :: proc(self: ^Core, tray_id: u32, title: string) -> Error {
 	return ensure_last_call_succeeded(self)
 }
 
+setTrayImage :: proc(self: ^Core, tray_id: u32, image: string) -> Error {
+	if self.symbols.setTrayImage == nil { return .MissingCoreSymbol }
+	if strings.contains(image, "\x00") { return .InvalidTrayValue }
+	image_z := dupe_cstring(self, image)
+	if image_z == nil { return .AllocationFailed }
+	defer delete(image_z, self.allocator)
+	self.symbols.setTrayImage(tray_id, image_z)
+	return ensure_last_call_succeeded(self)
+}
+
+setTrayMenuJson :: proc(self: ^Core, tray_id: u32, menu_json: string) -> Error {
+	if self.symbols.setTrayMenu == nil { return .MissingCoreSymbol }
+	if strings.contains(menu_json, "\x00") { return .InvalidTrayValue }
+	menu_z := dupe_cstring(self, menu_json)
+	if menu_z == nil { return .AllocationFailed }
+	defer delete(menu_z, self.allocator)
+	self.symbols.setTrayMenu(tray_id, menu_z)
+	return ensure_last_call_succeeded(self)
+}
+
+TrayMenuTrigger :: enum u32 { PlatformDefault, Left, Right, LeftOrRight, Manual }
+TrayMenuPosition :: enum u32 { Tray, Cursor, GlobalPoint }
+TrayButton :: enum u32 { Unknown, Left, Right, Middle }
+TrayModifier :: enum { Shift, Control, Alt, Meta }
+TrayModifiers :: bit_set[TrayModifier; u32]
+TrayClick :: struct {
+	button: TrayButton,
+	modifiers: TrayModifiers,
+}
+
+// Serialize tray mutations on the owner thread. An empty tooltip clears it.
+setTrayTooltip :: proc(self: ^Core, tray_id: u32, text: string) -> CoreStatus {
+	return tray_text(self, tray_id, self.symbols.electrobunSetTrayTooltip, text, 4096)
+}
+
+// Update the active menu using the same item array as setTrayMenuJson. On
+// WouldBlock retry after tracking ends. A rejected update keeps the old menu.
+updateTrayMenuJson :: proc(self: ^Core, tray_id: u32, menu_json: string) -> CoreStatus {
+	return tray_text(self, tray_id, self.symbols.electrobunUpdateTrayMenu, menu_json, 1 << 20)
+}
+
+@(private = "file")
+tray_text :: proc(self: ^Core, tray_id: u32, set: TrayTextFn, text: string, limit: int) -> CoreStatus {
+	if set == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	if !valid_launch_text(text, limit) { return .InvalidArgument }
+	value, err := strings.clone_to_cstring(text, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(value, self.allocator)
+	return core_status(set(tray_id, value))
+}
+
+// Independent of the legacy tray action handler. The JSON payload is
+// borrowed until callback return. Keep this C handler alive across hide
+// and show until detached with nil or the tray is removed.
+setTrayClickHandler :: proc(self: ^Core, tray_id: u32, handler: StatusItemHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetTrayClickHandler
+	if set == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	return core_status(set(tray_id, handler))
+}
+
+// Returns a value independent of the borrowed callback string.
+decodeTrayClick :: proc "contextless" (payload: string) -> (click: TrayClick, status: CoreStatus) {
+	context = runtime.default_context()
+	Field :: enum { button, modifiers }
+	fields: [Field]json.Token
+	if !host_record_fields(payload, &fields) { return {}, .InvalidArgument }
+	button, button_ok := host_record_integer(fields[.button])
+	mask, mask_ok := host_record_integer(fields[.modifiers])
+	if !button_ok || button < 0 || button > 3 || !mask_ok || mask < 0 || mask > 15 {
+		return {}, .InvalidArgument
+	}
+	return {TrayButton(button), transmute(TrayModifiers)u32(mask)}, .Ok
+}
+
+setTrayMenuTrigger :: proc(self: ^Core, tray_id: u32, trigger: TrayMenuTrigger) -> CoreStatus {
+	set := self.symbols.electrobunSetTrayMenuTrigger
+	if set == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	if trigger > .Manual { return .InvalidArgument }
+	return core_status(set(tray_id, u32(trigger)))
+}
+
+// GlobalPoint uses top-left logical display coordinates, including negatives.
+popupTrayMenu :: proc(self: ^Core, tray_id: u32, position: TrayMenuPosition = .Tray, point: Point = {}) -> CoreStatus {
+	popup := self.symbols.electrobunPopupTrayMenu
+	if popup == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	if position > .GlobalPoint { return .InvalidArgument }
+	if position != .GlobalPoint { return core_status(popup(tray_id, u32(position), 0, 0)) }
+	if !(abs(point.x) <= max(f64) && abs(point.y) <= max(f64)) { return .InvalidArgument }
+	return core_status(popup(tray_id, u32(position), point.x, point.y))
+}
+
+// Visible icon bounds in the display API's top-left logical coordinates.
+// Legacy getTrayBounds retains its platform-specific behavior.
+getTrayScreenBounds :: proc(self: ^Core, tray_id: u32) -> (bounds: Rect, status: CoreStatus) {
+	get := self.symbols.electrobunGetTrayBounds
+	if get == nil { return {}, .Unavailable }
+	if tray_id == 0 { return {}, .InvalidHandle }
+	status = core_status(get(tray_id, &bounds))
+	if status != .Ok { return {}, status }
+	return
+}
+
+// Core selects the display by tray overlap and fits the popup to its work area.
+getTrayPopupBounds :: proc(self: ^Core, tray_id: u32, width, height: f64, gap: f64 = 0) -> (bounds: Rect, status: CoreStatus) {
+	get := self.symbols.electrobunGetTrayPopupBounds
+	if get == nil { return {}, .Unavailable }
+	if tray_id == 0 { return {}, .InvalidHandle }
+	if !(width > 0 && width <= max(f64) && height > 0 && height <= max(f64) && gap >= 0 && gap <= max(f64)) {
+		return {}, .InvalidArgument
+	}
+	status = core_status(get(tray_id, width, height, gap, &bounds))
+	if status != .Ok { return {}, status }
+	return
+}
+
 getTrayBounds :: proc(self: ^Core, tray_id: u32) -> (Rect, Error) {
 	bounds_json := self.symbols.getTrayBounds(tray_id)
 	return parse_rect_json(self.allocator, string(bounds_json))
@@ -2523,21 +3159,393 @@ isDockIconVisible :: proc(self: ^Core) -> bool {
 	return self.symbols.isDockIconVisible()
 }
 
-getPrimaryDisplay :: proc(self: ^Core) -> (display: Display, err: Error) {
-	json_text := self.symbols.getPrimaryDisplay()
-	if json_text == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-	return parse_display_json(self.allocator, string(json_text))
+PowerEvent :: enum u32 { StateChanged, WillSleep, DidWake }
+PowerState :: struct {
+	on_external_power: Maybe(bool),
+	battery_present: Maybe(bool),
+	charging: Maybe(bool),
+	battery_percent: Maybe(u32),
+	locked: Maybe(bool),
+	supports_sleep_events: bool,
 }
 
-// The returned slice is allocated with core.allocator; free with delete().
-getAllDisplays :: proc(self: ^Core) -> (displays: []Display, err: Error) {
-	json_text := self.symbols.getAllDisplays()
-	if json_text == nil {
-		return nil, .ElectrobunCoreFailure
+// Decode the same fields from snapshots and native change notifications.
+// An unavailable preference stays nil even when its corresponding flag is clear.
+decodePowerState :: proc "contextless" (available, flags, percent: u32) -> (state: PowerState) {
+	if available & 1 != 0 { state.on_external_power = flags & 1 != 0 }
+	if available & 2 != 0 { state.battery_present = flags & 2 != 0 }
+	if available & 4 != 0 { state.charging = flags & 4 != 0 }
+	if available & 8 != 0 && percent <= 100 { state.battery_percent = percent }
+	if available & 16 != 0 { state.locked = flags & 16 != 0 }
+	state.supports_sleep_events = available & 32 != 0
+	return
+}
+
+getPowerState :: proc(self: ^Core) -> (state: PowerState, status: CoreStatus) {
+	get := self.symbols.electrobunGetPowerState
+	if get == nil { return {}, .Unavailable }
+	available, flags, percent: u32
+	status = core_status(get(&available, &flags, &percent))
+	if status != .Ok { return {}, status }
+	if available & 63 == 0 { return {}, .Unavailable }
+	if available & 8 != 0 && percent > 100 { return {}, .Failed }
+	return decodePowerState(available, flags, percent), .Ok
+}
+
+@(private = "file")
+power_generation: u64
+
+// Register from the owner thread, then getPowerState for the initial sample.
+// The permanent UI callback should enqueue its payload and return promptly.
+// Pass nil to detach. Never initiate blocking shutdown inside the callback.
+setPowerEventHandler :: proc(self: ^Core, handler: PowerEventHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetPowerEventHandler
+	if set == nil { return .Unavailable }
+	before := power_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == power_generation {
+		power_generation += 1
+		self.power_registration = handler != nil ? power_generation : 0
 	}
-	return parse_displays_json(self.allocator, string(json_text))
+	return status
+}
+
+SleepInhibitorKind :: enum u32 { IdleSystem = 1, IdleSystemAndDisplay = 2 }
+SleepInhibitor :: distinct u64
+
+@(private = "file")
+has_sleep_inhibitors :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunAcquireSleepInhibitor != nil && s.electrobunReleaseSleepInhibitor != nil &&
+	       s.electrobunReleaseAllSleepInhibitors != nil
+}
+
+// Serialize on one application owner. Prevent idle sleep only. Explicit user
+// sleep and lock remain available. Defer releaseSleepInhibitor on success.
+acquireSleepInhibitor :: proc(self: ^Core, kind: SleepInhibitorKind, reason: string) -> (token: SleepInhibitor, status: CoreStatus) {
+	if !has_sleep_inhibitors(self) { return 0, .Unavailable }
+	if (kind != .IdleSystem && kind != .IdleSystemAndDisplay) || reason == "" || !valid_launch_text(reason, 255) {
+		return 0, .InvalidArgument
+	}
+	text: [256]u8
+	copy(text[:], reason)
+	raw: u64
+	status = core_status(self.symbols.electrobunAcquireSleepInhibitor(u32(kind), cstring(&text[0]), &raw))
+	if status != .Ok { return 0, status }
+	if raw == 0 { return 0, .Failed }
+	self.sleep_inhibitor_owner = true
+	return SleepInhibitor(raw), .Ok
+}
+
+// Release consumes the token even when the platform reports an error.
+releaseSleepInhibitor :: proc(self: ^Core, token: SleepInhibitor) -> CoreStatus {
+	if !has_sleep_inhibitors(self) { return .Unavailable }
+	if token == 0 { return .InvalidHandle }
+	return core_status(self.symbols.electrobunReleaseSleepInhibitor(u64(token)))
+}
+
+SystemColorScheme :: enum { Light, Dark }
+
+// System preferences are independent of application theme overrides. Each
+// unavailable field stays nil, including unsupported accessibility settings.
+SystemAppearance :: struct {
+	color_scheme: Maybe(SystemColorScheme),
+	accent_rgba: Maybe(u32), // Straight-alpha sRGB, 0xRRGGBBAA.
+	high_contrast: Maybe(bool),
+	reduced_motion: Maybe(bool),
+}
+
+// Also usable directly from the C handler. No allocator or thread context.
+decodeSystemAppearance :: proc "contextless" (available, flags, accent_rgba: u32) -> (appearance: SystemAppearance) {
+	if available & 1 != 0 {
+		appearance.color_scheme = SystemColorScheme.Dark if flags & 1 != 0 else SystemColorScheme.Light
+	}
+	if available & 2 != 0 { appearance.accent_rgba = accent_rgba }
+	if available & 4 != 0 { appearance.high_contrast = flags & 4 != 0 }
+	if available & 8 != 0 { appearance.reduced_motion = flags & 8 != 0 }
+	return
+}
+
+getSystemAppearance :: proc(self: ^Core) -> (appearance: SystemAppearance, status: CoreStatus) {
+	get := self.symbols.electrobunGetSystemAppearance
+	if get == nil { return {}, .Unavailable }
+	available, flags, accent: u32
+	status = core_status(get(&available, &flags, &accent))
+	if status != .Ok { return {}, status }
+	if available & 15 == 0 { return {}, .Unavailable }
+	return decodeSystemAppearance(available, flags, accent), .Ok
+}
+
+@(private = "file")
+appearance_generation: u64
+
+// Register on the owner thread, then call getSystemAppearance for the
+// initial snapshot. Only subsequent changes reach this process-wide C
+// callback. Enqueue the payload on the native UI thread and return promptly.
+// Keep the callback alive until detaching with nil or closing the owner.
+setSystemAppearanceChangeHandler :: proc(self: ^Core, handler: SystemAppearanceChangeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetSystemAppearanceChangeHandler
+	if set == nil { return .Unavailable }
+	before := appearance_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == appearance_generation {
+		appearance_generation += 1
+		self.appearance_registration = handler != nil ? appearance_generation : 0
+	}
+	return status
+}
+
+@(private = "file")
+display_generation: u64
+
+// Register from the UI thread, then take the first snapshot. The callback
+// only signals a change. Schedule a new snapshot and keep the callback alive
+// until detached (nil) and any in-flight callback returns.
+setDisplayChangeHandler :: proc(self: ^Core, handler: DisplayChangeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetDisplayChangeHandler
+	if set == nil { return .Unavailable }
+	before := display_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == display_generation {
+		display_generation += 1
+		self.display_registration = handler != nil ? display_generation : 0
+	}
+	return status
+}
+
+@(private = "file")
+DISPLAY_JSON_LIMIT :: 1024 * 1024
+
+// A nil destination probes the current length. Each call observes a fresh
+// snapshot. On success, dst[:n] contains UTF-8 JSON without a terminator.
+copyDisplayJSON :: proc(self: ^Core, primary_only: bool, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunCopyDisplayJSON
+	if read == nil { return 0, .Unavailable }
+	if u64(len(dst)) > u64(max(u32)) { return 0, .InvalidArgument }
+	size: u32
+	status = core_status(read(primary_only ? 1 : 0, raw_data(dst), u32(len(dst)), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > DISPLAY_JSON_LIMIT || (status == .Ok) != (size <= u32(len(dst))) {
+		return 0, .Failed
+	}
+	return int(size), status
+}
+
+@(private = "file")
+DisplaySnapshot :: struct {
+	text: string,
+	owned: []u8,
+}
+
+@(private = "file")
+display_snapshot :: proc(self: ^Core, primary_only: bool, scratch: []u8) -> (snapshot: DisplaySnapshot, err: Error) {
+	buf := scratch
+	owned: []u8
+	for attempt in 0..<3 {
+		n, status := copyDisplayJSON(self, primary_only, buf)
+		if status == .Ok { return {text = string(buf[:n]), owned = owned}, .None }
+		if owned != nil { delete(owned, self.allocator) }
+		if status == .Unavailable {
+			// The original ABI has no release hook. Only use it with a
+			// previous Core or a wrapper without freeDisplayJSON.
+			get := primary_only ? self.symbols.getPrimaryDisplay : self.symbols.getAllDisplays
+			if get == nil { return {}, .MissingCoreSymbol }
+			text := get()
+			if text == nil { return {}, .ElectrobunCoreFailure }
+			return {text = string(text)}, .None
+		}
+		if status != .BufferTooSmall || attempt == 2 { return {}, .ElectrobunCoreFailure }
+		data, alloc_err := make([]u8, n, self.allocator)
+		if alloc_err != nil { return {}, .AllocationFailed }
+		owned, buf = data, data
+	}
+	return {}, .ElectrobunCoreFailure
+}
+
+getPrimaryDisplay :: proc(self: ^Core) -> (display: Display, err: Error) {
+	scratch: [4096]u8
+	snapshot := display_snapshot(self, true, scratch[:]) or_return
+	defer if snapshot.owned != nil { delete(snapshot.owned, self.allocator) }
+	return parse_display_json(self.allocator, snapshot.text)
+}
+
+// Caller owns the returned slice. Free with delete(displays, core.allocator).
+getAllDisplays :: proc(self: ^Core) -> (displays: []Display, err: Error) {
+	scratch: [4096]u8
+	snapshot := display_snapshot(self, false, scratch[:]) or_return
+	defer if snapshot.owned != nil { delete(snapshot.owned, self.allocator) }
+	return parse_displays_json(self.allocator, snapshot.text)
+}
+
+// Core consumes six doubles per display and four per Rect. OS IDs and work
+// areas are deliberately absent from this transient geometry representation.
+DisplayGeometry :: struct {
+	bounds: Rect,
+	scaleFactor: f64,
+	isPrimary: f64,
+}
+#assert(size_of(Rect) == 4 * size_of(f64))
+#assert(size_of(DisplayGeometry) == 6 * size_of(f64))
+
+@(private = "file")
+display_geometry :: proc(display: Display) -> DisplayGeometry {
+	return {display.bounds, display.scaleFactor, display.isPrimary ? 1 : 0}
+}
+
+// Index into this exact snapshot, chosen by overlap or nearest edge.
+bestDisplay :: proc(self: ^Core, displays: []Display, logical: Rect) -> (index: int, status: CoreStatus) {
+	best := self.symbols.electrobunBestDisplay
+	if best == nil { return 0, .Unavailable }
+	if u64(len(displays)) > u64(max(u32)) { return 0, .InvalidArgument }
+	local: [8]DisplayGeometry
+	records := local[:]
+	if len(displays) > len(records) {
+		data, alloc_err := make([]DisplayGeometry, len(displays), self.allocator)
+		if alloc_err != nil { return 0, .Failed }
+		records = data
+	}
+	defer if len(displays) > len(local) { delete(records, self.allocator) }
+	for display, i in displays { records[i] = display_geometry(display) }
+	result: u32
+	rect := logical
+	status = core_status(best(raw_data(records), u32(len(displays)), &rect, &result))
+	if status != .Ok { return 0, status }
+	if result >= u32(len(displays)) { return 0, .Failed }
+	return int(result), .Ok
+}
+
+// Opt-in placement in global logical units. WindowState borrows the stable
+// application label. Persist encoded bytes yourself, never a native handle.
+// Restore before showing the window, then maximize if requested. Fall back
+// to normal application defaults if decoding or display selection fails.
+WindowState :: struct {
+	label: string,
+	normalBounds: Rect,
+	maximized: bool,
+}
+WindowMode :: enum { Normal, Maximized, Minimized, Fullscreen }
+WindowPlacement :: struct {
+	frame: Rect,
+	maximized: bool,
+}
+
+@(private = "file")
+valid_placement_rect :: proc(r: Rect) -> bool {
+	return r.width >= 1 && r.height >= 1 &&
+	       abs(r.x + r.width) <= max(f64) && abs(r.y + r.height) <= max(f64)
+}
+
+initWindowState :: proc(label: string, normal: Rect) -> (state: WindowState, status: CoreStatus) {
+	if len(label) == 0 || !valid_launch_text(label, 256) || !valid_placement_rect(normal) {
+		return {}, .InvalidArgument
+	}
+	return {label, normal, false}, .Ok
+}
+
+// Feed actual mode with each frame. Never replace normal bounds with a
+// maximized frame or erase the last maximize flag while minimized/fullscreen.
+observeWindowState :: proc(state: ^WindowState, mode: WindowMode, frame: Rect) -> CoreStatus {
+	switch mode {
+	case .Normal:
+		if !valid_placement_rect(frame) { return .InvalidArgument }
+		state.normalBounds = frame
+		state.maximized = false
+	case .Maximized: state.maximized = true
+	case .Minimized, .Fullscreen:
+	}
+	return .Ok
+}
+
+// Caller owns the returned bytes. Release with delete(data, allocator).
+encodeWindowState :: proc(state: WindowState, allocator := context.allocator) -> (data: []u8, status: CoreStatus) {
+	_, valid := initWindowState(state.label, state.normalBounds)
+	if valid != .Ok { return nil, valid }
+	Record :: struct {
+		schemaVersion: u32,
+		label: string,
+		normalBounds: Rect,
+		maximized: bool,
+	}
+	record := Record{1, state.label, state.normalBounds, state.maximized}
+	encoded, err := json.marshal(record, {spec = .JSON}, allocator)
+	if err != nil { return nil, .Failed }
+	return encoded, .Ok
+}
+
+decodeWindowState :: proc(label: string, data: []u8, allocator := context.allocator) -> (state: WindowState, status: CoreStatus) {
+	if !valid_launch_text(string(data), 4096) { return {}, .InvalidArgument }
+	// Bound recursion before parsing unknown fields and reject trailing data.
+	tokens := json.make_tokenizer(string(data), .JSON)
+	depth := 0
+	for {
+		token, err := json.get_token(&tokens)
+		if err != .None { return {}, .InvalidArgument }
+		if depth == 0 && token.kind != .Open_Brace { return {}, .InvalidArgument }
+		#partial switch token.kind {
+		case .Open_Brace, .Open_Bracket: depth += 1
+		case .Close_Brace, .Close_Bracket: depth -= 1
+		}
+		if depth < 0 || depth > 64 { return {}, .InvalidArgument }
+		if depth == 0 {
+			end, end_err := json.get_token(&tokens)
+			if end_err != .EOF || end.kind != .EOF { return {}, .InvalidArgument }
+			break
+		}
+	}
+	// Also free partially parsed fields on errors. No decoded pointer escapes.
+	storage: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&storage, allocator, allocator, block_size = 4096)
+	defer mem.dynamic_arena_destroy(&storage)
+	value, err := json.parse(data, .JSON, true, mem.dynamic_arena_allocator(&storage))
+	if err != .None { return {}, .InvalidArgument }
+	obj, ok := value.(json.Object)
+	if !ok { return {}, .InvalidArgument }
+	version, version_ok := obj["schemaVersion"].(json.Integer)
+	saved, label_ok := object_string(obj, "label")
+	maximized, mode_ok := obj["maximized"].(json.Boolean)
+	normal, rect_ok := rect_from_value(obj["normalBounds"])
+	if !version_ok || version != 1 || !label_ok || saved != label || !mode_ok || !rect_ok {
+		return {}, .InvalidArgument
+	}
+	state, status = initWindowState(label, normal)
+	if status == .Ok { state.maximized = maximized }
+	return
+}
+
+fitWindowState :: proc(state: WindowState, area: Rect) -> (placement: WindowPlacement, status: CoreStatus) {
+	r := state.normalBounds
+	if !valid_placement_rect(r) || !valid_placement_rect(area) { return {}, .InvalidArgument }
+	r.width = min(r.width, area.width)
+	r.height = min(r.height, area.height)
+	r.x = clamp(r.x, area.x, area.x + (area.width - r.width))
+	r.y = clamp(r.y, area.y, area.y + (area.height - r.height))
+	return {r, state.maximized}, .Ok
+}
+
+restoreWindowState :: proc(self: ^Core, state: WindowState, displays: []Display) -> (placement: WindowPlacement, status: CoreStatus) {
+	if !valid_placement_rect(state.normalBounds) { return {}, .InvalidArgument }
+	index, selected := bestDisplay(self, displays, state.normalBounds)
+	if selected != .Ok { return {}, selected }
+	return fitWindowState(state, displays[index].workArea)
+}
+
+// Global logical units to backing pixels relative to the display's origin.
+logicalToPhysical :: proc(self: ^Core, display: Display, logical: Rect) -> (pixels: Rect, status: CoreStatus) {
+	convert := self.symbols.electrobunLogicalToPhysical
+	if convert == nil { return {}, .Unavailable }
+	record, rect := display_geometry(display), logical
+	status = core_status(convert(&record, &rect, &pixels))
+	if status != .Ok { return {}, status }
+	return pixels, .Ok
+}
+
+physicalToLogical :: proc(self: ^Core, display: Display, pixels: Rect) -> (logical: Rect, status: CoreStatus) {
+	convert := self.symbols.electrobunPhysicalToLogical
+	if convert == nil { return {}, .Unavailable }
+	record, rect := display_geometry(display), pixels
+	status = core_status(convert(&record, &rect, &logical))
+	if status != .Ok { return {}, status }
+	return logical, .Ok
 }
 
 getCursorScreenPoint :: proc(self: ^Core) -> (point: Point, err: Error) {
@@ -2596,6 +3604,523 @@ openPath :: proc(self: ^Core, path: string) -> bool {
 	path_z := dupe_cstring(self, path)
 	defer delete(path_z, self.allocator)
 	return self.symbols.openPath(path_z)
+}
+
+FILE_PATH_LIMIT :: 131072
+
+@(private = "file")
+valid_file_path :: proc(path: string) -> bool {
+	return valid_launch_text(path, FILE_PATH_LIMIT) && filepath.is_abs(path)
+}
+
+@(private = "file")
+file_path_result :: proc(status: CoreStatus, dst: []u8, size: u32) -> (int, CoreStatus) {
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > FILE_PATH_LIMIT || (status == .Ok) != (int(size) <= len(dst)) {
+		return 0, .Failed
+	}
+	if status == .Ok {
+		path := string(dst[:size])
+		if !valid_file_path(path) { return 0, .Failed }
+	}
+	return int(size), status
+}
+
+// CopyOrLink is an input mask only. A successful transfer reports Copy or Link.
+FileDragAction :: enum u32 {
+	None = 0,
+	Copy = 1,
+	Link = 2,
+	CopyOrLink = 3,
+}
+
+FileDrop :: struct {
+	position: Point, // Logical units from the view's top left.
+	action: FileDragAction,
+}
+
+DragFilesHandle :: struct {
+	view_id: u32,
+	token: u64,
+}
+
+@(private = "file")
+valid_file_action :: proc(action: u32) -> bool {
+	return action == u32(FileDragAction.Copy) || action == u32(FileDragAction.Link)
+}
+
+// Use live WGPU view IDs, never window IDs. Explicit registration replaces
+// GPU UI's drop handling. Pass .None and nil to detach. Replacing, detaching
+// or destroying the view invalidates its unread drops and guest grants.
+// Both wake callbacks must be permanent thread-safe dispatchers. Enqueue
+// only, then revalidate on the owner thread. Wakes can run inline, arrive
+// late, or be skipped at teardown. Never hold UI locks across either start.
+setFileDrop :: proc(self: ^Core, view_id: u32, actions: FileDragAction, wake: FileDropWakeHandler = nil) -> CoreStatus {
+	set := self.symbols.electrobunSetFileDrop
+	if set == nil || (actions != .None && self.symbols.electrobunReadFileDrop == nil) { return .Unavailable }
+	if view_id == 0 { return .InvalidHandle }
+	if actions > .CopyOrLink || (actions == .None && wake != nil) { return .InvalidArgument }
+	return core_status(set(view_id, u32(actions), wake))
+}
+
+// One reader per view. Drain until WouldBlock. On Ok, dst[:n] holds one
+// consumed UTF-8 path. A nil or undersized buffer probes the required length
+// without consuming the drop. Keep guest access local to this registration.
+readFileDrop :: proc(self: ^Core, view_id: u32, dst: []u8) -> (n: int, drop: FileDrop, status: CoreStatus) {
+	read := self.symbols.electrobunReadFileDrop
+	if read == nil { return 0, {}, .Unavailable }
+	if view_id == 0 { return 0, {}, .InvalidHandle }
+	size, action: u32
+	p: Point
+	capacity := min(len(dst), FILE_PATH_LIMIT)
+	code := read(view_id, raw_data(dst), u32(capacity), &size, &p.x, &p.y, &action)
+	n, status = file_path_result(core_status(code), dst, size)
+	if status != .Ok { return n, {}, status }
+	if !valid_file_action(action) || !(abs(p.x) <= max(f64) && abs(p.y) <= max(f64)) {
+		return 0, {}, .Failed
+	}
+	return n, {p, FileDragAction(action)}, .Ok
+}
+
+@(private = "file")
+PackedFilePaths :: struct {
+	local: [1024]u8,
+	owned: []u8,
+	ptrs: [64]cstring,
+}
+
+@(private = "file")
+pack_file_paths :: proc(self: ^Core, paths: []string, packed: ^PackedFilePaths) -> CoreStatus {
+	if len(paths) == 0 || len(paths) > len(packed.ptrs) { return .InvalidArgument }
+	total := 0
+	for path in paths {
+		if !valid_file_path(path) { return .InvalidArgument }
+		total += len(path)
+		if total > 1024 * 1024 { return .InvalidArgument }
+	}
+
+	// Pack all NUL-terminated paths into one allocation, avoiding a separate
+	// heap allocation per path and keeping small transfers entirely on stack.
+	storage := packed.local[:]
+	required := total + len(paths)
+	if required > len(packed.local) {
+		owned, err := make([]u8, required, self.allocator)
+		if err != nil { return .Failed }
+		packed.owned = owned
+		storage = owned
+	}
+	offset := 0
+	for path, i in paths {
+		packed.ptrs[i] = cstring(&storage[offset])
+		offset += copy(storage[offset:], path)
+		storage[offset] = 0
+		offset += 1
+	}
+	return .Ok
+}
+
+// Call during an active primary pointer gesture on the source WGPU view.
+// Authorize guest-supplied paths independently. Core only borrows paths
+// during start. The wake may precede the return of this function.
+dragFiles :: proc(self: ^Core, view_id: u32, paths: []string, actions: FileDragAction = .Copy, wake: DragFilesWakeHandler = nil) -> (handle: DragFilesHandle, status: CoreStatus) {
+	s := &self.symbols
+	if s.electrobunDragFiles == nil || s.electrobunReadDragFiles == nil || s.electrobunReleaseDragFiles == nil {
+		return {}, .Unavailable
+	}
+	if view_id == 0 { return {}, .InvalidHandle }
+	if actions == .None || actions > .CopyOrLink {
+		return {}, .InvalidArgument
+	}
+	packed: PackedFilePaths
+	status = pack_file_paths(self, paths, &packed)
+	if status != .Ok { return {}, status }
+	defer if packed.owned != nil { delete(packed.owned, self.allocator) }
+	token: u64
+	status = core_status(s.electrobunDragFiles(view_id, raw_data(packed.ptrs[:]), u32(len(paths)), u32(actions), wake, &token))
+	if status != .Ok { return {}, status }
+	if token == 0 { return {}, .Failed }
+	return {view_id, token}, .Ok
+}
+
+// Nonblocking and repeatable. WouldBlock means pending. Only Ok returns
+// an accepted action. Release after every terminal outcome.
+readDragFiles :: proc(self: ^Core, handle: DragFilesHandle) -> (accepted: FileDragAction, status: CoreStatus) {
+	read := self.symbols.electrobunReadDragFiles
+	if read == nil { return .None, .Unavailable }
+	if handle.view_id == 0 || handle.token == 0 { return .None, .InvalidHandle }
+	action: u32
+	status = core_status(read(handle.view_id, handle.token, &action))
+	if status != .Ok { return .None, status }
+	if !valid_file_action(action) { return .None, .Failed }
+	return FileDragAction(action), .Ok
+}
+
+// Early release abandons observation. The system drag may still complete.
+releaseDragFiles :: proc(self: ^Core, handle: DragFilesHandle) -> CoreStatus {
+	release := self.symbols.electrobunReleaseDragFiles
+	if release == nil { return .Unavailable }
+	if handle.view_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(release(handle.view_id, handle.token))
+}
+
+WEBVIEW_DOWNLOAD_LIMIT :: 256 * 1024
+WebviewDownloadPhase :: enum u32 {
+	Requested, Started, Progress, Completed, Cancelled, Failed, Paused,
+}
+WebviewDownloadAction :: enum u32 { Accept = 1, Cancel = 2, Pause = 3, Resume = 4 }
+WebviewDownload :: struct {
+	webview_id, download_id: u32,
+	phase: WebviewDownloadPhase,
+	can_pause, can_resume: bool,
+	received_bytes: i64,
+	total_bytes: i64, // -1 means unknown.
+	url, filename, destination_path, error_message: string,
+}
+
+// Trusted host only. Install once before navigating. Keep the callback alive
+// until the view is removed. A synchronous wake only schedules a drain.
+// Do not use legacy downloads as a fallback for a guarded view.
+configureWebviewDownloads :: proc(self: ^Core, webview_id: u32, wake: WebviewDownloadWakeHandler) -> CoreStatus {
+	s := &self.symbols
+	if s.electrobunConfigureWebviewDownloads == nil || s.electrobunReadWebviewDownload == nil ||
+	   s.electrobunControlWebviewDownload == nil { return .Unavailable }
+	if webview_id == 0 { return .InvalidHandle }
+	if wake == nil { return .InvalidArgument }
+	return core_status(s.electrobunConfigureWebviewDownloads(webview_id, wake))
+}
+
+// Drain one view until WouldBlock. Progress may coalesce. On BufferTooSmall
+// n is the required capacity. On Ok strings borrow dst until its next use.
+// Treat filename and URL as untrusted hints. Choose the destination in the
+// host, then accept or cancel promptly. Pending requests expire after 30s.
+readWebviewDownload :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: WebviewDownload, n: int, status: CoreStatus) {
+	n, status = read_webview_record(self.symbols.electrobunReadWebviewDownload, webview_id, dst, WEBVIEW_DOWNLOAD_LIMIT)
+	if status != .Ok { return {}, n, status }
+	Field :: enum {
+		webviewId, downloadId, phase, canPause, canResume, receivedBytes,
+		totalBytes, url, filename, destinationPath, errorMessage,
+	}
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .downloadId:
+			id, valid := host_record_integer(token)
+			if !valid || id < 1 || id > i128(max(u32)) { return {}, 0, .Failed }
+			if field == .webviewId { event.webview_id = u32(id) } else { event.download_id = u32(id) }
+		case .receivedBytes, .totalBytes:
+			size, valid := host_record_integer(token)
+			if !valid || size < -1 || size > i128(max(i64)) { return {}, 0, .Failed }
+			if field == .receivedBytes { event.received_bytes = i64(size) } else { event.total_bytes = i64(size) }
+		case .canPause, .canResume:
+			if token.kind != .True && token.kind != .False { return {}, 0, .Failed }
+			if field == .canPause { event.can_pause = token.kind == .True } else { event.can_resume = token.kind == .True }
+		case .phase:
+			switch token.text {
+			case `"requested"`: event.phase = .Requested
+			case `"started"`: event.phase = .Started
+			case `"progress"`: event.phase = .Progress
+			case `"completed"`: event.phase = .Completed
+			case `"cancelled"`: event.phase = .Cancelled
+			case `"failed"`: event.phase = .Failed
+			case `"paused"`: event.phase = .Paused
+			case: return {}, 0, .Failed
+			}
+		case .url, .filename, .destinationPath, .errorMessage:
+			value, valid := webview_string(dst[:n], token, self.allocator)
+			if !valid { return {}, 0, .Failed }
+			#partial switch field {
+			case .url: event.url = value
+			case .filename: event.filename = value
+			case .destinationPath: event.destination_path = value
+			case .errorMessage: event.error_message = value
+			}
+		}
+	}
+	if event.webview_id != webview_id || event.received_bytes < 0 { return {}, 0, .Failed }
+	if (event.phase == .Started || event.phase == .Completed) && !valid_file_path(event.destination_path) {
+		return {}, 0, .Failed
+	}
+	return
+}
+
+// Accept requires an absolute host path. All other actions omit it. Only
+// request pause/resume when supported by the most recent event.
+controlWebviewDownload :: proc(
+	self: ^Core, webview_id, download_id: u32, action: WebviewDownloadAction, destination := "",
+) -> CoreStatus {
+	control := self.symbols.electrobunControlWebviewDownload
+	if control == nil { return .Unavailable }
+	if webview_id == 0 || download_id == 0 { return .InvalidHandle }
+	if action == .Accept {
+		if len(destination) > 16 * 1024 || !valid_file_path(destination) { return .InvalidArgument }
+		path, err := strings.clone_to_cstring(destination, self.allocator)
+		if err != nil { return .Failed }
+		defer delete(path, self.allocator)
+		return core_status(control(webview_id, download_id, u32(action), path))
+	}
+	if action < .Cancel || action > .Resume || destination != "" { return .InvalidArgument }
+	return core_status(control(webview_id, download_id, u32(action), nil))
+}
+
+WebviewOutputKind :: enum u32 { PrintDialog = 1, PDF = 2, PNG = 4 }
+WebviewOutputCapabilities :: struct {
+	print_dialog, pdf, png: bool,
+	print_settings, pdf_settings: bool,
+	print_dialog_launch_only: bool, // Ok confirms UI launch only. Cancellation cannot dismiss it.
+}
+WebviewOutputHandle :: struct {
+	webview_id: u32,
+	token: u64,
+}
+
+// Page dimensions and margins are in points (72 per inch). Swap width and
+// height for landscape. Omit settings entirely for the renderer's defaults.
+WebviewPageSettings :: struct {
+	width: f64,
+	height: f64,
+	margin_top: f64 `json:"marginTop"`,
+	margin_right: f64 `json:"marginRight"`,
+	margin_bottom: f64 `json:"marginBottom"`,
+	margin_left: f64 `json:"marginLeft"`,
+}
+
+webviewOutputCapabilities :: proc(self: ^Core, webview_id: u32) -> (caps: WebviewOutputCapabilities, status: CoreStatus) {
+	query := self.symbols.electrobunWebviewOutputCapabilities
+	if query == nil { return {}, .Unavailable }
+	if webview_id == 0 { return {}, .InvalidHandle }
+	flags: u32
+	status = core_status(query(webview_id, &flags))
+	if status != .Ok { return {}, status }
+	return {
+		print_dialog = flags & 1 != 0, pdf = flags & 2 != 0, png = flags & 4 != 0,
+		print_settings = flags & 8 != 0, pdf_settings = flags & 16 != 0,
+		print_dialog_launch_only = flags & 32 != 0,
+	}, .Ok
+}
+
+@(private = "file")
+valid_page_axis :: proc(length, first, last: f64) -> bool {
+	return length >= 36 && length <= 14400 && first >= 0 && last >= 0 && first + last <= length - 1
+}
+
+// Trusted host only. PrintDialog always opens a dialog and takes no path.
+// PDF and PNG require an absolute new file in an existing directory. PNG
+// captures the visible viewport. Only one live operation per view.
+// The permanent wake can run before start returns. Only schedule a drain
+// there. Read immediately after start and again on wakes until terminal.
+startWebviewOutput :: proc(
+	self: ^Core, webview_id: u32, kind: WebviewOutputKind, path := "",
+	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	if self.symbols.electrobunStartWebviewOutput == nil || !can_finish_webview_output(self) {
+		return {}, .Unavailable
+	}
+	return begin_webview_output(self, webview_id, 0, kind, path, settings, wake)
+}
+
+@(private = "file")
+can_finish_webview_output :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunReadWebviewOutput != nil && s.electrobunCancelWebviewOutput != nil &&
+	       s.electrobunReleaseWebviewOutput != nil
+}
+
+@(private = "file")
+can_guard_webview_output :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunGetWebviewOutputDocument != nil && s.electrobunStartWebviewOutputForDocument != nil &&
+	       can_finish_webview_output(self)
+}
+
+// Capture the committed document before Save As or another async prompt.
+// The opaque ticket needs no release. WouldBlock means the view is unstable.
+getWebviewOutputDocument :: proc(self: ^Core, webview_id: u32) -> (document: u64, status: CoreStatus) {
+	if !can_guard_webview_output(self) { return 0, .Unavailable }
+	if webview_id == 0 { return 0, .InvalidHandle }
+	status = core_status(self.symbols.electrobunGetWebviewOutputDocument(webview_id, &document))
+	if status != .Ok { return 0, status }
+	if document == 0 { return 0, .Failed }
+	return document, .Ok
+}
+
+// Same lifetime as startWebviewOutput. Navigation, even a same-URL reload,
+// invalidates the ticket. Never retry a cancelled operation without a ticket.
+startWebviewOutputForDocument :: proc(
+	self: ^Core, webview_id: u32, document: u64, kind: WebviewOutputKind, path := "",
+	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	if document == 0 { return {}, .InvalidArgument }
+	if !can_guard_webview_output(self) { return {}, .Unavailable }
+	return begin_webview_output(self, webview_id, document, kind, path, settings, wake)
+}
+
+@(private = "file")
+begin_webview_output :: proc(
+	self: ^Core, webview_id: u32, document: u64, kind: WebviewOutputKind, path: string,
+	settings: Maybe(WebviewPageSettings), wake: WebviewOutputWakeHandler,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	s := &self.symbols
+	if webview_id == 0 { return {}, .InvalidHandle }
+	if kind == .PrintDialog {
+		if path != "" { return {}, .InvalidArgument }
+	} else {
+		if kind != .PDF && kind != .PNG { return {}, .InvalidArgument }
+		suffix := ".pdf" if kind == .PDF else ".png"
+		if !valid_file_path(path) || len(path) < 4 || !strings.equal_fold(path[len(path)-4:], suffix) {
+			return {}, .InvalidArgument
+		}
+	}
+
+	page: [512]u8
+	options: cstring
+	if p, custom := settings.?; custom {
+		if kind == .PNG || !valid_page_axis(p.width, p.margin_left, p.margin_right) ||
+		   !valid_page_axis(p.height, p.margin_top, p.margin_bottom) {
+			return {}, .InvalidArgument
+		}
+		builder := strings.builder_from_bytes(page[:len(page)-1])
+		format := json.Marshal_Options{spec = .JSON}
+		if json.marshal_to_builder(&builder, p, &format) != nil { return {}, .Failed }
+		options = cstring(&page[0])
+	}
+	destination: cstring
+	if kind != .PrintDialog {
+		value, err := strings.clone_to_cstring(path, self.allocator)
+		if err != nil { return {}, .Failed }
+		destination = value
+	}
+	defer if destination != nil { delete(destination, self.allocator) }
+	token: u64
+	if document != 0 {
+		status = core_status(s.electrobunStartWebviewOutputForDocument(webview_id, document, u32(kind), destination, options, wake, &token))
+	} else {
+		status = core_status(s.electrobunStartWebviewOutput(webview_id, u32(kind), destination, options, wake, &token))
+	}
+	if status != .Ok { return {}, status }
+	if token == 0 { return {}, .Failed }
+	return {webview_id, token}, .Ok
+}
+
+@(private = "file")
+webview_output_command :: proc(command: WebviewOutputCommandFn, handle: WebviewOutputHandle) -> CoreStatus {
+	if command == nil { return .Unavailable }
+	if handle.webview_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(command(handle.webview_id, handle.token))
+}
+
+// Repeatable. WouldBlock indicates pending.
+readWebviewOutput :: proc(self: ^Core, handle: WebviewOutputHandle) -> CoreStatus {
+	return webview_output_command(self.symbols.electrobunReadWebviewOutput, handle)
+}
+
+// Best effort. Cancellation cannot retract completed output or submitted print.
+cancelWebviewOutput :: proc(self: ^Core, handle: WebviewOutputHandle) -> CoreStatus {
+	return webview_output_command(self.symbols.electrobunCancelWebviewOutput, handle)
+}
+
+// Release every terminal result and keep the wake alive until then.
+releaseWebviewOutput :: proc(self: ^Core, handle: WebviewOutputHandle) -> CoreStatus {
+	return webview_output_command(self.symbols.electrobunReleaseWebviewOutput, handle)
+}
+
+SaveAsOptions :: struct {
+	folder: string, // Absolute starting folder or empty for the platform default.
+	filename: string,
+	extensions: []string, // Hints such as {"txt", "tar.gz"}, without leading dots.
+}
+
+SaveAsHandle :: struct {
+	window_id: u32,
+	token: u64,
+}
+
+SAVE_AS_PATH_LIMIT :: FILE_PATH_LIMIT
+
+hasSaveAsBindings :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunSaveAs != nil && s.electrobunReadSaveAs != nil &&
+	       s.electrobunCancelSaveAs != nil && s.electrobunReleaseSaveAs != nil
+}
+
+// Start a window-owned native panel without waiting for user input. Only one
+// panel per window, including unread results. An optional permanent C wake
+// callback may run on any thread, even before saveAs returns. Only enqueue
+// the token there, then read on the app thread. Without a callback, check
+// readiness from existing events. A destroyed window may never signal.
+saveAs :: proc(self: ^Core, window_id: u32, options: SaveAsOptions = {}, wake: SaveAsWakeHandler = nil) -> (handle: SaveAsHandle, status: CoreStatus) {
+	if !hasSaveAsBindings(self) { return {}, .Unavailable }
+	if window_id == 0 { return {}, .InvalidHandle }
+	if !valid_launch_text(options.folder, SAVE_AS_PATH_LIMIT) ||
+	   (len(options.folder) != 0 && !filepath.is_abs(options.folder)) ||
+	   !valid_launch_text(options.filename, 255) || options.filename == "." || options.filename == ".." ||
+	   len(options.extensions) > 32 {
+		return {}, .InvalidArgument
+	}
+	for c in options.filename {
+		if c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' { return {}, .InvalidArgument }
+	}
+
+	// At most 32 x (63 bytes plus separator), including the final NUL.
+	hints: [2048]u8
+	used := 0
+	for ext, i in options.extensions {
+		if len(ext) == 0 || len(ext) > 63 { return {}, .InvalidArgument }
+		if i != 0 { hints[used] = ','; used += 1 }
+		dot := true
+		for c in ext {
+			switch c {
+			case 'a'..='z', 'A'..='Z', '0'..='9', '+', '-', '_': dot = false
+			case '.':
+				if dot { return {}, .InvalidArgument }
+				dot = true
+			case: return {}, .InvalidArgument
+			}
+		}
+		if dot { return {}, .InvalidArgument }
+		used += copy(hints[used:], ext)
+	}
+
+	folder, alloc_err := strings.clone_to_cstring(options.folder, self.allocator)
+	if alloc_err != nil { return {}, .Failed }
+	defer delete(folder, self.allocator)
+	name: [256]u8
+	copy(name[:], options.filename)
+	token: u64
+	status = core_status(self.symbols.electrobunSaveAs(window_id, folder, cstring(&name[0]), cstring(&hints[0]), wake, &token))
+	if status != .Ok { return {}, status }
+	if token == 0 { return {}, .Failed }
+	return {window_id, token}, .Ok
+}
+
+// Nonblocking and repeatable. Pass nil to query length. BufferTooSmall
+// returns the required capacity. Only Ok grants a UTF-8 path in dst[:n]
+// without a terminator. WouldBlock means pending. Cancelled is terminal.
+readSaveAs :: proc(self: ^Core, handle: SaveAsHandle, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadSaveAs
+	if read == nil { return 0, .Unavailable }
+	if handle.window_id == 0 || handle.token == 0 { return 0, .InvalidHandle }
+	size: u32
+	capacity := min(len(dst), SAVE_AS_PATH_LIMIT)
+	status = core_status(read(handle.window_id, handle.token, raw_data(dst), u32(capacity), &size))
+	return file_path_result(status, dst, size)
+}
+
+// Cancellation is idempotent. A previously selected result wins the race.
+cancelSaveAs :: proc(self: ^Core, handle: SaveAsHandle) -> CoreStatus {
+	cancel := self.symbols.electrobunCancelSaveAs
+	if cancel == nil { return .Unavailable }
+	if handle.window_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(cancel(handle.window_id, handle.token))
+}
+
+// Release terminal results before coreClose. To abandon, cancel then release.
+// Pending requests return WouldBlock. Window destruction invalidates handles.
+releaseSaveAs :: proc(self: ^Core, handle: SaveAsHandle) -> CoreStatus {
+	release := self.symbols.electrobunReleaseSaveAs
+	if release == nil { return .Unavailable }
+	if handle.window_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(release(handle.window_id, handle.token))
 }
 
 // Returns the raw JSON array payload used by the native C ABI.
@@ -2660,6 +4185,540 @@ showMessageBox :: proc(self: ^Core, options: MessageBoxOptions) -> (response: c.
 	)
 	ensure_last_call_succeeded(self) or_return
 	return response, .None
+}
+
+// These flags describe the native implementation, not OS permission.
+notificationCapabilities :: proc(self: ^Core) -> NotificationCapabilities {
+	if self.symbols.notificationCapabilities == nil { return {} }
+	flags := self.symbols.notificationCapabilities()
+	return {
+		click_events = flags & 1 != 0 && self.symbols.setNotificationHandler != nil,
+		foreground_presentation = flags & 2 != 0 && self.symbols.showNotificationWithOptions != nil,
+	}
+}
+
+// Register and close on the application thread. The process has one listener.
+// Track its registration so closing a superseded Core leaves the new one alone.
+@(private = "file")
+notification_generation: u64
+
+// The second parameter is borrowed JSON {id, data?, actionIdentifier} valid
+// until the C callback returns. The first parameter is reserved (always zero).
+// Pass nil to detach. Already executing callbacks may finish after detachment.
+setNotificationHandler :: proc(self: ^Core, handler: NotificationHandler) -> Error {
+	if self.symbols.setNotificationHandler == nil { return .MissingCoreSymbol }
+	if !self.symbols.setNotificationHandler(handler) { return .ElectrobunCoreFailure }
+	notification_generation += 1
+	self.notification_registration = handler != nil ? notification_generation : 0
+	return .None
+}
+
+@(private = "file")
+release_notification_handler :: proc(self: ^Core) {
+	if self.notification_registration != 0 && self.notification_registration == notification_generation {
+		setNotificationHandler(self, nil)
+	}
+}
+
+@(private = "file")
+valid_notification_data :: proc(value: json.Value, remaining: ^int, depth := 0) -> bool {
+	// Bound nesting before marshalling, including caller-created cycles.
+	if depth > 64 || remaining^ <= 0 { return false }
+	remaining^ -= 1
+	switch v in value {
+	case json.Array:
+		for child in v {
+			if !valid_notification_data(child, remaining, depth + 1) { return false }
+		}
+	case json.Object:
+		for _, child in v {
+			if !valid_notification_data(child, remaining, depth + 1) { return false }
+		}
+	case json.Float: return !math.is_nan(v) && !math.is_inf(v)
+	case json.String: return len(v) <= 64 * 1024
+	case json.Integer, json.Boolean, json.Null, nil:
+	}
+	return true
+}
+
+showNotificationWithOptions :: proc(self: ^Core, options: InteractiveNotificationOptions) -> Error {
+	if self.symbols.showNotificationWithOptions == nil { return .MissingCoreSymbol }
+	MAX_BYTES :: 64 * 1024
+	remaining := int(MAX_BYTES)
+	if len(options.id) < 1 || len(options.id) > 256 ||
+	   len(options.title) + len(options.body) + len(options.subtitle) > MAX_BYTES ||
+	   !valid_notification_data(options.data, &remaining) {
+		return .InvalidNotification
+	}
+	// Encode directly into the wire buffer, including room for the C terminator.
+	storage, alloc_err := make([]byte, MAX_BYTES + 1, self.allocator)
+	if alloc_err != nil { return .AllocationFailed }
+	defer delete(storage, self.allocator)
+	builder := strings.builder_from_bytes(storage[:MAX_BYTES])
+	format := json.Marshal_Options{spec = .JSON}
+	if json.marshal_to_builder(&builder, options, &format) != nil { return .InvalidNotification }
+	storage[len(builder.buf)] = 0
+	if !self.symbols.showNotificationWithOptions(cstring(raw_data(storage))) { return .ElectrobunCoreFailure }
+	return .None
+}
+
+// Trusted host only. The store identity comes from the packaged application.
+// These synchronous operations belong on a worker. Join it before coreClose.
+// Keep service statuses separate from CoreStatus and never log native errors.
+SecretStatus :: enum u32 {
+	Ok = 0,
+	Unavailable = 1,
+	Denied = 2,
+	Cancelled = 3,
+	Failed = 4,
+	InvalidArgument = 5,
+	WouldBlock = 8,
+	NotFound = 10,
+	Locked = 11,
+}
+
+SECRET_VALUE_LIMIT :: 2048
+
+@(private)
+SecretFn :: proc "c" (u32, [^]u8, u32, [^]u8, u32, ^u32) -> u32
+
+@(private)
+SecretOp :: enum u32 { Get = 1, Set = 2, Delete = 3 }
+
+// Resolve only for a store operation. No mutable lazy cache shared by workers.
+@(private = "file")
+secret_symbol :: proc(self: ^Core) -> SecretFn {
+	if self.symbols.__handle == nil { return nil }
+	address, found := dynlib.symbol_address(self.symbols.__handle, "electrobunSecret", context.allocator)
+	if !found { return nil }
+	return SecretFn(address)
+}
+
+@(private)
+secret_call :: proc(call: SecretFn, op: SecretOp, key: string, data: []u8) -> (n: int, status: SecretStatus) {
+	if call == nil { return 0, .Unavailable }
+	if len(key) == 0 || !valid_launch_text(key, 256) { return 0, .InvalidArgument }
+	switch op {
+	case .Get:
+		if len(data) != SECRET_VALUE_LIMIT { return 0, .InvalidArgument }
+	case .Set:
+		if len(data) == 0 || len(data) > SECRET_VALUE_LIMIT { return 0, .InvalidArgument }
+	case .Delete:
+		if raw_data(data) != nil || len(data) != 0 { return 0, .InvalidArgument }
+	}
+	if len(data) > 0 {
+		k, d := uintptr(raw_data(key)), uintptr(raw_data(data))
+		if k < d + uintptr(len(data)) && d < k + uintptr(len(key)) { return 0, .InvalidArgument }
+	}
+	used: u32
+	code := call(u32(op), raw_data(key), u32(len(key)), raw_data(data), u32(len(data)), &used)
+	switch code {
+	case 0:
+		if op == .Get {
+			if used == 0 || used > SECRET_VALUE_LIMIT { return 0, .Failed }
+			return int(used), .Ok
+		}
+		if used != 0 { return 0, .Failed }
+		return 0, .Ok
+	case 1, 2, 3, 4, 5, 8, 10, 11:
+		return 0, SecretStatus(code)
+	case: return 0, .Failed
+	}
+}
+
+@(private)
+secret_get :: proc(call: SecretFn, key: string, allocator: runtime.Allocator) -> ([]u8, SecretStatus) {
+	scratch: [SECRET_VALUE_LIMIT]u8
+	defer mem.zero_explicit(&scratch, len(scratch))
+	n, status := secret_call(call, .Get, key, scratch[:])
+	if status != .Ok { return nil, status }
+	value, err := make([]u8, n, allocator)
+	if err != nil { return nil, .Failed }
+	copy(value, scratch[:n])
+	return value, .Ok
+}
+
+// Worker only. The returned binary bytes are owned by the caller. Wipe and
+// release them with freeSecret using the same allocator immediately after use.
+getSecret :: proc(self: ^Core, key: string, allocator := context.allocator) -> ([]u8, SecretStatus) {
+	return secret_get(secret_symbol(self), key, allocator)
+}
+
+freeSecret :: proc(value: []u8, allocator := context.allocator) {
+	if len(value) == 0 { return }
+	mem.zero_explicit(raw_data(value), len(value))
+	delete(value, allocator)
+}
+
+// Worker only. The input is borrowed. Wipe your own buffer after use.
+setSecret :: proc(self: ^Core, key: string, value: []u8) -> SecretStatus {
+	_, status := secret_call(secret_symbol(self), .Set, key, value)
+	return status
+}
+
+// Worker only. NotFound distinguishes an absent key from a successful delete.
+deleteSecret :: proc(self: ^Core, key: string) -> SecretStatus {
+	_, status := secret_call(secret_symbol(self), .Delete, key, nil)
+	return status
+}
+
+ImageBytesSink :: proc "c" (user: rawptr, bytes: [^]u8, size: u32) -> u32
+
+// Trusted host only. Resolve once on first use. The table borrows Core and
+// must not outlive it. Serialize calls with tray mutations. Perform expensive
+// image operations off the UI thread. All handles are immutable and owned
+// individually, including transformed variants. Defer imageRelease on success.
+ImageAPI :: struct {
+	electrobunImageCreate: proc "c" ([^]u8, u32, u32, u32, u32, ^u32) -> u32,
+	electrobunImageDecode: proc "c" ([^]u8, u32, u32, u32, ^u32) -> u32,
+	electrobunImageInfo: proc "c" (u32, [^]u32) -> u32,
+	electrobunImageTransform: proc "c" (u32, u32, u32, u32, u32, u32, ^u32) -> u32,
+	electrobunImageCopyTo: proc "c" (u32, u32, u32, rawptr, ImageBytesSink) -> u32,
+	electrobunImageCopy: proc "c" (u32, u32, u32, [^]u8, u32, ^u32) -> u32,
+	electrobunImageRelease: proc "c" (u32) -> u32,
+	electrobunSetTrayNativeImage: proc "c" (u32, u32) -> u32,
+	electrobunWriteClipboardImage: proc "c" (u32) -> u32,
+}
+ImageHandle :: distinct u32
+ImageFormat :: enum u32 { RGBA = 1, PNG = 2, JPEG = 3 }
+ImageInfo :: struct {
+	width, height: u32, // Physical pixels.
+	scale: u32, // Thousandths. 1000 means 1x.
+}
+
+loadImageAPI :: proc(self: ^Core) -> (api: ImageAPI, status: CoreStatus) {
+	if self.symbols.__handle == nil { return {}, .Unavailable }
+	for field in reflect.struct_fields_zipped(ImageAPI) {
+		address, found := dynlib.symbol_address(self.symbols.__handle, field.name, context.allocator)
+		if found { (^rawptr)(uintptr(&api) + field.offset)^ = address }
+	}
+	if api.electrobunImageRelease == nil { return {}, .Unavailable }
+	return api, .Ok
+}
+
+@(private = "file")
+valid_image_dimensions :: proc(w, h: u32) -> bool {
+	return w > 0 && w <= 8192 && h > 0 && h <= 8192 && w*h <= 16777216
+}
+
+@(private = "file")
+image_result :: proc(code, raw: u32) -> (ImageHandle, CoreStatus) {
+	status := core_status(code)
+	if status != .Ok { return 0, status }
+	if raw == 0 { return 0, .Failed }
+	return ImageHandle(raw), .Ok
+}
+
+// Tight, top-down, unpremultiplied RGBA8. The input is borrowed for this call.
+imageCreate :: proc(api: ^ImageAPI, rgba: []u8, width, height: u32, scale: u32 = 1000) -> (ImageHandle, CoreStatus) {
+	create := api.electrobunImageCreate
+	if create == nil || api.electrobunImageRelease == nil { return 0, .Unavailable }
+	if !valid_image_dimensions(width, height) || len(rgba) != int(width*height*4) ||
+	   scale == 0 || scale > 16000 { return 0, .InvalidArgument }
+	raw: u32
+	code := create(raw_data(rgba), u32(len(rgba)), width, height, scale, &raw)
+	return image_result(code, raw)
+}
+
+// PNG or JPEG. A positive max_edge requests a proportional thumbnail without enlargement.
+imageDecode :: proc(api: ^ImageAPI, encoded: []u8, max_edge: u32 = 0, scale: u32 = 1000) -> (ImageHandle, CoreStatus) {
+	decode := api.electrobunImageDecode
+	if decode == nil || api.electrobunImageRelease == nil { return 0, .Unavailable }
+	if len(encoded) == 0 || len(encoded) > 32 << 20 || max_edge > 8192 || scale == 0 || scale > 16000 {
+		return 0, .InvalidArgument
+	}
+	raw: u32
+	code := decode(raw_data(encoded), u32(len(encoded)), max_edge, scale, &raw)
+	return image_result(code, raw)
+}
+
+imageInfo :: proc(api: ^ImageAPI, image: ImageHandle) -> (info: ImageInfo, status: CoreStatus) {
+	get := api.electrobunImageInfo
+	if get == nil { return {}, .Unavailable }
+	if image == 0 { return {}, .InvalidHandle }
+	data: [3]u32
+	status = core_status(get(u32(image), raw_data(data[:])))
+	if status != .Ok { return {}, status }
+	if !valid_image_dimensions(data[0], data[1]) || data[2] == 0 || data[2] > 16000 { return {}, .Failed }
+	return {data[0], data[1], data[2]}, .Ok
+}
+
+@(private = "file")
+image_transform :: proc(api: ^ImageAPI, image: ImageHandle, op, x, y, w, h: u32) -> (ImageHandle, CoreStatus) {
+	transform := api.electrobunImageTransform
+	if transform == nil || api.electrobunImageRelease == nil { return 0, .Unavailable }
+	if image == 0 { return 0, .InvalidHandle }
+	if op == 3 {
+		if w == 0 || w > 16000 { return 0, .InvalidArgument }
+	} else if !valid_image_dimensions(w, h) || x > 8192-w || y > 8192-h {
+		return 0, .InvalidArgument
+	}
+	raw: u32
+	code := transform(u32(image), op, x, y, w, h, &raw)
+	return image_result(code, raw)
+}
+
+imageResize :: proc(api: ^ImageAPI, image: ImageHandle, width, height: u32) -> (ImageHandle, CoreStatus) {
+	return image_transform(api, image, 1, 0, 0, width, height)
+}
+
+imageCrop :: proc(api: ^ImageAPI, image: ImageHandle, x, y, width, height: u32) -> (ImageHandle, CoreStatus) {
+	return image_transform(api, image, 2, x, y, width, height)
+}
+
+// Resample to preserve logical size at the new scale.
+imageScaleVariant :: proc(api: ^ImageAPI, image: ImageHandle, scale: u32) -> (ImageHandle, CoreStatus) {
+	return image_transform(api, image, 3, 0, 0, scale, 0)
+}
+
+// A nil buffer probes size. On BufferTooSmall retry with n bytes. On Ok
+// dst[:n] contains the result. JPEG requires quality 1..100 and uses a white
+// matte. RGBA and PNG require zero quality and preserve alpha.
+imageCopy :: proc(api: ^ImageAPI, image: ImageHandle, format: ImageFormat, dst: []u8, quality: u32 = 0) -> (n: int, status: CoreStatus) {
+	read := api.electrobunImageCopy
+	if read == nil { return 0, .Unavailable }
+	if image == 0 { return 0, .InvalidHandle }
+	limit := image_copy_limit(format, quality)
+	if limit == 0 { return 0, .InvalidArgument }
+	capacity := min(len(dst), limit)
+	size: u32
+	status = core_status(read(u32(image), u32(format), quality, raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || int(size) > limit || (format == .RGBA && size % 4 != 0) ||
+	   (status == .Ok) != (int(size) <= capacity) { return 0, .Failed }
+	return int(size), status
+}
+
+@(private = "file")
+image_copy_limit :: proc(format: ImageFormat, quality: u32) -> int {
+	switch format {
+	case .RGBA: if quality == 0 { return 64 << 20 }
+	case .PNG: if quality == 0 { return 32 << 20 }
+	case .JPEG: if quality >= 1 && quality <= 100 { return 32 << 20 }
+	}
+	return 0
+}
+
+@(private = "file")
+ImageCopyState :: struct {
+	caller: runtime.Context,
+	allocator: runtime.Allocator,
+	limit: int,
+	data: []u8,
+	called, valid: bool,
+}
+
+// Core lends the bytes only for this synchronous call. Each invocation has
+// its own state, so nested calls cannot replace another operation's buffer.
+@(private = "file")
+image_bytes_sink :: proc "c" (user: rawptr, bytes: [^]u8, size: u32) -> u32 {
+	state := (^ImageCopyState)(user)
+	if state == nil { return u32(CoreStatus.Failed) }
+	state.valid = false
+	if state.called { return u32(CoreStatus.Failed) }
+	state.called = true
+	if bytes == nil || size == 0 || size > u32(state.limit) { return u32(CoreStatus.Failed) }
+	context = state.caller
+	buffer, err := mem.alloc_bytes_non_zeroed(int(size), allocator=state.allocator)
+	if err != nil || buffer == nil { return u32(CoreStatus.Failed) }
+	copy(buffer, bytes[:size])
+	state.data = buffer
+	state.valid = true
+	return u32(CoreStatus.Ok)
+}
+
+// Caller owns the returned bytes. Use delete(data, allocator). PNG and
+// JPEG encode only once when Core supplies the synchronous sink. Raw RGBA
+// and older libraries keep the caller-buffer path. No retries after a codec
+// or sink error. Only a legacy short buffer can retry with a larger size.
+imageCopyAlloc :: proc(api: ^ImageAPI, image: ImageHandle, format: ImageFormat, quality: u32 = 0, allocator := context.allocator) -> ([]u8, CoreStatus) {
+	limit := image_copy_limit(format, quality)
+	if limit == 0 { return nil, .InvalidArgument }
+	if image == 0 { return nil, .InvalidHandle }
+	if emit := api.electrobunImageCopyTo; emit != nil && format != .RGBA {
+		state := ImageCopyState{caller=context, allocator=allocator, limit=limit}
+		status := core_status(emit(u32(image), u32(format), quality, &state, image_bytes_sink))
+		if status != .Ok || !state.valid {
+			if state.data != nil { delete(state.data, allocator) }
+			return nil, .Failed if status == .Ok else status
+		}
+		return state.data, .Ok
+	}
+
+	size, probe := imageCopy(api, image, format, nil, quality)
+	if probe != .BufferTooSmall { return nil, probe }
+	for _ in 0..<3 {
+		buffer, err := mem.alloc_bytes_non_zeroed(size, allocator=allocator)
+		if err != nil || buffer == nil { return nil, .Failed }
+		n, read := imageCopy(api, image, format, buffer, quality)
+		if read == .Ok && n == size { return buffer, .Ok }
+		defer delete(buffer, allocator)
+		if read == .BufferTooSmall { size = n; continue }
+		if read != .Ok { return nil, read }
+		// Preserve the correct allocation size for delete on a shorter encode.
+		exact, alloc_err := mem.alloc_bytes_non_zeroed(n, allocator=allocator)
+		if alloc_err != nil || exact == nil { return nil, .Failed }
+		copy(exact, buffer[:n])
+		return exact, .Ok
+	}
+	return nil, .WouldBlock
+}
+
+imageRelease :: proc(api: ^ImageAPI, image: ImageHandle) -> CoreStatus {
+	if api.electrobunImageRelease == nil { return .Unavailable }
+	if image == 0 { return .InvalidHandle }
+	return core_status(api.electrobunImageRelease(u32(image)))
+}
+
+// On success the tray retains its own reference. Release the caller's handle as usual.
+setTrayNativeImage :: proc(api: ^ImageAPI, tray_id: u32, image: ImageHandle) -> CoreStatus {
+	if api.electrobunSetTrayNativeImage == nil { return .Unavailable }
+	if image == 0 || tray_id == 0 { return .InvalidHandle }
+	return core_status(api.electrobunSetTrayNativeImage(tray_id, u32(image)))
+}
+
+// Publish PNG only. For a multi-format write, copy PNG and use writeClipboard.
+writeClipboardImage :: proc(api: ^ImageAPI, image: ImageHandle) -> CoreStatus {
+	if api.electrobunWriteClipboardImage == nil { return .Unavailable }
+	if image == 0 { return .InvalidHandle }
+	return core_status(api.electrobunWriteClipboardImage(u32(image)))
+}
+
+// Trusted host access only. Select exactly one format per read. Files are
+// returned as a UTF-8 JSON array of absolute paths, never read implicitly.
+ClipboardFormat :: enum u32 { Text = 1, HTML = 2, PNG = 4, Files = 8 }
+ClipboardContent :: struct {
+	text: Maybe(string), // Empty string is explicit text, nil omits the format.
+	html: Maybe(string), // Requires an explicit text fallback.
+	png: []u8,
+	files: []string,
+}
+
+@(private = "file")
+clipboard_limit :: proc(format: ClipboardFormat) -> int {
+	switch format {
+	case .Text, .HTML: return 4 << 20
+	case .PNG: return 32 << 20
+	case .Files: return 6 << 20
+	}
+	return 0
+}
+
+// Submit one publication. Core validates PNG structure and pixel limits
+// before publishing. Never replace an unsupported combination piecemeal.
+writeClipboard :: proc(self: ^Core, content: ClipboardContent) -> CoreStatus {
+	write := self.symbols.electrobunWriteClipboard
+	if write == nil { return .Unavailable }
+	text, has_text := content.text.?
+	html, has_html := content.html.?
+	if (!has_text && (has_html || (len(content.png) == 0 && len(content.files) == 0))) ||
+	   !valid_launch_text(text, clipboard_limit(.Text)) || !valid_launch_text(html, clipboard_limit(.HTML)) ||
+	   len(content.png) > clipboard_limit(.PNG) ||
+	   (len(content.png) != 0 && !strings.has_prefix(string(content.png), PNG_SIGNATURE)) {
+		return .InvalidArgument
+	}
+	paths: PackedFilePaths
+	files: [^]cstring
+	if len(content.files) != 0 {
+		status := pack_file_paths(self, content.files, &paths)
+		if status != .Ok { return status }
+		files = raw_data(paths.ptrs[:])
+	}
+	defer if paths.owned != nil { delete(paths.owned, self.allocator) }
+	text_z, html_z: cstring
+	if has_text {
+		value, err := strings.clone_to_cstring(text, self.allocator)
+		if err != nil { return .Failed }
+		text_z = value
+	}
+	defer if has_text { delete(text_z, self.allocator) }
+	if has_html {
+		value, err := strings.clone_to_cstring(html, self.allocator)
+		if err != nil { return .Failed }
+		html_z = value
+	}
+	defer if has_html { delete(html_z, self.allocator) }
+	png: [^]u8
+	if len(content.png) != 0 { png = raw_data(content.png) }
+	return core_status(write(text_z, html_z, png, u32(len(content.png)), files, u32(len(content.files))))
+}
+
+// Pass nil to probe. BufferTooSmall reports the required size without
+// changing dst. On Ok dst[:n] holds this call's snapshot with no terminator.
+// Empty text is Ok, an absent format is Unavailable.
+readClipboard :: proc(self: ^Core, format: ClipboardFormat, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadClipboard
+	if read == nil { return 0, .Unavailable }
+	limit := clipboard_limit(format)
+	if limit == 0 { return 0, .InvalidArgument }
+	capacity := min(len(dst), limit)
+	size: u32
+	status = core_status(read(u32(format), raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size > u32(limit) || (status == .Ok) != (int(size) <= capacity) { return 0, .Failed }
+	if status == .Ok {
+		data := string(dst[:size])
+		if format == .PNG {
+			if !strings.has_prefix(data, PNG_SIGNATURE) { return 0, .Failed }
+		} else if !valid_launch_text(data, limit) || (format == .Files && size == 0) {
+			return 0, .Failed
+		}
+	}
+	return int(size), status
+}
+
+// Retry at most three copies if another application grows the clipboard.
+// The caller owns nonempty bytes and releases them with delete(data, core.allocator).
+readClipboardAlloc :: proc(self: ^Core, format: ClipboardFormat) -> (data: []u8, status: CoreStatus) {
+	size, probe := readClipboard(self, format, nil)
+	if probe != .BufferTooSmall { return nil, probe }
+	for _ in 0..<3 {
+		buffer, alloc_err := make([]u8, size, self.allocator)
+		if alloc_err != nil { return nil, .Failed }
+		n, read := readClipboard(self, format, buffer)
+		if read == .Ok && n == len(buffer) { return buffer, .Ok }
+		defer delete(buffer, self.allocator)
+		if read == .BufferTooSmall { size = n; continue }
+		if read != .Ok || n == 0 { return nil, read }
+		// A smaller snapshot needs its exact allocation length for delete().
+		exact, err := make([]u8, n, self.allocator)
+		if err != nil { return nil, .Failed }
+		copy(exact, buffer[:n])
+		return exact, .Ok
+	}
+	return nil, .WouldBlock
+}
+
+CLIPBOARD_PNG_LIMIT :: 16 << 20
+@(private = "file")
+PNG_SIGNATURE :: "\x89PNG\r\n\x1a\n"
+
+// No image returns (nil, .None). Caller owns non-nil bytes and must call
+// delete(png, core.allocator). Core frees the native wrapper's allocation.
+clipboardReadPNG :: proc(self: ^Core) -> ([]u8, Error) {
+	read := self.symbols.clipboardCopyPNG
+	if read == nil { return nil, .MissingCoreSymbol }
+	size := read(nil, 0)
+	if size == 0 { return nil, .None }
+	if size < len(PNG_SIGNATURE) || size > CLIPBOARD_PNG_LIMIT { return nil, .InvalidPNG }
+	png, alloc_err := make([]u8, int(size), self.allocator)
+	if alloc_err != nil { return nil, .AllocationFailed }
+	// Another application can replace the clipboard between these calls.
+	if read(raw_data(png), size) != size || !strings.has_prefix(string(png), PNG_SIGNATURE) {
+		delete(png, self.allocator)
+		return nil, .InvalidPNG
+	}
+	return png, .None
+}
+
+// Accept PNG bytes only. The native void API confirms dispatch, not OS delivery.
+clipboardWritePNG :: proc(self: ^Core, png: []u8) -> Error {
+	if self.symbols.clipboardWriteImage == nil { return .MissingCoreSymbol }
+	if len(png) > CLIPBOARD_PNG_LIMIT || !strings.has_prefix(string(png), PNG_SIGNATURE) {
+		return .InvalidPNG
+	}
+	self.symbols.clipboardWriteImage(raw_data(png), u64(len(png)))
+	return ensure_last_call_succeeded(self)
 }
 
 showNotification :: proc(self: ^Core, options: NotificationOptions) -> Error {
@@ -2772,6 +4831,90 @@ sessionClearCookies :: proc(self: ^Core, partition: string) -> Error {
 	return ensure_last_call_succeeded(self)
 }
 
+SessionNetworkAction :: enum { observe, block, setHeader }
+SessionNetworkRule :: struct {
+	origin: string, // Exact canonical HTTP(S) origin.
+	method: string `json:"method,omitempty"`, // Optional uppercase HTTP method.
+	action: SessionNetworkAction,
+	name: string `json:"name,omitempty"`,
+	value: string `json:"value,omitempty"`,
+}
+SessionNetworkConfig :: struct {
+	proxy: string `json:"proxy,omitempty"`, // http://host:port without credentials.
+	rules: []SessionNetworkRule `json:"rules,omitempty"`,
+}
+SessionNetworkSnapshot :: struct {
+	count: int,
+	// First count entries in rule order. nil is unavailable, distinct from zero.
+	matches: [64]Maybe(u64),
+}
+
+// Configure once before any session or view use. Supply a dedicated native
+// partition such as persist:editor. Rules are ordered, first match wins.
+// Core validates partition, proxy, exact origins and methods. Never retry
+// with unfiltered networking when the requested combination is unsupported.
+configureSessionNetwork :: proc(self: ^Core, partition: string, config: SessionNetworkConfig) -> CoreStatus {
+	configure := self.symbols.electrobunConfigureSessionNetwork
+	if configure == nil { return .Unavailable }
+	if partition == "" || !valid_launch_text(partition, 56) || !valid_launch_text(config.proxy, 280) ||
+	   len(config.rules) > 64 || (config.proxy == "" && len(config.rules) == 0) { return .InvalidArgument }
+	for rule in config.rules {
+		if rule.origin == "" || !valid_launch_text(rule.origin, 280) || !valid_launch_text(rule.method, 7) {
+			return .InvalidArgument
+		}
+		if rule.action == .setHeader {
+			if !strings.has_prefix(rule.origin, "https://") ||
+			   (rule.name != "X-Electrobun-Client" && rule.name != "X-Electrobun-Channel") ||
+			   rule.value == "" || !valid_launch_text(rule.value, 64) { return .InvalidArgument }
+		} else if rule.action > .setHeader || rule.name != "" || rule.value != "" {
+			return .InvalidArgument
+		}
+	}
+	name: [57]u8
+	copy(name[:], partition)
+	data, err := json.marshal(config, {spec=.JSON, use_enum_names=true}, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > 32768 { return .InvalidArgument }
+	wire, alloc_err := strings.clone_to_cstring(string(data), self.allocator)
+	if alloc_err != nil { return .Failed }
+	defer delete(wire, self.allocator)
+	return core_status(configure(cstring(&name[0]), wire))
+}
+
+// One bounded snapshot of cumulative counters. No URLs, request payloads,
+// cookies or raw headers are exposed.
+readSessionNetwork :: proc(self: ^Core, partition: string) -> (snapshot: SessionNetworkSnapshot, status: CoreStatus) {
+	read := self.symbols.electrobunReadSessionNetwork
+	if read == nil { return {}, .Unavailable }
+	if partition == "" || !valid_launch_text(partition, 56) { return {}, .InvalidArgument }
+	name: [57]u8
+	copy(name[:], partition)
+	data: [2048]u8
+	size: u32
+	status = core_status(read(cstring(&name[0]), raw_data(data[:]), len(data), &size))
+	if status != .Ok { return {}, status }
+	if size == 0 || size > len(data) || !valid_launch_text(string(data[:size]), len(data)) { return {}, .Failed }
+	p := json.make_parser(data[:size], .JSON, true, mem.nil_allocator())
+	if json.expect_token(&p, .Open_Brace) != .None || p.curr_token.text != `"matches"` ||
+	   json.expect_token(&p, .String) != .None || json.expect_token(&p, .Colon) != .None ||
+	   json.expect_token(&p, .Open_Bracket) != .None { return {}, .Failed }
+	for p.curr_token.kind != .Close_Bracket {
+		if snapshot.count >= len(snapshot.matches) { return {}, .Failed }
+		if snapshot.count != 0 && json.expect_token(&p, .Comma) != .None { return {}, .Failed }
+		if p.curr_token.kind != .Null {
+			value, valid := host_record_integer(p.curr_token)
+			if !valid || value < 0 || value > (1 << 53) - 1 { return {}, .Failed }
+			snapshot.matches[snapshot.count] = u64(value)
+		}
+		snapshot.count += 1
+		json.advance_token(&p)
+	}
+	if json.expect_token(&p, .Close_Bracket) != .None || json.expect_token(&p, .Close_Brace) != .None ||
+	   p.curr_token.kind != .EOF { return {}, .Failed }
+	return
+}
+
 sessionClearStorageData :: proc(self: ^Core, partition: string, storage_types_json: string) -> Error {
 	partition_z := dupe_cstring(self, partition)
 	defer delete(partition_z, self.allocator)
@@ -2779,6 +4922,656 @@ sessionClearStorageData :: proc(self: ^Core, partition: string, storage_types_js
 	defer delete(storage_types_json_z, self.allocator)
 	self.symbols.sessionClearStorageData(partition_z, storage_types_json_z)
 	return ensure_last_call_succeeded(self)
+}
+
+// An opt-in process claim. argv contains only application arguments, including
+// a literal "--" when present. Omit cwd to use the original launcher directory.
+InstanceOptions :: struct {
+	identifier: string,
+	channel:    string,
+	profile:    string `json:"profile,omitempty"`,
+	argv:       []string,
+	cwd:        string `json:"cwd,omitempty"`,
+}
+
+@(private = "file")
+LAUNCH_JSON_LIMIT :: 1024 * 1024
+
+@(private = "file")
+valid_launch_text :: proc(value: string, limit: int) -> bool {
+	return len(value) <= limit && !strings.contains(value, "\x00") && utf8.valid_string(value)
+}
+
+LoginItemState :: enum u32 {
+	Disabled,
+	Enabled,
+	RequiresApproval,
+	NotFound,
+}
+
+// The state is meaningful only on Ok, or Denied with RequiresApproval.
+@(private = "file")
+login_item_result :: proc(code, state: u32) -> (LoginItemState, CoreStatus) {
+	status := core_status(code)
+	if status == .Denied && state == u32(LoginItemState.RequiresApproval) {
+		return .RequiresApproval, status
+	}
+	if status != .Ok { return .Disabled, status }
+	if state > u32(LoginItemState.NotFound) { return .Disabled, .Failed }
+	return LoginItemState(state), .Ok
+}
+
+getLoginItem :: proc(self: ^Core) -> (state: LoginItemState, status: CoreStatus) {
+	get := self.symbols.electrobunGetLoginItem
+	if get == nil { return .Disabled, .Unavailable }
+	raw := max(u32)
+	code := get(&raw)
+	return login_item_result(code, raw)
+}
+
+setLoginItem :: proc(self: ^Core, enabled: bool) -> (state: LoginItemState, status: CoreStatus) {
+	set := self.symbols.electrobunSetLoginItem
+	if set == nil { return .Disabled, .Unavailable }
+	raw := max(u32)
+	code := set(enabled, &raw)
+	return login_item_result(code, raw)
+}
+
+// Supply the same application policy as for ordinary quit or updater approval.
+// The void quit-requested trampoline can itself stop the loop, so cannot be
+// used as a veto predicate. Keep Core open throughout the callback. Arguments
+// exclude the executable. Core alone handles shutdown after a successful launch.
+relaunch :: proc(self: ^Core, args: []string, before_quit: proc() -> bool) -> CoreStatus {
+	launch := self.symbols.electrobunRelaunchApproved
+	if launch == nil { return .Unavailable }
+	if before_quit == nil || len(args) > 4096 { return .InvalidArgument }
+	limit :: 64 * 1024
+	remaining := limit
+	for arg in args {
+		if !valid_launch_text(arg, remaining) { return .InvalidArgument }
+		remaining -= len(arg)
+	}
+	data, err := json.marshal(args, {spec = .JSON}, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > limit { return .InvalidArgument }
+	if !before_quit() { return .Cancelled }
+	return core_status(launch(raw_data(data), u32(len(data))))
+}
+
+// Claim before creating windows. On Ok only, true means primary and false
+// means a secondary launch was accepted. The caller chooses whether to exit.
+// Core owns the listener until approved shutdown or coreClose.
+claimInstance :: proc(self: ^Core, options: InstanceOptions) -> (primary: bool, status: CoreStatus) {
+	claim := self.symbols.electrobunClaimInstance
+	if claim == nil || self.symbols.electrobunReleaseInstance == nil { return false, .Unavailable }
+	if len(options.identifier) == 0 || !valid_launch_text(options.identifier, 4096) ||
+	   !valid_launch_text(options.channel, 4096) || !valid_launch_text(options.profile, 4096) ||
+	   len(options.argv) > 4096 || !valid_launch_text(options.cwd, 256 * 1024) {
+		return false, .InvalidArgument
+	}
+	remaining := 256 * 1024 - len(options.cwd)
+	for arg in options.argv {
+		if !valid_launch_text(arg, remaining) { return false, .InvalidArgument }
+		remaining -= len(arg)
+	}
+	// Size for the actual arguments instead of reserving a full MiB on a
+	// typical startup. Escaped JSON is checked before crossing the ABI.
+	data, err := json.marshal(options, {spec = .JSON}, self.allocator)
+	if err != nil { return false, .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > LAUNCH_JSON_LIMIT { return false, .InvalidArgument }
+
+	result: u32
+	status = core_status(claim(raw_data(data), u32(len(data)), &result))
+	if status != .Ok { return false, status }
+	if result > 1 { return false, .Failed }
+	if result == 1 { self.instance_primary = true }
+	return result == 1, .Ok
+}
+
+@(private = "file")
+launch_generation: u64
+
+// Register on the application thread before draining. The process-wide C
+// callback may run immediately or on a producer thread. Only schedule a drain
+// there. Never wait for the application loop or close Core in this callback.
+// Pass nil to detach and restore legacy URL handling.
+setLaunchWakeHandler :: proc(self: ^Core, handler: LaunchWakeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetLaunchWakeHandler
+	if set == nil || (handler != nil && self.symbols.electrobunReadLaunchEvent == nil) {
+		return .Unavailable
+	}
+	before := launch_generation
+	status := core_status(set(handler))
+	// A synchronous wake may already have detached or replaced the handler.
+	if status == .Ok && before == launch_generation {
+		launch_generation += 1
+		self.launch_registration = handler != nil ? launch_generation : 0
+	}
+	return status
+}
+
+// Single reader. Drain until WouldBlock. On Ok, dst[:n] holds one UTF-8 JSON
+// event without a terminator. On BufferTooSmall, n is the required size and
+// the event remains queued. Pass nil for a probe.
+readLaunchEvent :: proc(self: ^Core, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadLaunchEvent
+	if read == nil { return 0, .Unavailable }
+	if u64(len(dst)) > u64(max(u32)) { return 0, .InvalidArgument }
+	size: u32
+	status = core_status(read(raw_data(dst), u32(len(dst)), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > LAUNCH_JSON_LIMIT || (status == .Ok) != (int(size) <= len(dst)) {
+		return 0, .Failed
+	}
+	return int(size), status
+}
+
+WebviewResourceKind :: enum { Request, Writable, Cancelled }
+WebviewResourceEvent :: struct {
+	kind: WebviewResourceKind,
+	request_id: u64,
+	path, range: string, // Present only on Request. Borrow the caller's buffer.
+}
+WebviewResourceSpan :: struct { offset, length: u64 }
+WEBVIEW_RESOURCE_EVENT_LIMIT :: 32768
+WEBVIEW_RESOURCE_CHUNK_LIMIT :: 65536
+
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
+@(private = "package")
+reserved_resource_route :: proc(path: string) -> bool {
+	route :: "__electrobun_resource"
+	if strings.has_prefix(path, "/" + route + "/") { return true }
+	rest := path
+	if end := strings.index_any(rest, "?#"); end >= 0 { rest = rest[:end] }
+	depth := 0
+	reserved := false
+	for len(rest) > 0 {
+		end := strings.index_any(rest, "/\\")
+		if end < 0 { end = len(rest) }
+		part := rest[:end]
+		rest = rest[min(end + 1, len(rest)):]
+		if part == "" && depth == 0 { continue }
+		scratch: []u8
+		defer if scratch != nil { delete(scratch) }
+		if strings.contains(part, "%") {
+			buf, err := make([]u8, len(part))
+			if err != nil { return true }
+			scratch = buf
+			n := 0
+			for i := 0; i < len(part); i += 1 {
+				b := part[i]
+				if b == '%' {
+					if i + 2 >= len(part) { return false }
+					value, ok := hex.decode_sequence(part[i+1:i+3])
+					if !ok { return false }
+					b = value
+					i += 2
+				}
+				buf[n] = b
+				n += 1
+			}
+			part = string(buf[:n])
+		}
+		if part == "." { continue }
+		if part == ".." {
+			depth = max(0, depth - 1)
+			continue
+		}
+		if depth == 0 {
+			when ODIN_OS == .Windows || ODIN_OS == .Darwin {
+				part = strings.trim_right(part, " .")
+				reserved = len(part) == len(route) && strings.equal_fold(part, route)
+			} else {
+				reserved = part == route
+			}
+		}
+		depth += 1
+	}
+	return depth > 0 && reserved
+}
+
+// Trusted host streaming at views://host/__electrobun_resource/ only.
+// Select .cef and supply the usual secret_key and a sandboxed bundled URL.
+// Only the first committed document is eligible. Create a new view after
+// navigation (including reload), terminal failure or renderer loss. Core
+// verifies the exact origin and native initiator. Never retry without guards.
+// Keep wake alive until removeWebview. Only schedule a drain from wake.
+createResourceWebview :: proc(self: ^Core, options: WebviewOptions, origin: string, wake: WebviewResourceWakeHandler) -> (webview_id: u32, status: CoreStatus) {
+	s := &self.symbols
+	if s.electrobunInstallWebviewResources == nil || s.electrobunReadWebviewResourceEvent == nil ||
+	   s.electrobunBeginWebviewResourceResponse == nil || s.electrobunWriteWebviewResource == nil ||
+	   s.electrobunCancelWebviewResource == nil { return 0, .Unavailable }
+	if wake == nil || !options.allowed_protocols.views || !valid_launch_text(origin, 261) ||
+	   !strings.has_prefix(origin, "views://") || len(origin) <= 8 ||
+	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' ||
+	   reserved_resource_route(options.url[len(origin):]) {
+		return 0, .InvalidArgument
+	}
+	value: [262]u8
+	copy(value[:], origin)
+	return create_guarded_webview(self, options, s.electrobunInstallWebviewResources, cstring(&value[0]), wake)
+}
+
+// Single consumer per view. Drain until WouldBlock. Never use the decoded
+// relative path as filesystem authority. Map it to an allowed resource.
+readWebviewResourceEvent :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: WebviewResourceEvent, n: int, status: CoreStatus) {
+	n, status = read_webview_record(self.symbols.electrobunReadWebviewResourceEvent, webview_id, dst, WEBVIEW_RESOURCE_EVENT_LIMIT)
+	if status != .Ok { return {}, n, status }
+	Field :: enum { kind, requestId, path, range }
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields, allow_missing=true) { return {}, 0, .Failed }
+	id, valid := host_record_integer(fields[.requestId])
+	if !valid || id <= 0 || id > WEBVIEW_REQUEST_MAX_ID { return {}, 0, .Failed }
+	event.request_id = u64(id)
+	switch fields[.kind].text {
+	case `"request"`:
+		event.kind = .Request
+		path, path_ok := webview_string(dst[:n], fields[.path], self.allocator)
+		range, range_ok := webview_string(dst[:n], fields[.range], self.allocator)
+		if !path_ok || !range_ok || path == "" || len(path) > 4096 || len(range) > 64 { return {}, 0, .Failed }
+		event.path, event.range = path, range
+	case `"writable"`: event.kind = .Writable
+	case `"cancelled"`: event.kind = .Cancelled
+	case: return {}, 0, .Failed
+	}
+	if event.kind != .Request && (fields[.path].kind != .Invalid || fields[.range].kind != .Invalid) {
+		return {}, 0, .Failed
+	}
+	return
+}
+
+// Begin once. Core applies range semantics and returns the exact bytes to
+// produce. Zero length finishes immediately. Cancel if production fails.
+beginWebviewResourceResponse :: proc(self: ^Core, webview_id: u32, request_id: u64, code: u32, mime: string, total: u64) -> (span: WebviewResourceSpan, status: CoreStatus) {
+	begin := self.symbols.electrobunBeginWebviewResourceResponse
+	if begin == nil { return {}, .Unavailable }
+	if webview_id == 0 || request_id == 0 || request_id > WEBVIEW_REQUEST_MAX_ID { return {}, .InvalidHandle }
+	if (code != 200 && (code < 400 || code > 599 || code == 416)) || total > WEBVIEW_REQUEST_MAX_ID ||
+	   mime == "" || !valid_launch_text(mime, 127) { return {}, .InvalidArgument }
+	value: [128]u8
+	copy(value[:], mime)
+	status = core_status(begin(webview_id, request_id, code, cstring(&value[0]), total, &span.offset, &span.length))
+	if status != .Ok { return {}, status }
+	if span.offset > total || span.length > total - span.offset { return {}, .Failed }
+	return
+}
+
+// All-or-nothing. On WouldBlock keep this chunk and retry it on Writable.
+writeWebviewResource :: proc(self: ^Core, webview_id: u32, request_id: u64, chunk: []u8) -> CoreStatus {
+	write := self.symbols.electrobunWriteWebviewResource
+	if write == nil { return .Unavailable }
+	if webview_id == 0 || request_id == 0 || request_id > WEBVIEW_REQUEST_MAX_ID { return .InvalidHandle }
+	if len(chunk) == 0 || len(chunk) > WEBVIEW_RESOURCE_CHUNK_LIMIT { return .InvalidArgument }
+	return core_status(write(webview_id, request_id, raw_data(chunk), u32(len(chunk))))
+}
+
+cancelWebviewResource :: proc(self: ^Core, webview_id: u32, request_id: u64) -> CoreStatus {
+	cancel := self.symbols.electrobunCancelWebviewResource
+	if cancel == nil { return .Unavailable }
+	if webview_id == 0 || request_id == 0 || request_id > WEBVIEW_REQUEST_MAX_ID { return .InvalidHandle }
+	return core_status(cancel(webview_id, request_id))
+}
+
+WebviewGrant :: enum { camera, microphone, geolocation }
+WebviewPolicy :: struct {
+	origin: string, // Exact canonical HTTPS or views:// origin, without path.
+	methods: []string,
+	grants: []WebviewGrant,
+}
+
+WebviewRequest :: struct {
+	webview_id: u32,
+	request_id: u64,
+	document_epoch: u64,
+	origin: string,
+	method: string,
+	params_json: string,
+}
+
+WEBVIEW_REQUEST_LIMIT :: 65536
+WEBVIEW_REPLY_LIMIT :: 32768
+WEBVIEW_REQUEST_MAX_ID :: (1 << 53) - 1
+
+// Opt in from the trusted host. Use defaultWebviewOptions and supply the
+// usual 32-byte comma-separated secret_key required by createWebview. Core
+// checks the exact origin and method names. A grant still requires OS and
+// browser consent. A wake may run on a producer thread, so only schedule a
+// drain by ID there. Call removeWebview before unloading the wake handler.
+createPolicyWebview :: proc(self: ^Core, options: WebviewOptions, policy: WebviewPolicy, wake: WebviewRequestWakeHandler = nil) -> (webview_id: u32, status: CoreStatus) {
+	configure := self.symbols.electrobunConfigureWebviewPolicy
+	rpc := len(policy.methods) != 0
+	if configure == nil || (rpc && (self.symbols.electrobunReadWebviewRequest == nil || self.symbols.electrobunReplyWebviewRequest == nil)) {
+		return 0, .Unavailable
+	}
+	if !valid_launch_text(policy.origin, 280) ||
+	   policy.origin == "" || len(policy.methods) > 64 || len(policy.grants) > 3 ||
+	   (!rpc && len(policy.grants) == 0) || (rpc && wake == nil) {
+		return 0, .InvalidArgument
+	}
+	for method in policy.methods {
+		if method == "" || !valid_launch_text(method, 64) { return 0, .InvalidArgument }
+	}
+	data, err := json.marshal(policy, {spec = .JSON, use_enum_names = true}, self.allocator)
+	if err != nil { return 0, .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > 8192 { return 0, .InvalidArgument }
+	cfg, alloc_err := strings.clone_to_cstring(string(data), self.allocator)
+	if alloc_err != nil { return 0, .Failed }
+	defer delete(cfg, self.allocator)
+
+	return create_guarded_webview(self, options, configure, cfg, wake)
+}
+
+@(private = "file")
+create_guarded_webview :: proc(self: ^Core, options: WebviewOptions, configure: ConfigureWebviewPolicyFn, cfg: cstring, wake: WebviewRequestWakeHandler) -> (webview_id: u32, status: CoreStatus) {
+	cb := options.callbacks
+	if !options.sandbox || options.allowed_protocols.app_data || options.host_webview_id != 0 || options.preload != "" ||
+	   cb.event_bridge != nil || cb.host_bridge != nil || cb.bun_bridge != nil || cb.internal_bridge != nil {
+		return 0, .Denied
+	}
+	if !valid_launch_text(options.secret_key, max(int)) || !valid_launch_text(options.url, max(int)) || !valid_launch_text(options.partition, max(int)) ||
+	   !valid_launch_text(options.views_root, max(int)) {
+		return 0, .InvalidArgument
+	}
+	empty := options
+	empty.url = ""
+	id, create_err := createWebview(self, empty)
+	if create_err != .None || id == 0 { return 0, .Failed }
+	status = core_status(configure(id, cfg, wake))
+	if status == .Ok && options.url != "" && loadURLInWebview(self, id, options.url) != .None {
+		status = .Failed
+	}
+	if status != .Ok {
+		removeWebview(self, id)
+		return 0, status
+	}
+	return id, .Ok
+}
+
+// Single consumer per view. Drain through WouldBlock. A nil or short dst
+// probes without consuming. The returned strings, including the complete
+// JSON value of params, borrow dst until reused. Validate application data
+// before acting on a request. Reply once with its original ID.
+readWebviewRequest :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (request: WebviewRequest, n: int, status: CoreStatus) {
+	n, status = read_webview_record(self.symbols.electrobunReadWebviewRequest, webview_id, dst, WEBVIEW_REQUEST_LIMIT)
+	if status != .Ok { return {}, n, status }
+	Field :: enum { webviewId, requestId, documentEpoch, origin, method, params }
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .requestId, .documentEpoch:
+			v, ok := host_record_integer(token)
+			if !ok || v <= 0 || v > WEBVIEW_REQUEST_MAX_ID { return {}, 0, .Failed }
+			if field == .webviewId {
+				if v != i128(webview_id) { return {}, 0, .Failed }
+				request.webview_id = webview_id
+			} else if field == .requestId {
+				request.request_id = u64(v)
+			} else {
+				request.document_epoch = u64(v)
+			}
+		case .origin, .method:
+			value, ok := webview_string(dst[:n], token, self.allocator)
+			if !ok || value == "" { return {}, 0, .Failed }
+			if field == .origin { request.origin = value } else { request.method = value }
+		case .params: request.params_json = token.text
+		}
+	}
+	return
+}
+
+// Core validates the JSON and checks that the originating document is
+// still current. Never fall back to evaluating JavaScript on failure.
+replyWebviewRequest :: proc(self: ^Core, webview_id: u32, request_id: u64, success: bool, result_json: string) -> CoreStatus {
+	reply := self.symbols.electrobunReplyWebviewRequest
+	if reply == nil { return .Unavailable }
+	if webview_id == 0 || request_id == 0 { return .InvalidHandle }
+	if request_id > WEBVIEW_REQUEST_MAX_ID || result_json == "" || !valid_launch_text(result_json, WEBVIEW_REPLY_LIMIT) { return .InvalidArgument }
+	data, err := strings.clone_to_cstring(result_json, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(data, self.allocator)
+	return core_status(reply(webview_id, request_id, success, data))
+}
+
+WEBVIEW_LIFECYCLE_LIMIT :: 32768
+WebviewLifecyclePhase :: enum u32 {
+	Unknown = 0,
+	Started = 1,
+	Redirected = 2,
+	Committed = 3,
+	Finished = 4,
+	Failed = 5,
+	Blocked = 6,
+	RendererGone = 7,
+	Cancelled = 8,
+	Destroyed = 9,
+}
+WebviewLifecycleEvent :: struct {
+	webview_id: u32,
+	sequence: u64, // A gap indicates queue overflow.
+	navigation_id: u64,
+	document_epoch: u64,
+	phase: WebviewLifecyclePhase,
+	url: string,
+	code: i32,
+	reason: string,
+}
+
+// Latest observed native main-document state. The committed URL excludes
+// provisional loads and same-document changes. It can be empty.
+WebviewLifecycleState :: struct {
+	webview_id: u32,
+	sequence: u64,
+	navigation_id: u64, // Zero when there is no active navigation.
+	document_epoch: u64,
+	loading: bool,
+	renderer_gone: bool,
+	committed_url: string,
+}
+
+@(private = "file")
+webview_lifecycle_generation: u64
+
+// Install once on the application thread before creating views. A producer
+// wake can be synchronous. Only schedule a drain by ID there, never wait or
+// run UI. Drain again after create returns. Replacement and nil clear queues.
+setWebviewLifecycleWakeHandler :: proc(self: ^Core, handler: WebviewLifecycleWakeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetWebviewLifecycleWakeHandler
+	if set == nil || (handler != nil && self.symbols.electrobunReadWebviewLifecycleEvent == nil) {
+		return .Unavailable
+	}
+	before := webview_lifecycle_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == webview_lifecycle_generation {
+		webview_lifecycle_generation += 1
+		self.webview_lifecycle_registration = handler != nil ? webview_lifecycle_generation : 0
+	}
+	return status
+}
+
+// Single reader per view. On Ok dst[:n] holds one native JSON event. A nil
+// or short buffer probes without consuming. Overflow can evict the probed
+// event, so prefer a reusable WEBVIEW_LIFECYCLE_LIMIT byte buffer.
+readWebviewLifecycleJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n: int, status: CoreStatus) {
+	return read_webview_record(self.symbols.electrobunReadWebviewLifecycleEvent, webview_id, dst, WEBVIEW_LIFECYCLE_LIMIT)
+}
+
+// A nil or short dst reports the required size. The snapshot can change
+// between calls, so prefer a reusable WEBVIEW_LIFECYCLE_LIMIT byte buffer.
+getWebviewLifecycleStateJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n: int, status: CoreStatus) {
+	return read_webview_record(self.symbols.electrobunGetWebviewLifecycleState, webview_id, dst, WEBVIEW_LIFECYCLE_LIMIT)
+}
+
+@(private = "file")
+read_webview_record :: proc(read: ReadWebviewLifecycleEventFn, webview_id: u32, dst: []u8, limit: int) -> (n: int, status: CoreStatus) {
+	if read == nil { return 0, .Unavailable }
+	if webview_id == 0 { return 0, .InvalidHandle }
+	size: u32
+	capacity := min(len(dst), limit)
+	status = core_status(read(webview_id, raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || int(size) > limit || (status == .Ok) != (int(size) <= capacity) {
+		return 0, .Failed
+	}
+	return int(size), status
+}
+
+// Drain until WouldBlock or InvalidHandle after Destroyed. RendererGone
+// requires removing the view and recreating it with a fresh ID. Strings
+// borrow dst until its next use. On BufferTooSmall n is the required size.
+readWebviewLifecycleEvent :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: WebviewLifecycleEvent, n: int, status: CoreStatus) {
+	n, status = readWebviewLifecycleJSON(self, webview_id, dst)
+	if status != .Ok { return {}, n, status }
+	ok: bool
+	event, ok = decode_webview_lifecycle(dst[:n], self.allocator)
+	if !ok || event.webview_id != webview_id { return {}, 0, .Failed }
+	return event, n, .Ok
+}
+
+// Query after draining or a sequence gap without consuming any events.
+// Returns Unavailable without a lifecycle subscription or on older cores,
+// WouldBlock before tracking, and InvalidHandle after removal. The committed
+// URL borrows dst until its next use. On BufferTooSmall n is the required size.
+getWebviewLifecycleState :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (state: WebviewLifecycleState, n: int, status: CoreStatus) {
+	n, status = getWebviewLifecycleStateJSON(self, webview_id, dst)
+	if status != .Ok { return {}, n, status }
+	Field :: enum { webviewId, sequence, navigationId, documentEpoch, loading, rendererGone, committedURL }
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .sequence, .navigationId, .documentEpoch:
+			v, valid := host_record_integer(token)
+			if !valid || v < 0 || v > i128(max(u64)) { return {}, 0, .Failed }
+			#partial switch field {
+			case .webviewId:
+				if v != i128(webview_id) { return {}, 0, .Failed }
+				state.webview_id = webview_id
+			case .sequence: state.sequence = u64(v)
+			case .navigationId: state.navigation_id = u64(v)
+			case .documentEpoch: state.document_epoch = u64(v)
+			}
+		case .loading, .rendererGone:
+			if token.kind != .True && token.kind != .False { return {}, 0, .Failed }
+			if field == .loading { state.loading = token.kind == .True } else { state.renderer_gone = token.kind == .True }
+		case .committedURL:
+			url, valid := webview_string(dst[:n], token, self.allocator)
+			if !valid { return {}, 0, .Failed }
+			state.committed_url = url
+		}
+	}
+	if state.sequence == 0 || state.loading != (state.navigation_id != 0) || (state.renderer_gone && state.loading) {
+		return {}, 0, .Failed
+	}
+	return state, n, .Ok
+}
+
+// Borrow ordinary strings directly. Only escaped strings need a temporary
+// decode before copying back into the original token's storage.
+@(private = "file")
+webview_string :: proc(data: []u8, token: json.Token, allocator: runtime.Allocator) -> (string, bool) {
+	if token.kind != .String { return "", false }
+	text := token.text[1:len(token.text)-1]
+	if !strings.contains(text, "\\") { return text, true }
+	decoded, err := json.unquote_string(token, .JSON, allocator)
+	if err != .None { return "", false }
+	defer delete(decoded, allocator)
+	if !valid_launch_text(decoded, len(text)) { return "", false }
+	buffer := data[token.offset:][:len(decoded)]
+	copy(buffer, decoded)
+	return string(buffer), true
+}
+
+@(private = "file")
+host_record_integer :: proc(token: json.Token) -> (i128, bool) {
+	if token.kind != .Integer || len(token.text) > 20 { return 0, false }
+	return strconv.parse_i128(token.text, 10)
+}
+
+// Core emits fixed records. Tokenize only the envelope so guest params can
+// be passed to a typed decoder without reserializing numbers or strings.
+@(private = "file")
+host_record_fields :: proc(data: string, fields: ^[$Field]json.Token, allow_missing := false) -> bool {
+	// The reader already enforced the per-record size limit.
+	if !valid_launch_text(data, max(int)) { return false }
+	p := json.make_parser(data, .JSON, true, mem.nil_allocator())
+	if json.expect_token(&p, .Open_Brace) != .None { return false }
+	for i in 0..<len(fields^) {
+		if allow_missing && p.curr_token.kind == .Close_Brace { break }
+		if i != 0 && json.expect_token(&p, .Comma) != .None { return false }
+		key := p.curr_token
+		if json.expect_token(&p, .String) != .None || json.expect_token(&p, .Colon) != .None { return false }
+		name := key.text[1:len(key.text)-1]
+		field, known := reflect.enum_from_name(Field, name)
+		if !known || fields[field].kind != .Invalid { return false }
+		value := p.curr_token
+		if name == "params" {
+			// Core has already validated JSON and bounded nesting to 64.
+			if !json.validate_value(&p) { return false }
+			value.text = data[value.offset:p.prev_token.offset + len(p.prev_token.text)]
+		} else {
+			json.advance_token(&p)
+		}
+		fields[field] = value
+	}
+	return json.expect_token(&p, .Close_Brace) == .None && p.curr_token.kind == .EOF
+}
+
+// These flat Core records contain full-width unsigned counters. Avoid the
+// generic JSON tree's signed i64 numbers and unchecked narrowing conversions.
+@(private)
+decode_webview_lifecycle :: proc(data: []u8, allocator: runtime.Allocator) -> (event: WebviewLifecycleEvent, ok: bool) {
+	if len(data) > WEBVIEW_LIFECYCLE_LIMIT { return {}, false }
+	Field :: enum { webviewId, sequence, navigationId, documentEpoch, phase, url, code, reason }
+	fields: [Field]json.Token
+	if !host_record_fields(string(data), &fields) { return {}, false }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .sequence, .navigationId, .documentEpoch, .code:
+			v, valid := host_record_integer(token)
+			if !valid { return {}, false }
+			if field == .code {
+				if v < i128(min(i32)) || v > i128(max(i32)) { return {}, false }
+				event.code = i32(v)
+				continue
+			}
+			if v < 0 || v > i128(max(u64)) { return {}, false }
+			#partial switch field {
+			case .webviewId:
+				if v == 0 || v > i128(max(u32)) { return {}, false }
+				event.webview_id = u32(v)
+			case .sequence: event.sequence = u64(v)
+			case .navigationId: event.navigation_id = u64(v)
+			case .documentEpoch: event.document_epoch = u64(v)
+			}
+		case .phase:
+			switch token.text {
+			case `"started"`: event.phase = .Started
+			case `"redirected"`: event.phase = .Redirected
+			case `"committed"`: event.phase = .Committed
+			case `"finished"`: event.phase = .Finished
+			case `"failed"`: event.phase = .Failed
+			case `"blocked"`: event.phase = .Blocked
+			case `"renderer-gone"`: event.phase = .RendererGone
+			case `"cancelled"`: event.phase = .Cancelled
+			case `"destroyed"`: event.phase = .Destroyed
+			case: return {}, false
+			}
+		case .url, .reason:
+			value, valid := webview_string(data, token, allocator)
+			if !valid { return {}, false }
+			if field == .url { event.url = value } else { event.reason = value }
+		}
+	}
+	if event.sequence == 0 || (event.navigation_id == 0 && event.phase != .RendererGone && event.phase != .Destroyed) {
+		return {}, false
+	}
+	return event, true
 }
 
 setURLOpenHandler :: proc(self: ^Core, handler: URLOpenHandler) -> Error {
@@ -2973,7 +5766,7 @@ error_from_last_error :: proc(message: string) -> Error {
 @(private = "file")
 missing_symbol_name :: proc(table: ^$T) -> (name: string, missing: bool) {
 	for field in reflect.struct_fields_zipped(T) {
-		if field.name == "__handle" || !reflect.is_procedure(field.type) || optional_insights_symbol(field.name) {
+		if field.name == "__handle" || !reflect.is_procedure(field.type) || optional_core_symbol(field.name) {
 			continue
 		}
 		field_ptr := rawptr(uintptr(table) + field.offset)
@@ -2985,9 +5778,56 @@ missing_symbol_name :: proc(table: ^$T) -> (name: string, missing: bool) {
 }
 
 @(private = "file")
-optional_insights_symbol :: proc(name: string) -> bool {
+optional_core_symbol :: proc(name: string) -> bool {
 	switch name {
+	case "electrobunSidecarStart", "electrobunSidecarReady", "electrobunSidecarRead", "electrobunSidecarWrite",
+	     "electrobunSidecarCloseInput", "electrobunSidecarWait", "electrobunSidecarCancel",
+	     "electrobunSidecarRelease":
+		return true
+	case "electrobunWriteClipboard", "electrobunReadClipboard":
+		return true
+	case "electrobunSetTrayTooltip", "electrobunSetTrayClickHandler", "electrobunSetTrayMenuTrigger",
+	     "electrobunPopupTrayMenu", "electrobunUpdateTrayMenu", "electrobunGetTrayBounds", "electrobunGetTrayPopupBounds":
+		return true
+	case "electrobunGetPowerState", "electrobunSetPowerEventHandler", "electrobunAcquireSleepInhibitor",
+	     "electrobunReleaseSleepInhibitor", "electrobunReleaseAllSleepInhibitors":
+		return true
+	case "electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler":
+		return true
+	case "electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
+	     "electrobunSetDisplayChangeHandler", "electrobunCopyDisplayJSON", "electrobunBestDisplay",
+	     "electrobunLogicalToPhysical", "electrobunPhysicalToLogical":
+		return true
+	case "electrobunListWindowIds", "getWindowContentSize", "getWindowContentOrigin", "webviewFocus",
+	     "setTrayImage", "setTrayMenu", "notificationCapabilities", "setNotificationHandler",
+	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
+		return true
 	case "updaterConfigure", "updaterRequest", "updaterGetState", "updaterGetEvents", "updaterShutdown":
+		return true
+	case "electrobunSetFileDrop", "electrobunReadFileDrop", "electrobunDragFiles",
+	     "electrobunReadDragFiles", "electrobunReleaseDragFiles":
+		return true
+	case "electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload":
+		return true
+	case "electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
+	     "electrobunGetWebviewOutputDocument", "electrobunStartWebviewOutputForDocument",
+	     "electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput":
+		return true
+	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
+		return true
+	case "electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved":
+		return true
+	case "electrobunConfigureSessionNetwork", "electrobunReadSessionNetwork":
+		return true
+	case "electrobunInstallWebviewResources", "electrobunReadWebviewResourceEvent",
+	     "electrobunBeginWebviewResourceResponse", "electrobunWriteWebviewResource", "electrobunCancelWebviewResource":
+		return true
+	case "electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest":
+		return true
+	case "electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent", "electrobunGetWebviewLifecycleState":
+		return true
+	case "electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent",
+	     "electrobunClaimInstance", "electrobunReleaseInstance":
 		return true
 	case "installationConfigure", "getInstallationId":
 		return true

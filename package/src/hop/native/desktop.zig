@@ -15,73 +15,30 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
         var last_path: []const u8 = "";
         var last_url: []const u8 = "";
         var ready = false;
+        var app_menu_requested = false;
+        extern fn hopInstallDefaultMenu() void;
 
-        // Share one native wakeup. In particular, Win32's scheduler also
-        // handles frame, menu, network and window work on this same thread.
-        const Timer = struct { id: i32, action: []u8, due: i64, period: i32 };
-        var timers: [64]?Timer = @splat(null);
-        var next_id: i32 = 0;
-        var ticking = false;
-
-        fn now() i64 {
-            return std.Io.Clock.awake.now(eb.defaultIo()).toMilliseconds();
-        }
+        const timer = @import("timers.zig");
+        const timers = timer.Timers(struct {
+            pub const allocator = a;
+            pub fn now() i64 {
+                return std.Io.Clock.awake.now(eb.defaultIo()).toMilliseconds();
+            }
+            pub fn arm(ms: ?u32) void {
+                timer.Alarm(timers.tick).arm(ms);
+            }
+            pub fn dispatch(name: []const u8) void {
+                Host.dispatch(name, null);
+            }
+        });
 
         pub fn scheduleTimer(c: *Caller, ptr: i32, delay: i32, repeat: i32) i32 {
             if (delay < 0) return 0;
-            for (&timers) |*slot| {
-                if (slot.* != null) continue;
-                const action = Host.read(c, ptr) catch return 0;
-                if (action.len == 0 or action.len > 256) {
-                    a.free(action);
-                    return 0;
-                }
-                next_id = if (next_id == std.math.maxInt(i32)) 1 else next_id + 1;
-                const interval = @max(delay, 10);
-                slot.* = .{ .id = next_id, .action = action, .due = now() + interval, .period = if (repeat != 0) interval else 0 };
-                if (!ticking) {
-                    ticking = true;
-                    loop.post(10, null, tick);
-                }
-                return next_id;
-            }
-            return 0;
+            return timers.schedule(Host.read(c, ptr) catch return 0, delay, repeat != 0);
         }
 
         pub fn cancelTimer(_: *Caller, id: i32) void {
-            for (&timers) |*slot| {
-                const item = slot.* orelse continue;
-                if (item.id != id) continue;
-                a.free(item.action);
-                slot.* = null;
-                return;
-            }
-        }
-
-        fn tick(_: ?*anyopaque) callconv(.c) void {
-            const time = now();
-            if (ready) {
-                for (&timers) |*slot| {
-                    const item = slot.* orelse continue;
-                    if (item.due > time) continue;
-                    // A callback may cancel itself or replace another timer.
-                    var name: [256]u8 = undefined;
-                    @memcpy(name[0..item.action.len], item.action);
-                    if (item.period == 0) {
-                        slot.* = null;
-                        a.free(item.action);
-                    } else slot.*.?.due = time + item.period;
-                    Host.dispatch(name[0..item.action.len], null);
-                }
-            }
-            ticking = false;
-            var delay: i64 = 50;
-            for (timers) |entry| {
-                const item = entry orelse continue;
-                ticking = true;
-                delay = @min(delay, item.due - time);
-            }
-            if (ticking) loop.post(@intCast(@max(10, delay)), null, tick);
+            timers.cancel(id);
         }
 
         fn replace(target: *?[]u8, c: *Caller, ptr: i32) void {
@@ -94,19 +51,58 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
         }
         pub fn didMount() void {
             ready = true;
+            defer timers.start();
             if (ready_action) |action| {
                 ready_action = null;
                 defer a.free(action);
                 Host.dispatch(action, null);
             }
+            if (@import("builtin").os.tag == .macos and !app_menu_requested) hopInstallDefaultMenu();
         }
         pub fn onReopen(c: *Caller, ptr: i32) void {
             replace(&reopen_action, c, ptr);
             core.setAppReopenHandler(reopen) catch Host.invalid();
         }
         pub fn onOpenURL(c: *Caller, ptr: i32) void {
-            replace(&url_action, c, ptr);
-            core.setURLOpenHandler(receiveURL) catch Host.invalid();
+            const name = Host.read(c, ptr) catch return Host.invalid();
+            core.setURLOpenHandler(if (name.len == 0) null else receiveURL) catch {
+                a.free(name);
+                return Host.invalid();
+            };
+            if (url_action) |old| a.free(old);
+            url_action = if (name.len != 0) name else null;
+            if (name.len == 0) a.free(name);
+        }
+        pub fn shutdownPicker() void {
+            a.free(last_path);
+            last_path = "";
+        }
+
+        pub fn shutdownURL() void {
+            if (url_action) |name| {
+                core.setURLOpenHandler(null) catch {};
+                a.free(name);
+                url_action = null;
+            }
+            a.free(last_url);
+            last_url = "";
+        }
+        // A Core wake handler takes precedence over the legacy URL callback.
+        // Fan out URL and file events once to existing desktop listeners.
+        pub fn launchURL(json: []const u8) void {
+            const action = url_action orelse return;
+            const payload = std.json.parseFromSlice(struct {
+                kind: []const u8,
+                url: []const u8 = "",
+            }, a, json, .{ .ignore_unknown_fields = true }) catch return;
+            defer payload.deinit();
+            if (!std.mem.eql(u8, payload.value.kind, "url") and !std.mem.eql(u8, payload.value.kind, "file")) return;
+            const url = a.dupe(u8, payload.value.url) catch return;
+            a.free(last_url);
+            last_url = url;
+            const name = a.dupe(u8, action) catch return;
+            defer a.free(name);
+            Host.dispatch(name, null);
         }
         fn reopen() callconv(.c) void {
             loop.post(0, null, deliverReopen);
@@ -115,7 +111,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             if (reopen_action) |name| Host.dispatch(name, null);
         }
         fn receiveURL(url: [*:0]const u8) callconv(.c) void {
-            postString(url, deliverURL);
+            postString(url, 256 * 1024, deliverURL);
         }
         fn deliverURL(ctx: ?*anyopaque) callconv(.c) void {
             const value: *[]u8 = @ptrCast(@alignCast(ctx.?));
@@ -124,9 +120,9 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             last_url = value.*;
             if (url_action) |name| Host.dispatch(name, null);
         }
-        fn postString(ptr: [*:0]const u8, handler: *const fn (?*anyopaque) callconv(.c) void) void {
+        fn postString(ptr: [*:0]const u8, max_bytes: usize, handler: *const fn (?*anyopaque) callconv(.c) void) void {
             const data = std.mem.span(ptr);
-            if (data.len == 0 or data.len > 65536) return;
+            if (data.len == 0 or data.len > max_bytes) return;
             const value = a.create([]u8) catch return;
             value.* = a.dupe(u8, data) catch {
                 a.destroy(value);
@@ -135,7 +131,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             loop.post(0, @ptrCast(value), handler);
         }
         fn menuAction(_: u32, action: [*:0]const u8) callconv(.c) void {
-            postString(action, deliverAction);
+            postString(action, 65536, deliverAction);
         }
         fn deliverAction(ctx: ?*anyopaque) callconv(.c) void {
             const value: *[]u8 = @ptrCast(@alignCast(ctx.?));
@@ -202,11 +198,17 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
                 const paths = try core.openFileDialogPaths(.{ .allowed_file_types = types, .can_choose_directory = false, .allows_multiple_selection = false });
                 defer core.freeDialogPaths(paths);
                 if (paths.len != 1 or paths[0].len == 0) return "";
-                try storage.grant(paths[0], false);
-                return a.dupe(u8, paths[0]);
+                if (paths[0].len > 65536 or std.mem.indexOfScalar(u8, paths[0], 0) != null) return error.InvalidPath;
+                // Do not grant a path that cannot be returned to the guest.
+                const path = try a.dupe(u8, paths[0]);
+                errdefer a.free(path);
+                try storage.grant(path, false);
+                return path;
             }
         };
         pub fn setApplicationMenu(c: *Caller, ptr: i32) void {
+            // A queued menu (even an empty one) belongs to the application.
+            app_menu_requested = true;
             Request.post(c, .menu, &.{ptr});
         }
         pub fn showContextMenu(c: *Caller, ptr: i32) void {
@@ -229,6 +231,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             return write(c, ptr, cap, last_path);
         }
         pub fn openedURL(c: *Caller, ptr: i32, cap: i32) i32 {
+            if (cap == 0) return @intCast(last_url.len);
             return write(c, ptr, cap, last_url);
         }
         pub fn clipboardFormats(c: *Caller, ptr: i32, cap: i32) i32 {
@@ -283,7 +286,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             bindings.appendAssumeCapacity(binding);
         }
         fn onShortcut(keys: [*:0]const u8) callconv(.c) void {
-            postString(keys, deliverShortcut);
+            postString(keys, 65536, deliverShortcut);
         }
         fn deliverShortcut(ctx: ?*anyopaque) callconv(.c) void {
             const value: *[]u8 = @ptrCast(@alignCast(ctx.?));

@@ -5,6 +5,8 @@
 #include "indexed.h"
 #include "scene_input.h"
 #include "applications.mm"
+#include "managed_updates_macos.h"
+#include "pointer_passthrough.h"
 #include "ray/metal.mm"
 
 // Cookie and website-data APIs pump the main run loop while awaiting
@@ -168,30 +170,56 @@ extern "C" bool thunderUpload(const void *data, uint32_t n) {
     return !n || state.vertices;
 }
 
+extern "C" bool thunderOverlayEnabled();
+extern "C" bool thunderSceneBlur(unsigned slot) {
+    if (slot >= sceneSlots) return false;
+    SceneScope scope(slot);
+    auto &state = metalScene();
+    return releaseSceneControls(state.dragging, state.dx, state.dy);
+}
+// macOS has a separate Metal scene underneath the root UI. Requesting
+// the UI view alone does not wake its display link.
+extern "C" bool thunderOverlayRequestFrame(unsigned slot) {
+    if (slot >= sceneSlots || !sceneViews[slot] || !requestFrame ||
+        !thunderOverlayEnabled() || scenes[slot].sceneBitmap) return false;
+    requestFrame(sceneViews[slot]);
+    return true;
+}
 static void pointer(void *view, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
     SceneScope scope(view ? slotForView(view) : currentSlot);
     if (currentSlot >= sceneSlots) return;
     if (kind == 3) sceneInput().wheel -= scroll;
     if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
     auto &state = metalScene();
-    if (kind == 1 && button == 0) state.dragging = true;
-    else if (kind == 0 && state.dragging) { state.dx += x-state.x0; state.dy += y-state.lastY; }
+    if (kind == 1 && button == 0) {
+        if (view && !thunderOverlayEnabled()) sceneInput().press(x, y);
+        state.dragging = true;
+    } else if (kind == 0 && state.dragging) { state.dx += x-state.x0; state.dy += y-state.lastY; }
     else if (kind == 2) state.dragging = false;
     state.x0 = x;
     state.lastY = y;
     sceneInput().x = x;
     sceneInput().y = y;
     sceneInput().moved = true;
+    if (sceneInput().waiting) thunderOverlayRequestFrame(currentSlot);
 }
 
-extern "C" bool thunderOverlayEnabled();
+static uint32_t keyInput(void *view, uint32_t code, uint32_t mods, uint32_t down, uint32_t repeat,
+                         const char *chars, const char *key) {
+    if (view && !thunderOverlayEnabled())
+        return sceneKey(view, code, mods, down, repeat, chars, key);
+    SceneScope scope(view ? slotForView(view) : currentSlot);
+    const auto handled = sceneKey(nullptr, code, mods, down, repeat, chars, key);
+    if (handled && sceneInput().waiting) thunderOverlayRequestFrame(currentSlot);
+    return handled;
+}
 extern "C" void thunderOverlayPointer(unsigned slot,uint32_t kind,double x,double y,double button,double scroll) {
     SceneScope scope(slot);
     pointer(nullptr,kind,x,y,button,scroll,0);
 }
 extern "C" bool thunderOverlayKey(unsigned slot,uint32_t code,uint32_t mods,uint32_t down,const char *key) {
     SceneScope scope(slot);
-    return sceneKey(nullptr,code,mods,down,0,"",key);
+    return keyInput(nullptr,code,mods,down,0,"",key);
 }
 @protocol SparkHostView
 @property (readonly) NSView *nsView;
@@ -215,6 +243,9 @@ static void draw(void *view, double time) {
     // GPU surfaces follow the cursor even beyond the view bounds.
     if ([state.layer.delegate isKindOfClass:NSView.class]) {
         NSView *surface = (NSView *)state.layer.delegate;
+        // A synchronous resize can run before the pending unhide. The
+        // presenter requests another callback when the pane is shown.
+        if (sceneInput().waiting && [surface isHiddenOrHasHiddenAncestor]) return;
         NSWindow *window = surface.window;
         if (window) {
             NSPoint p = [surface convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
@@ -225,21 +256,31 @@ static void draw(void *view, double time) {
     }
     sceneInput().width = w;
     sceneInput().height = h;
-    sceneInput().reducedMotion = thunderOverlayEnabled() && NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     const double ratio = fmin(scale,fmin(2.,2048./fmax(w,h)));
     sceneInput().pixelWidth = round(w*ratio);
     sceneInput().pixelHeight = round(h*ratio);
     full::contexts[currentSlot].begin(sceneInput().pixelWidth,sceneInput().pixelHeight);
     FrameScope frameScope;
-    bool ok = thunderFrame(currentSlot,fmin(.05,fmax(0.,time-state.lastTick)),w/h,state.dx,state.dy,state.dragging);
+    bool ok;
+    {
+        OverlayTick tick(thunderOverlayEnabled());
+        ok = thunderFrame(currentSlot,fmin(.05,fmax(0.,time-state.lastTick)),w/h,state.dx,state.dy,
+                          sceneInput().sampleButton(state.dragging));
+    }
     sceneInput().wheel=0;
-    if (!ok) { fprintf(stderr,"Thunder frame failed\n");return; }
+    if (!ok) {
+        full::contexts[currentSlot].clearFrame();
+        fprintf(stderr,"Thunder frame failed\n");
+        return;
+    }
+    sceneInput().clearPresses();
     state.dx = state.dy = 0;
     state.lastTick = time;
     CGSize pixels = CGSizeMake(round(w*scale),round(h*scale));
     if (thunderOverlayEnabled()) {
         if (full::contexts[currentSlot].presented && !state.frames++) fprintf(stderr,"Thunder Metal fullscreen %dx%d\n",full::contexts[currentSlot].width,full::contexts[currentSlot].height);
-        requestFrame(view);
+        if (sceneInput().waiting) full::contexts[currentSlot].clearFrame();
+        else requestFrame(view);
         return;
     }
     if (state.sceneBitmap) {
@@ -356,7 +397,7 @@ extern "C" bool hopThunder(void *view, void *handle, unsigned slot) {
         state.sceneBitmap = bitmapLayer(state.layer);
     sceneViews[slot] = view;
     destroy(view,view,releaseScene);
-    handlers(view,view,pointer,sceneKey,nullptr,draw);
+    handlers(view,view,pointer,keyInput,nullptr,draw);
     requestFrame(view);
     return true;
 }

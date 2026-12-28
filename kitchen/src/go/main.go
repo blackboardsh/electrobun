@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -1786,11 +1788,21 @@ func runWindowSetFrameTest() error {
 		if err := state.core.SetWindowFrame(windowID, target); err != nil {
 			return err
 		}
-		return waitForWindowSize(target.Width, target.Height, 24,
+		if err := waitForWindowSize(target.Width, target.Height, 24,
 			3*time.Second*time.Duration(slowPlatformScaleFactor()), func() (float64, float64, error) {
 				frame, err := state.core.GetWindowFrame(windowID)
 				return frame.Width, frame.Height, err
-			})
+			}); err != nil {
+			return err
+		}
+		bounds, err := state.core.GetWindowContentBounds(windowID)
+		if err != nil {
+			return err
+		}
+		if !(bounds.X == 0 && bounds.Y == 0 && bounds.Width > 0 && bounds.Height > 0) {
+			return fmt.Errorf("invalid window-local content bounds: %+v", bounds)
+		}
+		return nil
 	}()
 	return finishWithWindow(windowID, err)
 }
@@ -2701,7 +2713,7 @@ func runDockIconVisibilityContractTest() error {
 	return state.core.SetDockIconVisible(original)
 }
 
-func runUtilsClipboardRoundTripTest() error {
+func runUtilsClipboardRoundTripTest() (result error) {
 	text := "Electrobun Go clipboard round trip"
 	if err := state.core.ClipboardWriteText(text); err != nil {
 		return err
@@ -2711,7 +2723,50 @@ func runUtilsClipboardRoundTripTest() error {
 		return err
 	}
 	if read != text {
-		return fmt.Errorf("clipboard round trip mismatch: %s", read)
+		return errors.New("clipboard text round trip mismatch")
+	}
+	if os.Getenv("ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD") != "1" {
+		return nil
+	}
+
+	// Clipboard providers may re-encode the red and blue pixels.
+	png := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+		0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := state.core.ClipboardWritePNG(png); err != nil {
+		return err
+	}
+	encoded, present, err := state.core.ClipboardReadPNG()
+	if err != nil {
+		return err
+	}
+	// Replace the clipboard before decoding the owned copy.
+	if err := state.core.ClipboardWriteText(text); err != nil {
+		return err
+	}
+	if !present {
+		return errors.New("clipboard returned no PNG")
+	}
+	image, err := state.core.DecodeNativeImage(encoded, 0, 1000)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, image.Release()) }()
+	info, err := image.Info()
+	if err != nil {
+		return err
+	}
+	pixels, err := image.Copy(electrobun.ImageRGBA, 0)
+	if err != nil {
+		return err
+	}
+	if info.Width != 2 || info.Height != 1 || !bytes.Equal(pixels, []byte{255, 0, 0, 255, 0, 0, 255, 255}) {
+		return errors.New("clipboard PNG dimensions or pixels changed")
 	}
 	return nil
 }

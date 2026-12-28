@@ -316,9 +316,13 @@ pub fn macosChannelRootFromMetadata(
 
     candidates[count] = try std.fs.path.join(allocator, &.{ identifier_root, metadata.channel });
     count += 1;
+    // Keep the first occurrence of each exact name. Case differences may
+    // identify separate directories on the application's data volume.
     if (metadata.name) |name| {
-        candidates[count] = try std.fs.path.join(allocator, &.{ identifier_root, name });
-        count += 1;
+        if (!std.mem.eql(u8, name, metadata.channel)) {
+            candidates[count] = try std.fs.path.join(allocator, &.{ identifier_root, name });
+            count += 1;
+        }
     }
     if (metadata.display_name) |display_name| {
         const legacy_name = if (std.mem.eql(u8, metadata.channel, "stable"))
@@ -326,7 +330,9 @@ pub fn macosChannelRootFromMetadata(
         else
             try std.fmt.allocPrint(allocator, "{s}-{s}", .{ display_name, metadata.channel });
         defer allocator.free(legacy_name);
-        if (isSafeInstallRootName(legacy_name, .macos) and count < candidates.len) {
+        if (isSafeInstallRootName(legacy_name, .macos) and !std.mem.eql(u8, legacy_name, metadata.channel) and
+            !std.mem.eql(u8, legacy_name, metadata.name orelse ""))
+        {
             candidates[count] = try std.fs.path.join(allocator, &.{ identifier_root, legacy_name });
             count += 1;
         }
@@ -456,6 +462,40 @@ test "installed root is bound to the physical launcher layout and identity" {
             .{ .identifier = "../com.example.app", .channel = "canary" },
         ),
     );
+}
+
+test "macOS launcher probes each exact channel root only once per evidence type" {
+    const Io = std.Io;
+    const Probe = struct {
+        fn stat(ctx: ?*anyopaque, _: Io.Dir, _: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const calls: *usize = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(!options.follow_symlinks);
+            calls.* += 1;
+            return error.FileNotFound;
+        }
+    };
+    var vtable = Io.failing.vtable.*;
+    vtable.dirStatFile = Probe.stat;
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8, []const u8, usize }{
+        .{ "canary", "Editor-canary", "Editor", 6 },
+        .{ "stable", "stable", "stable", 3 },
+        .{ "stable", "Editor", "editor", 9 },
+    }) |case| {
+        const channel, const name, const display_name, const expected = case;
+        var calls: usize = 0;
+        const io = Io{ .userdata = &calls, .vtable = &vtable };
+        const root = try macosChannelRootFromMetadata(a, io, "/data", &.{
+            .identifier = "app",
+            .channel = channel,
+            .name = name,
+            .display_name = display_name,
+            .hash = "abc123",
+        });
+        defer a.free(root);
+        try std.testing.expectEqualStrings(channel, std.fs.path.basename(root));
+        try std.testing.expectEqual(expected, calls);
+    }
 }
 
 test "macOS state root preserves the v1 stable profile scope" {

@@ -1,8 +1,7 @@
 #include "cef_loader.h"
+#include "process_executable.h"
 #include <iostream>
 #include <sys/stat.h>
-#include <unistd.h>
-#include <limits.h>
 #include <cstdlib>
 #include <cstring>
 
@@ -12,17 +11,9 @@ std::atomic<bool> CefLoader::initialized(false);
 std::atomic<bool> CefLoader::load_attempted(false);
 
 std::string CefLoader::GetCefLibraryPath() {
-    // Get the executable directory
-    char exe_path[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (len == -1) return "";
-    
-    exe_path[len] = '\0';
-    std::string execPath(exe_path);
-    size_t pos = execPath.find_last_of('/');
-    if (pos != std::string::npos) {
-        execPath = execPath.substr(0, pos);
-    }
+    const auto executable = electrobun::linuxProcessExecutable();
+    if (executable.empty()) return "";
+    const std::string execPath = executable.parent_path().string();
     
     // Check primary location: execDir/cef/libcef.so
     std::string cefLibPath = execPath + "/cef/libcef.so";

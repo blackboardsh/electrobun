@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { windowsSigningTargets } from "./windows-signing-test.mjs";
 import { assertLifecycleInstallation, assertLifecycleProfile } from "./updater-lifecycle-host.mjs";
 import {
 	parseUpdaterLifecycleBackend,
@@ -17,6 +19,7 @@ import {
 } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
+import { checkLiveHelper } from "../test-apps/updater-lifecycle/src/live-helper.ts";
 
 // Exercise the real runner's orchestration with fake expensive build/desktop
 // operations. Importing the executable directly would start a native lifecycle.
@@ -27,6 +30,139 @@ function lifecycleFunction(start, end) {
 	assert.ok(from >= 0 && to > from, `missing lifecycle function boundary: ${start}`);
 	return lifecycleSource.slice(from, to);
 }
+
+test("live updater helper checks the same handle before and after veto and remains owned until quit", async () => {
+	for (const fault of [null, "old release", "missing veto", "lost stage", "replacement", "stale reply", "exited"]) {
+		const events = new EventEmitter();
+		const actions = [];
+		let reply;
+		const child = {
+			write([tag]) {
+				actions.push(tag);
+				reply = Buffer.alloc(10);
+				reply.write(fault === "old release" ? "1.0.0" : "3.0.0");
+				reply[5] = fault === "stale reply" ? 1 : tag;
+				reply.writeUInt32LE(fault === "replacement" && tag === 2 ? 82 : 81, 6);
+				return 1;
+			},
+			read(stream, dest) {
+				assert.equal(stream, "stdout");
+				const count = reply.copy(dest, 0, 0, 3);
+				reply = reply.subarray(count);
+				return count;
+			},
+			wait: () => fault === "exited" ? { kind: "exited", code: 1 } : null,
+			release: () => actions.push("release"),
+		};
+		const sdk = {
+			events,
+			Sidecar: { start(name) { actions.push(name); return child; } },
+			Updater: {
+				async applyUpdate() {
+					actions.push("apply");
+					if (fault === "missing veto") return;
+					const event = {};
+					events.emit("before-quit", event);
+					assert.deepEqual(event.response, { allow: false });
+				},
+				updateInfo: () => ({ updateReady: fault !== "lost stage", hash: "next" }),
+			},
+		};
+		const probe = checkLiveHelper(sdk, "3.0.0", "next");
+		if (!fault) {
+			assert.deepEqual(await probe, { version: "3.0.0", pid: 81, vetoedHash: "next" });
+			assert.deepEqual(actions, ["witness", 1, "apply", 2]);
+			actions.length = 0;
+			assert.deepEqual(await checkLiveHelper(sdk, "3.0.0"), { version: "3.0.0", pid: 81 });
+			assert.deepEqual(actions, ["witness", 1], "target must not start another update");
+		} else {
+			await assert.rejects(probe, /Unexpected installed helper|Veto did not retain|replaced the running helper/, fault);
+			assert.equal(actions.at(-1), "release");
+		}
+		assert.equal(events.listenerCount("before-quit"), 0, "real retry must be free to exit");
+	}
+});
+
+test("live updater helper cleanup checks the current process and child independently", async () => {
+	const probes = [];
+	const alive = new Set([83]);
+	const verify = runInNewContext(`${lifecycleFunction("async function verifyHelperShutdown(", "\nfunction createFixtureProject(")}\nverifyHelperShutdown`, {
+		assert, relaunchTimeoutMs: 100,
+		recordedEvents: () => [81, 83].map(pid => ({
+			event: "source-helper-survived-veto", version: "3.0.0", pid: pid - 1,
+			details: { version: "3.0.0", pid, vetoedHash: "next" },
+		})),
+		waitFor(label, check) { const result = check(); if (!result) throw new Error(label); return result; },
+		process: { kill(pid, signal) {
+			assert.equal(signal, 0);
+			probes.push(pid);
+			if (!alive.has(pid)) throw Object.assign(new Error(), { code: "ESRCH" });
+		} },
+	});
+	await assert.rejects(verify(1, "3.0.0", "next"), /sidecar 83 cleanup/);
+	alive.clear();
+	await verify(1, "3.0.0", "next");
+	assert.deepEqual(probes, [82, 83, 82, 83]);
+});
+
+test("Windows rollback requires a post-swap failure and the original helper from the restored launch", async () => {
+	const runner = [
+		lifecycleFunction("function exactlyOne(", "\nfunction commandText("),
+		lifecycleFunction("async function verifyHelperShutdown(", "\nfunction createFixtureProject("),
+		lifecycleFunction("async function verifyWindowsIntegrationRollback(", "\nasync function verifyWindowsExtraInstance("),
+		"verifyWindowsIntegrationRollback",
+	].join("\n");
+	for (const fault of [null, "before swap", "wrong helper", "old transaction", "leaked process"]) {
+		const transactionId = "1".repeat(32);
+		const windowsBlockers = new Set();
+		const events = [];
+		let activation;
+		let result;
+		const verify = runInNewContext(runner, {
+			assert, join, windowsBlockers, completedUpdateResults: [], relaunchTimeoutMs: 500,
+			appBundlePath: "app", signalDirectory: "signals", channelRoot: "channel", token: "run",
+			updateActivationPath: "activate", recordedEvents: () => events,
+			platform: { uninstallerPath: () => "uninstall.exe", versionPath: () => "version.json" },
+			pathExists: path => path.endsWith(".result.json") && Boolean(result),
+			readJson: path => path === "version.json" ? { hash: "old" } : result,
+			waitFor(label, check) { const value = check(); if (!value) throw new Error(label); return value; },
+			process: { kill(pid) {
+				if (fault === "leaked process" && pid === 14) return true;
+				throw Object.assign(new Error(), { code: "ESRCH" });
+			} },
+			createWindowsBlocker(label, path) {
+				const blocker = { label, path };
+				windowsBlockers.add(blocker);
+				return blocker;
+			},
+			launchInstalledApp() {
+				events.push({ event: "source-helper-survived-veto", version: "3.0.0", pid: 10,
+					details: { version: "3.0.0", pid: 11, vetoedHash: "next" } });
+				return { exitCode: 0 };
+			},
+			waitForWindowsApplyPlan: () => ({ transaction_id: transactionId }),
+			writeSignalJson(path, value) { if (path === "activate") activation = value.blockedRecovery; },
+			releaseWindowsBlocker(blocker) {
+				windowsBlockers.delete(blocker);
+				if (blocker.label !== "rollback-directory") return;
+				assert.equal([...windowsBlockers][0].path, "uninstall.exe", "keep the manager locked through the swap");
+				assert.equal(activation.phase, "integrating");
+				result = { transaction_id: activation.transactionId, success: false, hash: "next",
+					phase: fault === "before swap" ? "swapping" : "integrating", message: "WindowsManagerCopyFailed" };
+				events.push({ event: "launched", pid: 13, details: { hash: "old" } },
+					{ event: "expected-update-failure", pid: 13, details: { transactionId } },
+					{ event: "rollback-helper-ready", pid: 13, version: "3.0.0", details: {
+						transactionId: fault === "old transaction" ? "stale" : transactionId, launcherPid: 12,
+						version: fault === "wrong helper" ? "4.0.0" : "3.0.0", pid: 14,
+					} });
+			},
+		});
+		const checked = verify({ metadata: { version: "3.0.0", hash: "old" } }, { metadata: { version: "4.0.0", hash: "next" } });
+		if (fault) await assert.rejects(checked, /swapping|own release|stale|sidecar 14 cleanup/, fault);
+		else await checked;
+		assert.equal(windowsBlockers.size, 0, "both fixture handles must close on failure too");
+	}
+});
 
 test("install-uninstall focus rejects JavaScript fixtures without a direct-host probe", () => {
 	for (const backend of ["bun", "cottontail", "zig"]) {
@@ -74,6 +210,61 @@ test("install-uninstall focus builds only v1 and requires launch before cleanup"
 			assert.deepEqual(calls, ["prepare", "signer", "build-v1", ...(windowsHeadless ? ["publish"] : []),
 				"install", "probe", ...(failedOperation === "probe" ? [] : ["uninstall"])]);
 		}
+	}
+});
+
+test("signed lifecycle verifies each build before tamper probes and cleans extracted trees even on failure", async t => {
+	const pe = Buffer.alloc(128);
+	pe.writeUInt16LE(0x5a4d, 0);
+	pe.writeUInt32LE(80, 0x3c);
+	pe.writeUInt32LE(0x00004550, 80);
+	for (const scenario of ["initial", "headless", "later", "failure"]) {
+		const temporaryRoot = project(t);
+		const root = join(temporaryRoot, "release");
+		const build = join(temporaryRoot, "build", "stable-win-arm64");
+		const version = scenario === "later" ? "2.0.0" : "1.0.0";
+		const headless = scenario === "headless";
+		const actions = [];
+		mkdirSync(root);
+		mkdirSync(join(build, "App"), { recursive: true });
+		for (const path of ["App/launcher.exe", "App-Setup.exe", "unsigned-staging.exe"]) writeFileSync(join(build, path), pe);
+		for (const name of ["stable-win-arm64-update.json", "stable-win-arm64-App.tar.zst", "win-arm64-App.zip"]) {
+			writeFileSync(join(root, name), "");
+		}
+		if (headless) writeFileSync(join(root, "win-arm64-App-Headless-Setup.exe"), pe);
+		const inspect = runInNewContext(`${lifecycleFunction("async function inspectArtifacts(", "\nasync function publishRelease(")}\ninspectArtifacts`, {
+			assert, basename, join, readdirSync, mkdirSync, rmSync, pathExists: existsSync, windowsSigningTargets,
+			temporaryRoot, devkitRoot: temporaryRoot, systemTarBinary: () => "tar", executableSuffix: ".exe",
+			CHANNEL: "stable", INITIAL_VERSION: "1.0.0", artifactAppName: "App", identifier: "app", windowsHeadless: headless,
+			platform: { updatePlatform: "win", updateArch: "arm64", isInstaller: name => name.endsWith(".zip") },
+			readJson: () => ({ schemaVersion: 1, identifier: "app", channel: "stable", platform: "win", arch: "arm64",
+				hash: "abc", version, artifact: { file: "stable-win-arm64-App.tar.zst" } }),
+			readCompressedTarIdentity() {}, inspectLifecycleChecksum: () => ({}),
+			exactlyOne: values => { assert.equal(values.length, 1); return values[0]; },
+			removeTreeWithRetry: path => rmSync(path, { recursive: true }),
+			run: (_, args) => {
+				if (args[0] === "decompress") writeFileSync(args[4], "");
+				else writeFileSync(join(args[3], args[4] ?? "uninstall"), pe);
+			},
+			windowsTestSigner: {
+				verifyGroups(groups) {
+					actions.push("verify");
+					assert.deepEqual(Array.from(groups, group => group.files.map(path => basename(path)).join(",")), [
+						"launcher.exe,App-Setup.exe", ...(headless ? ["win-arm64-App-Headless-Setup.exe"] : []),
+						"uninstall", "App-Setup.exe",
+					]);
+					for (const { files } of groups) for (const path of files) assert.ok(existsSync(path));
+					if (scenario === "failure") throw new Error("signature rejected");
+				},
+				verifyTamperRejected(path) { assert.ok(existsSync(path)); actions.push(basename(path)); },
+			},
+		});
+		const release = inspect(root, version, scenario, undefined, temporaryRoot);
+		if (scenario === "failure") await assert.rejects(release, /signature rejected/);
+		else await release;
+		assert.deepEqual(actions, ["verify", ...(headless ? ["win-arm64-App-Headless-Setup.exe"] : []),
+			...(["initial", "headless"].includes(scenario) ? ["App-Setup.exe"] : [])]);
+		assert.equal(existsSync(join(temporaryRoot, `signed-artifacts-${scenario}`)), false);
 	}
 });
 
@@ -392,6 +583,7 @@ test("all lifecycle backends opt into signed expanded output and postWrap only f
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
 		ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: undefined,
 		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
+		ELECTROBUN_UPDATER_E2E_WITNESS: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
 	const apply = record => {
@@ -403,12 +595,15 @@ test("all lifecycle backends opt into signed expanded output and postWrap only f
 	t.after(() => apply(previous));
 	for (const backend of ["bun", "cottontail", "zig"]) {
 		for (const expanded of [false, true]) {
-			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0", ELECTROBUN_UPDATER_E2E_BACKEND: backend });
+			const witness = backend === "bun" ? "witness" : undefined;
+			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0",
+				ELECTROBUN_UPDATER_E2E_BACKEND: backend, ELECTROBUN_UPDATER_E2E_WITNESS: witness });
 			const fixture = updaterLifecycleFixturePath(fileURLToPath(new URL("../", import.meta.url)), backend);
 			const url = pathToFileURL(join(fixture, "electrobun.config.ts"));
 			url.search = `?expanded-contract-${backend}-${expanded}`;
 			const config = (await import(url.href)).default;
 			assert.equal(config.build.mainProcess, backend);
+			assert.deepEqual(config.build.sidecars, witness ? { witness: { root: "src", binary: witness } } : undefined);
 			if (backend !== "zig") {
 				assert.equal(config.build[backend].entrypoint, "src/bun/index.ts", "both JS runtimes must execute the same lifecycle assertions");
 				assert.equal(config.build.cottontail.version, undefined, "Hutch must select the devkit's app pin instead of a config-engine override");

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { testWgpuTemplates } from "./test-wgpu-templates.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const suffix = process.platform === "win32" ? ".exe" : "";
@@ -10,6 +11,8 @@ const vendors = join(packageRoot, "vendors");
 const zig = join(vendors, "zig", `zig${suffix}`);
 const rustBin = join(vendors, "rust", "bin");
 const goBin = join(vendors, "go", "bin");
+const go = join(goBin, `go${suffix}`);
+const cargo = join(rustBin, `cargo${suffix}`);
 const executionRoot = mkdtempSync(join(tmpdir(), "electrobun-updater-bindings-"));
 const env = {
   ...process.env,
@@ -18,18 +21,25 @@ const env = {
   ELECTROBUN_TEST_ZIG: zig,
 };
 
-function run(label, binary, args, cwd, childEnv = env) {
+function run(label, binary, args, cwd, childEnv = env, expected) {
   if (!existsSync(binary)) throw new Error(`Missing vendored compiler: ${binary}. Build the package first.`);
   console.log(`Testing ${label}...`);
   const result = spawnSync(binary, args, {
-    cwd, env: childEnv, stdio: "inherit", timeout: 300_000, windowsHide: true,
+    cwd, env: childEnv, stdio: expected ? "pipe" : "inherit", encoding: "utf8", timeout: 300_000, windowsHide: true,
   });
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${label} failed (${result.signal ?? result.status})`);
+  if (expected && !expected.test(`${result.stdout}\n${result.stderr}`)) {
+    throw new Error(`${label} did not run its ownership test`);
+  }
 }
 
 try {
   run("Zig SDK", zig, ["test", "electrobun.zig", "-lc"], join(packageRoot, "src", "sdks", "zig"));
+  run("Zig window state", zig, ["test", "--dep", "electrobun", "-Mroot=window_state.zig", "-Melectrobun=electrobun.zig", "-lc"], join(packageRoot, "src", "sdks", "zig"));
+  run("Zig sidecar protocol", zig, ["test", "sidecar_rpc.zig"], join(packageRoot, "src", "sdks", "zig"));
   const goEnv = {
     ...env, CGO_ENABLED: "1", GOENV: "off", GOWORK: "off", GOTOOLCHAIN: "local",
     GOROOT: join(vendors, "go"),
@@ -42,8 +52,9 @@ try {
     goEnv.CC = `"${zig}" cc -target ${target}`;
     goEnv.CXX = `"${zig}" c++ -target ${target}`;
   }
-  run("Go SDK", join(goBin, `go${suffix}`), ["test", "./..."], join(packageRoot, "src", "sdks", "go"), goEnv);
-  run("Rust SDK", join(rustBin, `cargo${suffix}`), ["test", "--locked"], join(packageRoot, "src", "sdks", "rust"));
+  run("Go SDK", go, ["test", "./..."], join(packageRoot, "src", "sdks", "go"), goEnv);
+  run("Rust SDK", cargo, ["test", "--locked"], join(packageRoot, "src", "sdks", "rust"));
+  testWgpuTemplates({ packageRoot, executionRoot, run, go, goEnv, cargo, zig, env });
   // Odin has no Windows ARM64 toolchain; this matches the package build and
   // existing template matrix. Every supported Odin target runs these tests.
   if (process.platform === "win32" && process.arch === "arm64") {

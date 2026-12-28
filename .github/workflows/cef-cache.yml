@@ -1,0 +1,71 @@
+name: Warm static CEF wrappers
+on:
+  workflow_dispatch:
+  # Populate an exact entry before the next tag, even if the static recipe
+  # changes between scheduled runs. Ordinary package builds reuse the entry.
+  push:
+    branches: [main]
+    paths:
+      - .github/actions/cef-wrapper/action.yml
+      - .github/actions/cef-wrapper/key.mjs
+      - package/scripts/cef-wrapper-recipe.ts
+      - package/scripts/cef-wrapper-cache.mjs
+      - package/src/shared/cef-version.ts
+      - package/src/shared/windows-build-target.ts
+      - package/scripts/windows-msvc-environment.mjs
+      - package/scripts/macos-release.js
+  schedule:
+    - cron: '41 5 * * 1,4'
+concurrency:
+  group: cef-cache-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+permissions:
+  contents: read
+jobs:
+  warm:
+    # Tag caches are isolated. A trusted main run can populate both release targets.
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-11-arm, arch: arm64 }
+          - { os: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - id: wrapper
+        uses: ./.github/actions/cef-wrapper
+        with:
+          image: ${{ matrix.os }}
+      - if: steps.wrapper.outputs.key == ''
+        run: exit 1
+      - if: steps.wrapper.outputs.hit != 'true'
+        uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - if: steps.wrapper.outputs.hit != 'true'
+        working-directory: package
+        env:
+          ELECTROBUN_CEF_WRAPPER_SEED: ${{ steps.wrapper.outputs.key }}
+          ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
+        run: hutch build.ts --release --vendor-cef-only
+      - if: steps.wrapper.outputs.hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .ci-cef-wrapper
+          key: ${{ steps.wrapper.outputs.key }}

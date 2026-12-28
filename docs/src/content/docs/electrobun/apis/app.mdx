@@ -112,3 +112,119 @@ and `--quiet` outside the uninstall command, pass through unchanged.
 This also applies when invoking the macOS application's packaged launcher
 directly. Finder file/URL events and the macOS first-launch self-extractor use
 separate paths; argument forwarding does not change those behaviors.
+
+## Opt in to one instance per profile
+
+In the trusted Bun or Cottontail main process, call `app.claimInstance`
+before creating windows. Use the app's actual identifier and release
+channel. A profile distinguishes independent primary instances of the same
+app, for example two workspaces. Omit the call to keep multi-instance
+behavior.
+
+```ts
+import { app, BrowserWindow, Utils } from "electrobun/main";
+
+const primary = app.claimInstance({
+  identifier: "com.example.editor",
+  channel: "stable",
+  profile: "personal",
+});
+
+if (primary) {
+  const window = new BrowserWindow({ title: "Editor" });
+  app.on("second-instance", ({ argv, cwd }) => {
+    // Validate arguments and resolve relative paths against cwd.
+    window.activate();
+  });
+} else {
+  Utils.quit();
+}
+```
+
+A successful claim returns `true` for the primary or `false` once the
+primary accepts the forwarded launch. The SDK never exits the secondary
+automatically. Failed forwarding, an unavailable Core or an invalid claim
+throws `InstanceError` with a `status` field. A full queue can return
+`would_block`. An error does not confirm delivery.
+
+The optional `argv` defaults to `process.argv.slice(2)` and excludes the
+runtime and script. The optional absolute `cwd` defaults to the launcher's
+original working directory. Forwarding does not replay the primary's own
+initial arguments. Handle those at startup. Call `app.releaseInstance()`
+only to give up ownership while still running. Approved app shutdown
+releases it automatically.
+
+See [launch events](/electrobun/apis/events/#launch-events) for opening
+URLs and files and handling forwarded launches together.
+
+## Handle a second launch
+
+Desktop apps can opt into one process per application, channel and profile.
+Claim the profile before creating windows. The following example uses a fixed
+identity for the beta channel. Use your own packaged identifier and channel.
+
+```ts
+import { app, BrowserWindow } from "electrobun/main";
+
+const primary = app.claimInstance({
+  identifier: "com.example.editor",
+  channel: "beta",
+  profile: "personal",
+});
+
+if (primary) {
+  const editor = new BrowserWindow({ title: "Editor" });
+  app.on("launch", event => {
+    editor.activate();
+    if (event.kind === "second-instance") {
+      // Resolve relative documents against event.cwd after validating event.argv.
+    } else {
+      // Check event.url against the expected file or redirect policy.
+    }
+  });
+} else {
+  app.quit();
+}
+```
+
+A false result acknowledges queue admission. The secondary app controls its
+own exit. An `InstanceError` means the claim or delivery failed. Only a
+successful primary should create the profile's windows. Skip the claim to
+keep multiple independent processes. To relinquish the profile early, call
+`app.releaseInstance()`.
+
+The default arguments come from the packaged app, including empty strings
+and separators. The launcher records the working directory before changing
+directories. Override `argv` and `cwd` together for custom launchers.
+Leave OS association arguments intact. Windows and Linux registration
+requires a matching installer and build tool.
+
+The unified listener receives `file`, `url` and `second-instance` events.
+A file is represented by a file URL. Redirects preserve percent escapes.
+macOS can receive opens before the first listener attaches. The bounded
+queue holds up to 128 events and 2 MiB in Core. Events do not survive exit.
+For one action, subscribe to either the unified listener or the corresponding
+`open-url` or `second-instance` listener to avoid handling it twice.
+Keep the function returned by `app.on` to unsubscribe.
+
+Treat arguments, paths and URLs as untrusted input. Check OAuth state and
+the redirect target before using any code. Keep the raw URL out of logs.
+When supporting older Core builds, check `app.launchEventsAvailable` before
+depending on queued opens.
+
+## Login and restart
+
+Use `app.getLoginItem()` to refresh a settings screen. Call
+`app.setLoginItem(enabled)` in response to a user choice. Both return
+`{ status, state }`. A denied change can report `requires_approval`.
+Let the user complete approval in system settings and query again.
+An unavailable installation or an older runtime can report `not_found`
+or a null state. A successful registration cannot override OS policy.
+
+`app.relaunch(["--profile", "personal"])` asks the existing before-quit
+listeners for approval. A veto returns `cancelled`. Handle a failed or
+unsupported handoff in the running app. After a successful handoff the
+launcher waits for the current process to exit before starting its
+replacement. Pass application arguments only. The launcher keeps the
+existing executable and runtime. It treats the arguments as data, including
+strings that resemble launcher options.

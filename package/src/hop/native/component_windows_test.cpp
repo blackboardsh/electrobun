@@ -9,6 +9,9 @@
 #endif
 #include <assert.h>
 #include <stdio.h>
+#if defined(_WIN32) && defined(HOP_TEST_WARP)
+#include "component_opacity_test.h"
+#endif
 using namespace component_windows;
 
 static void composition() {
@@ -194,6 +197,21 @@ static void deadlines() {
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
 #include "component_windows.cpp"
 
+static void adapterSelection() {
+    DXGI_ADAPTER_DESC1 info = {};
+    info.VendorId = 0x1414;
+    info.DeviceId = 0x008c;
+    assert(softwareUIAdapter(info));
+    // Neither the vendor nor the device number alone identifies WARP.
+    info.DeviceId = 0x008d;
+    assert(!softwareUIAdapter(info));
+    info.VendorId = 0x1234;
+    info.DeviceId = 0x008c;
+    assert(!softwareUIAdapter(info));
+    info.Flags = DXGI_ADAPTER_FLAG_SOFTWARE;
+    assert(softwareUIAdapter(info));
+}
+
 static void warp() {
     assert(sizeof(source) > 1 && "Generate the HLSL with Naga before running the WARP test");
     auto dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -236,7 +254,7 @@ static void warp() {
     heap.Type = D3D12_HEAP_TYPE_READBACK;
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    d.Width = 256;
+    d.Width = 64 * 256; // one aligned RGBA8 row per scanline
     d.Height = 1;
     d.Format = DXGI_FORMAT_UNKNOWN;
     d.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -254,32 +272,35 @@ static void warp() {
         instances[i][38] = 7;
         instances[i][28] = 0.5f;
     }
-    auto pixel = [&](Frame frame, unsigned count, unsigned channel, int expected) {
-        size_t len = count * sizeof(instances[0]);
+    auto render = [&](Frame frame, const void *data, size_t len, uint8_t *pixels) {
         assert(frame.validate(64, 64, len));
         assert(ui.prepareLayers(frame, 64, 64) && ui.prepareImages(frame));
-        assert(ui.record(color, frame, 64, 64, 1, instances, len));
+        assert(ui.record(color, frame, 64, 64, 1, data, len));
         transition(gpu.cmd, color, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
         src.pResource = color;
         dst.pResource = readback;
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Footprint = {Surface::format, 1, 1, 1, 256};
-        D3D12_BOX middle = {31,31,0,32,32,1};
-        gpu.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, &middle);
+        dst.PlacedFootprint.Footprint = {Surface::format, 64, 64, 1, 256};
+        gpu.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         transition(gpu.cmd, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
         assert(SUCCEEDED(gpu.cmd->Close()));
         ID3D12CommandList *lists[] = {gpu.cmd};
         gpu.queue->ExecuteCommandLists(1, lists);
         assert(gpu.sync());
-        D3D12_RANGE reads = {0,4}, writes = {};
+        D3D12_RANGE reads = {0,64*256}, writes = {};
         void *mapped = nullptr;
         assert(SUCCEEDED(readback->Map(0, &reads, &mapped)));
-        auto rgba = static_cast<const uint8_t *>(mapped);
+        memcpy(pixels, mapped, reads.End);
+        readback->Unmap(0, &writes);
+    };
+    auto pixel = [&](Frame frame, unsigned count, unsigned channel, int expected) {
+        uint8_t pixels[64*64*4];
+        render(frame, instances, count * sizeof(instances[0]), pixels);
+        auto rgba = pixels + (31 * 64 + 31) * 4;
         for (unsigned i = 0; i < 3; ++i)
             assert(abs(int(rgba[i]) - (i == channel ? expected : 0)) <= 1);
         assert(rgba[3] == 255);
-        readback->Unmap(0, &writes);
     };
     uint8_t texel[4] = {255,0,0,255};
     uintptr_t images[][6] = {{1,1,1,1,1,(uintptr_t)texel}};
@@ -305,6 +326,11 @@ static void warp() {
     instances[1][2] = instances[1][6] = 32;
     const uint32_t blur[][2] = {{2,2},{0,4},{64,64},{0x3f000000,1},{0x3f800000,0x3e800000}};
     pixel({nullptr,0,blur,5,0,0}, 2, 0, 191);
+    compareRectOpacityRGBA([&](const RectOpacityScene &scene, uint8_t *pixels) {
+        Frame frame{nullptr, 0, scene.layerCount ? scene.ops : nullptr, scene.layerCount, 0, 0};
+        render(frame, scene.prim, scene.bytes, pixels);
+        assert(bool(ui.layers[0].texture) == bool(scene.layerCount));
+    });
     drop(readback);
     drop(color);
     ui.disableGPU();
@@ -324,22 +350,94 @@ static void warp() {
 #include "bitmap.h"
 #endif
 
+struct GdiTarget {
+    HDC dc;
+    HBITMAP bitmap;
+    HGDIOBJ old;
+    void *bits;
+
+    GdiTarget(unsigned w, unsigned h) : dc(CreateCompatibleDC(nullptr)), bits(nullptr) {
+        assert(dc);
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -LONG(h);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        assert(bitmap && bits);
+        old = SelectObject(dc, bitmap);
+        assert(old);
+    }
+
+    ~GdiTarget() {
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+};
+
+// Non-aligned source, odd pitch, multiple full bands and a short final
+// band. A clipped tile must not overwrite any unchanged pixel beside it.
+static void gdiBands() {
+    constexpr unsigned w = 1027, h = 273;
+    constexpr size_t len = w * h * 4;
+    auto *storage = static_cast<unsigned char *>(malloc(len + 1));
+    assert(storage);
+    auto *pixels = storage + 1;
+    auto fill = [&](unsigned char salt) {
+        for (size_t i = 0; i < len; ++i)
+            pixels[i] = static_cast<unsigned char>(i * 37 + (i >> 8) + salt);
+    };
+    fill(0);
+    unsigned char sample[4 * 7 + 2] = {};
+    packBgra(sample + 1, pixels, 7); // vector and scalar tail include alpha
+    const unsigned channels[] = {2, 1, 0, 3};
+    for (unsigned i = 0; i < 7; ++i)
+        for (unsigned c = 0; c < 4; ++c)
+            assert(sample[1 + 4*i + c] == pixels[4*i + channels[c]]);
+    assert(!sample[0] && !sample[29]);
+
+    GdiTarget target(w, h);
+    HDC dc = target.dc;
+    ComponentGdiBitmap bitmap = {};
+    auto check = [&](bool updated) {
+        GdiFlush();
+        const auto *bgr = static_cast<const unsigned char *>(target.bits);
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                const unsigned offset = 4 * (y*w+x);
+                const bool changed = updated && x >= 6 && y >= 5;
+                for (unsigned c = 0; c < 4; ++c) {
+                    const unsigned i = offset + c;
+                    const unsigned byte = i * 37 + (i >> 8);
+                    assert(pixels[i] == ((byte + (updated ? 91 : 0)) & 255));
+                    if (c < 3) assert(bgr[offset+2-c] == ((byte + (changed ? 91 : 0)) & 255));
+                }
+            }
+        }
+    };
+    assert(bitmap.submit(dc,w,h,pixels,nullptr) == len);
+    assert(bitmap.capacity && bitmap.capacity <= 256 * 1024);
+    check(false);
+    fill(91);
+    const uint32_t tile[] = {6,5,UINT32_MAX,UINT32_MAX};
+    assert(bitmap.submit(dc,w,h,pixels,tile) == (w-6)*(h-5)*4);
+    assert(bitmap.capacity <= 256 * 1024);
+    check(true);
+    assert(!bitmap.submit(dc,16385,1,pixels,nullptr));
+    assert(!bitmap.submit(dc,1,16385,pixels,nullptr));
+    bitmap.close();
+    assert(!bitmap.capacity && !bitmap.scratch);
+    free(storage);
+    puts("Windows GDI band and color checks passed");
+}
+
 // Keep GDI tests independent of GPU or WARP support. Compare every pixel,
 // including untouched pixels outside each update, on a real offscreen DC.
 static void gdiDamage() {
-    HDC dc = CreateCompatibleDC(nullptr);
-    assert(dc);
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = 8;
-    info.bmiHeader.biHeight = -7;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    void *bits = nullptr;
-    HBITMAP target = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    assert(target && bits);
-    auto old = SelectObject(dc, target);
-    assert(old);
+    GdiTarget target(8, 7);
+    HDC dc = target.dc;
     ComponentGdiBitmap bitmap = {};
     uint32_t rgba[56], expected[56] = {};
     unsigned color = 0;
@@ -382,9 +480,6 @@ static void gdiDamage() {
     assert(!bitmap.submit(nullptr,7,6,reinterpret_cast<unsigned char *>(rgba),tile));
     check(7,6,tile,0,0,7,6); // invalidated after failed present
     bitmap.close();
-    SelectObject(dc, old);
-    DeleteObject(target);
-    DeleteDC(dc);
     puts("Windows GDI damage pixels passed");
 }
 #endif
@@ -392,8 +487,10 @@ static void gdiDamage() {
 int main() {
 #ifdef _WIN32
     gdiDamage();
+    gdiBands();
 #endif
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
+    adapterSelection();
     warp();
 #endif
     composition();

@@ -37,6 +37,14 @@
                 "link": "/electrobun/guides/spark-compatibility/"
               },
               {
+                "label": "Component gallery",
+                "link": "/electrobun/guides/spark-gallery/"
+              },
+              {
+                "label": "Thunder and Thumper",
+                "link": "/electrobun/guides/spark-graphics/"
+              },
+              {
                 "label": "Desktop APIs",
                 "link": "/electrobun/guides/spark-desktop/"
               },
@@ -204,6 +212,14 @@
           {
             "label": "Main Process API",
             "link": "/electrobun/apis/main/"
+          },
+          {
+            "label": "Desktop capabilities",
+            "link": "/electrobun/apis/desktop/"
+          },
+          {
+            "label": "Sidecar",
+            "link": "/electrobun/apis/sidecar/"
           },
           {
             "label": "BrowserWindow",

@@ -1,0 +1,14 @@
+<main>
+  <gpuview id="scene" aria-label={status}></gpuview>
+  <div class="bar">
+    <div class="keys">
+      <span class="key">←  →</span><span>Turn</span>
+      <span class="key">↑</span><span>Thrust</span>
+      <span class="key">↓</span><span>Brake</span>
+      <span class="key">Space</span><span>Fire</span>
+    </div>
+    <span class="hint">Hold to aim and fire</span>
+    <button onclick={toggle}>{action}</button>
+    <button class="reset" onclick={reset}>Restart</button>
+  </div>
+</main>

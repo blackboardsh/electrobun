@@ -1,0 +1,40 @@
+<main>
+  <header>
+    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M16 2 Q28 16 16 27 Q4 16 16 2" fill="#ffd68b"/>
+      <path d="M2 9 Q17 11 16 27 Q4 26 2 9" fill="#fc7fac"/>
+      <path d="M30 9 Q15 11 16 27 Q28 26 30 9" fill="#8ad2fc"/>
+      <path d="M4 29 H28" stroke="#b8b3d3" stroke-width="1.5"/>
+    </svg>
+    <h1>Light Garden</h1>
+    <button class:chosen={pond} onclick={pond}>Moon pond</button>
+    <button class:chosen={hall} onclick={hall}>Gates</button>
+    <button class:chosen={blank} onclick={blank}>Blank</button>
+  </header>
+  <div class="studio">
+    <gpuview id="scene"></gpuview>
+    <div class="tools">
+      <h2>PAINT</h2>
+      <button class:selected={honey} onclick={honey}><span class="swatch sun"></span>Honey</button>
+      <button class:selected={blossom} onclick={blossom}><span class="swatch pink"></span>Blossom</button>
+      <button class:selected={turquoise} onclick={turquoise}><span class="swatch mint"></span>Sea glass</button>
+      <button class:selected={iris} onclick={iris}><span class="swatch blue"></span>Iris</button>
+      <div class="rule"></div>
+      <button class:selected={wall} onclick={wall}><span class="swatch stone"></span>Wall</button>
+      <button class:selected={mist} onclick={mist}><span class="swatch veil"></span>Mist</button>
+      <button class:selected={eraser} onclick={eraser}><span class="swatch empty"></span>Erase</button>
+      <h2>BRUSH</h2>
+      <div class="sizes">
+        <button aria-label="Fine brush" class:chosen={fine} onclick={fine}><span class="point small"></span></button>
+        <button aria-label="Medium brush" class:chosen={medium} onclick={medium}><span class="point"></span></button>
+        <button aria-label="Large brush" class:chosen={wide} onclick={wide}><span class="point big"></span></button>
+      </div>
+      <div class="space"></div>
+      <div class="history">
+        <button onclick={undo} class:muted={noUndo}>Undo</button>
+        <button onclick={reset}>Reset</button>
+      </div>
+    </div>
+  </div>
+  <footer><span>{hint}</span><button class:chosen={raw} onclick={toggle}>{display}</button></footer>
+</main>

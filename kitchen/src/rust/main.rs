@@ -2419,7 +2419,12 @@ fn run_window_set_frame_test() -> Result<(), String> {
     let result = (|| {
         state.core.set_window_frame(window_id, target)?;
         await_window_size(window_id, target.width, target.height)
-            .map_err(|error| format!("setFrame size did not round-trip: {error}"))
+            .map_err(|error| format!("setFrame size did not round-trip: {error}"))?;
+        let bounds = state.core.get_window_content_bounds(window_id)?;
+        if !(bounds.x == 0.0 && bounds.y == 0.0 && bounds.width > 0.0 && bounds.height > 0.0) {
+            return Err("invalid window-local content bounds".into());
+        }
+        Ok(())
     })();
     finish_with_window(window_id, result)
 }
@@ -3414,9 +3419,37 @@ fn run_utils_clipboard_round_trip_test() -> Result<(), String> {
     state.core.clipboard_write_text(text)?;
     let read = state.core.clipboard_read_text()?.unwrap_or_default();
     if read != text {
-        return Err(format!("clipboard round trip mismatch: {read}"));
+        return Err("clipboard text round trip mismatch".into());
     }
-    Ok(())
+    if std::env::var("ELECTROBUN_TEST_DISPOSABLE_CLIPBOARD").as_deref() != Ok("1") {
+        return Ok(());
+    }
+
+    // Clipboard providers may re-encode the red and blue pixels.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0xf4,
+        0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00, 0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    state.core.clipboard_write_png(PNG)?;
+    let encoded = state.core.clipboard_read_png()?;
+    // Replace the clipboard before decoding the owned copy.
+    state.core.clipboard_write_text(text)?;
+    let encoded = encoded.ok_or("clipboard returned no PNG")?;
+    let image = state
+        .core
+        .decode_image(&encoded, 0, 1000)
+        .map_err(|err| err.to_string())?;
+    let info = image.info().map_err(|err| err.to_string())?;
+    let pixels = image
+        .copy(electrobun::ImageFormat::Rgba)
+        .map_err(|err| err.to_string())?;
+    if info.width != 2 || info.height != 1 || pixels != [255, 0, 0, 255, 0, 0, 255, 255] {
+        return Err("clipboard PNG dimensions or pixels changed".into());
+    }
+    image.release().map_err(|err| err.to_string())
 }
 
 fn run_utils_clipboard_available_formats_test() -> Result<(), String> {

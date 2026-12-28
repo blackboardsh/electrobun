@@ -1,32 +1,64 @@
 body {
   margin: 0;
-  background: #fffaf1;
-  color: #252039;
+  background: #f7f6fd;
+  color: #191930;
   font-family: Roboto, sans-serif;
 }
 
-main { min-height: 100vh; padding: 14px; }
-.intro, .panes { display: flex; gap: 12px; }
-.intro { align-items: center; height: 48px; margin-bottom: 12px; }
-h1 { margin: 0; font-size: 23px; }
-.stage, webview { display: block; height: calc(100vh - 88px); }
-.stage { flex: 2; background: #251e45; border-radius: 12px; }
-gpuview { display: block; width: 100%; height: calc(100vh - 114px); }
-.hint { height: 26px; color: #e3d9ff; font-size: 12px; text-align: center; }
-webview { flex: 3; }
+main { min-height: 100vh; padding: 0 18px 18px; }
+.intro, .panes { display: flex; gap: 14px; }
+.intro { align-items: center; height: 80px; gap: 8px; }
+h1 { flex: 1; margin: 0 78px 0 0; text-align: center; font-size: 32px; letter-spacing: -1px; }
+
+.stage, webview { display: block; height: calc(100vh - 98px); }
+.stage { flex: 9; background: #15162f; border-radius: 12px; }
+gpuview { display: block; width: 100%; height: calc(100vh - 148px); }
+.hint { height: 50px; color: #cfd1f4; font-size: 14px; text-align: center; }
+webview { flex: 11; }
+
 button {
-  background: #663acf;
+  background: #6035d6;
   color: white;
   border: 0;
   border-radius: 10px;
-  padding: 10px 16px;
+  padding: 12px 18px;
+  min-width: 72px;
   font-weight: 700;
-  font-size: 16px;
+  font-size: 15px;
+  cursor: pointer;
 }
-button:hover { background: #5124ad; }
-button:active { background: #381878; }
+button:hover { background: #4c27b9; }
+button:active { background: #361685; }
+.reset, .theme { color: #504778; font-size: 14px; padding: 11px 13px; }
+.reset { min-width: 0; background: transparent; }
+.theme { min-width: 74px; background: #ebe8fa; }
+.reset:hover, .theme:hover { background: #dfdaf6; }
+.reset:active, .theme:active { background: #cec4ef; }
 
-main.dark { background: #211c32; color: #fffaf1; }
-.dark button { color: #211c32; background: #c6abff; }
-.dark button:hover { background: #e0cdff; }
-.dark button:active { background: #ad87f6; }
+main.dark { background: #0c0c1c; color: #fbfaff; }
+.dark button { color: #15162f; background: #cfc2ff; }
+.dark button:hover { background: #e0d8ff; }
+.dark button:active { background: #b39af6; }
+.dark .reset, .dark .theme { color: #e0d8ff; background: #292844; }
+.dark .reset:hover, .dark .theme:hover { background: #3d3a62; }
+
+@media (max-width: 600px) {
+  main { padding: 0 10px 10px; }
+  .intro { height: 64px; }
+  h1 { margin: 0; font-size: 23px; }
+  button { min-width: 64px; padding: 11px 13px; }
+  .reset { padding: 11px 8px; }
+  .panes { gap: 10px; }
+  .stage, webview { height: calc(100vh - 74px); }
+  gpuview { height: calc(100vh - 104px); }
+  .hint { height: 30px; font-size: 13px; }
+}
+@media (max-width: 430px) {
+  h1 { text-align: right; }
+  .theme { display: none; }
+}
+@media (max-width: 540px) and (min-height: 380px) {
+  .panes { flex-direction: column; }
+  .stage, webview { flex: none; height: calc(50vh - 42px); }
+  gpuview { height: calc(50vh - 72px); }
+}

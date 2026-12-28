@@ -14,6 +14,42 @@ export type InstallerJSONValue =
 	| InstallerJSONValue[]
 	| { [key: string]: InstallerJSONValue };
 
+type AppBuild = NonNullable<ElectrobunConfig["build"]>;
+type SidecarSource = NonNullable<AppBuild["mainProcess"]>;
+export type SidecarTarget = `${"macos" | "win" | "linux"}-${"arm64" | "x64"}`;
+type SidecarLaunch = {
+	/** Permit arguments following the fixed entrypoint. Never a shell command. */
+	allowArgs: boolean;
+	/** Only these environment names may be supplied by the caller. */
+	env: string[];
+};
+
+// Only options that produce a standalone headless release artifact are supported.
+type SidecarOptions = {
+	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "managedUpdateControls" | "sourcemap" | "bytecode">
+		& (K extends "spark" ? { optimize?: "releaseSmall" } : {})
+		& (K extends "bun" | "cottontail" ? { sourcemap?: false | "inline" } : {})
+		& (K extends "cottontail" ? { bytecode?: false } : {});
+};
+type SidecarSourceConfig = {
+	[K in SidecarSource]: { mainProcess: K; binary?: never }
+		& Pick<Partial<SidecarOptions>, K>
+		& Partial<Record<Exclude<SidecarSource, K>, never>>;
+}[SidecarSource];
+type SidecarBinaryConfig = {
+	/** A single executable or a path for each platform and architecture you ship. */
+	binary: string | Partial<Record<SidecarTarget, string>>;
+	mainProcess?: never;
+} & Partial<Record<SidecarSource, never>>;
+
+export type SidecarConfig = {
+	/** Project-relative directory. Source and file paths are relative to this root. */
+	root?: string;
+	/** Companion files to stage with their relative paths intact. */
+	files?: string[];
+	launch?: Partial<SidecarLaunch>;
+} & (SidecarSourceConfig | SidecarBinaryConfig);
+
 type BundlerOptions = {
 	external?: string[];
 	define?: Record<string, string>;
@@ -114,43 +150,21 @@ export interface ElectrobunConfig {
 		description?: string;
 
 		/**
-		 * Custom URL schemes to register for deep linking (e.g., ["myapp", "myapp-dev"])
-		 * This allows your app to be opened via URLs like myapp://some/path
-		 *
-		 * Platform support:
-		 * - macOS: Fully supported. App must be in /Applications folder for registration to work.
-		 * - Windows: Not yet supported
-		 * - Linux: Not yet supported
-		 *
-		 * To handle incoming URLs, listen for the "open-url" event:
-		 * ```typescript
-		 * Electrobun.events.on("open-url", (e) => {
-		 *   console.log("Opened with URL:", e.data.url);
-		 * });
-		 * ```
+		 * Custom scheme names without "://", e.g. ["myapp", "myapp-dev"].
+		 * macOS registers through Launch Services. Windows and Linux use the
+		 * standard per-user installers with Hutch 0.32.0-canary.8 or later.
+		 * Handle opens with app.on("launch", handler) or the legacy open-url event.
 		 */
 		urlSchemes?: string[];
 
 		/**
-		 * File type associations for the application.
-		 * Registers document types so the OS can open files with your app
-		 * (e.g., double-click in Finder, "Open With" menu, drag-to-dock).
-		 *
-		 * Platform support:
-		 * - macOS: Fully supported. Generates CFBundleDocumentTypes in Info.plist.
-		 * - Windows/Linux: Not yet supported.
-		 *
-		 * Files arrive as file:// URLs via the existing "open-url" event:
-		 * ```typescript
-		 * Electrobun.events.on("open-url", (e) => {
-		 *   if (e.data.url.startsWith("file://")) {
-		 *     console.log("Opened file:", e.data.url);
-		 *   }
-		 * });
-		 * ```
+		 * Document handlers. macOS uses Info.plist, Windows uses extensions
+		 * and Linux uses desktop MIME types. Windows and Linux require the
+		 * standard installers with Hutch 0.32.0-canary.8 or later.
+		 * File opens arrive as file: URLs. Registration preserves user defaults.
 		 */
 		fileAssociations?: Array<{
-			/** File extensions without the leading dot. Optional when referencing an existing uti. */
+			/** Extensions without a leading dot. Supply these for Windows, even with a macOS UTI. */
 			ext?: string[];
 			/** Human-readable name for this file type (e.g., "DotLock Document") */
 			name: string;
@@ -163,11 +177,11 @@ export interface ElectrobunConfig {
 			declaration?: "imported" | "exported";
 			/** Parent UTIs for an imported/exported declaration. @default ["public.data"] */
 			conformsTo?: string[];
-			/** MIME types for an imported/exported declaration. */
+			/** Linux desktop MIME types and tags for a declared macOS UTI. */
 			mimeTypes?: string[];
-			/** Launch Services handler preference. Defaults to the system's choice. */
+			/** Launch Services preference. "None" also disables the Windows and Linux association. */
 			rank?: "Owner" | "Default" | "Alternate" | "None";
-			/** The app's role for this file type. @default "Viewer" */
+			/** The app's role. "None" disables the Windows and Linux association. @default "Viewer" */
 			role?: "Editor" | "Viewer" | "Shell" | "None";
 			/**
 			 * Path to an .icns file for this document type (macOS only).
@@ -226,8 +240,17 @@ export interface ElectrobunConfig {
 		 */
 		mainProcess?: "spark" | "hop" | "bun" | "cottontail" | "zig" | "rust" | "go" | "odin";
 
+		/** Named desktop helpers packaged by Hutch. Each uses its own mainProcess or binary. */
+		sidecars?: Record<string, SidecarConfig>;
+
 		/** Spark source or precompiled Wasm alongside view.html, style.css and an icon. */
 		spark?: {
+			/**
+			 * Offer native, user-initiated updates in installed managed Canary
+			 * and Stable desktop apps with direct update authority.
+			 * @default false
+			 */
+			managedUpdateControls?: boolean;
 			/**
 			 * Desktop guest packaging. releaseSmall ships Wasm. releaseFast
 			 * compiles trusted guest code to a stripped, target-native library.
@@ -260,8 +283,9 @@ export interface ElectrobunConfig {
 		 */
 		cottontail?: {
 			/**
-			 * Entry point for the main Cottontail process
-			 * @default "src/bun/index.ts"
+			 * Entry point for Cottontail. For existing desktop apps, Hutch also
+			 * checks main.entrypoint and bun.entrypoint when this is omitted.
+			 * @default "src/main.ts"
 			 */
 			entrypoint?: string;
 

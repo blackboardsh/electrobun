@@ -259,8 +259,8 @@ for (const detached of [false, true]) {
 for (const mode of ["parallel", "fresh"]) {
 	test(`${mode === "parallel" ? "independent costly producers" : "a costly fresh-scope chain"} yields to input, timers and drawing before it stops`, { timeout: 15_000 }, async t => {
 		const page = await openFixture(t);
-		const started = await page.evaluate(mode => {
-			window.cooperative = window.warrenFixture.mountCooperativeRunaway(mode);
+		const started = await page.evaluate(async mode => {
+			window.cooperative = await window.warrenFixture.mountCooperativeRunaway(mode);
 			window.cooperative.start();
 			window.cooperative.mountExternal();
 			return { pending: window.cooperative.pending(), runs: [...window.cooperative.lifecycle.runs] };
@@ -289,8 +289,8 @@ for (const mode of ["parallel", "fresh"]) {
 
 test("disposing pending faulty work prevents stale continuation updates and preserves an external root", { timeout: 15_000 }, async t => {
 	const page = await openFixture(t);
-	const stopped = await page.evaluate(() => {
-		window.cooperative = window.warrenFixture.mountCooperativeRunaway("parallel");
+	const stopped = await page.evaluate(async () => {
+		window.cooperative = await window.warrenFixture.mountCooperativeRunaway("parallel");
 		window.cooperative.start();
 		const wasPending = window.cooperative.pending();
 		window.cooperative.mountExternal();
@@ -315,8 +315,8 @@ for (const mode of ["microtask", "promise"]) {
 	for (const workPlacement of ["effect", "callback"]) {
 		test(`${mode === "microtask" ? "queueMicrotask" : "Promise.then"} feedback${workPlacement === "callback" ? " with costly callbacks" : ""} yields across separate flushes without being classified as a cycle`, { timeout: 15_000 }, async t => {
 			const page = await openFixture(t);
-			const started = await page.evaluate(({ mode, workPlacement }) => {
-				window.cooperative = window.warrenFixture.mountCooperativeRunaway(mode, workPlacement);
+			const started = await page.evaluate(async ({ mode, workPlacement }) => {
+				window.cooperative = await window.warrenFixture.mountCooperativeRunaway(mode, workPlacement);
 				window.cooperative.start();
 				window.cooperative.mountExternal();
 				return { pending: window.cooperative.pending(), runs: window.cooperative.lifecycle.runs[0] };
@@ -348,8 +348,8 @@ for (const mode of ["microtask", "promise"]) {
 
 	test(`disposing ${mode} feedback invalidates its queued callback and keeps other roots alive`, { timeout: 15_000 }, async t => {
 		const page = await openFixture(t);
-		const stopped = await page.evaluate(mode => {
-			window.cooperative = window.warrenFixture.mountCooperativeRunaway(mode);
+		const stopped = await page.evaluate(async mode => {
+			window.cooperative = await window.warrenFixture.mountCooperativeRunaway(mode);
 			window.cooperative.start();
 			const wasPending = window.cooperative.pending();
 			window.cooperative.mountExternal();

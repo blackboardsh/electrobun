@@ -1,28 +1,85 @@
-body { margin:0; font-family:Roboto,sans-serif; font-size:14px; color:#26334c; background:#f5f7fc; }
-button, input { font-family:Roboto,sans-serif; font-size:14px; color:#26334c; }
-button { height:34px; border:0; padding:0 12px; background:transparent; border-radius:8px; }
-button:hover { background:#dce5f4; }
-button:active { background:#c1d1ef; }
-.strip, .toolbar, form { display:flex; gap:6px; align-items:center; }
-.strip { height:46px; background:#dfe7f5; padding:0 12px; }
-.strip button:hover { background:#edf2fa; }
-.tab { width:178px; text-align:left; overflow:hidden; }
-.tab.active { background:white; color:#234aba; }
-.add { color:#234aba; }
-.spacer { flex:1; }
-.count { font-size:12px; color:#61718a; }
-.toolbar { height:54px; padding:0 12px; background:white; border-bottom:1px solid #dfe7f5; }
-.menu-toggle { width:68px; color:#234aba; background:#eff3ff; }
-.muted { color:#8092aa; }
-form, input { flex:1; }
-input { min-width:0; height:34px; padding:0 12px; border:1px solid #dbe4f3; border-radius:9px; background:#f5f7fc; }
-input:focus { border-color:#355ddd; background:white; }
-input.invalid { border-color:#c34d47; }
-.notice { color:#a4362c; font-size:13px; }
-.go { width:60px; background:#3059ce; color:white; }
-.go:hover { background:#1843b7; }
-.menu { position:absolute; left:0; top:100px; width:228px; height:208px; padding:9px; background:#192944; }
-.menu button { display:block; width:100%; text-align:left; height:38px; color:#f4f8ff; }
-.menu button:hover { background:#354c71; }
-.menu button:active { background:#3059ce; }
-.hidden { display:none; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #28243c; font: 14px system-ui; color: #fbf6f5; }
+main { display: flex; flex-direction: column; height: 100vh; }
+button, input { border: 0; margin: 0; padding: 0; color: #f7f4ff; font: 14px system-ui; background: transparent; }
+button, .add {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  color: #ded9ed;
+  cursor: pointer;
+  white-space: nowrap;
+}
+button:hover, .add:hover, button.open { background: #403b57; color: #ffffff; }
+button:active, .add:active { background: #514964; }
+button:focus-visible, .add:focus-visible { outline: 2px solid #ffc391; outline-offset: -2px; }
+button:disabled { background: transparent; color: #79738f; cursor: default; }
+svg { display: block; flex-shrink: 0; pointer-events: none; }
+.strip, .tab, .toolbar, form { display: flex; align-items: center; }
+.strip, .toolbar { flex-shrink: 0; }
+.spacer { flex: 1; }
+
+/* The tab strip and toolbar occupy the first 100 logical pixels. */
+.strip { height: 46px; gap: 4px; background: #1b192c; padding: 7px 12px 0; }
+.tab { width: 212px; min-width: 0; height: 39px; padding-right: 7px; border-radius: 12px 12px 0 0; }
+.tab:hover { background: #231f36; }
+.tab.active { background: #28243c; }
+.visit { flex: 1; min-width: 0; height: 34px; gap: 9px; padding: 0 8px 0 13px; justify-content: flex-start; color: #bdb7d2; font-size: 13px; }
+.visit:hover, .visit:active { background: transparent; }
+.visit span, .menu span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
+.active .visit { color: #fff; font-weight: 600; }
+.close { width: 25px; height: 25px; border-radius: 7px; }
+.add { width: 32px; height: 32px; margin: 0 0 2px 2px; }
+.count, .motion { color: #c1bbd5; font-size: 12px; }
+.count { margin: 0 9px 4px; white-space: nowrap; }
+.motion { width: auto; height: 30px; gap: 5px; padding: 0 9px; margin-bottom: 4px; }
+
+.toolbar { height: 54px; padding: 5px 12px 10px; gap: 3px; }
+form { flex: 1; min-width: 0; height: 38px; padding: 0 4px 0 12px; margin: 0 6px; background: #19182b; border: 1px solid #423d58; border-radius: 11px; }
+form:focus-within { border-color: #9388af; }
+form.invalid { border-color: #ff9f85; }
+.globe { color: #aea7c7; }
+input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; }
+input::placeholder { color: #ada7c2; }
+input:focus-visible { outline: none; }
+.notice { color: #ffbea5; font-size: 12px; margin-right: 8px; }
+.go { width: 29px; height: 29px; color: #fce4d8; border-radius: 7px; }
+.pin.marked { color: #ffbd89; }
+.random { width: auto; height: 38px; gap: 9px; padding: 0 15px; border-radius: 11px; font-size: 13px; font-weight: 600; color: #301d36; background: #ffd5ad; }
+.random:hover { background: #ffe4c6; color: #301d36; }
+.random:active { background: #ffbf92; }
+.random:focus-visible { outline-color: #301d36; }
+
+/* Keep the native Thunder surface clear of the page menu. */
+.horizon { padding: 0 12px 12px; }
+.horizon.docked { padding-left: 228px; }
+gpuview { display: block; width: 100%; height: calc(100vh - 112px); border-radius: 12px; background: #1b192c; }
+/* Zero the surface itself so its compositor layer stops intercepting clicks. */
+.horizon.parked gpuview { width: 0; height: 0; }
+
+.menu { position: absolute; left: 0; top: 100px; width: 228px; height: 208px; padding: 9px; background: #28243c; }
+.menu button { width: 100%; height: 38px; padding: 0 11px; justify-content: flex-start; gap: 12px; }
+.hidden { display: none; }
+
+@media (max-width: 760px) {
+  .strip, .toolbar { padding-left: 6px; padding-right: 6px; }
+  .random { width: 38px; padding: 0; }
+  .random span, .motion span { display: none; }
+  .motion { padding: 0 7px; }
+  .horizon { padding-right: 6px; padding-left: 6px; }
+}
+@media (max-width: 520px) {
+  .strip, .toolbar { gap: 0; }
+  .tab { padding-right: 3px; }
+  .visit { padding: 0 4px 0 7px; gap: 5px; }
+  .visit svg, .count, .globe { display: none; }
+  .toolbar button { width: 31px; }
+  .toolbar form { padding: 0 2px; margin: 0 3px; }
+  input { padding: 0 6px; }
+  .notice { margin-right: 3px; }
+  .random { height: 34px; }
+}

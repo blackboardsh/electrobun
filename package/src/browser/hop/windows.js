@@ -176,6 +176,7 @@ export function windowImports(string, enqueue, record, readText, snapshot, memor
         return op === 0 ? id : 1
       },
       browserViewEvent(id, field, ptr, cap) {
+        if (field !== 0 && field !== 1) return 0
         const event = views.get(id)?.event
         return event
           ? readText(field === 0 ? event.name : event.detail, ptr, cap)

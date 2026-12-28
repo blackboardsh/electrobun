@@ -3,9 +3,9 @@
 
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <string>
 
+#include "asset_read.h"
 #include "windows_profile_paths.h"
 #include "windows_utf.h"
 
@@ -71,9 +71,7 @@ inline bool readWindowsBinaryFile(
     if (!file.is_open()) {
         return false;
     }
-    output.assign(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>());
+    output = readAssetBytes(*file.rdbuf());
     return !file.bad();
 }
 

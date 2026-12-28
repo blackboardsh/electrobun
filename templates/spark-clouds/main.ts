@@ -2,7 +2,7 @@
 // https://github.com/lovisdotio/cloud-lab/blob/ca81df11147cdfc32b9a65cac83fc8c7dc6e5ba3/examples/index.html
 // See artwork.ts for the original GLSL, formation recipes and MIT license.
 import * as shaders from "./shaders"
-import { window, size, text, signal, value, setValue } from "electrobun"
+import { window, size, text, signal, value, setValue, waitForSceneInput, requestSceneFrame } from "electrobun"
 import {
   Pass,
   pixelWidth,
@@ -244,6 +244,7 @@ let pointReady = false,
   uploadPoints = true,
   assembly: f64 = 1
 let sequence = 0
+let waitingForInput = false
 let changed = false,
   rebuild = true,
   relight = true,
@@ -318,10 +319,15 @@ function menu(n: i32): void {
   syncControls(n)
   for (let i = 1; i <= 7; i++) signal("hide" + i.toString(), i == n ? 0 : 1)
 }
+// Controls can change the scene without sending it pointer or key input.
+function invalidateScene(): void {
+  changed = true
+  if (waitingForInput && requestSceneFrame()) waitingForInput = false
+}
 function switchMode(n: i32): void {
   mode = n
   menu(0)
-  changed = true
+  invalidateScene()
   signal("orbiting", n == ORBIT ? 1 : 0)
   signal("aiming", n == SUN ? 1 : 0)
   signal("flying", n == FLY ? 1 : 0)
@@ -446,7 +452,7 @@ export function start(): void {
 export function toggle(): void {
   if (!ready) return
   playing = !playing
-  changed = true
+  invalidateScene()
   text("label", playing ? "Pause" : "Play")
 }
 export function clouds(): void {
@@ -461,7 +467,8 @@ export function adjust(): void {
 export function shuffle(): void {
   cloudSeed = 1664525 * cloudSeed + 1013904223
   text("seed", cloudSeed.toString())
-  rebuild = changed = true
+  rebuild = true
+  invalidateScene()
 }
 function choose(n: i32): void {
   kind = n
@@ -477,7 +484,8 @@ function lightAt(n: i32): void {
   elevation = lamp[1]
   text("lighting", lights[n])
   menu(0)
-  relight = changed = true
+  relight = true
+  invalidateScene()
 }
 // Sun gate, Updraft, Mesocyclone, Solar tide, Standing wave and Cathedral.
 // Values follow Cloud Lab's examples/experiences.mjs.
@@ -560,7 +568,7 @@ export function seek(): void {
   guided = true
   pristine = false
   mode = FLY
-  changed = true
+  invalidateScene()
   text("label", "Play")
   signal("orbiting", 0)
   signal("aiming", 0)
@@ -580,7 +588,7 @@ function inspectPass(n: i32): void {
   compare = 1
   section = n == 1 ? 0.5 : n == 6 ? 0.435 : n == 2 ? 0.43 : 0
   signal("inspecting", n == 0 ? 0 : 1)
-  changed = true
+  invalidateScene()
   menu(n == 0 ? 0 : 7)
 }
 export function ellipsoids(): void {
@@ -643,7 +651,8 @@ export function setSeed(): void {
   if (next > 4294967295) return
   cloudSeed = u32(next)
   text("seed", cloudSeed.toString())
-  rebuild = changed = true
+  rebuild = true
+  invalidateScene()
 }
 
 function range(name: string, prev: f64): f64 {
@@ -651,7 +660,7 @@ function range(name: string, prev: f64): f64 {
   return isFinite(val) ? val : prev
 }
 export function tune(): void {
-  changed = true
+  invalidateScene()
   if (panel == 5) {
     pace = range("pace", pace * 100) * 0.01
     lift = range("lift", lift * 100) * 0.01
@@ -684,7 +693,6 @@ export function tune(): void {
   erosion = e
   wind = range("wind", wind * 10) * 0.1
   exposure = range("exposure", exposure * 100) * 0.01
-  changed = true
 }
 export function cloud0(): void {
   choose(0)
@@ -733,6 +741,7 @@ export function lamp6(): void {
 }
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
+  waitingForInput = false
   if (!isDefined(SPARK_NATIVE) && row < 96) {
     noise(row, row + 12)
     row += 12
@@ -752,7 +761,10 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   if (ready) handleInput(dt, dx, dy, pressed != 0)
   // Jitter and accumulate stationary frames, clearing history on interaction.
   if (changed || resized || (guided && playing)) sequence = 0
-  if (!playing && sequence >= 16) return
+  if (!playing && sequence >= 16) {
+    waitingForInput = waitForSceneInput()
+    return
+  }
   const write = 4 + (sequence % 2)
   const quality = playing ? (guided || changed ? 0 : 1) : 2
   if (ready && playing && !changed) {
@@ -884,4 +896,5 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   Pass.draw(3)
   Pass.present()
   sequence++
+  if (!playing && sequence >= 16) waitingForInput = waitForSceneInput()
 }

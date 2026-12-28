@@ -2,7 +2,7 @@
 title: "Tray"
 description: "Create a cross-platform system tray item and native menu."
 ---
-import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
+import { Tabs, TabItem } from "@astrojs/starlight/components";
 
 Create trays in the main process. Images may be absolute paths or bundled
 `views://` URLs.
@@ -193,16 +193,24 @@ _ = electrobun.removeTray(core, tray_id)
 </TabItem>
 </Tabs>
 
-<Aside type="note">
-The native SDKs create and manage tray items — show/hide (`showTray` /
-`hideTray`), title (`setTrayTitle`), bounds (`getTrayBounds`), and removal
-(`removeTray`) — but tray click events are not yet surfaced to native
-handlers in Zig, Rust, or Odin: those `createTray` wrappers currently pass a
-null click handler. The Go SDK's `TrayOptions` does accept a `Handler`
-(`StatusItemHandler`) for tray activation. Tray menus (`setMenu()`) and the
-`tray-clicked` event flow shown above are TypeScript-SDK features and remain
-Cottontail/Bun-only.
-</Aside>
+## Native menu actions and clicks
+
+Register an action handler when creating the tray so the OS can deliver
+menu selections. Use the live menu method to replace the JSON menu and
+check the result before discarding the previous actions.
+
+| SDK | Register menu actions | Replace the menu | Register detailed clicks |
+| --- | --- | --- | --- |
+| Zig | `TrayOptions.handler` | `updateTrayMenuJson` | `setTrayClickHandler` |
+| Rust | `create_tray_with_handler` | `update_tray_menu_json` | `set_tray_click_handler` |
+| Go | `TrayOptions.Handler` | `UpdateTrayMenuJSON` | `SetTrayClickHandler` |
+| Odin | `createTrayWithHandler` | `updateTrayMenuJson` | `setTrayClickHandler` |
+
+Detailed clicks report buttons and modifiers separately from menu
+actions. Keep callbacks short and serialize changes on the tray's
+owning thread. See [live tray controls](/electrobun/apis/desktop/#update-a-live-tray)
+for platform support and [Spark tray controls](/electrobun/guides/spark-desktop/#control-an-individual-tray)
+for AssemblyScript.
 
 ## Constructor options
 

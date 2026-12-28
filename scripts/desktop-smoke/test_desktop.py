@@ -636,8 +636,79 @@ class TextResponseTests(unittest.TestCase):
         self.assertEqual(run.observation['ocrCleanupError'], 'join failed')
 
 
+class DesktopCaptureTests(unittest.TestCase):
+    def setUp(self):
+        from PIL import Image
+        self.black = Image.new('RGBA', (150, 120), 'black')
+        self.frame = self.black.copy()
+        self.frame.putpixel((0, 0), (255, 255, 255, 255))
+        self.now = 0
+        self.errors = []
+        self.prepare = Mock()
+        self.retry = Mock(return_value=self.frame)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def capture(self, first, deadline=2):
+        return desktop.mac_desktop_image(first, self.prepare, self.errors.append,
+            deadline=deadline, retry=self.retry, clock=lambda: self.now, sleep=self.advance)
+
+    def test_black_window_is_valid_and_copied_crop_preserves_rounded_origin(self):
+        frame = self.capture(lambda: self.frame)
+        crop = desktop.window_crop(frame, (1, 3, 25, 20), 100)
+        self.assertEqual(crop.convert('RGB').getbbox(), None)
+        self.assertEqual(desktop.desktop_point(crop.copy(), 1, 2), (2, 4))
+        self.retry.assert_not_called()
+
+    def test_transient_decode_and_black_display_recheck_bounds_within_budget(self):
+        from PIL import UnidentifiedImageError
+        self.prepare.side_effect = lambda: self.advance(0.125)
+        self.retry.side_effect = [self.black, self.frame]
+        result = self.capture(Mock(side_effect=UnidentifiedImageError('invalid PNG')))
+        self.assertIs(result, self.frame)
+        self.assertEqual(self.prepare.call_count, 2)
+        self.assertEqual([call.args[0] for call in self.retry.call_args_list], [1.625, 1])
+        self.assertEqual(len(self.errors), 2)
+        self.assertIn('black', str(self.errors[-1]))
+
+    def test_persistent_black_display_cannot_prove_absence(self):
+        self.retry.return_value = self.black
+        with self.assertRaisesRegex(OSError, 'black'):
+            self.capture(lambda: self.black, deadline=45)
+        self.assertEqual(len(self.errors), 3)
+        self.retry.assert_called_with(5)
+
+    def test_deadline_prevents_retry_and_excludes_late_success(self):
+        with self.assertRaisesRegex(OSError, 'black'):
+            self.capture(lambda: self.black, deadline=0.25)
+        self.retry.assert_not_called()
+        self.retry.side_effect = lambda timeout: self.advance(timeout + 1) or self.frame
+        with self.assertRaisesRegex(TimeoutError, 'deadline'):
+            self.capture(lambda: self.black)
+        self.retry.assert_called_once_with(1.75)
+
+    def test_failed_process_or_window_check_is_never_retried(self):
+        self.prepare.side_effect = OSError('app exited')
+        with self.assertRaisesRegex(OSError, 'app exited'):
+            self.capture(lambda: self.black)
+        self.prepare.assert_called_once()
+        self.retry.assert_not_called()
+
+    def test_native_retry_has_timeout_and_detaches_pixels_before_cleanup(self):
+        def capture(args, *, check, timeout):
+            self.assertTrue(check)
+            self.assertEqual(timeout, 0.75)
+            self.frame.save(args[-1])
+
+        with patch.object(desktop.subprocess, 'run', side_effect=capture) as run:
+            result = desktop.mac_retry_image(0.75)
+        self.assertFalse(Path(run.call_args.args[0][-1]).exists())
+        self.assertEqual(result.tobytes(), self.frame.tobytes())
+
+
 class TextActionTests(unittest.TestCase):
-    def exercise_action(self, *, present=False, never_changes=False):
+    def exercise_action(self, *, present=False, never_changes=False, scale=1, transient=False):
         from contextlib import ExitStack
         from PIL import Image, ImageChops
         opened = Image.new('RGB', (160, 100), 'black')
@@ -645,7 +716,8 @@ class TextActionTests(unittest.TestCase):
         closed = ImageChops.invert(opened)
         initial, changed = (closed, opened) if present else (opened, closed)
         clock, clicked, input_time, post_click_captures, reads = [0.0], [False], [None], [0], []
-        size = namedtuple('Size', 'width height')(160, 100)
+        pre_click_captures = []
+        size = namedtuple('Size', 'width height')(160 // scale, 100 // scale)
         label = 'Open' if present else 'Cancel'
         gui = SimpleNamespace(size=Mock(return_value=size), moveTo=Mock(), mouseDown=Mock(), mouseUp=Mock())
         ocr = SimpleNamespace(pytesseract=SimpleNamespace(tesseract_cmd='unused'),
@@ -660,8 +732,12 @@ class TextActionTests(unittest.TestCase):
         def screenshot():
             self.assertEqual(threading.get_ident(), owner, 'only the caller may access the desktop')
             if not clicked[0]:
+                pre_click_captures.append(clock[0])
                 return initial
             post_click_captures[0] += 1
+            if transient and post_click_captures[0] == 1:
+                from PIL import UnidentifiedImageError
+                raise UnidentifiedImageError('corrupt capture')
             if never_changes:
                 # The later failure screenshot changes, while every eligible
                 # assertion frame remains unchanged. It cannot rescue failure.
@@ -695,10 +771,11 @@ class TextActionTests(unittest.TestCase):
                         'expectChange': True, 'settle': 0}]}
             with ExitStack() as patches:
                 patches.enter_context(patch.dict(sys.modules, {'pyautogui': gui, 'pytesseract': ocr}))
-                patches.enter_context(patch.object(desktop.sys, 'platform', 'linux'))
+                patches.enter_context(patch.object(desktop.sys, 'platform', 'darwin' if transient else 'linux'))
+                retry = patches.enter_context(patch.object(desktop, 'mac_retry_image', return_value=initial))
                 patches.enter_context(patch.object(desktop.subprocess, 'Popen', return_value=process))
                 patches.enter_context(patch.object(desktop, 'stop'))
-                windows = patches.enter_context(patch.object(desktop, 'window', return_value=(0, 0, 160, 100)))
+                windows = patches.enter_context(patch.object(desktop, 'window', return_value=(0, 0, *size)))
                 patches.enter_context(patch.object(desktop.time, 'monotonic', side_effect=lambda: clock[0]))
                 patches.enter_context(patch.object(desktop.time, 'sleep', side_effect=sleep))
                 patches.enter_context(patch.object(desktop, 'ocr_regions',
@@ -714,9 +791,14 @@ class TextActionTests(unittest.TestCase):
             result = json.loads((Path(directory) / 'result.json').read_text())
             evidence = json.loads((Path(directory) / 'text-observations.jsonl').read_text())
             self.assertEqual(result['textObservations'], [evidence])
+            if transient:
+                retry.assert_called_once_with(5)
+            else:
+                retry.assert_not_called()
+            self.assertEqual(len(pre_click_captures), 2)  # Render and target only.
             self.assertEqual(gui.mouseDown.call_count, 1)
             self.assertEqual(gui.mouseUp.call_count, 1)
-            self.assertEqual(gui.moveTo.call_args_list, [unittest.mock.call(2, 2), unittest.mock.call(80.0, 50.0)])
+            self.assertEqual(gui.moveTo.call_args_list, [unittest.mock.call(2, 2), unittest.mock.call(80 / scale, 50 / scale)])
             self.assertEqual(windows.call_args_list[0].kwargs, {})
             self.assertTrue(all(call.kwargs == {'activate': False} for call in windows.call_args_list[1:]))
             for sample in evidence['samples']:
@@ -728,6 +810,16 @@ class TextActionTests(unittest.TestCase):
                 with Image.open(Path(directory) / 'failure.png') as later:
                     self.assertIsNone(ImageChops.difference(later, changed).getbbox())
             return result, evidence
+
+    def test_recovery_after_click_records_error_without_repeating_input(self):
+        result, evidence = self.exercise_action(transient=True, present=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['diagnosticErrors'], [
+            {'label': 'capture:presence-check', 'error': 'corrupt capture'}])
+        self.assertGreaterEqual(evidence['samples'][0]['captureFinishedSeconds'], 0.25)
+
+    def test_retina_target_uses_original_frame_without_a_scale_capture(self):
+        self.exercise_action(scale=2)
 
     def test_presence_and_absence_observe_fresh_frames_after_exactly_one_original_click(self):
         for present in (False, True):
@@ -1975,6 +2067,21 @@ class SurfaceImageTests(unittest.TestCase):
 
 
 class ButtonOCRTests(unittest.TestCase):
+    def test_go_maze_click_targets_generate_button_not_speed_label(self):
+        # Linux ARM64 release run 52065090738. Generate speed is at y=137.
+        from PIL import Image
+        import pytesseract
+        if os.environ.get('SMOKE_TESSERACT'):
+            pytesseract.pytesseract.tesseract_cmd = os.environ['SMOKE_TESSERACT']
+        with Image.open(Path(__file__).parent / 'fixtures' / 'linux-go-maze.png') as frame:
+            region = [0.76, 0.38, 1, 0.70]
+            x, y = desktop.locate_text_pixels('Generate', frame, region)
+            self.assertTrue(880 < x < 984 and 324 < y < 358, (x, y))
+            # If the button vanishes, never fall back to the speed label.
+            frame.paste('black', (880, 324, 985, 359))
+            with self.assertRaisesRegex(AssertionError, 'Could not locate'):
+                desktop.locate_text_pixels('Generate', frame, region)
+
     def test_windows_rust_cursor_label_and_coordinates(self):
         # Real Windows x64 run 38719590710: OCR read the label as ‘CURSOR.
         from PIL import Image

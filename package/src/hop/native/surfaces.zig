@@ -27,7 +27,8 @@ pub const Pane = struct {
         const rect = state.rect orelse return null;
         return .{ .x = rect[0], .y = rect[1], .width = rect[2], .height = rect[3] };
     }
-    pub fn place(self: *Pane, rect: ?eb.Rect, is_gpu: bool, owner: u32, ctx: ?*anyopaque, attach: *const fn (?*anyopaque) callconv(.c) void) !void {
+    pub fn place(self: *Pane, rect: ?eb.Rect, scene_owner: ?i32, owner: u32, ctx: ?*anyopaque, attach: *const fn (?*anyopaque) callconv(.c) void) !void {
+        const is_gpu = scene_owner != null;
         if (std.meta.eql(self.frame, rect)) return;
         if (rect) |frame| {
             if (testing) std.debug.print("surface {s} {d}x{d} at {d},{d}\n", .{ if (is_gpu) "gpu" else "web", frame.width, frame.height, frame.x, frame.y });
@@ -42,7 +43,14 @@ pub const Pane = struct {
                 }
             } else {
                 if (is_gpu) try core.setWGPUViewFrame(self.id, frame) else try core.resizeWebview(self.id, frame, "[]");
-                if (self.frame == null) try self.hide(is_gpu, false);
+                if (self.frame == null) {
+                    try self.hide(is_gpu, false);
+                    // An unchanged frame can reappear without a resize. Its
+                    // independent Metal view needs a wake even in that case.
+                    if (@import("builtin").os.tag == .macos and is_gpu) {
+                        _ = @import("presenter.zig").requestSceneFrame(scene_owner.?);
+                    }
+                }
             }
         } else if (self.id != 0) try self.hide(is_gpu, true);
         self.frame = rect;
@@ -222,8 +230,8 @@ fn syncViews(_: ?*anyopaque) callconv(.c) void {
 
 fn tryPlace(bounds: eb.Rect, left: ?eb.Rect, right: ?eb.Rect) !void {
     const changed = !std.meta.eql(left, gpu.frame) or !std.meta.eql(right, web.frame);
-    try gpu.place(left, true, window, null, attachThunder);
-    try web.place(right, false, window, null, attachThunder);
+    try gpu.place(left, 0, window, null, attachThunder);
+    try web.place(right, null, window, null, attachThunder);
     // The root X11 drawing and input windows sit above GTK's WebKit widget.
     // Exclude both panes so raising the root on resize cannot swallow drags.
     if (@import("builtin").os.tag == .linux and changed) {

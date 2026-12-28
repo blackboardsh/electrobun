@@ -17,8 +17,12 @@ const commands = invoke('start')
 assert.match(source, /from "electrobun"/)
 assert.deepEqual(
   commands.map((c) => c.kind),
-  ['window', 'size', 'tray', 'menu', 'signal', 'menu', 'signal'],
+  ['window', 'size', 'tray', 'menu', 'signal', 'signal', 'menu', 'signal'],
 )
+const [, , , toggle, , themeLabel, reset] = commands
+assert.equal(toggle.value.handler, 'toggleDark')
+assert.equal(reset.value.handler, 'reset')
+assert.deepEqual(themeLabel, {kind: 'signal', name: 'theme', value: 'Dark mode'})
 const assets = '../../ui-core/zig-out/browser/'
 let uploads = 0,
   clicked = 0
@@ -35,9 +39,13 @@ assert.ok(message)
 assert.equal(message, ui.textValue(...copy('message'), ...copy('')))
 const signal = ui.number(...copy('count'), 0)
 const theme = ui.number(...copy('dark'), 0)
-assert.equal(commands[3].value.checked, false)
+assert.equal(toggle.value.checked, false)
+const label = ui.textValue(...copy(themeLabel.name), ...copy(themeLabel.value))
+assert.ok(label)
 assert.ok(signal)
 assert.ok(ui.handler(...copy('bump'), 7))
+assert.ok(ui.handler(...copy('reset'), 8))
+assert.ok(ui.handler(...copy('toggleDark'), 9))
 assert.ok(
   ui.mount(...copy(starter('view.html')), ...copy(starter('style.css'))),
 )
@@ -62,23 +70,32 @@ const before = pixels()
 ui.set(signal, update.value)
 const after = pixels()
 assert.ok(before.some((byte, i) => byte !== after[i]))
-const [item, dark] = invoke(commands[3].value.handler)
+const [item, dark, toLight] = invoke(toggle.value.handler)
 assert.equal(item.value.checked, true)
+assert.equal(toLight.value, 'Light mode')
+assert.equal(ui.textValue(...copy(toLight.name), ...copy(toLight.value)), label)
 ui.set(theme, dark.value)
 const night = pixels()
 assert.ok(night[0] < 60 && night[night.length - 4] < 60)
 assert.ok(draw() > 0)
-const [unchecked, light] = invoke(item.value.handler)
+const [unchecked, light, toDark] = invoke(item.value.handler)
 assert.equal(unchecked.value.checked, false)
+assert.deepEqual(toDark, themeLabel)
+assert.equal(ui.textValue(...copy(toDark.name), ...copy(toDark.value)), label)
 ui.set(theme, light.value)
 assert.ok(pixels().every((v, i) => v === after[i]))
 assert.equal(invoke('bump')[0].value, 2)
-assert.equal(invoke(commands[5].value.handler)[0].value, 0)
+assert.equal(invoke(reset.value.handler)[0].value, 0)
 clicked = 0
+ui.focusNode(0)
 ui.input(4, 0, 0)
 ui.input(5, 0, 0)
 ui.input(6, 0, 0)
 assert.equal(clicked, 7)
+ui.input(4, 0, 0)
+ui.input(5, 0, 0)
+ui.input(6, 0, 0)
+assert.equal(clicked, 8)
 assert.ok(ui.draw(800, 600, 2) > 0)
 const edited = await app(source.replace('+= 1', '+= 5'))
 edited('start')
@@ -119,9 +136,10 @@ assert.ok(!frame().equals(first))
 console.log('Independent document, link hit testing and scroll passed')
 
 // Layout bounds share the GPU UI coordinate space even on a Retina canvas.
-for (const [w, h, s] of [
-  [300, 216, 1],
-  [650, 442, 2],
+for (const [w, h, s, hintHeight, stacked] of [
+  [300, 216, 1, 30, false],
+  [650, 442, 2, 50, false],
+  [400, 600, 2, 30, true],
 ]) {
   ui.draw(w * s, h * s, s)
   const rect = (tag) => {
@@ -133,17 +151,58 @@ for (const [w, h, s] of [
   }
   const [x, y, width, height] = rect('gpuview')
   const [left, top, ww, wh] = rect('webview')
-  assert.ok(
-    width > 100 &&
-      height > 100 &&
-      ww > width &&
-      left > x + width &&
-      left + ww <= w,
-  )
-  assert.ok(y === top && height + 26 === wh && top + wh <= h)
+  assert.ok(width > 100 && height > 100 && left + ww <= w && top + wh <= h)
+  assert.equal(height + hintHeight, wh)
+  if (stacked) {
+    assert.ok(x === left && width === ww && top > y + height + hintHeight)
+  } else {
+    assert.ok(y === top && ww > width && left > x + width)
+  }
 }
+
+// The starter uses retained indexed geometry. Motion changes the transforms
+// without sending another copy of the meshes. Arrow keys work in reduced motion.
+function cubeFrame(pressed = 0, dx = 0, keys = 0, reduced = 0) {
+  const [command] = invoke('frame', [1/60, 1, dx, 0, pressed, 0, 0, keys, 320, 240, reduced])
+  assert.equal(command.kind, 'frame')
+  return command.value
+}
+const stopped = cubeFrame(0, 0, 0, 1)
+assert.ok(stopped.updates.some(update => update.vertices?.length))
+assert.ok(stopped.draws.length)
+assert.deepEqual(cubeFrame(0, 0, 0, 1).draws, stopped.draws)
+const keyed = cubeFrame(0, 0, 1, 1)
+assert.notDeepEqual(keyed.draws, stopped.draws)
+const spinning = cubeFrame()
+assert.equal(spinning.updates.length, 0)
+assert.notDeepEqual(spinning.draws, keyed.draws)
+assert.deepEqual(cubeFrame(1).draws, spinning.draws)
+assert.notDeepEqual(cubeFrame(1, 3).draws, spinning.draws)
+
+// Keep a simple convex box for the immediate-mode triangle and Canvas tests.
+// Its visible face count is well defined, unlike the beveled starter scene.
+const box = await WebAssembly.compile(await compile(`
+import * as THREE from "electrobun/thumper"
+const scene = new THREE.Scene()
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100)
+const renderer = new THREE.Renderer()
+const cube = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+export function start(): void {
+  scene.background = 0x251e45
+  cube.rotation.set(0.48, 0.65, 0)
+  scene.add(cube)
+}
+export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
+  camera.aspect = aspect
+  camera.position.z = 0.8 + 2.05 / Mathf.min(1, aspect)
+  cube.rotation.x += dy * 0.015
+  cube.rotation.y += dx * 0.015
+  if (!pressed) cube.rotation.y += 0.48 * dt
+  renderer.render(scene, camera)
+}
+`, sdk))
 // Sweep past edge-on views. A convex box exposes at most three faces.
-const rotate = await app(source)
+const rotate = launch(box)
 rotate('start')
 for (let i=0; i<360; i++) {
   const [{value: a}] = rotate('frame',[1/60,1,3,1,1])
@@ -186,8 +245,10 @@ const host = {
   clientHeight: 300,
   setPointerCapture: noop,
 }
+const canvasBox = launch(box)
+canvasBox('start')
 const output = thunder(host, null, (...args) => {
-  const [command] = invoke('frame',args)
+  const [command] = canvasBox('frame',args)
   assert.equal(command.kind,'frame')
   output.draw(command.value)
   return true

@@ -335,6 +335,23 @@ void nativePointer;
 The native pointer is an advanced FFI escape hatch. Application code should use
 the class methods unless it is integrating directly with a platform API.
 
+`Utils.listWindowIds()` returns an ascending snapshot of live browser and
+GPU window IDs in this process, including hidden and minimized windows.
+An empty array means there are no live windows. An older Core can return
+`null`. IDs can expire after the snapshot. Look up the window again before
+using it and choose the ID that belongs to the document or profile.
+
+```ts
+import { BrowserWindow, GpuWindow, Utils } from "electrobun/main";
+
+function activateDocument(id: number) {
+  const ids = Utils.listWindowIds();
+  if (ids && !ids.includes(id)) return;
+  const window = BrowserWindow.getById(id) ?? GpuWindow.getById(id);
+  window?.activate();
+}
+```
+
 ## Public methods
 
 The current public control surface is:
@@ -347,7 +364,9 @@ The current public control surface is:
   `isVisibleOnAllWorkspaces`.
 - Geometry: `setPosition`, `center`, `setSize`, `setFrame`, `getFrame`,
   `getPosition`, `getSize`, `setWindowButtonPosition`,
-  `getWindowButtonPosition`.
+  `getWindowButtonPosition`, `getContentBounds`.
+- Constraints and ownership use `setContentLimits`, `setResizable` and
+  `setParent`.
 - Content: `setPageZoom`, `getPageZoom`, `setSpellCheck`, and the `webview`
   property.
 - Metadata and events: `setTitle`, `on`, `ptr`, and static `getById`.
@@ -366,6 +385,12 @@ language:
 | `win.minimize()` ... `isMaximized()` | `minimizeWindow` / `restoreWindow` / `maximizeWindow` / `unmaximizeWindow` + `is...` | snake_case equivalents | CamelCase equivalents |
 | `win.setFullScreen(b)` / `setAlwaysOnTop(b)` / `setVisibleOnAllWorkspaces(b)` | `setWindowFullScreen` etc. | `set_window_full_screen` etc. | `SetWindowFullScreen` etc. |
 | `win.setPosition` / `setSize` / `setFrame` / `getFrame` / `center` | `setWindowPosition` / `setWindowSize` / `setWindowFrame` / `getWindowFrame` / `centerWindow` | snake_case | CamelCase |
+| `Utils.listWindowIds()` | `listWindowIds` | `list_window_ids` | `ListWindowIDs` |
+| `win.activate()` | `activateWindow` | `activate_window` | `ActivateWindow` |
+| `win.getContentBounds()` | `getWindowContentBounds` | `get_window_content_bounds` | `GetWindowContentBounds` |
+| `win.setContentLimits` | `setWindowContentLimits` | `set_window_content_limits` | `SetWindowContentLimits` |
+| `win.setResizable` | `setWindowResizable` | `set_window_resizable` | `SetWindowResizable` |
+| `win.setParent` | `setWindowParent` | `set_window_parent` | `SetWindowParent` |
 | `win.setWindowButtonPosition` / `get...` | same names (`core`-level) | snake_case | CamelCase |
 | `win.close()` / `requestClose()` | `closeWindow` / `requestWindowClose` | `close_window` / `request_window_close` | `CloseWindow` / `RequestWindowClose` |
 | `win.on("resize", ...)` | `WindowCallbacks` passed to `createWindow` (`close`, `should_close`, `move`, `resize`, `focus`, `blur`, `key`) | `WindowCallbacks` (same slots) | `WindowCallbacks` (same slots) |
@@ -376,3 +401,113 @@ center, and button position. Not available natively: `setPageZoom` /
 `setSpellCheck` live on the webview id instead
 (`setWebviewPageZoom`, `setWebviewSpellCheck`), and there is no event
 emitter — events are the C callbacks registered at creation.
+
+## Window constraints and placement
+
+`BrowserWindow` and `GpuWindow` share these controls. `getContentBounds()`
+returns the usable content rectangle in logical units with a local origin
+of `(0, 0)`, or `null` when unavailable. Use `getFrame()` for the window's
+screen position.
+
+Each call to `setContentLimits` replaces all four limits. Omit a value
+or pass zero to clear it. Each nonzero maximum must be at least the
+corresponding minimum. `setResizable(false)` disables interactive resizing
+independently of the limits.
+
+```ts
+import type { BrowserWindow } from "electrobun/main";
+
+function attachInspector(editor: BrowserWindow, inspector: BrowserWindow) {
+  editor.setContentLimits({ minWidth: 480, minHeight: 320, maxWidth: 1600 });
+  inspector.setResizable(false);
+  inspector.setParent(editor, true);
+}
+```
+
+Call `child.setParent(owner, true)` before showing a modal child. While the
+child is visible the owner is blocked. Closing the focused child allows
+the desktop to restore focus to its visible owner. `child.setParent(null)`
+detaches it. Closing the owner detaches surviving children.
+
+The controls throw `DesktopError` on failure. For example, `would_block`
+can mean the owner already has a modal child, even a hidden one. Detach
+or close that child before trying again. Older builds and X11 window
+managers without modal support can report `unavailable`. Never assume
+a failed request established modality.
+
+In native Spark, `listWindowIds()` returns guest IDs and `focusWindow(id)`
+requests focus. The window controls return whether the command was queued.
+Pass an optional completion export to receive the window ID and Core status.
+The primary window uses guest ID zero. Pass `null` to detach a child.
+
+### Restore window placement
+
+For opt-in persistence, store a stable label for each window and save
+the last normal frame separately from maximization.
+
+```ts
+import { type BrowserWindow, Screen, WindowState } from "electrobun/main";
+
+function restoreEditor(editor: BrowserWindow, savedJSON: string) {
+  const saved = WindowState.decode("editor", savedJSON);
+  const placement = saved?.restore(Screen);
+  if (!placement) return;
+  const { x, y, width, height } = placement.frame;
+  editor.setFrame(x, y, width, height);
+  if (placement.maximized) editor.maximize();
+}
+```
+
+Create a new record with `new WindowState("editor", initialFrame)`.
+Call `observe(mode, frame)` when a change settles. Use `normal`,
+`maximized`, `minimized` or `fullscreen` as the mode. Persist the result of
+`encode()` in your application storage. An unknown version, mismatched
+label or invalid bounds leaves the app free to use its default frame.
+
+Restoring chooses a current display and fits the normal frame to its
+work area. This keeps controls reachable after a monitor disappears.
+The desktop may still restrict window positioning.
+
+| SDK | Decode by label | Fit to current displays |
+| --- | --- | --- |
+| Zig | `State.decode` in `window_state.zig` | `state.restore` |
+| Rust | `WindowState::decode` | `state.restore` |
+| Go | `DecodeWindowState` | `state.Restore` |
+| Odin | `decodeWindowState` | `restoreWindowState` |
+| Spark | `WindowState.decode` from `electrobun/window-state` | `state.restore` |
+
+In Zig, import `window_state.zig` as a separate module with the same
+`electrobun` dependency as the app. Keep its borrowed label alive.
+In Spark, check the [placement result](/electrobun/guides/spark-desktop/#window-and-application-events)
+when applying a restored frame and maximization.
+
+### Observe displays and scale changes
+
+Subscribe before reading the initial snapshot. The callback receives a
+fresh display list when the layout, work area or scale changes. Several
+changes can arrive together. Call the returned function to unsubscribe.
+
+```ts
+import { Screen, type Display } from "electrobun/main";
+
+function watchDisplays(update: (displays: readonly Display[]) => void) {
+  const stop = Screen.onDisplaysChanged(update);
+  update(Screen.getAllDisplays());
+  return stop;
+}
+```
+
+Reuse one snapshot for related placement decisions.
+`Screen.bestDisplay(rect, displays)` picks the largest overlap, then the
+nearest display for an offscreen rectangle. It returns `null` for an
+empty list. `Screen.logicalToPhysical(display, rect)` maps global logical
+bounds to backing pixels relative to that display's top left.
+`Screen.physicalToLogical(display, rect)` converts back. Use each display's
+own scale for a window spanning monitors. Observation and geometry calls
+can throw `DesktopError` with status `unavailable` on older builds.
+
+Native hosts register a wake callback with `setDisplayChangeHandler`
+(Zig and Odin), `set_display_change_handler` (Rust) or
+`SetDisplayChangeHandler` (Go). Refresh the display list on the app loop.
+In Spark, pass a zero-argument export name to `onDisplayChange` and
+call `getAllDisplays()` on each wake. An empty name unsubscribes.

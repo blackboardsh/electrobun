@@ -1,7 +1,9 @@
 # Task Tracker · Spark
 
-A paginated task list with reactive filters and input bindings. The list lives in Wasm memory for the current session.
+Organize tasks by priority, filter the list and pick up where you left off after reopening.
 
-Run `hutch run dev` to launch and `hutch run build` to package.
+Type a task, choose its priority and press Enter or click **Add task**. Click a task name to edit it. Use **All**, **Active** or **Done** together with the priority filter to narrow the list. Each page holds five tasks.
 
-Edit `main.ts` for the AssemblyScript main process, `view.html` for the GPU UI template and `style.css` for its layout.
+**Clear completed** removes all finished tasks, including those hidden by a filter. **Undo delete** restores the last removal until you make another task change or close the app. Tasks and the light or dark theme are saved in `tasks.txt` in the app’s private storage. The list carries over when you reopen it.
+
+Run `hutch run dev` to launch and `hutch run build` to package. Edit `main.ts` for AssemblyScript logic, `view.html` for GPU UI bindings and `style.css` for layout and theme colors.

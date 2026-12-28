@@ -136,6 +136,7 @@ pub const InlineLayout = struct {
     /// Source line per visual row in a wrapped, numbered code field. Ordinary
     /// fields use the row index directly and need no additional storage.
     code_lines: []const u32 = &.{},
+    markdown_fences: []const markdown_blocks.Code = &.{},
     markdown_boxes: []const MarkdownBox = &.{},
     /// Quotes can span soft lines above and below the visible window.
     markdown_quotes: []const u32 = &.{},
@@ -432,6 +433,7 @@ pub const Input = struct {
 };
 
 pub const Builder = struct {
+    editor_shapes: ?*layout.EditorShapes = null,
     L: *layout.Layout,
     gpa: Allocator,
     arena: Allocator,
@@ -441,6 +443,8 @@ pub const Builder = struct {
     owner_wraps: bool = true,
     markdown_source: ?[]const u8 = null,
     markdown_visual: bool = false,
+    autolink_prefix: ?[]const u8 = null,
+    raw_links: bool = false,
     image_atoms: bool = false,
     visual_kinds: []const u16 = &.{},
     blocks: []const markdown_blocks.Block = &.{},
@@ -497,6 +501,7 @@ pub const Builder = struct {
                 try b.items.ensureTotalCapacityPrecise(b.arena, runs);
             }
         } else il.markdown_spans = try md.classify(src, kinds, output);
+        if (b.autolink_prefix) |prefix| il.markdown_spans = try md.autoLinks(src, kinds, output, if (b.raw_links) &.{} else il.markdown_spans, prefix, b.raw_links);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
         var start: usize = 0;
@@ -614,11 +619,7 @@ pub const Builder = struct {
                 continue;
             }
             if (c == '\t' and !collapse) {
-                const n: usize = @intFromFloat(@max(1, st.tab_size));
-                for (0..n) |_| {
-                    try out.append(b.arena, ' ');
-                    try map.append(b.arena, @intCast(base + i));
-                }
+                try appendTab(b.arena, &out, &map, st, base + i);
                 i += 1;
                 continue;
             }
@@ -656,21 +657,18 @@ pub const Builder = struct {
         }
     }
 
-    /// `map[k]` is the source byte offset of `text[k]`; `map[text.len]` is
-    /// the source offset just past the run.
-    fn pushTextItem(b: *Builder, item: Item, st: *const Style, text: []const u8, map: []const u32) !void {
-        std.debug.assert(map.len == text.len + 1);
-        const spec = layout.fontSpec(st);
-        const fid = b.L.fonts.resolve(spec);
-        var glyphs: std.ArrayList(font.Glyph) = .empty;
-        try b.L.shapeCached(fid, text, &glyphs, b.arena);
-        const m = b.L.fonts.metrics(fid);
+    fn shapeText(b: *Builder, fid: font.FontId, text: []const u8, glyphs: *std.ArrayList(font.Glyph)) !void {
+        if (b.editor_shapes) |cache| return cache.shape(b.L, fid, text, glyphs, b.arena);
+        return b.L.shapeCached(fid, text, glyphs, b.arena);
+    }
+
+    fn runMetrics(b: *Builder, st: *const Style, fid: font.FontId, m: font.Metrics, glyphs: []const font.Glyph) font.Metrics {
         var asc = m.ascent;
         var desc = m.descent;
         if (st.line_height == .normal) {
             // fallback fonts (emoji) can grow normal line boxes
             var last_font: font.FontId = fid;
-            for (glyphs.items) |g| {
+            for (glyphs) |g| {
                 if (g.font != last_font) {
                     last_font = g.font;
                     const fm = b.L.fonts.metrics(g.font);
@@ -679,6 +677,18 @@ pub const Builder = struct {
                 }
             }
         }
+        return .{ .ascent = asc, .descent = desc };
+    }
+
+    /// `map[k]` is the source byte offset of `text[k]`; `map[text.len]` is
+    /// the source offset just past the run.
+    fn pushTextItem(b: *Builder, item: Item, st: *const Style, text: []const u8, map: []const u32) !void {
+        std.debug.assert(map.len == text.len + 1);
+        const spec = layout.fontSpec(st);
+        const fid = b.L.fonts.resolve(spec);
+        var glyphs: std.ArrayList(font.Glyph) = .empty;
+        try b.shapeText(fid, text, &glyphs);
+        const m = b.runMetrics(st, fid, b.L.fonts.metrics(fid), glyphs.items);
         const starts = try b.arena.alloc(u32, glyphs.items.len);
         for (glyphs.items, starts) |g, *c| c.* = @min(g.cluster, @as(u32, @intCast(text.len)));
         std.mem.sort(u32, starts, {}, std.sort.asc(u32));
@@ -699,8 +709,8 @@ pub const Builder = struct {
             .glyphs = glyphs.items,
             .cluster_starts = uniq,
             .font = fid,
-            .ascent = asc,
-            .descent = desc,
+            .ascent = m.ascent,
+            .descent = m.descent,
             .shift = verticalShift(st),
         });
     }
@@ -812,36 +822,100 @@ pub const Builder = struct {
         return b.owner_wraps;
     }
 
-    /// Read-only terminals already supply visual rows. Shape each line with
-    /// the normal font backend, but avoid per-byte offset maps, cluster
-    /// sorting, wrap opportunities and line breaking for the entire screen.
+    fn tabColumns(st: *const Style) u32 {
+        return std.math.lossyCast(u32, @max(1, st.tab_size));
+    }
+
+    fn appendTab(arena: Allocator, out: *std.ArrayList(u8), map: *std.ArrayList(u32), st: *const Style, offset: usize) !void {
+        const n = tabColumns(st);
+        try out.appendNTimes(arena, ' ', n);
+        try map.appendNTimes(arena, @intCast(offset), n);
+    }
+
+    // The editor keeps raw CRLF and tabs. Transform only affected rows,
+    // reusing one scratch map just like the shaped glyph buffer.
+    const RowText = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        map: std.ArrayList(u32) = .empty,
+
+        fn prepare(r: *RowText, arena: Allocator, st: *const Style, raw: []const u8) ![]const u8 {
+            r.map.clearRetainingCapacity();
+            // A trailing CR needs no map: the row's logical end stays
+            // at raw.len while visible byte offsets remain unchanged.
+            const content = std.mem.trimEnd(u8, raw, "\r");
+            var i = std.mem.indexOfAny(u8, content, "\t\r") orelse return content;
+            r.bytes.clearRetainingCapacity();
+            var first: usize = 0;
+            while (true) {
+                try r.bytes.appendSlice(arena, content[first..i]);
+                const offsets = try r.map.addManyAsSlice(arena, i - first);
+                for (offsets, first..) |*offset, pos| offset.* = @intCast(pos);
+                if (i == content.len) break;
+                if (content[i] == '\t') try appendTab(arena, &r.bytes, &r.map, st, i);
+                first = i + 1;
+                i = std.mem.findAnyPos(u8, content, first, "\t\r") orelse content.len;
+            }
+            return r.bytes.items;
+        }
+    };
+
+    /// Unwrapped terminals and editors already supply visual rows. Keep
+    /// source offsets without building document-wide maps or wrap units.
     pub fn plainViewport(b: *Builder, item: Item, st: *const Style, text: []const u8) !?*InlineLayout {
-        if (st.white_space != .pre or st.line_clamp != null or st.line_height == .normal or
+        if (st.white_space != .pre or st.line_clamp != null or (st.line_height == .normal and b.editor_shapes == null) or
             st.text_transform != .none or resolveAlign(st.text_align) != .left or
-            verticalShift(st) != 0 or st.word_spacing != 0 or st.letter_spacing != 0 or
-            std.mem.indexOfAny(u8, text, "\t\r") != null) return null;
+            verticalShift(st) != 0 or st.word_spacing != 0 or st.letter_spacing != 0) return null;
+        const tabs = std.mem.countScalar(u8, text, '\t');
+        const crs = std.mem.countScalar(u8, text, '\r');
+        const transform = tabs != 0 or crs != 0;
+        if (transform and b.editor_shapes == null) return null;
+        // Source byte offsets and shaped clusters are both u32.
+        if (text.len > std.math.maxInt(u32)) return error.OutOfMemory;
+        const spaces = @as(u64, tabs) * (tabColumns(st) - 1);
+        if (text.len - crs + spaces > std.math.maxInt(u32)) return error.OutOfMemory;
         const fid = b.L.fonts.resolve(layout.fontSpec(st));
         const m = b.L.fonts.metrics(fid);
         const half = (lineHeightFor(st, m) - (m.ascent + m.descent)) / 2;
-        const ascent = m.ascent + half;
-        const height = (m.descent + half) + ascent;
+        const strut_ascent = m.ascent + half;
+        const strut_descent = m.descent + half;
+        const breaks = std.mem.countScalar(u8, text, '\n');
+        // Reserve by codepoint for large editors. Reserving one glyph per
+        // byte overestimates UTF-8 text, and blank rows need no fragments.
+        const estimate = if (b.editor_shapes != null)
+            (std.unicode.utf8CountCodepoints(text) catch return null) - breaks - crs + @as(usize, @intCast(spaces))
+        else
+            text.len - breaks;
         const il = try b.gpa.create(InlineLayout);
         il.* = .{ .arena = std.heap.ArenaAllocator.init(b.gpa) };
         errdefer il.destroy(b.gpa);
         const out = il.arena.allocator();
-        const n = std.mem.countScalar(u8, text, '\n') + 1;
+        const n = breaks + 1;
         il.lines = try out.alloc(Line, n);
         var frags: std.ArrayList(Frag) = .empty;
         var glyphs: std.ArrayList(PGlyph) = .empty;
         var shaped: std.ArrayList(font.Glyph) = .empty;
-        try frags.ensureTotalCapacityPrecise(out, n);
-        try glyphs.ensureTotalCapacityPrecise(out, text.len);
+        var nonempty: usize = 0;
+        var rows = std.mem.tokenizeScalar(u8, text, '\n');
+        while (rows.next()) |row| {
+            if (crs == 0 or std.mem.trimEnd(u8, row, "\r").len != 0) nonempty += 1;
+        }
+        try frags.ensureTotalCapacityPrecise(out, nonempty);
+        try glyphs.ensureTotalCapacityPrecise(out, estimate);
+        var normalized: RowText = .{};
         var start: usize = 0;
         for (il.lines, 0..) |*line, li| {
             const row = std.mem.sliceTo(text[start..], '\n');
+            const display = if (transform) try normalized.prepare(b.arena, st, row) else row;
             shaped.clearRetainingCapacity();
-            if (row.len > 0) try b.L.shapeCached(fid, row, &shaped, b.arena);
+            if (display.len > 0) try b.shapeText(fid, display, &shaped);
             const gs = shaped.items;
+            const run = b.runMetrics(st, fid, m, gs);
+            // As in finish(), normal line boxes include the font's strut
+            // plus any taller fallback glyphs. Blank rows use only the strut.
+            const variable = st.line_height == .normal and gs.len != 0;
+            const ascent = if (variable) @max(strut_ascent, run.ascent) else strut_ascent;
+            const descent = if (variable) @max(strut_descent, run.descent) else strut_descent;
+            const height = descent + ascent;
             const baseline = il.height + ascent;
             const first: u32 = @intCast(frags.items.len);
             var w: f32 = 0;
@@ -851,7 +925,7 @@ pub const Builder = struct {
                 var i: usize = 0;
                 while (i < gs.len) : (i += 1) {
                     const g = gs[i];
-                    const cluster = @min(g.cluster, row.len);
+                    const cluster = if (g.cluster >= display.len) row.len else if (normalized.map.items.len != 0) normalized.map.items[g.cluster] else g.cluster;
                     min_src = @min(min_src, cluster);
                     try glyphs.append(out, .{ .id = g.id, .font = g.font, .x = w + g.x_offset, .y = g.y_offset, .advance = g.advance, .src = @intCast(start + cluster) });
                     // The general builder advances the first glyph of a
@@ -869,9 +943,9 @@ pub const Builder = struct {
                     .style = st,
                     .line = @intCast(li),
                     .x = 0,
-                    .y = baseline - m.ascent,
+                    .y = baseline - run.ascent,
                     .w = w,
-                    .h = m.ascent + m.descent,
+                    .h = run.ascent + run.descent,
                     .baseline = baseline,
                     .glyph_start = begin,
                     .glyph_end = @intCast(glyphs.items.len),
@@ -897,6 +971,20 @@ pub const Builder = struct {
         il.last_baseline = il.lines[n - 1].baseline;
         il.frags = frags.items;
         il.glyphs = glyphs.items;
+        // Expansion can leave a previous buffer in the arena. Otherwise
+        // bound repacking to 64 copied bytes per byte saved so one
+        // ligature cannot trigger a second document-sized allocation.
+        const unused = (estimate -| il.glyphs.len) * @sizeOf(PGlyph) + (nonempty - il.frags.len) * @sizeOf(Frag);
+        const used = il.lines.len * @sizeOf(Line) + il.frags.len * @sizeOf(Frag) + il.glyphs.len * @sizeOf(PGlyph);
+        if (b.editor_shapes != null and (il.glyphs.len > estimate or unused > used / 64)) {
+            var scratch = il.arena;
+            defer scratch.deinit();
+            il.arena = .init(b.gpa);
+            const exact = il.arena.allocator();
+            il.lines = try exact.dupe(Line, il.lines);
+            il.frags = try exact.dupe(Frag, il.frags);
+            il.glyphs = try exact.dupe(PGlyph, il.glyphs);
+        }
         il.min_content = il.width;
         il.max_content = il.width;
         return il;

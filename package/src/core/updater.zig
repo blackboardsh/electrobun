@@ -1,11 +1,12 @@
 //! Runtime-independent updater controller. The worker owns network and helper
 //! work; callers exchange bounded JSON snapshots and never receive callbacks.
 const std = @import("std");
+const is_test = @import("builtin").is_test;
 const protocol = @import("updater_protocol.zig");
 const http = @import("updater_http.zig");
 const handoff = @import("updater_handoff.zig");
 const results = @import("updater_results.zig");
-const Mutex = @import("synchronization.zig").Mutex;
+const sync = @import("synchronization.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const max_operations = 64;
@@ -82,7 +83,12 @@ pub const Engine = struct {
     allocator: A,
     io: Io,
     config: protocol.Config,
-    mutex: Mutex = .init,
+    mutex: sync.Mutex = .init,
+    // Only the supervisor waits. All predicates, including child completion
+    // and shutdown, change under this same mutex so signals cannot be lost.
+    changed: sync.Condition = .init,
+    test_handoff_pid: if (is_test) ?i32 else void = if (is_test) null else {},
+    test_idle_waits: if (is_test) usize else void = if (is_test) 0 else {},
     operations: std.ArrayList(*Operation) = .empty,
     entries: std.ArrayList(OwnedEntry) = .empty,
     current: ?*Operation = null,
@@ -93,7 +99,7 @@ pub const Engine = struct {
     checked: ?http.Resolved = null,
     quit_ready: bool = false,
     observed_transaction: ?[32]u8 = null,
-    stopping: std.atomic.Value(bool) = .init(false),
+    stopping: bool = false,
     future: ?Io.Future(void) = null,
     // Same-file tests exercise the real scheduler with controlled work. This
     // hook is never configurable over the ABI or by application metadata.
@@ -116,10 +122,16 @@ pub const Engine = struct {
     }
 
     pub fn stop(self: *Engine) void {
-        if (self.stopping.swap(true, .acq_rel)) return;
-        // run's defer cancels AND joins its active child before this returns.
-        // HTTP and preparation subprocesses cannot outlive a Core unload.
-        if (self.future) |*future| future.cancel(self.io);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.stopping) return;
+            self.stopping = true;
+            self.changed.signal(self.io);
+        }
+        // Join outside the mutex. The supervisor cancels and joins its
+        // active child before HTTP or helper resources can be unloaded.
+        if (self.future) |*future| future.await(self.io);
         self.future = null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -160,7 +172,7 @@ pub const Engine = struct {
         if (request.schemaVersion != 1) return envelope(self.allocator, false, null, "UnsupportedUpdaterSchema");
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.stopping.load(.acquire)) return envelope(self.allocator, false, null, "UpdaterStopped");
+        if (self.stopping) return envelope(self.allocator, false, null, "UpdaterStopped");
         if (request.action == .approveApply or request.action == .cancel) {
             const id = request.operationId orelse return envelope(self.allocator, false, null, "MissingOperationId");
             const op = self.findLocked(id) orelse return envelope(self.allocator, false, id, "UnknownOperation");
@@ -170,6 +182,7 @@ pub const Engine = struct {
                 op.cancel_requested = true;
                 if (op.state == .queued or op.state == .awaitingApproval) self.finishLocked(op, .cancelled, null);
                 self.revision +%= 1;
+                self.changed.signal(self.io);
                 return envelope(self.allocator, true, id, null);
             }
             if (op.action != .requestApply or op.state != .awaitingApproval or self.approval_operation != op)
@@ -187,6 +200,7 @@ pub const Engine = struct {
                 op.state = .queued;
                 self.revision +%= 1;
             }
+            self.changed.signal(self.io);
             return envelope(self.allocator, true, id, null);
         }
         if (self.quit_ready) return envelope(self.allocator, false, null, "UpdateAlreadyHandedOff");
@@ -279,6 +293,7 @@ pub const Engine = struct {
         try self.operations.append(self.allocator, op);
         if (self.current == null or self.current.?.terminal()) self.current = op;
         self.revision +%= 1;
+        self.changed.signal(self.io);
         return op;
     }
 
@@ -349,12 +364,17 @@ pub const Engine = struct {
     const Task = struct {
         engine: *Engine,
         op: *Operation,
-        done: std.atomic.Value(bool) = .init(false),
+        done: bool = false,
         failure: ?anyerror = null,
 
         fn run(task: *Task) void {
-            defer task.done.store(true, .release);
             const engine = task.engine;
+            defer {
+                engine.mutex.lockUncancelable(engine.io);
+                task.done = true;
+                engine.changed.signal(engine.io);
+                engine.mutex.unlock(engine.io);
+            }
             if (engine.work_override) |override| {
                 override(engine, task.op) catch |err| {
                     task.failure = err;
@@ -365,9 +385,10 @@ pub const Engine = struct {
         }
     };
 
-    fn run(self: *Engine) void {
-        while (!self.stopping.load(.acquire)) {
-            self.mutex.lockUncancelable(self.io);
+    fn nextOperation(self: *Engine) ?*Operation {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping) {
             var selected: ?*Operation = null;
             // The reserved quit decision serializes subsequent operations.
             // Approved apply resumes the same operation and same token.
@@ -383,31 +404,29 @@ pub const Engine = struct {
                 op.state = .running;
                 self.current = op;
                 self.revision +%= 1;
+                return op;
             }
-            self.mutex.unlock(self.io);
-            const op = selected orelse {
-                Io.sleep(self.io, .fromMilliseconds(20), .awake) catch return;
-                continue;
-            };
+            if (is_test) self.test_idle_waits += 1;
+            self.changed.waitUncancelable(self.io, &self.mutex);
+        }
+        return null;
+    }
+
+    fn run(self: *Engine) void {
+        while (self.nextOperation()) |op| {
             var task: Task = .{ .engine = self, .op = op };
             var future = Io.concurrent(self.io, Task.run, .{&task}) catch |err| {
                 self.fail(op, err);
                 continue;
             };
-            // The only owner of the child future is this supervisor. Requests
-            // merely set flags; neither cancellation nor HTTP blocks a getter.
-            defer future.cancel(self.io);
-            while (!task.done.load(.acquire)) {
-                self.mutex.lockUncancelable(self.io);
-                const cancelled = op.cancel_requested;
-                self.mutex.unlock(self.io);
-                if (cancelled) {
-                    future.cancel(self.io);
-                    break;
-                }
-                Io.sleep(self.io, .fromMilliseconds(10), .awake) catch return;
-            }
-            future.await(self.io);
+            // Only this supervisor can join the child. Never hold the mutex
+            // across cancellation or join, since the child signals on exit.
+            self.mutex.lockUncancelable(self.io);
+            while (!task.done and !op.cancel_requested and !self.stopping)
+                self.changed.waitUncancelable(self.io, &self.mutex);
+            const cancel = !task.done;
+            self.mutex.unlock(self.io);
+            if (cancel) future.cancel(self.io) else future.await(self.io);
             if (task.failure) |err| {
                 self.fail(op, err);
             } else {
@@ -550,6 +569,13 @@ pub const Engine = struct {
         }
         const staged = try protocol.loadPrepared(self.allocator, self.io, self.config);
         defer staged.deinit();
+        // Another instance may replace the shared stage after our check.
+        // A cold-start apply can still use a prepared update without a check.
+        if (self.checked) |selection| {
+            if (selection.manifest) |manifest| {
+                if (!protocol.preparedMatches(staged.value, manifest)) return error.PreparedUpdateChanged;
+            }
+        }
         if (std.mem.eql(u8, staged.value.hash, self.config.local.hash)) {
             self.emit(op, "no-update", "Already on latest version", .{ .currentHash = self.config.local.hash });
             return;
@@ -576,6 +602,7 @@ pub const Engine = struct {
         // The helper now owns its files/process. Shutdown must not revoke a
         // successful handoff, nor may Core force the runtime to exit.
         self.mutex.lockUncancelable(self.io);
+        if (is_test) self.test_handoff_pid = staged_handoff.child_pid;
         self.quit_ready = true;
         self.revision +%= 1;
         self.emitLocked(op, "launching-new-version", "Update prepared; restarting application...", null);
@@ -688,7 +715,7 @@ const TestFixture = struct {
             .platform = protocol.native_platform,
             .arch = protocol.native_arch,
             .retained_tar_path = tar,
-            .artifact_file = "canary-macos-arm64-Fixture.app.tar.zst",
+            .artifact_file = testManifest(self.engine.config, hash).artifact.file,
         }, 0o600);
     }
 
@@ -784,6 +811,62 @@ test "requestApply validates existing stage then veto preserves it without side 
     try std.testing.expectEqualStrings("next123", staged.value.hash);
     try std.testing.expect(fixture.engine.info.updateReady);
     try std.testing.expect(!fixture.engine.quit_ready);
+}
+
+fn testWaitForIdle(engine: *Engine, previous: usize) !usize {
+    for (0..400) |_| {
+        engine.mutex.lockUncancelable(engine.io);
+        const waits = engine.test_idle_waits;
+        engine.mutex.unlock(engine.io);
+        if (waits > previous) return waits;
+        try Io.sleep(engine.io, .fromMilliseconds(5), .awake);
+    }
+    return error.WorkerDidNotPark;
+}
+
+test "idle supervisor parks after reconciliation and wakes for new requests" {
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const engine = &fixture.engine;
+    try engine.start();
+    const initial = try testWaitForIdle(engine, 0);
+    // One spurious return is allowed by native condition variables. A
+    // worker waking every 20 ms would keep re-entering the wait here.
+    try Io.sleep(engine.io, .fromMilliseconds(150), .awake);
+    engine.mutex.lockUncancelable(engine.io);
+    const settled = engine.test_idle_waits;
+    engine.mutex.unlock(engine.io);
+    try std.testing.expect(settled <= initial + 1);
+    const id = try testRequest(engine, .{ .schemaVersion = 1, .action = "reconcile" });
+    try testState(engine, &id, .completed);
+    _ = try testWaitForIdle(engine, settled);
+    engine.stop();
+}
+
+test "veto and cancellation release work queued behind an approval" {
+    for ([_]bool{ false, true }) |cancel| {
+        var fixture = try TestFixture.init();
+        defer fixture.deinit();
+        try fixture.writePrepared("next123");
+        const engine = &fixture.engine;
+        try engine.start();
+        const apply = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+        const token = try testApproval(engine, &apply);
+        // Prove the worker consumed the enqueue notification while approval
+        // still owns the queue. Neither outcome should need a new request.
+        const before = try testWaitForIdle(engine, 0);
+        const queued = try testRequest(engine, .{ .schemaVersion = 1, .action = "reconcile" });
+        _ = try testWaitForIdle(engine, before);
+        try testState(engine, &queued, .queued);
+        if (cancel) {
+            _ = try testRequest(engine, .{ .schemaVersion = 1, .action = "cancel", .operationId = &apply });
+        } else {
+            _ = try testRequest(engine, .{ .schemaVersion = 1, .action = "approveApply", .operationId = &apply, .approvalId = &token, .approved = false });
+        }
+        try testState(engine, &apply, .cancelled);
+        try testState(engine, &queued, .completed);
+        try fixture.noApplyResources();
+    }
 }
 
 test "stale approvals reject a replaced prepared record before helper or plan creation" {
@@ -1023,8 +1106,26 @@ test "reconciliation maps real success and failure files into public state and s
 
 const ManifestServer = struct {
     listener: Io.net.Server,
-    body: []const u8,
-    fn serve(self: *@This()) !void {
+
+    fn init(engine: *Engine) !ManifestServer {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try address.listen(std.testing.io, .{});
+        errdefer listener.deinit(std.testing.io);
+        engine.config.base_url = try std.fmt.allocPrint(engine.config.arena.allocator(), "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+        return .{ .listener = listener };
+    }
+
+    fn check(self: *@This(), engine: *Engine, hash: []const u8) !void {
+        const body = try std.json.Stringify.valueAlloc(std.testing.allocator, testManifest(engine.config, hash), .{});
+        defer std.testing.allocator.free(body);
+        var serving = try Io.concurrent(std.testing.io, serve, .{ self, body });
+        defer serving.cancel(std.testing.io) catch {};
+        const id = try testRequest(engine, .{ .schemaVersion = 1, .action = "check" });
+        try testState(engine, &id, .completed);
+        try serving.await(std.testing.io);
+    }
+
+    fn serve(self: *@This(), body: []const u8) !void {
         const io = std.testing.io;
         const connection = try self.listener.accept(io);
         defer connection.close(io);
@@ -1039,7 +1140,7 @@ const ManifestServer = struct {
         }
         var write_buffer: [4096]u8 = undefined;
         var writer = connection.writer(io, &write_buffer);
-        try writer.interface.print("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.body.len, self.body });
+        try writer.interface.print("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
         try writer.interface.flush();
     }
 };
@@ -1065,27 +1166,117 @@ test "real checks compare hashes at identical versions and do not prepare downlo
     for ([_]bool{ true, false }) |changed| {
         var fixture = try TestFixture.init();
         defer fixture.deinit();
-        const a = std.testing.allocator;
-        const manifest = testManifest(fixture.engine.config, if (changed) "next123" else fixture.engine.config.local.hash);
-        const body = try std.json.Stringify.valueAlloc(a, manifest, .{});
-        defer a.free(body);
-        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var server = ManifestServer{ .listener = try address.listen(std.testing.io, .{}), .body = body };
+        var server = try ManifestServer.init(&fixture.engine);
         defer server.listener.deinit(std.testing.io);
-        const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
-        defer a.free(base);
-        fixture.engine.config.base_url = base;
-        var serving = try Io.concurrent(std.testing.io, ManifestServer.serve, .{&server});
-        defer serving.cancel(std.testing.io) catch {};
         try fixture.engine.start();
-        const id = try testRequest(&fixture.engine, .{ .schemaVersion = 1, .action = "check" });
-        try testState(&fixture.engine, &id, .completed);
-        try serving.await(std.testing.io);
+        try server.check(&fixture.engine, if (changed) "next123" else fixture.engine.config.local.hash);
         try std.testing.expectEqual(changed, fixture.engine.info.updateAvailable);
         try std.testing.expect(!fixture.engine.info.updateReady);
         try std.testing.expectEqualStrings("1.0.0", fixture.engine.info.version);
         var iterator = fixture.temporary.dir.iterate();
         while (try iterator.next(std.testing.io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".electrobun-prepare-"));
+    }
+}
+
+test "requestApply rejects a same-version replacement before approval until a fresh check selects it" {
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const engine = &fixture.engine;
+    var server = try ManifestServer.init(engine);
+    defer server.listener.deinit(std.testing.io);
+    try fixture.writePrepared("next123");
+    try engine.start();
+    try server.check(engine, "next123");
+    try std.testing.expect(engine.info.updateReady);
+
+    // Another instance finishes preparing a different build after our check.
+    try fixture.writePrepared("other456");
+    const stale = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+    try testState(engine, &stale, .failed);
+    try std.testing.expect(std.mem.indexOf(u8, engine.info.@"error", "PreparedUpdateChanged") != null);
+    try std.testing.expectEqualStrings("next123", engine.info.hash);
+    try std.testing.expect(!engine.info.updateReady and !engine.quit_ready);
+    try std.testing.expect(engine.approval_operation == null);
+    try fixture.noApplyResources();
+
+    try server.check(engine, "other456");
+    try std.testing.expect(engine.info.updateReady);
+    try std.testing.expectEqualStrings("other456", engine.info.hash);
+    const retry = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+    const token = try testApproval(engine, &retry);
+    _ = try testRequest(engine, .{ .schemaVersion = 1, .action = "approveApply", .operationId = &retry, .approvalId = &token, .approved = false });
+    try testState(engine, &retry, .cancelled);
+    try fixture.noApplyResources();
+}
+
+test "requestApply checks the selected version and artifact even when the build hash matches" {
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const engine = &fixture.engine;
+    var server = try ManifestServer.init(engine);
+    defer server.listener.deinit(std.testing.io);
+    try fixture.writePrepared("next123");
+    try engine.start();
+    try server.check(engine, "next123");
+    try std.testing.expect(engine.info.updateReady);
+
+    const original = try protocol.loadPrepared(engine.allocator, engine.io, engine.config);
+    defer original.deinit();
+    const path = try protocol.preparedPath(engine.allocator, engine.config.channel_root);
+    defer engine.allocator.free(path);
+    for ([_]enum { version, artifact }{ .version, .artifact }) |field| {
+        var changed = original.value;
+        switch (field) {
+            .version => changed.version = "1.0.1",
+            .artifact => changed.artifact_file = "different.tar.zst",
+        }
+        try protocol.atomicWriteJson(engine.allocator, engine.io, engine.config.channel_root, path, changed, 0o600);
+        const stale = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+        try testState(engine, &stale, .failed);
+        try std.testing.expect(std.mem.indexOf(u8, engine.info.@"error", "PreparedUpdateChanged") != null);
+        try std.testing.expect(!engine.info.updateReady and !engine.quit_ready);
+        try fixture.noApplyResources();
+    }
+}
+
+// A successful spawn does not prove that the detached shell could read the
+// plan. Reap this fixture's own child and distinguish an exit from a stall.
+fn waitForTestHandoff(pid: i32) !void {
+    const io = std.testing.io;
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    var timed_out = false;
+    while (true) {
+        var status: c_int = 0;
+        const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (result == pid) {
+            if (timed_out) return error.DetachedHelperTimedOut;
+            if (status == 0) return;
+            const raw: u32 = @bitCast(status);
+            if (std.c.W.IFEXITED(raw)) {
+                const code = std.c.W.EXITSTATUS(raw);
+                std.debug.print("detached fixture exited with code {d}\n", .{code});
+                return switch (code) {
+                    71 => error.InvalidHandoffArguments,
+                    72 => error.UnreadableHandoffPlan,
+                    73 => error.HandoffMarkerWriteFailed,
+                    else => error.DetachedHelperFailed,
+                };
+            }
+            std.debug.print("detached fixture wait status 0x{x}\n", .{raw});
+            return error.DetachedHelperTerminated;
+        }
+        if (result < 0 and std.posix.errno(result) != .INTR) {
+            std.debug.print("detached fixture waitpid failed: {t}\n", .{std.posix.errno(result)});
+            return error.DetachedHelperWaitFailed;
+        }
+        const elapsed = Io.Clock.awake.now(io).nanoseconds - start;
+        if (elapsed >= 6 * std.time.ns_per_s) return error.DetachedHelperTimedOut;
+        if (result == 0 and !timed_out and elapsed >= 5 * std.time.ns_per_s) {
+            // Bound cleanup too. Never target another test's helper.
+            timed_out = true;
+            _ = std.c.kill(pid, .KILL);
+        }
+        try Io.sleep(io, .fromMilliseconds(5), .awake);
     }
 }
 
@@ -1131,13 +1322,19 @@ test "self-hosted download reaches native preparation and approved handoff prese
     const helper_path = try std.fs.path.join(a, &.{ engine.config.resources_dir, "uninstall" });
     defer a.free(helper_path);
     const helper_script =
-        "#!/bin/sh\nset -eu\nroot=$(dirname \"$2\")\n" ++
+        "#!/bin/sh\nset -eu\nroot=${2%/*}\n" ++
         "if [ \"$1\" = --prepare-update ]; then\n" ++
         "cp \"$2\" \"$root/last-request.json\"\n" ++
         "mkdir -p \"$root/Fixture.app.prepared-next123\"\n" ++
         "printf recipe > \"$root/self-extraction/next123.recipe.json\"\n" ++
         "cp \"$root/prepared-fixture.json\" \"$root/self-extraction/.electrobun-prepared-update.json\"\n" ++
-        "else\n: > \"$root/handoff-ran\"\nrm -f \"$0\"\nfi\n";
+        "else\n" ++
+        "[ \"$#\" = 3 ] && [ \"$1\" = --apply-update ] && [ \"$3\" = --quiet ] || exit 71\n" ++
+        // Plans are compact JSON without a trailing newline. read sets the
+        // variable but returns nonzero at EOF. Keep the probe shell-only.
+        "plan=''\nIFS= read -r plan < \"$2\" || [ -n \"$plan\" ] || exit 72\n" ++
+        "printf '%s' \"$plan\" > \"$root/handoff-ran\" || exit 73\n" ++
+        "exec /bin/rm -f \"$0\"\nfi\n";
     const helper = try Io.Dir.cwd().createFile(std.testing.io, helper_path, .{ .permissions = .fromMode(0o700) });
     try helper.writeStreamingAll(std.testing.io, helper_script);
     helper.close(std.testing.io);
@@ -1158,20 +1355,21 @@ test "self-hosted download reaches native preparation and approved handoff prese
     try std.testing.expect(engine.quit_ready);
     // Reaching this assertion proves Core did not exit the calling runtime.
     engine.stop();
-    var found_plan = false;
-    var iterator = fixture.temporary.dir.iterate();
-    while (try iterator.next(std.testing.io)) |entry| if (std.mem.startsWith(u8, entry.name, ".electrobun-update-")) {
-        found_plan = true;
-    };
-    try std.testing.expect(found_plan);
-    for (0..100) |_| {
-        fixture.temporary.dir.access(std.testing.io, "handoff-ran", .{}) catch {
-            try Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
-            continue;
-        };
-        return;
-    }
-    return error.DetachedHelperDidNotRun;
+    try waitForTestHandoff(engine.test_handoff_pid orelse return error.MissingHandoffPid);
+    const marker = try std.fs.path.join(a, &.{ root, "handoff-ran" });
+    defer a.free(marker);
+    const observed = try protocol.readBounded(a, std.testing.io, root, marker, 64 * 1024);
+    defer a.free(observed);
+    const plan = try std.json.parseFromSlice(protocol.Plan, a, observed, .{});
+    defer plan.deinit();
+    try protocol.validatePlan(a, plan.value);
+    try std.testing.expectEqualStrings(root, plan.value.channel_root);
+    try std.testing.expectEqualStrings(record.hash, plan.value.hash);
+    const path = try std.fmt.allocPrint(a, "{s}/.electrobun-update-{s}.json", .{ root, plan.value.transaction_id });
+    defer a.free(path);
+    const retained = try protocol.readBounded(a, std.testing.io, root, path, 64 * 1024);
+    defer a.free(retained);
+    try std.testing.expectEqualStrings(observed, retained);
 }
 
 test "request JSON rejects enum and numeric coercion while ignoring extension fields" {

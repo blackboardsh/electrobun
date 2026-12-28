@@ -1,10 +1,15 @@
 const std = @import("std");
+const operation_wake = @import("operation_wake.zig");
+const api = @import("api.zig");
+const relaunch = @import("relaunch.zig");
+const launch = @import("launch.zig");
 const builtin = @import("builtin");
 const synchronization = @import("synchronization.zig");
 const insights = @import("insights.zig");
 const installation_identity = @import("installation_identity.zig");
 const updater = @import("updater.zig");
 const updater_protocol = @import("updater_protocol.zig");
+const ownership = @import("window_ownership.zig");
 const navigation_rules = @import("navigation_rules.zig");
 
 const allocator = std.heap.c_allocator;
@@ -125,15 +130,11 @@ const websocket_protocol_prefix = "electrobun-rpc.";
 const WebviewSocketToken = [64]u8;
 const websocket_port_range_start: u16 = 50000;
 const websocket_port_range_end: u16 = 65535;
-// Amortize runtime FFI and string decoding without allowing an unbounded batch.
-const host_message_batch_count_limit: usize = 256;
-const host_message_batch_raw_byte_limit: usize = 1024 * 1024;
-// A null pointer with length zero means the queue is empty. This sentinel lets
-// polling runtimes distinguish an actual error without decoding last_error on
-// every idle tick.
-const host_message_batch_error_length: u32 = std.math.maxInt(u32);
 
+const tray_ops = @import("tray.zig");
 const TrayState = struct {
+    options: tray_ops.Options = .{},
+    native_image: ?*native_image.Image = null,
     title: [:0]u8,
     image: [:0]u8,
     menu_config: ?[:0]u8,
@@ -147,6 +148,8 @@ const TrayState = struct {
 
 const WindowState = struct {
     ptr: WindowPtr,
+    rolling_back: bool = false,
+    links: ownership.Links = .{},
     transparent: bool,
     close_handler: ?WindowCloseHandler,
     should_close_handler: ?WindowShouldCloseHandler,
@@ -162,15 +165,8 @@ const WebviewRendererKind = enum {
     cef,
 };
 
-const PendingHostMessage = struct {
-    webview_id: u32,
-    message: [:0]u8,
-};
-
-const PendingHostMessageBatchEntry = struct {
-    webviewId: u32,
-    message: []const u8,
-};
+const PendingHostMessage = @import("host_message.zig");
+const HostQueue = @import("host_queue.zig");
 
 const PendingHostTransportSend = struct {
     webview_id: u32,
@@ -180,6 +176,13 @@ const PendingHostTransportSend = struct {
 };
 
 const WebviewState = struct {
+    sandbox: bool = false,
+    policy_eligible: bool = false,
+    has_custom_preload: bool = false,
+    installing_policy: bool = false,
+    guarded: bool = false,
+    downloads: ?*downloads.Queue = null,
+    policy: ?*policy.Policy = null,
     ptr: WebviewPtr,
     window_id: u32,
     host_webview_id: ?u32,
@@ -197,6 +200,15 @@ const WebviewState = struct {
 const WgpuViewState = struct {
     ptr: WgpuViewPtr,
     window_id: u32,
+    drag: ?*file_drag.View = null,
+
+    fn ensureDrag(self: *WgpuViewState) !*file_drag.View {
+        if (self.drag) |drag| return drag;
+        const drag = try allocator.create(file_drag.View);
+        drag.* = .{};
+        self.drag = drag;
+        return drag;
+    }
 };
 
 const WebviewRuntimeState = struct {
@@ -348,22 +360,12 @@ const DefaultWebviewCallbacks = struct {
     event_bridge_handler: ?WebviewPostMessageHandler = null,
 };
 
-const HostMessageWakeupState = struct {
-    initialized: bool = false,
-    read_fd: ?std.posix.fd_t = null,
-    write_fd: ?std.posix.fd_t = null,
-    signaled: bool = false,
-};
-
 const HostTransportDebugState = struct {
     connections: u64 = 0,
     frames_read: u64 = 0,
     frames_dispatched: u64 = 0,
     decrypt_ok: u64 = 0,
     decrypt_errors: u64 = 0,
-    enqueued: u64 = 0,
-    wakeup_signals: u64 = 0,
-    wakeup_write_errors: u64 = 0,
     socket_write_queued: u64 = 0,
     socket_write_frames: u64 = 0,
     socket_write_errors: u64 = 0,
@@ -377,8 +379,10 @@ const NativeWrapperState = struct {
     force_exit: ForceExitFn,
 };
 
-var last_error: ?[:0]u8 = null;
-var native_wrapper_loaded = false;
+// A borrowed FFI error must survive unrelated calls on other OS threads.
+// Inline storage also avoids leaking the final message when a thread exits.
+threadlocal var last_error: [2048]u8 = @splat(0);
+var native_wrapper_loaded = std.atomic.Value(bool).init(false);
 var native_wrapper_state: NativeWrapperState = undefined;
 var next_tray_id: u32 = 1;
 var next_window_id: u32 = 1;
@@ -387,13 +391,12 @@ var next_wgpu_view_id: u32 = 1;
 var tray_registry = std.AutoHashMap(u32, TrayState).init(allocator);
 var window_registry = std.AutoHashMap(u32, WindowState).init(allocator);
 var window_registry_mutex: synchronization.Mutex = .init;
+var window_parent_change = false; // Protected by window_registry_mutex.
 var webview_registry = std.AutoHashMap(u32, WebviewState).init(allocator);
 var webview_registry_mutex: synchronization.Mutex = .init;
 var wgpu_view_registry = std.AutoHashMap(u32, WgpuViewState).init(allocator);
 var wgpu_view_registry_mutex: synchronization.Mutex = .init;
-var pending_host_messages: std.ArrayList(PendingHostMessage) = .empty;
-var pending_host_messages_head: usize = 0;
-var pending_host_messages_mutex: synchronization.Mutex = .init;
+var host_queue: HostQueue = .{ .allocator = allocator };
 var pending_host_transport_sends: std.ArrayList(PendingHostTransportSend) = .empty;
 var pending_host_transport_sends_head: usize = 0;
 // Includes the worker's in-flight write until its payload is released.
@@ -411,8 +414,6 @@ var host_transport_debug_mutex: synchronization.Mutex = .init;
 var default_webview_callbacks = DefaultWebviewCallbacks{};
 var managed_quit_requested_handler: ?QuitRequestedHandler = null;
 var exit_on_last_window_closed: bool = true;
-var host_message_wakeup_state = HostMessageWakeupState{};
-var host_message_wakeup_mutex: synchronization.Mutex = .init;
 var runtime_callbacks_async = false;
 var pending_runtime_callback_payloads = std.AutoHashMap(usize, [:0]u8).init(allocator);
 var pending_runtime_callback_payloads_mutex: synchronization.Mutex = .init;
@@ -421,36 +422,6 @@ var notification_handler_mutex: synchronization.Mutex = .init;
 
 const empty_rect_json: [*:0]const u8 = "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}";
 
-fn setNonblocking(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .windows) return;
-
-    const flags_bits = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-    if (flags_bits < 0) return;
-    var flags: std.c.O = @bitCast(@as(u32, @bitCast(flags_bits)));
-    flags.NONBLOCK = true;
-    _ = std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(@as(u32, @bitCast(flags)))));
-}
-
-fn drainHostMessageWakeupLocked() void {
-    if (builtin.os.tag == .windows) {
-        host_message_wakeup_state.signaled = false;
-        return;
-    }
-
-    const read_fd = host_message_wakeup_state.read_fd orelse {
-        host_message_wakeup_state.signaled = false;
-        return;
-    };
-    var buffer: [64]u8 = undefined;
-    while (true) {
-        const read_count = std.c.read(read_fd, &buffer, buffer.len);
-        if (read_count <= 0 or @as(usize, @intCast(read_count)) < buffer.len) {
-            break;
-        }
-    }
-    host_message_wakeup_state.signaled = false;
-}
-
 fn incrementHostTransportDebug(comptime field: []const u8) void {
     host_transport_debug_mutex.lockUncancelable(coreIo());
     defer host_transport_debug_mutex.unlock(coreIo());
@@ -458,15 +429,14 @@ fn incrementHostTransportDebug(comptime field: []const u8) void {
 }
 
 fn clearLastError() void {
-    if (last_error) |message| {
-        allocator.free(message);
-        last_error = null;
-    }
+    last_error[0] = 0;
 }
 
 fn setLastError(comptime fmt: []const u8, args: anytype) void {
-    clearLastError();
-    last_error = allocPrintZ(allocator, fmt, args) catch null;
+    _ = std.fmt.bufPrintSentinel(&last_error, fmt, args, 0) catch {
+        const fallback = "Electrobun Core error (message too long)";
+        @memcpy(last_error[0 .. fallback.len + 1], fallback[0 .. fallback.len + 1]);
+    };
 }
 
 fn dupeZ(input: [*:0]const u8) ![:0]u8 {
@@ -498,7 +468,9 @@ fn replaceOptionalOwnedZ(target: *?[:0]u8, input: [*:0]const u8) bool {
 }
 
 fn freeTrayState(state: *TrayState) void {
+    if (state.native_image) |image| images.drop(image);
     allocator.free(state.title);
+    if (state.options.tooltip) |text| allocator.free(text);
     allocator.free(state.image);
     if (state.menu_config) |menu_config| {
         allocator.free(menu_config);
@@ -506,10 +478,7 @@ fn freeTrayState(state: *TrayState) void {
 }
 
 export fn electrobun_core_last_error() [*:0]const u8 {
-    if (last_error) |message| {
-        return message.ptr;
-    }
-    return "";
+    return @ptrCast(&last_error);
 }
 
 fn parseWebviewRenderer(renderer: [*:0]const u8) WebviewRendererKind {
@@ -524,6 +493,8 @@ fn rememberDefaultWebviewCallbacks(
     webview_event_handler: ?WebviewEventHandler,
     event_bridge_handler: ?WebviewPostMessageHandler,
 ) void {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
     if (navigation_callback) |handler| {
         default_webview_callbacks.navigation_callback = handler;
     }
@@ -560,101 +531,13 @@ const NativeWebviewCallbacks = struct {
     fn ignoreEvent(_: u32, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {}
 };
 
-fn ensureHostMessageWakeupInitialized() bool {
-    if (builtin.os.tag == .windows) {
-        return false;
-    }
-
-    host_message_wakeup_mutex.lockUncancelable(coreIo());
-    defer host_message_wakeup_mutex.unlock(coreIo());
-
-    if (host_message_wakeup_state.initialized) {
-        return true;
-    }
-
-    var fds: [2]std.c.fd_t = undefined;
-    if (std.c.pipe(&fds) != 0) return false;
-    setNonblocking(fds[0]);
-    setNonblocking(fds[1]);
-    host_message_wakeup_state.read_fd = fds[0];
-    host_message_wakeup_state.write_fd = fds[1];
-    host_message_wakeup_state.initialized = true;
-    host_message_wakeup_state.signaled = false;
-    return true;
-}
-
-fn signalHostMessageWakeup() void {
-    if (builtin.os.tag == .windows) {
-        return;
-    }
-
-    if (!ensureHostMessageWakeupInitialized()) {
-        return;
-    }
-
-    host_message_wakeup_mutex.lockUncancelable(coreIo());
-    defer host_message_wakeup_mutex.unlock(coreIo());
-
-    if (host_message_wakeup_state.signaled) {
-        return;
-    }
-
-    const byte: [1]u8 = .{1};
-    const write_fd = host_message_wakeup_state.write_fd orelse return;
-    if (std.c.write(write_fd, &byte, byte.len) != byte.len) {
-        incrementHostTransportDebug("wakeup_write_errors");
-        return;
-    }
-    incrementHostTransportDebug("wakeup_signals");
-    host_message_wakeup_state.signaled = true;
-}
-
-fn enqueuePendingHostMessage(webview_id: u32, message: [*:0]const u8) void {
-    const owned_message = dupeZ(message) catch return;
-
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    defer pending_host_messages_mutex.unlock(coreIo());
-
-    pending_host_messages.append(allocator, .{
-        .webview_id = webview_id,
-        .message = owned_message,
-    }) catch {
-        allocator.free(owned_message);
-        return;
-    };
-    incrementHostTransportDebug("enqueued");
-
-    signalHostMessageWakeup();
+export fn setHostMessageWakeHandler(handler: operation_wake.Plain, enabled: bool) api.Status {
+    return host_queue.setWake(coreIo(), handler, enabled);
 }
 
 fn hostBridgeQueueTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.c) void {
-    enqueuePendingHostMessage(webview_id, message);
-}
-
-fn compactPendingHostMessagesLocked() void {
-    if (pending_host_messages_head == 0) {
-        return;
-    }
-
-    const len = pending_host_messages.items.len;
-    if (pending_host_messages_head >= len) {
-        pending_host_messages.clearRetainingCapacity();
-        pending_host_messages_head = 0;
-        return;
-    }
-
-    if (pending_host_messages_head < 1024 and pending_host_messages_head * 2 < len) {
-        return;
-    }
-
-    const remaining = len - pending_host_messages_head;
-    std.mem.copyForwards(
-        PendingHostMessage,
-        pending_host_messages.items[0..remaining],
-        pending_host_messages.items[pending_host_messages_head..len],
-    );
-    pending_host_messages.shrinkRetainingCapacity(remaining);
-    pending_host_messages_head = 0;
+    const entry = PendingHostMessage.copy(allocator, webview_id, std.mem.span(message)) catch return;
+    host_queue.enqueue(coreIo(), entry);
 }
 
 fn prepareRuntimeCallbackPayload(message: []const u8, asynchronous: bool) ?[:0]u8 {
@@ -716,105 +599,90 @@ fn clearPendingRuntimeCallbackPayloads() void {
 
 export fn popNextQueuedHostMessage(out_webview_id: *u32) ?[*:0]u8 {
     clearLastError();
-
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    defer pending_host_messages_mutex.unlock(coreIo());
-
-    if (pending_host_messages_head >= pending_host_messages.items.len) {
-        return null;
-    }
-
-    const entry = pending_host_messages.items[pending_host_messages_head];
-    pending_host_messages_head += 1;
-    const queue_is_empty = pending_host_messages_head >= pending_host_messages.items.len;
-    if (queue_is_empty) {
-        host_message_wakeup_mutex.lockUncancelable(coreIo());
-        drainHostMessageWakeupLocked();
-        host_message_wakeup_mutex.unlock(coreIo());
-    }
-    compactPendingHostMessagesLocked();
-    out_webview_id.* = entry.webview_id;
+    const entry = host_queue.pop(coreIo()) orelse return null;
+    out_webview_id.* = entry.webviewId;
     return entry.message.ptr;
 }
 
 export fn popQueuedHostMessageBatch(max_count: u32, out_length: *u32) ?[*:0]u8 {
     clearLastError();
     out_length.* = 0;
-
-    if (max_count == 0) {
-        return null;
-    }
-
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    defer pending_host_messages_mutex.unlock(coreIo());
-
-    const available = pending_host_messages.items.len - pending_host_messages_head;
-    if (available == 0) {
-        return null;
-    }
-
-    const count_limit = @min(
-        @min(@as(usize, max_count), host_message_batch_count_limit),
-        available,
-    );
-    var count: usize = 0;
-    var raw_bytes: usize = 0;
-    while (count < count_limit) : (count += 1) {
-        const message_len = pending_host_messages.items[pending_host_messages_head + count].message.len;
-        // Preserve the existing large-message behavior: the byte limit bounds
-        // aggregate work after the first entry, while one entry always makes
-        // progress even when it exceeds that limit on its own.
-        if (count > 0 and message_len > host_message_batch_raw_byte_limit - @min(raw_bytes, host_message_batch_raw_byte_limit)) {
-            break;
+    if (max_count == 0) return null;
+    const result = host_queue.popBatch(coreIo(), max_count) catch |err| {
+        out_length.* = HostQueue.batch_error_length;
+        switch (err) {
+            error.BatchTooLarge => setLastError("Queued host message batch exceeds the ABI length limit", .{}),
+            else => setLastError("Failed to serialize queued host message batch: {s}", .{@errorName(err)}),
         }
-        raw_bytes += message_len;
-    }
-
-    const entries = allocator.alloc(PendingHostMessageBatchEntry, count) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to allocate queued host message batch: {s}", .{@errorName(err)});
         return null;
     };
-    defer allocator.free(entries);
-    for (entries, 0..) |*batch_entry, index| {
-        const queued_entry = pending_host_messages.items[pending_host_messages_head + index];
-        batch_entry.* = .{
-            .webviewId = queued_entry.webview_id,
-            .message = queued_entry.message,
-        };
-    }
+    const batch = result orelse return null;
+    out_length.* = @intCast(batch.len);
+    return batch.ptr;
+}
 
-    const batch_json = std.json.Stringify.valueAlloc(allocator, entries, .{}) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to serialize queued host message batch: {s}", .{@errorName(err)});
-        return null;
+test "host queue keeps ownership and FIFO across cancelled, batch and single FFI reads" {
+    const t = std.testing;
+    try t.expectEqual(0, host_queue.stats(coreIo()).pending);
+    const previous = host_queue;
+    host_queue = .{ .allocator = allocator };
+    defer {
+        host_queue.deinit();
+        host_queue = previous;
+    }
+    const context: WebviewTransportContext = .{
+        .secret_key = @splat(0),
+        .socket_handle = null,
+        .transport_ready = false,
+        .plaintext_transport = true,
     };
-    defer allocator.free(batch_json);
-    if (batch_json.len >= host_message_batch_error_length) {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Queued host message batch exceeds the ABI length limit", .{});
-        return null;
+    var frame = "first\x00tail".*;
+    enqueueHostTransportPlaintext(7, context, .{ .borrowed = &frame });
+    @memset(&frame, '?');
+    enqueueHostTransportPlaintext(9, context, .{ .owned = try allocator.dupeSentinel(u8, "second", 0) });
+    hostBridgeQueueTrampoline(8, "final");
+    const debug = getHostTransportDebugJSON() orelse return error.NoDebugJSON;
+    defer freeCoreString(debug);
+    const snapshot = try std.json.parseFromSlice(struct {
+        enqueued: u64,
+        pendingHostMessages: usize,
+        wakeupInitialized: bool,
+        wakeupSignaled: bool,
+        wakeupSignals: u64,
+        wakeupWriteErrors: u64,
+    }, t.allocator, std.mem.span(debug), .{ .ignore_unknown_fields = true });
+    defer snapshot.deinit();
+    try t.expectEqual(3, snapshot.value.enqueued);
+    try t.expectEqual(3, snapshot.value.pendingHostMessages);
+    try t.expect(!snapshot.value.wakeupInitialized and !snapshot.value.wakeupSignaled);
+    try t.expectEqual(0, snapshot.value.wakeupSignals);
+    try t.expectEqual(0, snapshot.value.wakeupWriteErrors);
+    var len: u32 = 1;
+    try t.expect(popQueuedHostMessageBatch(0, &len) == null);
+    try t.expectEqual(0, len);
+    {
+        // Fail just the output allocation, then retry the same entries via FFI.
+        var failing = t.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        host_queue.allocator = failing.allocator();
+        defer host_queue.allocator = allocator;
+        try t.expect(popQueuedHostMessageBatch(2, &len) == null);
+        try t.expectEqual(std.math.maxInt(u32), len);
+        try t.expectEqualStrings("Failed to serialize queued host message batch: OutOfMemory", std.mem.span(electrobun_core_last_error()));
     }
-    const owned_batch_json = allocator.dupeSentinel(u8, batch_json, 0) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to own queued host message batch: {s}", .{@errorName(err)});
-        return null;
-    };
-
-    for (pending_host_messages.items[pending_host_messages_head..][0..count]) |entry| {
-        allocator.free(entry.message);
-    }
-    pending_host_messages_head += count;
-    const queue_is_empty = pending_host_messages_head >= pending_host_messages.items.len;
-    if (queue_is_empty) {
-        host_message_wakeup_mutex.lockUncancelable(coreIo());
-        drainHostMessageWakeupLocked();
-        host_message_wakeup_mutex.unlock(coreIo());
-    }
-    compactPendingHostMessagesLocked();
-
-    out_length.* = @intCast(batch_json.len);
-    return owned_batch_json.ptr;
+    const batch = popQueuedHostMessageBatch(2, &len) orelse return error.EmptyBatch;
+    defer freeCoreString(batch);
+    try t.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+    try t.expectEqualStrings(
+        \\[{"webviewId":7,"message":"first"},{"webviewId":9,"message":"second"}]
+    , batch[0..len]);
+    try t.expectEqual(0, batch[len]);
+    var id: u32 = 0;
+    const last = popNextQueuedHostMessage(&id) orelse return error.EmptyQueue;
+    defer freeCoreString(last);
+    try t.expectEqual(8, id);
+    try t.expectEqualStrings("final", std.mem.span(last));
+    try t.expect(popQueuedHostMessageBatch(1, &len) == null);
+    try t.expectEqual(0, len);
 }
 
 export fn freeCoreString(value: ?[*:0]u8) void {
@@ -1186,19 +1054,12 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
     const debug = host_transport_debug_state;
     host_transport_debug_mutex.unlock(coreIo());
 
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    const pending_count = pending_host_messages.items.len - pending_host_messages_head;
-    pending_host_messages_mutex.unlock(coreIo());
+    const queue = host_queue.stats(coreIo());
 
     pending_host_transport_sends_mutex.lockUncancelable(coreIo());
     const pending_socket_write_count = pending_host_transport_sends.items.len - pending_host_transport_sends_head;
     const socket_write_worker_started = pending_host_transport_send_worker_started;
     pending_host_transport_sends_mutex.unlock(coreIo());
-
-    host_message_wakeup_mutex.lockUncancelable(coreIo());
-    const wakeup_initialized = host_message_wakeup_state.initialized;
-    const wakeup_signaled = host_message_wakeup_state.signaled;
-    host_message_wakeup_mutex.unlock(coreIo());
 
     host_transport_mutex.lockUncancelable(coreIo());
     const socket_listener_started = host_transport_state.started;
@@ -1213,12 +1074,12 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
         .framesDispatched = debug.frames_dispatched,
         .decryptOk = debug.decrypt_ok,
         .decryptErrors = debug.decrypt_errors,
-        .enqueued = debug.enqueued,
-        .pendingHostMessages = pending_count,
-        .wakeupInitialized = wakeup_initialized,
-        .wakeupSignaled = wakeup_signaled,
-        .wakeupSignals = debug.wakeup_signals,
-        .wakeupWriteErrors = debug.wakeup_write_errors,
+        .enqueued = queue.enqueued,
+        .pendingHostMessages = queue.pending,
+        .wakeupInitialized = queue.wakeup_initialized,
+        .wakeupSignaled = queue.wakeup_signaled,
+        .wakeupSignals = queue.wakeup_signals,
+        .wakeupWriteErrors = queue.wakeup_write_errors,
         .socketWriteQueued = debug.socket_write_queued,
         .pendingSocketWrites = pending_socket_write_count,
         .socketWriteWorkerStarted = socket_write_worker_started,
@@ -1238,22 +1099,14 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
 
 export fn getHostMessageWakeupReadFD() c_int {
     clearLastError();
-    if (!ensureHostMessageWakeupInitialized()) {
-        return -1;
-    }
-    if (builtin.os.tag == .windows) {
-        return -1;
-    }
-    return @intCast(host_message_wakeup_state.read_fd orelse return -1);
+    if (builtin.os.tag == .windows) return -1;
+    return host_queue.readFD(coreIo());
 }
 
-// The runtime stream owns this duplicate. It may close it on error or EOF
-// without invalidating the descriptor used to drain the core's wakeup pipe.
 export fn duplicateHostMessageWakeupReadFD() c_int {
     if (builtin.os.tag == .windows) return -1;
-    const fd = getHostMessageWakeupReadFD();
-    if (fd < 0) return -1;
-    return std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    clearLastError();
+    return host_queue.duplicateReadFD(coreIo());
 }
 
 fn ensureWebviewRuntimeConfigured() bool {
@@ -1344,7 +1197,7 @@ fn attachWebviewSocketHandle(webview_id: u32, handle: std.posix.socket_t, protoc
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
     const state = webview_registry.getPtr(webview_id) orelse return .unauthorized;
-    if (!std.crypto.timing_safe.eql(WebviewSocketToken, token, state.socket_token)) return .unauthorized;
+    if (state.sandbox or !std.crypto.timing_safe.eql(WebviewSocketToken, token, state.socket_token)) return .unauthorized;
     // Claim under the same lock as authentication, before sending HTTP 101.
     // A second connection must never evict the live, authenticated transport.
     if (state.socket_handle != null) return .busy;
@@ -1394,13 +1247,6 @@ fn decodeBase64Alloc(input: []const u8) ![]u8 {
     errdefer allocator.free(decoded);
     try std.base64.standard.Decoder.decode(decoded, input);
     return decoded;
-}
-
-fn encodeBase64Alloc(input: []const u8) ![]u8 {
-    const encoded_len = std.base64.standard.Encoder.calcSize(input.len);
-    const encoded = try allocator.alloc(u8, encoded_len);
-    _ = std.base64.standard.Encoder.encode(encoded, input);
-    return encoded;
 }
 
 fn parseRequestHeaderValue(headers: []const u8, header_name: []const u8) ?[]const u8 {
@@ -1754,21 +1600,10 @@ fn encryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     var tag: [Aes256Gcm.tag_length]u8 = undefined;
     Aes256Gcm.encrypt(ciphertext, &tag, message_json, "", nonce, secret_key);
 
-    const encrypted_data_b64 = try encodeBase64Alloc(ciphertext);
-    defer allocator.free(encrypted_data_b64);
-    const nonce_b64 = try encodeBase64Alloc(&nonce);
-    defer allocator.free(nonce_b64);
-    const tag_b64 = try encodeBase64Alloc(&tag);
-    defer allocator.free(tag_b64);
-
-    return try std.json.Stringify.valueAlloc(allocator, .{
-        .encryptedData = encrypted_data_b64,
-        .iv = nonce_b64,
-        .tag = tag_b64,
-    }, .{});
+    return PendingHostMessage.encodePacket(allocator, ciphertext, &nonce, &tag);
 }
 
-fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![]u8 {
+fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![:0]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, message_json, .{});
     defer parsed.deinit();
 
@@ -1801,7 +1636,7 @@ fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     var tag: [Aes256Gcm.tag_length]u8 = undefined;
     @memcpy(tag[0..], tag_bytes);
 
-    const plaintext = try allocator.alloc(u8, encrypted_data.len);
+    const plaintext = try allocator.allocSentinel(u8, encrypted_data.len, 0);
     errdefer allocator.free(plaintext);
     try Aes256Gcm.decrypt(plaintext, encrypted_data, tag, "", nonce, secret_key);
     return plaintext;
@@ -1820,15 +1655,13 @@ fn isPlaintextHostTransportPacket(message_json: []const u8) bool {
         std.mem.eql(u8, type_value.string, "response");
 }
 
-fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportContext, plaintext: []const u8) void {
+fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportContext, plaintext: PendingHostMessage.Plaintext) void {
     if (context.socket_handle) |socket_handle| {
         markWebviewTransportReady(webview_id, socket_handle);
     }
 
-    const message_z = allocator.dupeSentinel(u8, plaintext, 0) catch return;
-    defer allocator.free(message_z);
-
-    enqueuePendingHostMessage(webview_id, message_z.ptr);
+    const entry = PendingHostMessage.init(allocator, webview_id, plaintext) catch return;
+    host_queue.enqueue(coreIo(), entry);
 }
 
 fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) void {
@@ -1837,15 +1670,14 @@ fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) v
 
     const plaintext = decryptHostTransportPacket(encrypted_packet, context.secret_key) catch {
         if (context.plaintext_transport and isPlaintextHostTransportPacket(encrypted_packet)) {
-            enqueueHostTransportPlaintext(webview_id, context, encrypted_packet);
+            enqueueHostTransportPlaintext(webview_id, context, .{ .borrowed = encrypted_packet });
             return;
         }
         incrementHostTransportDebug("decrypt_errors");
         return;
     };
     incrementHostTransportDebug("decrypt_ok");
-    defer allocator.free(plaintext);
-    enqueueHostTransportPlaintext(webview_id, context, plaintext);
+    enqueueHostTransportPlaintext(webview_id, context, .{ .owned = plaintext });
 }
 
 fn handleHostTransportConnection(stream: std.Io.net.Stream) void {
@@ -2131,7 +1963,7 @@ fn resolveNativeWrapperPath() ![]u8 {
 }
 
 fn ensureNativeWrapperLoaded() bool {
-    if (native_wrapper_loaded) {
+    if (native_wrapper_loaded.load(.acquire)) {
         return true;
     }
 
@@ -2175,7 +2007,7 @@ fn ensureNativeWrapperLoaded() bool {
         .start_event_loop = start_event_loop,
         .force_exit = force_exit,
     };
-    native_wrapper_loaded = true;
+    native_wrapper_loaded.store(true, .release);
     return true;
 }
 
@@ -2199,6 +2031,30 @@ fn lookupOptionalNativeSymbol(comptime T: type, comptime name: [:0]const u8) ?T 
     return native_wrapper_state.lib.lookup(T, name);
 }
 
+const secrets = @import("secrets.zig");
+
+fn resolveSecretService() ?secrets.Service {
+    // Workers may use the published process-lifetime wrapper, never initialize
+    // the UI library concurrently or mutate Core's shared error state.
+    if (!native_wrapper_loaded.load(.acquire)) return null;
+    const call = native_wrapper_state.lib.lookup(secrets.Native, "electrobunNativeSecret") orelse return null;
+    return .{ .scope = secrets.currentScope(allocator, coreIo()) catch return null, .call = call };
+}
+
+export fn electrobunSecret(op: u32, key: ?[*]const u8, key_len: u32, data: ?[*]u8, data_len: u32, used: ?*u32) u32 {
+    return secrets.perform(op, key, key_len, data, data_len, used, in_native_event_loop, resolveSecretService);
+}
+
+test "secret ABI rejects native loop calls before accessing any store" {
+    const previous = in_native_event_loop;
+    in_native_event_loop = true;
+    defer in_native_event_loop = previous;
+    var used: u32 = 1;
+    var data: [2048]u8 = @splat(1);
+    try std.testing.expectEqual(@as(u32, 8), electrobunSecret(1, "key", 3, &data, data.len, &used));
+    try std.testing.expect(used == 0 and data[0] == 0);
+}
+
 fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {
     const CreateNativeTrayFn = *const fn (
         u32,
@@ -2216,7 +2072,7 @@ fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {
     const tray_ptr = create_native_tray(
         tray_id,
         state.title.ptr,
-        state.image.ptr,
+        if (state.native_image != null) "" else state.image.ptr,
         state.is_template,
         state.width,
         state.height,
@@ -2231,9 +2087,29 @@ fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {
     state.ptr = tray_ptr;
     state.visible = true;
 
-    if (state.menu_config) |menu_config| {
-        const set_native_tray_menu = lookupNativeSymbol(SetNativeTrayMenuFn, "setTrayMenu") orelse return false;
-        set_native_tray_menu(tray_ptr, menu_config.ptr);
+    if (state.native_image) |image| {
+        const call = imageSymbol(native_image.Tray, "electrobunNativeSetTrayImage");
+        if (call == null or image.apply(tray_ptr.?, state.is_template, call.?) != .ok) {
+            hideNativeTray(state);
+            setLastError("Failed to restore tray image", .{});
+            return false;
+        }
+    }
+
+    const restored = state.options.restore(tray_ptr, state.menu_config, lookupOptionalNativeSymbol);
+    if (restored != .ok) {
+        hideNativeTray(state);
+        setLastError("Failed to restore tray options: {s}", .{@tagName(restored)});
+        return false;
+    }
+    if (!state.options.live_menu) {
+        if (state.menu_config) |menu_config| {
+            const set_native_tray_menu = lookupNativeSymbol(SetNativeTrayMenuFn, "setTrayMenu") orelse {
+                hideNativeTray(state);
+                return false;
+            };
+            set_native_tray_menu(tray_ptr, menu_config.ptr);
+        }
     }
 
     return true;
@@ -2258,16 +2134,12 @@ fn hideNativeTray(state: *TrayState) void {
 fn lookupWindowState(window_id: u32) ?WindowState {
     window_registry_mutex.lockUncancelable(coreIo());
     defer window_registry_mutex.unlock(coreIo());
-    return window_registry.get(window_id);
-}
-
-fn lookupWindowPtr(window_id: u32) WindowPtr {
-    const state = lookupWindowState(window_id) orelse return null;
-    return state.ptr;
+    const state = window_registry.get(window_id) orelse return null;
+    return if (state.rolling_back) null else state;
 }
 
 fn requireWindowPtr(window_id: u32) WindowPtr {
-    const window_ptr = lookupWindowPtr(window_id);
+    const window_ptr = getWindowPointer(window_id);
     if (window_ptr == null) {
         setLastError("Window {d} not found", .{window_id});
     }
@@ -2320,7 +2192,11 @@ fn requireWgpuViewPtr(wgpu_view_id: u32) WgpuViewPtr {
 fn hasOpenWindows() bool {
     window_registry_mutex.lockUncancelable(coreIo());
     defer window_registry_mutex.unlock(coreIo());
-    return window_registry.count() > 0;
+    // A reserved ID still counts during creation. A rejected constructor
+    // awaiting an asynchronous native close must not keep other windows alive.
+    var windows = window_registry.valueIterator();
+    while (windows.next()) |window| if (!window.rolling_back) return true;
+    return false;
 }
 
 fn collectWebviewIdsForWindow(window_id: u32, list: *std.ArrayList(u32)) void {
@@ -2351,9 +2227,7 @@ fn loadManagedHTMLForWebview(webview_id: u32, html: [*:0]const u8) void {
     const state = lookupWebviewState(webview_id) orelse return;
 
     if (state.renderer == .cef) {
-        const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
-        const set_webview_html_content = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return;
-        set_webview_html_content(webview_id, html);
+        if (!storeWebviewHTML(webview_id, html)) return;
         loadURLInWebView(webview_id, "views://internal/index.html");
         return;
     }
@@ -2563,7 +2437,9 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
         return null;
     }
 
+    webview_registry_mutex.lockUncancelable(coreIo());
     const callbacks = default_webview_callbacks;
+    webview_registry_mutex.unlock(coreIo());
     if (callbacks.webview_event_handler == null or callbacks.event_bridge_handler == null) {
         return null;
     }
@@ -2616,6 +2492,9 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
     const url_z = duplicateSentinelString(if (has_html or rules_json != null) "" else url) orelse return null;
     defer allocator.free(url_z);
 
+    // Managed children do not inherit an interrupted SDK caller's next grant.
+    const pending = WebviewProtocols.take();
+    defer next_webview_protocols = pending;
     const webview_id = createWebview(
         window_id,
         host_webview_id,
@@ -3056,24 +2935,27 @@ fn eventBridgeCoreTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.
 }
 
 fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
-    var close_handler: ?WindowCloseHandler = null;
     var child_webview_ids: std.ArrayList(u32) = .empty;
     defer child_webview_ids.deinit(allocator);
     var child_wgpu_view_ids: std.ArrayList(u32) = .empty;
     defer child_wgpu_view_ids.deinit(allocator);
 
     window_registry_mutex.lockUncancelable(coreIo());
-    if (window_registry.fetchRemove(window_id)) |removed| {
-        close_handler = removed.value.close_handler;
-    }
+    const removed = window_registry.fetchRemove(window_id) orelse {
+        window_registry_mutex.unlock(coreIo());
+        return; // A duplicate close cannot trigger an additional quit.
+    };
+    ownership.closed(&window_registry, window_id, removed.value.links);
+    const dismiss_save_dialog = save_dialogs.remove(window_id);
     window_registry_mutex.unlock(coreIo());
+    if (dismiss_save_dialog) |dismiss| dismiss.run();
 
     // Dispatch the close notification before removing remaining children.
     // Threadsafe runtime callbacks may deliver it asynchronously: native UI
     // attachments retire in the wrapper's view-removal hook, independently of
     // when the app processes its close event.
-    if (close_handler) |handler| {
-        handler(window_id);
+    if (!removed.value.rolling_back) {
+        if (removed.value.close_handler) |handler| handler(window_id);
     }
 
     collectWebviewIdsForWindow(window_id, &child_webview_ids);
@@ -3086,7 +2968,7 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
         removeWGPUView(wgpu_view_id);
     }
 
-    if (exit_on_last_window_closed and !hasOpenWindows()) {
+    if (!removed.value.rolling_back and exit_on_last_window_closed and !hasOpenWindows()) {
         if (managed_quit_requested_handler) |handler| {
             handler();
         }
@@ -3148,9 +3030,15 @@ fn managedQuitRequestedTrampoline() callconv(.c) void {
 const no_pending_exit_code: i64 = std.math.minInt(i64);
 var pending_graceful_exit_code = std.atomic.Value(i64).init(no_pending_exit_code);
 
+threadlocal var in_native_event_loop = false;
+
+fn preserveRelaunchCode(code: c_int) c_int {
+    return if (relaunch_phase.load(.acquire) == .committed) relaunch.exit_code else code;
+}
+
 fn mainThreadExitCode(default_code: c_int) c_int {
     const pending = pending_graceful_exit_code.load(.acquire);
-    return if (pending == no_pending_exit_code) default_code else @intCast(pending);
+    return preserveRelaunchCode(if (pending == no_pending_exit_code) default_code else @intCast(pending));
 }
 
 export fn electrobun_core_run_main_thread(
@@ -3167,11 +3055,21 @@ export fn electrobun_core_run_main_thread(
 
     const install_root_name = installRootNameOverride();
     defer if (install_root_name) |value| allocator.free(value);
+    in_native_event_loop = true;
     native_wrapper_state.start_event_loop(
         identifier,
         name,
         if (install_root_name) |value| value.ptr else channel,
     );
+    in_native_event_loop = false;
+    host_queue.shutdownWake(coreIo());
+    shutdownPower();
+    shutdownFileDrags();
+    shutdownSaveAs();
+    shutdownWebviewOutputs();
+    shutdownWebviewEvents();
+    shutdownLaunchEvents();
+    _ = electrobunSidecarShutdown(500);
     updaterShutdown();
     insightsShutdown();
     native_wrapper_state.force_exit(mainThreadExitCode(exit_code));
@@ -3282,6 +3180,7 @@ export fn getWindowStyle(
     nonactivating_panel: bool,
     hud_window: bool,
 ) u32 {
+    clearLastError();
     const GetWindowStyleFn = *const fn (
         bool,
         bool,
@@ -3455,9 +3354,271 @@ export fn createWindow(
     return window_id;
 }
 
+/// Snapshot Core-managed windows into caller-owned storage. Never expose
+/// reserved IDs while createWindow is still waiting for a native pointer.
+export fn electrobunListWindowIds(ids: ?[*]u32, capacity: u32, out_count: ?*u32) api.Status {
+    const count = out_count orelse return .invalid_argument;
+    if (capacity != 0 and ids == null) return .invalid_argument;
+    var n: u32 = 0;
+
+    {
+        window_registry_mutex.lockUncancelable(coreIo());
+        defer window_registry_mutex.unlock(coreIo());
+        // Only a potentially undersized buffer needs a separate count pass.
+        if (window_registry.count() > capacity) {
+            var values = window_registry.valueIterator();
+            while (values.next()) |window| {
+                if (window.ptr != null) n += 1;
+            }
+            if (n > capacity) {
+                count.* = n;
+                return .buffer_too_small;
+            }
+            n = 0;
+        }
+        var it = window_registry.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.ptr == null) continue;
+            ids.?[n] = entry.key_ptr.*;
+            n += 1;
+        }
+    }
+    count.* = n;
+    if (n > 1) std.sort.heap(u32, ids.?[0..n], {}, std.sort.asc(u32));
+    return .ok;
+}
+
+test "window list ABI returns complete ordered snapshots and excludes closed or pending windows" {
+    const list: *const fn (?[*]u32, u32, ?*u32) callconv(.c) api.Status = &electrobunListWindowIds;
+    const previous = window_registry;
+    window_registry = .init(std.testing.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    var count: u32 = 99;
+    try std.testing.expectEqual(0, @backingInt(list(null, 0, &count)));
+    try std.testing.expectEqual(0, count);
+    try std.testing.expectEqual(5, @backingInt(list(null, 1, &count)));
+    try std.testing.expectEqual(5, @backingInt(list(null, 0, null)));
+
+    var token: u8 = 0;
+    const live = WindowState{
+        .ptr = &token,
+        .transparent = false,
+        .close_handler = null,
+        .should_close_handler = null,
+        .move_handler = null,
+        .resize_handler = null,
+        .focus_handler = null,
+        .blur_handler = null,
+        .key_handler = null,
+    };
+    try window_registry.put(41, live);
+    try window_registry.put(3, live);
+    var pending = live;
+    pending.ptr = null;
+    try window_registry.put(5, pending);
+    try std.testing.expectEqual(7, @backingInt(list(null, 0, &count)));
+    try std.testing.expectEqual(2, count);
+    var ids = [_]u32{ 77, 88, 99 };
+    try std.testing.expectEqual(7, @backingInt(list(&ids, 1, &count)));
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualSlices(u32, &.{ 77, 88, 99 }, &ids);
+    try std.testing.expectEqual(0, @backingInt(list(&ids, 2, &count)));
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 41, 99 }, &ids);
+
+    windowCloseTrampoline(3);
+    window_registry.getPtr(5).?.ptr = &token;
+    try std.testing.expectEqual(0, @backingInt(list(&ids, ids.len, &count)));
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 41, 99 }, &ids);
+}
+
+// Both checked window operations and boolean probes start here. Clear the
+// previous call's error even when a probe returns false for a closed window.
 export fn getWindowPointer(window_id: u32) WindowPtr {
     clearLastError();
-    return lookupWindowPtr(window_id);
+    const state = lookupWindowState(window_id) orelse return null;
+    return state.ptr;
+}
+
+test "checked window calls and optional probes do not inherit earlier handle errors" {
+    const previous = window_registry;
+    window_registry = .init(std.testing.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+        clearLastError();
+    }
+    var token: u8 = 0;
+    var state = std.mem.zeroes(WindowState);
+    state.ptr = &token;
+    try window_registry.put(42, state);
+
+    minimizeWindow(9);
+    try std.testing.expectEqualStrings("Window 9 not found", std.mem.span(electrobun_core_last_error()));
+    try std.testing.expectEqual(state.ptr, requireWindowPtr(42));
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+
+    webviewFocus(0);
+    try std.testing.expectEqualStrings("Webview 0 not found", std.mem.span(electrobun_core_last_error()));
+    try std.testing.expect(!isWindowVisible(9));
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+
+    _ = getWGPUViewNativeHandle(0);
+    try std.testing.expectEqualStrings("WGPUView 0 not found", std.mem.span(electrobun_core_last_error()));
+    setWindowTitle(7, "missing");
+    try std.testing.expectEqualStrings("Window 7 not found", std.mem.span(electrobun_core_last_error()));
+}
+
+const NativeContentLimits = *const fn (WindowPtr, u32, f64, f64, f64, f64) callconv(.c) u32;
+const NativeResizable = *const fn (WindowPtr, u32, bool) callconv(.c) u32;
+const NativeParent = *const fn (WindowPtr, u32, WindowPtr, u32, bool) callconv(.c) u32;
+
+fn windowStatus(code: u32) api.Status {
+    return std.enums.fromInt(api.Status, code) orelse .failed;
+}
+
+export fn electrobunSetWindowContentLimits(id: u32, min_w: f64, min_h: f64, max_w: f64, max_h: f64) api.Status {
+    for ([_]f64{ min_w, min_h, max_w, max_h }) |v| {
+        if (!std.math.isFinite(v) or v < 0 or v > 1_000_000) return .invalid_argument;
+    }
+    if ((max_w != 0 and min_w > max_w) or (max_h != 0 and min_h > max_h)) return .invalid_argument;
+    const ptr = getWindowPointer(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(NativeContentLimits, "electrobunNativeSetWindowContentLimits") orelse return .unavailable;
+    return windowStatus(set(ptr, id, min_w, min_h, max_w, max_h));
+}
+
+export fn electrobunSetWindowResizable(id: u32, enabled: bool) api.Status {
+    const ptr = getWindowPointer(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(NativeResizable, "electrobunNativeSetWindowResizable") orelse return .unavailable;
+    return windowStatus(set(ptr, id, enabled));
+}
+
+export fn electrobunSetWindowParent(child: u32, parent: u32, modal: bool) api.Status {
+    return setWindowParent(child, parent, modal, lookupOptionalNativeSymbol);
+}
+
+fn setWindowParent(child: u32, parent: u32, modal: bool, comptime lookup: anytype) api.Status {
+    const io = coreIo();
+    const child_ptr, const parent_ptr = blk: {
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        if (window_parent_change) return .would_block;
+        const state = window_registry.getPtr(child) orelse return .invalid_handle;
+        const ptr = state.ptr orelse return .invalid_handle;
+        const valid = ownership.validate(&window_registry, child, parent, modal);
+        if (valid != .ok) return valid;
+        const owner = if (parent == 0) null else window_registry.getPtr(parent).?.ptr;
+        window_parent_change = true;
+        break :blk .{ ptr, owner };
+    };
+
+    // UI dispatch may synchronously trigger focus, close or SDK callbacks.
+    // Never wait on the UI thread under a lock. During dispatch only closes
+    // can remove edges, so a valid new edge cannot acquire a cycle.
+    const status: api.Status = if (lookup(NativeParent, "electrobunNativeSetWindowParent")) |set|
+        windowStatus(set(child_ptr, child, parent_ptr, parent, modal))
+    else
+        .unavailable;
+
+    window_registry_mutex.lockUncancelable(io);
+    defer window_registry_mutex.unlock(io);
+    defer window_parent_change = false;
+    if (status != .ok) return status;
+    const current = window_registry.getPtr(child) orelse return .invalid_handle;
+    if (current.ptr != child_ptr) return .invalid_handle;
+    if (parent != 0) {
+        const owner = window_registry.getPtr(parent);
+        if (owner == null or owner.?.ptr != parent_ptr) {
+            // The native reparent succeeded but the new owner closed before
+            // dispatch returned. Its surviving children are now independent.
+            ownership.attach(&window_registry, child, 0, false);
+            return .invalid_handle;
+        }
+    }
+    ownership.attach(&window_registry, child, parent, modal);
+    return .ok;
+}
+
+test "window controls reject invalid dimensions and stale or pending handles before native dispatch" {
+    const previous = window_registry;
+    window_registry = .init(std.testing.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    try window_registry.put(3, std.mem.zeroes(WindowState));
+    for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64), 1_000_001 }) |invalid| {
+        try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, invalid, 1, 0, 0));
+        try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, 0, 0, 0, invalid));
+    }
+    try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, 8, 0, 7, 0));
+    try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, 0, 8, 0, 7));
+    for ([_]u32{ 0, 3, 42 }) |id| {
+        try std.testing.expectEqual(.invalid_handle, electrobunSetWindowContentLimits(id, 3.5, 10, 3.5, 0));
+        try std.testing.expectEqual(.invalid_handle, electrobunSetWindowResizable(id, false));
+        try std.testing.expectEqual(.invalid_handle, electrobunSetWindowParent(id, 0, false));
+    }
+    try std.testing.expectEqual(.failed, windowStatus(1234));
+}
+
+test "window ownership commits only successful transitions across reentrant native closes" {
+    const Mock = struct {
+        var calls: usize = 0;
+        var response: u32 = 0;
+        var closing: u32 = 0;
+        fn lookup(comptime T: type, comptime _: [:0]const u8) ?T {
+            return apply;
+        }
+        fn missing(comptime T: type, comptime _: [:0]const u8) ?T {
+            return null;
+        }
+        fn apply(child: WindowPtr, id: u32, parent: WindowPtr, owner: u32, modal: bool) callconv(.c) u32 {
+            calls += 1;
+            std.debug.assert(getWindowPointer(id) == child);
+            std.debug.assert(getWindowPointer(owner) == parent);
+            std.debug.assert(modal);
+            std.debug.assert(electrobunSetWindowParent(id, 0, false) == .would_block);
+            if (closing != 0) windowCloseTrampoline(closing);
+            return response;
+        }
+    };
+    const t = std.testing;
+    const previous = window_registry;
+    window_registry = .init(t.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    var tokens = [_]u8{ 0, 0, 0 };
+    for (&tokens, 1..) |*token, id| {
+        var state = std.mem.zeroes(WindowState);
+        state.ptr = token;
+        try window_registry.put(@intCast(id), state);
+    }
+    try t.expectEqual(.unavailable, setWindowParent(2, 1, true, Mock.missing));
+    try t.expectEqual(.ok, setWindowParent(2, 1, true, Mock.lookup));
+    try t.expectEqual(.invalid_argument, setWindowParent(1, 2, false, Mock.lookup));
+    try t.expectEqual(.would_block, setWindowParent(3, 1, true, Mock.lookup));
+    try t.expectEqual(1, Mock.calls);
+    Mock.response = @backingInt(api.Status.denied);
+    try t.expectEqual(.denied, setWindowParent(2, 3, true, Mock.lookup));
+    try t.expectEqual(1, window_registry.get(2).?.links.parent);
+    try t.expectEqual(2, window_registry.get(1).?.links.modal_child);
+    Mock.response = 0;
+    Mock.closing = 3;
+    try t.expectEqual(.invalid_handle, setWindowParent(2, 3, true, Mock.lookup));
+    try t.expectEqual(0, window_registry.get(2).?.links.parent);
+    try t.expectEqual(ownership.Links{}, window_registry.get(1).?.links);
+    Mock.closing = 0;
+    try t.expectEqual(.ok, setWindowParent(2, 1, true, Mock.lookup));
+    Mock.closing = 2;
+    try t.expectEqual(.invalid_handle, setWindowParent(2, 1, true, Mock.lookup));
+    try t.expectEqual(ownership.Links{}, window_registry.get(1).?.links);
+    try t.expect(!window_parent_change);
 }
 
 export fn setWindowTitle(window_id: u32, title: [*:0]const u8) void {
@@ -3483,7 +3644,7 @@ export fn restoreWindow(window_id: u32) void {
 
 export fn isWindowMinimized(window_id: u32) bool {
     const IsWindowMinimizedFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_minimized = lookupNativeSymbol(IsWindowMinimizedFn, "isWindowMinimized") orelse return false;
     return is_window_minimized(window);
 }
@@ -3504,7 +3665,7 @@ export fn unmaximizeWindow(window_id: u32) void {
 
 export fn isWindowMaximized(window_id: u32) bool {
     const IsWindowMaximizedFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_maximized = lookupNativeSymbol(IsWindowMaximizedFn, "isWindowMaximized") orelse return false;
     return is_window_maximized(window);
 }
@@ -3518,7 +3679,7 @@ export fn setWindowFullScreen(window_id: u32, full_screen: bool) void {
 
 export fn isWindowFullScreen(window_id: u32) bool {
     const IsWindowFullScreenFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_full_screen = lookupNativeSymbol(IsWindowFullScreenFn, "isWindowFullScreen") orelse return false;
     return is_window_full_screen(window);
 }
@@ -3532,7 +3693,7 @@ export fn setWindowAlwaysOnTop(window_id: u32, always_on_top: bool) void {
 
 export fn isWindowAlwaysOnTop(window_id: u32) bool {
     const IsWindowAlwaysOnTopFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_always_on_top = lookupNativeSymbol(IsWindowAlwaysOnTopFn, "isWindowAlwaysOnTop") orelse return false;
     return is_window_always_on_top(window);
 }
@@ -3549,7 +3710,7 @@ export fn setWindowVisibleOnAllWorkspaces(window_id: u32, visible_on_all_workspa
 
 export fn isWindowVisibleOnAllWorkspaces(window_id: u32) bool {
     const IsWindowVisibleOnAllWorkspacesFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_visible_on_all_workspaces = lookupNativeSymbol(
         IsWindowVisibleOnAllWorkspacesFn,
         "isWindowVisibleOnAllWorkspaces",
@@ -3602,13 +3763,129 @@ export fn hideWindow(window_id: u32) void {
 
 export fn isWindowVisible(window_id: u32) bool {
     const IsWindowVisibleFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_visible = lookupNativeSymbol(IsWindowVisibleFn, "isWindowVisible") orelse return false;
     return is_window_visible(window);
 }
 
+const CloseWindowFn = *const fn (WindowPtr) callconv(.c) void;
+
+// Internal host cleanup for a BrowserWindow whose initial view failed.
+// Windows posts WM_CLOSE, so keep the disposition on the reserved ID until
+// its close callback runs. Never change the process-wide last-window policy.
+export fn electrobunRollbackWindow(window_id: u32) void {
+    const close_window = lookupNativeSymbol(CloseWindowFn, "closeWindow") orelse return;
+    rollbackWindow(window_id, close_window);
+}
+
+fn rollbackWindow(window_id: u32, close_window: CloseWindowFn) void {
+    const window = blk: {
+        window_registry_mutex.lockUncancelable(coreIo());
+        defer window_registry_mutex.unlock(coreIo());
+        const state = window_registry.getPtr(window_id) orelse return;
+        const ptr = state.ptr orelse return;
+        state.rolling_back = true;
+        state.ptr = null; // Hide from list and handle operations immediately.
+        break :blk ptr;
+    };
+    close_window(window);
+}
+
+test "failed window rollback cleans up without closing or quitting a replacement" {
+    const t = std.testing;
+    const Mock = struct {
+        var forced: u32 = 0;
+        var should_close: u32 = 0;
+        var closes: u32 = 0;
+        var quits: u32 = 0;
+
+        fn force(ptr: WindowPtr) callconv(.c) void {
+            forced += 1;
+            // One synchronous close, then model Windows posting WM_CLOSE.
+            if (@intFromPtr(ptr) == 1) windowCloseTrampoline(1);
+        }
+
+        fn ask(_: u32) callconv(.c) void {
+            should_close += 1;
+        }
+
+        fn closed(_: u32) callconv(.c) void {
+            closes += 1;
+        }
+
+        fn quit() callconv(.c) void {
+            quits += 1;
+        }
+    };
+    const windows = window_registry;
+    const views = webview_registry;
+    const exit = exit_on_last_window_closed;
+    const quit = managed_quit_requested_handler;
+    window_registry = .init(t.allocator);
+    webview_registry = .init(t.allocator);
+    managed_quit_requested_handler = Mock.quit;
+    setExitOnLastWindowClosed(true);
+    defer {
+        window_registry.deinit();
+        webview_registry.deinit();
+        window_registry = windows;
+        webview_registry = views;
+        exit_on_last_window_closed = exit;
+        managed_quit_requested_handler = quit;
+    }
+
+    var state = std.mem.zeroes(WindowState);
+    state.close_handler = Mock.closed;
+    state.should_close_handler = Mock.ask;
+    state.ptr = @ptrFromInt(1);
+    try window_registry.put(1, state);
+    var child = std.mem.zeroes(WebviewState);
+    child.window_id = 1;
+    try webview_registry.put(10, child);
+    rollbackWindow(1, Mock.force);
+    windowCloseTrampoline(1);
+    try t.expect(!window_registry.contains(1) and !webview_registry.contains(10));
+    try t.expectEqual(0, Mock.closes);
+    try t.expectEqual(0, Mock.quits);
+
+    state.ptr = @ptrFromInt(2);
+    try window_registry.put(2, state);
+    rollbackWindow(2, Mock.force);
+    rollbackWindow(2, Mock.force);
+    try t.expectEqual(2, Mock.forced);
+    windowShouldCloseTrampoline(2);
+    try t.expectEqual(0, Mock.should_close);
+    try t.expect(getWindowPointer(2) == null);
+    var count: u32 = 99;
+    try t.expectEqual(.ok, electrobunListWindowIds(null, 0, &count));
+    try t.expectEqual(0, count);
+
+    // A replacement may already exist when the deferred callback arrives.
+    try window_registry.put(3, state);
+    windowCloseTrampoline(2);
+    try t.expect(getWindowPointer(3) != null);
+    try t.expectEqual(0, Mock.closes);
+    try t.expectEqual(0, Mock.quits);
+    windowShouldCloseTrampoline(3);
+    try t.expectEqual(1, Mock.should_close);
+    try t.expectEqual(0, Mock.closes);
+
+    // A different pending rollback must not hide the real last close.
+    try window_registry.put(4, state);
+    rollbackWindow(4, Mock.force);
+    windowCloseTrampoline(3);
+    windowCloseTrampoline(4);
+    windowCloseTrampoline(2);
+    try t.expectEqual(1, Mock.closes);
+    try t.expectEqual(1, Mock.quits);
+    setExitOnLastWindowClosed(false);
+    try window_registry.put(5, state);
+    windowCloseTrampoline(5);
+    try t.expectEqual(2, Mock.closes);
+    try t.expectEqual(1, Mock.quits);
+}
+
 export fn closeWindow(window_id: u32) void {
-    const CloseWindowFn = *const fn (WindowPtr) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const close_window = lookupNativeSymbol(CloseWindowFn, "closeWindow") orelse return;
     close_window(window);
@@ -3732,6 +4009,8 @@ export fn createWebview(
     spell_check: bool,
 ) u32 {
     clearLastError();
+    // Consume even if validation fails before the wrapper is reached.
+    const protocols = WebviewProtocols.take();
     _ = _host_bridge_handler;
     rememberDefaultWebviewCallbacks(
         navigation_callback,
@@ -3773,7 +4052,12 @@ export fn createWebview(
     };
     const set_next_webview_flags = lookupNativeSymbol(SetNextWebviewFlagsFn, "setNextWebviewFlags") orelse return 0;
     const init_webview = lookupNativeSymbol(InitWebviewFn, "initWebview") orelse return 0;
+    const set_protocols = protocols.resolve(lookupOptionalNativeSymbol) orelse return 0;
     const parsed_secret_key = parseWebviewSecretKey(secret_key) orelse return 0;
+    if (!network_registry.use(coreIo(), partition_identifier, parseWebviewRenderer(renderer) == .cef)) {
+        setLastError("Profile network configuration is pending or unsupported by this renderer", .{});
+        return 0;
+    }
     var socket_token_bytes: [32]u8 = undefined;
     coreIo().random(&socket_token_bytes);
     const socket_token = std.fmt.bytesToHex(socket_token_bytes, .lower);
@@ -3800,6 +4084,9 @@ export fn createWebview(
     }
 
     webview_registry.put(webview_id, .{
+        .sandbox = sandbox,
+        .policy_eligible = sandbox and url[0] == 0,
+        .has_custom_preload = custom_preload_script[0] != 0,
         .ptr = null,
         .window_id = window_id,
         .host_webview_id = if (host_webview_id == 0) null else host_webview_id,
@@ -3827,14 +4114,15 @@ export fn createWebview(
     ) orelse {
         webview_registry_mutex.lockUncancelable(coreIo());
         _ = webview_registry.remove(webview_id);
+        if (webview_wake != null) webview_events.discard(webview_id);
         webview_registry_mutex.unlock(coreIo());
         return 0;
     };
     defer allocator.free(electrobun_preload_script);
 
-    set_next_webview_flags(start_transparent, start_passthrough);
-
     const callbacks = NativeWebviewCallbacks.init(builtin.os.tag, navigation_callback, webview_event_handler);
+    set_next_webview_flags(start_transparent, start_passthrough);
+    set_protocols(protocols.views, protocols.app_data);
     const webview_ptr = init_webview(
         webview_id,
         window,
@@ -3849,8 +4137,8 @@ export fn createWebview(
         callbacks.navigation,
         callbacks.event,
         callbacks.event_bridge,
-        hostBridgeQueueTrampoline,
-        internalBridgeCoreTrampoline,
+        if (sandbox) ignorePrivilegedBridge else hostBridgeQueueTrampoline,
+        if (sandbox) ignorePrivilegedBridge else internalBridgeCoreTrampoline,
         electrobun_preload_script.ptr,
         custom_preload_script,
         views_root,
@@ -3861,6 +4149,7 @@ export fn createWebview(
     if (webview_ptr == null) {
         webview_registry_mutex.lockUncancelable(coreIo());
         _ = webview_registry.remove(webview_id);
+        if (webview_wake != null) webview_events.discard(webview_id);
         webview_registry_mutex.unlock(coreIo());
         setLastError("Failed to create webview", .{});
         return 0;
@@ -3884,14 +4173,77 @@ export fn createWebview(
     return webview_id;
 }
 
+const WebviewProtocols = struct {
+    views: bool = true,
+    app_data: bool = false,
+
+    const Setter = *const fn (bool, bool) callconv(.c) void;
+
+    fn take() WebviewProtocols {
+        const protocols = next_webview_protocols;
+        next_webview_protocols = .{};
+        return protocols;
+    }
+
+    fn legacyDefaults(_: bool, _: bool) callconv(.c) void {}
+
+    fn resolve(self: WebviewProtocols, comptime lookup: anytype) ?Setter {
+        if (lookup(Setter, "setNextWebviewAllowedProtocols")) |setter| return setter;
+        if (self.views and !self.app_data) return legacyDefaults;
+        setLastError("Native wrapper cannot apply WebView protocol permissions", .{});
+        return null;
+    }
+};
+
+threadlocal var next_webview_protocols: WebviewProtocols = .{};
+
 export fn setNextWebviewAllowedProtocols(allow_views: bool, allow_app_data: bool) void {
     clearLastError();
-    const SetNextWebviewAllowedProtocolsFn = *const fn (bool, bool) callconv(.c) void;
-    const set_allowed_protocols = lookupNativeSymbol(
-        SetNextWebviewAllowedProtocolsFn,
-        "setNextWebviewAllowedProtocols",
-    ) orelse return;
-    set_allowed_protocols(allow_views, allow_app_data);
+    next_webview_protocols = .{ .views = allow_views, .app_data = allow_app_data };
+}
+
+test "WebView protocol grants are thread-local, consumed on failure and fail closed on old wrappers" {
+    const Probe = struct {
+        var received: WebviewProtocols = .{};
+
+        fn set(views: bool, app_data: bool) callconv(.c) void {
+            received = .{ .views = views, .app_data = app_data };
+        }
+
+        fn available(comptime T: type, comptime _: [:0]const u8) ?T {
+            return set;
+        }
+
+        fn absent(comptime T: type, comptime _: [:0]const u8) ?T {
+            return null;
+        }
+
+        fn worker() void {
+            setNextWebviewAllowedProtocols(true, true);
+            const trusted = WebviewProtocols.take();
+            const apply = trusted.resolve(available).?;
+            apply(trusted.views, trusted.app_data);
+        }
+    };
+    defer clearLastError();
+    defer next_webview_protocols = .{};
+    const defaults = WebviewProtocols{};
+    setNextWebviewAllowedProtocols(false, false);
+    const thread = try std.Thread.spawn(.{}, Probe.worker, .{});
+    thread.join();
+    try std.testing.expectEqual(WebviewProtocols{ .app_data = true }, Probe.received);
+    const restricted = WebviewProtocols.take();
+    try std.testing.expectEqual(WebviewProtocols{ .views = false }, restricted);
+    try std.testing.expect(restricted.resolve(Probe.absent) == null);
+    try std.testing.expect(Probe.received.resolve(Probe.absent) == null);
+    try std.testing.expect(defaults.resolve(Probe.absent) != null);
+
+    setNextWebviewAllowedProtocols(true, true);
+    try std.testing.expectEqual(0, createWebview(
+        0, 0, "cef", "", 0, 0, 100, 100, false, "persist:fixture",
+        null, null, null, null, null, "", "", "", true, false, false, false,
+    ));
+    try std.testing.expectEqual(defaults, WebviewProtocols.take());
 }
 
 export fn getWebviewPointer(webview_id: u32) WebviewPtr {
@@ -3917,7 +4269,7 @@ export fn resizeWebview(
 export fn loadURLInWebView(webview_id: u32, url: [*:0]const u8) void {
     clearLastError();
     const LoadURLInWebViewFn = *const fn (WebviewPtr, [*:0]const u8) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const load_url_in_webview = lookupNativeSymbol(LoadURLInWebViewFn, "loadURLInWebView") orelse return;
     load_url_in_webview(webview, url);
 }
@@ -3925,7 +4277,7 @@ export fn loadURLInWebView(webview_id: u32, url: [*:0]const u8) void {
 export fn loadHTMLInWebView(webview_id: u32, html: [*:0]const u8) void {
     clearLastError();
     const LoadHTMLInWebViewFn = *const fn (WebviewPtr, [*:0]const u8) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const load_html_in_webview = lookupNativeSymbol(LoadHTMLInWebViewFn, "loadHTMLInWebView") orelse return;
     load_html_in_webview(webview, html);
 }
@@ -3973,7 +4325,7 @@ export fn webviewFocus(webview_id: u32) void {
 export fn webviewGoBack(webview_id: u32) void {
     clearLastError();
     const WebviewGoBackFn = *const fn (WebviewPtr) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_go_back = lookupNativeSymbol(WebviewGoBackFn, "webviewGoBack") orelse return;
     webview_go_back(webview);
 }
@@ -3981,7 +4333,7 @@ export fn webviewGoBack(webview_id: u32) void {
 export fn webviewGoForward(webview_id: u32) void {
     clearLastError();
     const WebviewGoForwardFn = *const fn (WebviewPtr) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_go_forward = lookupNativeSymbol(WebviewGoForwardFn, "webviewGoForward") orelse return;
     webview_go_forward(webview);
 }
@@ -3989,9 +4341,902 @@ export fn webviewGoForward(webview_id: u32) void {
 export fn webviewReload(webview_id: u32) void {
     clearLastError();
     const WebviewReloadFn = *const fn (WebviewPtr) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_reload = lookupNativeSymbol(WebviewReloadFn, "webviewReload") orelse return;
     webview_reload(webview);
+}
+
+const resources = @import("webview_resources.zig");
+var webview_resources: resources.Registry = .{ .allocator = allocator };
+
+// Calls originate on renderer and runtime threads. Hold the registry mutex
+// only for state changes; serialize wakes and tolerate a drain inside a wake.
+fn dispatchResourceWakes() void {
+    if (webview_resources.dispatch_thread != null) return;
+    while (webview_resources.nextNotice()) |notice| {
+        webview_resources.dispatch_thread = std.Thread.getCurrentId();
+        webview_resources.dispatch_view = switch (notice) {
+            .host => |n| n.view,
+            .native => 0,
+        };
+        webview_registry_mutex.unlock(coreIo());
+        notice.run();
+        webview_registry_mutex.lockUncancelable(coreIo());
+        webview_resources.dispatch_thread = null;
+        webview_resources.dispatch_view = 0;
+        webview_dispatch_complete.broadcast(coreIo());
+    }
+}
+
+fn removeResourceScope(id: u32) void {
+    webview_resources.remove(id);
+    detachUnusedWebviewEvents();
+    while (webview_resources.dispatch_view == id and webview_resources.dispatch_thread != std.Thread.getCurrentId())
+        webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+}
+
+export fn electrobunInstallWebviewResources(id: u32, origin: ?[*:0]const u8, wake: ?lifecycle.Wake) api.Status {
+    return installWebviewResources(id, origin, wake, lookupOptionalNativeSymbol);
+}
+
+fn installWebviewResources(id: u32, origin: ?[*:0]const u8, wake: ?lifecycle.Wake, comptime lookup: anytype) api.Status {
+    const target = policy.bounded(origin, 280) orelse return .invalid_argument;
+    if (wake == null or !std.mem.startsWith(u8, target, "views://") or !policy.validOrigin(target)) return .invalid_argument;
+    if (std.mem.eql(u8, target, "views://internal")) return .denied;
+    const install = lookup(resources.Install, "electrobunNativeInstallWebviewResources") orelse return .unavailable;
+    const attach = lookup(lifecycle.Setter, "setWebviewLifecycleHandler") orelse return .unavailable;
+    {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        if (webview_resources.closed) return .closed;
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.has_custom_preload or view.policy != null) return .denied;
+        if (view.renderer != .cef) return .unavailable;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+    }
+    const result = windowStatus(install(id, origin.?, nativeResourceOpen, nativeResourceRead, nativeResourceClose));
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (!view.installing_policy) return .denied;
+    view.installing_policy = false;
+    if (result != .ok) return result;
+    const status = webview_resources.add(id, target, wake.?);
+    if (status != .ok) return status;
+    if (webview_event_setter == null) {
+        webview_event_setter = attach;
+        attach(nativeWebviewLifecycle);
+    }
+    return .ok;
+}
+
+fn nativeResourceOpen(id: u32, origin: ?[*:0]const u8, trusted: bool, url: ?[*:0]const u8, range: ?[*:0]const u8, ready: ?resources.Ready, out: ?*u64) callconv(.c) api.Status {
+    const token = out orelse return .invalid_argument;
+    token.* = 0;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const status = webview_resources.open(id, origin, trusted, url, range, ready orelse return .invalid_argument, token);
+    if (status == .ok) dispatchResourceWakes();
+    return status;
+}
+
+fn nativeResourceRead(token: u64, headers: ?*resources.Headers, dst: ?[*]u8, cap: u32, out: ?*u32) callconv(.c) api.Status {
+    const length = out orelse return .invalid_argument;
+    length.* = 0;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.find(token) orelse return .invalid_handle;
+    const status = stream.read(headers, dst, cap, length);
+    if (stream.notify_host) dispatchResourceWakes();
+    return status;
+}
+
+fn nativeResourceClose(token: u64) callconv(.c) void {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    webview_resources.close(token);
+    dispatchResourceWakes();
+}
+
+export fn electrobunReadWebviewResourceEvent(id: u32, dst: ?[*]u8, cap: u32, out: ?*u32) api.Status {
+    const length = out orelse return .invalid_argument;
+    length.* = 0;
+    if (dst == null and cap != 0) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    return webview_resources.event(id, dst, cap, length);
+}
+
+export fn electrobunBeginWebviewResourceResponse(id: u32, token: u64, code: u32, mime: ?[*:0]const u8, total: u64, offset: ?*u64, length: ?*u64) api.Status {
+    const off = offset orelse return .invalid_argument;
+    const len = length orelse return .invalid_argument;
+    if (off == len) return .invalid_argument;
+    off.* = 0;
+    len.* = 0;
+    const content = policy.bounded(mime, 127) orelse return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.owned(id, token) orelse return .invalid_handle;
+    const status = stream.begin(code, content, total, off, len);
+    if (stream.notify_native) dispatchResourceWakes();
+    return status;
+}
+
+export fn electrobunWriteWebviewResource(id: u32, token: u64, bytes: ?[*]const u8, length: u32) api.Status {
+    if (bytes == null or length == 0 or length > resources.max_chunk) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.owned(id, token) orelse return .invalid_handle;
+    const status = stream.write(allocator, bytes.?[0..length]);
+    if (stream.notify_native) dispatchResourceWakes();
+    return status;
+}
+
+export fn electrobunCancelWebviewResource(id: u32, token: u64) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const stream = webview_resources.owned(id, token) orelse return .invalid_handle;
+    webview_resources.abort(stream, false);
+    dispatchResourceWakes();
+    return .ok;
+}
+
+test "resource ABI requires fresh CEF view, wakes without locks and cancels on reload independently of observers" {
+    const t = std.testing;
+    const Native = struct {
+        const origin = "views://fixture";
+        const doc = origin ++ "/index.html";
+        const url = origin ++ "/__electrobun_resource/media";
+        var sink: ?lifecycle.Native = null;
+        var open: resources.Open = undefined;
+        var read: resources.Read = undefined;
+        var close: resources.Close = undefined;
+        var host_wakes: usize = 0;
+        var native_wakes: usize = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "setWebviewLifecycleHandler")) return attach;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeInstallWebviewResources")) return install;
+            return null;
+        }
+        fn install(id: u32, target: [*:0]const u8, start: resources.Open, pull: resources.Read, finish: resources.Close) callconv(.c) u32 {
+            if (lookupWebviewState(id) == null or !std.mem.eql(u8, std.mem.span(target), origin)) return 6;
+            open = start;
+            read = pull;
+            close = finish;
+            return 0;
+        }
+        fn attach(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn ready(_: u64) callconv(.c) void {
+            std.debug.assert(lookupWebviewState(74) != null);
+            native_wakes += 1;
+        }
+        fn wake(view: u32) callconv(.c) void {
+            std.debug.assert(lookupWebviewState(view) != null);
+            host_wakes += 1;
+        }
+    };
+    var state = std.mem.zeroes(WebviewState);
+    state.policy_eligible = true;
+    try webview_registry.put(74, state);
+    defer webviewRemove(74);
+    try t.expectEqual(api.Status.denied, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.sandbox = true;
+    try t.expectEqual(api.Status.unavailable, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.renderer = .cef;
+    try t.expectEqual(api.Status.invalid_argument, installWebviewResources(74, "https://app.test", Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.has_custom_preload = true;
+    try t.expectEqual(api.Status.denied, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    webview_registry.getPtr(74).?.has_custom_preload = false;
+    try t.expectEqual(api.Status.ok, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.denied, installWebviewResources(74, Native.origin, Native.wake, Native.lookup));
+    Native.sink.?(74, 1, Native.doc, 0, null);
+    Native.sink.?(74, 3, Native.doc, 0, null);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Native.wake, Native.attach));
+    try t.expectEqual(api.Status.ok, electrobunSetWebviewLifecycleWakeHandler(null));
+    try t.expect(Native.sink != null);
+    var id: u64 = 0;
+    try t.expectEqual(api.Status.ok, Native.open(74, Native.origin, true, Native.url, "bytes=2-5", Native.ready, &id));
+    try t.expectEqual(1, Native.host_wakes);
+    var h: resources.Headers = undefined;
+    var out: [512]u8 = undefined;
+    var n: u32 = 0;
+    try t.expectEqual(api.Status.would_block, Native.read(id, &h, null, 0, &n));
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    var offset: u64 = 0;
+    var length: u64 = 0;
+    try t.expectEqual(api.Status.invalid_handle, electrobunBeginWebviewResourceResponse(75, id, 200, "text/plain", 8, &offset, &length));
+    try t.expectEqual(api.Status.ok, electrobunBeginWebviewResourceResponse(74, id, 200, "text/plain", 8, &offset, &length));
+    try t.expectEqual(1, Native.native_wakes);
+    try t.expectEqual(2, offset);
+    try t.expectEqual(4, length);
+    try t.expectEqual(api.Status.ok, Native.read(id, &h, null, 0, &n));
+    try t.expectEqual(206, h.status);
+    try t.expectEqualStrings("text/plain", std.mem.sliceTo(&h.mime, 0));
+    try t.expectEqual(api.Status.would_block, Native.read(id, null, &out, out.len, &n));
+    try t.expectEqual(api.Status.ok, electrobunWriteWebviewResource(74, id, "CDEF", 4));
+    try t.expectEqual(2, Native.native_wakes);
+    try t.expectEqual(api.Status.ok, Native.read(id, null, &out, out.len, &n));
+    try t.expectEqualStrings("CDEF", out[0..n]);
+    try t.expectEqual(api.Status.ok, Native.read(id, null, &out, out.len, &n));
+    try t.expectEqual(0, n);
+    Native.close(id);
+    try t.expectEqual(api.Status.invalid_handle, electrobunCancelWebviewResource(74, id));
+    try t.expectEqual(api.Status.ok, Native.open(74, Native.origin, true, Native.url, null, Native.ready, &id));
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    Native.sink.?(74, 1, Native.doc, 0, null);
+    Native.sink.?(74, 3, Native.doc, 0, null);
+    try t.expectEqual(api.Status.cancelled, Native.read(id, &h, null, 0, &n));
+    Native.close(id);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    try t.expectEqual(api.Status.closed, electrobunReadWebviewResourceEvent(74, &out, out.len, &n));
+    try t.expectEqual(api.Status.denied, Native.open(74, Native.origin, true, Native.url, null, Native.ready, &id));
+    webviewRemove(74);
+    try t.expect(Native.sink == null);
+}
+
+const policy = @import("webview_policy.zig");
+var policy_count: usize = 0;
+var policy_request_serial: u64 = 0;
+
+fn currentPolicy(id: u32) ?*policy.Policy {
+    const state = webview_registry.getPtr(id) orelse return null;
+    return state.policy;
+}
+
+fn nativePolicyDocument(id: u32, origin: ?[*:0]const u8, main: bool) callconv(.c) u64 {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const p = currentPolicy(id) orelse return 0;
+    return p.current(origin, main);
+}
+
+fn nativePolicyGrant(id: u32, epoch: u64, origin: ?[*:0]const u8, main: bool, name: ?[*:0]const u8) callconv(.c) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const p = currentPolicy(id) orelse return .denied;
+    return p.grant(epoch, origin, main, name);
+}
+
+fn nativePolicyRequest(id: u32, epoch: u64, origin: ?[*:0]const u8, main: bool, native_id: u64, method: ?[*:0]const u8, params: ?[*:0]const u8) callconv(.c) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const p = currentPolicy(id) orelse return .denied;
+    const wake = p.wake orelse return .denied;
+    const status = p.enqueue(id, epoch, origin, main, native_id, method, params, &policy_request_serial);
+    if (status != .ok or p.waking != null) return status;
+    p.waking = std.Thread.getCurrentId();
+    while (p.notify) {
+        p.notify = false;
+        webview_registry_mutex.unlock(coreIo());
+        wake(id);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+    p.waking = null;
+    if (p.destroy_after_wake) p.destroy();
+    webview_dispatch_complete.broadcast(coreIo());
+    return .ok;
+}
+
+// Caller holds the registry lock and has removed this policy from lookup.
+fn releaseWebviewPolicy(p: *policy.Policy) void {
+    p.transition(.destroyed, null);
+    policy_count -= 1;
+    detachUnusedWebviewEvents();
+    if (p.waking == std.Thread.getCurrentId()) {
+        p.destroy_after_wake = true;
+        return;
+    }
+    while (p.waking != null)
+        webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+    p.destroy();
+}
+
+const downloads = @import("webview_downloads.zig");
+
+export fn electrobunConfigureWebviewDownloads(id: u32, wake: ?downloads.Wake) api.Status {
+    return configureWebviewDownloads(id, wake, lookupOptionalNativeSymbol);
+}
+
+fn configureWebviewDownloads(id: u32, wake: ?downloads.Wake, comptime lookup: anytype) api.Status {
+    const handler = wake orelse return .invalid_argument;
+    const install = lookup(downloads.Install, "installWebviewDownloads") orelse return .unavailable;
+    const control = lookup(downloads.Control, "controlWebviewDownload") orelse return .unavailable;
+    const q = allocator.create(downloads.Queue) catch return .failed;
+    q.* = .{ .allocator = allocator, .wake = handler, .control = control };
+    {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse {
+            q.destroy();
+            return .invalid_handle;
+        };
+        if (view.ptr == null) {
+            q.destroy();
+            return .invalid_handle;
+        }
+        if (view.guarded or view.installing_policy or view.policy != null or view.downloads != null) {
+            q.destroy();
+            return .denied;
+        }
+        view.downloads = q;
+    }
+    // A wrapper may dispatch to the UI thread. Reject callbacks until
+    // installation succeeds, including after a concurrent view removal.
+    const status = install(id, nativeDownloadEvent);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (view.downloads != q) return .invalid_handle;
+    if (status == .ok) q.installed = true else {
+        view.downloads = null;
+        q.destroy();
+    }
+    return status;
+}
+
+fn currentDownloads(id: u32) ?*downloads.Queue {
+    const view = webview_registry.getPtr(id) orelse return null;
+    const q = view.downloads orelse return null;
+    return if (q.installed) q else null;
+}
+
+fn nativeDownloadEvent(id: u32, download: u32, phase: u32, caps: u32, received: i64, total: i64, url: ?[*:0]const u8, name: ?[*:0]const u8, destination: ?[*:0]const u8, message: ?[*:0]const u8) callconv(.c) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const q = currentDownloads(id) orelse return .denied;
+    const status = q.push(id, download, phase, caps, received, total, url, name, destination, message);
+    if (status != .ok or q.waking != null or !q.notify) return status;
+    q.waking = std.Thread.getCurrentId();
+    while (q.notify) {
+        q.notify = false;
+        webview_registry_mutex.unlock(coreIo());
+        q.wake(id);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+    q.waking = null;
+    if (q.destroy_after_wake) q.destroy();
+    webview_dispatch_complete.broadcast(coreIo());
+    return .ok;
+}
+
+// Called after detaching the queue under the registry lock. Native
+// webviewRemove owns engine cancellation and cleanup of partial files.
+fn releaseWebviewDownloads(q: *downloads.Queue) void {
+    q.notify = false;
+    if (q.waking == std.Thread.getCurrentId()) {
+        q.destroy_after_wake = true;
+        return;
+    }
+    while (q.waking != null) webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+    q.destroy();
+}
+
+export fn electrobunReadWebviewDownload(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (capacity != 0 and dst == null) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const q = currentDownloads(id) orelse return .invalid_handle;
+    return q.read(dst, capacity, length);
+}
+
+export fn electrobunControlWebviewDownload(id: u32, download: u32, action: u32, destination: ?[*:0]const u8) api.Status {
+    const control = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const q = currentDownloads(id) orelse return .invalid_handle;
+        const status = q.begin(download, action, destination);
+        if (status != .ok) return status;
+        break :blk q.control;
+    };
+    const result = control(id, download, action, destination);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (currentDownloads(id)) |q| q.end(download, action, result);
+    return result;
+}
+
+test "WebView downloads reject guarded and stale requests and allow reentrant removal" {
+    const t = std.testing;
+    const Mock = struct {
+        var sink: downloads.Observer = undefined;
+        var wakes: usize = 0;
+        var nested: api.Status = .failed;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "installWebviewDownloads")) return install;
+            if (comptime std.mem.eql(u8, name, "controlWebviewDownload")) return control;
+            return null;
+        }
+        fn install(id: u32, observer: downloads.Observer) callconv(.c) api.Status {
+            sink = observer;
+            if (id == 74) return .unavailable;
+            return .ok;
+        }
+        fn control(id: u32, download: u32, action: u32, _: ?[*:0]const u8) callconv(.c) api.Status {
+            if (action != 2) return .failed;
+            return sink(id, download, 4, 0, 0, -1, null, null, null, null);
+        }
+        fn wake(id: u32) callconv(.c) void {
+            wakes += 1;
+            if (wakes == 1) {
+                var dst: [1024]u8 = undefined;
+                var n: u32 = 0;
+                if (electrobunReadWebviewDownload(id, &dst, dst.len, &n) != .ok) return;
+                nested = electrobunControlWebviewDownload(id, 1, 2, null);
+            } else remove(id);
+        }
+        fn remove(id: u32) void {
+            if (webview_registry.getPtr(id)) |view| view.ptr = null;
+            webviewRemove(id);
+        }
+    };
+    defer {
+        for (71..75) |id| Mock.remove(@intCast(id));
+        shutdownWebviewEvents();
+    }
+    var state = std.mem.zeroes(WebviewState);
+    state.ptr = @ptrFromInt(123);
+    for (71..75) |id| try webview_registry.put(@intCast(id), state);
+    webview_registry.getPtr(73).?.ptr = null;
+    try t.expectEqual(api.Status.invalid_handle, configureWebviewDownloads(73, Mock.wake, Mock.lookup));
+    webview_registry.getPtr(73).?.ptr = state.ptr;
+    webview_registry.getPtr(72).?.guarded = true;
+    try t.expectEqual(api.Status.denied, configureWebviewDownloads(72, Mock.wake, Mock.lookup));
+    try t.expectEqual(api.Status.unavailable, configureWebviewDownloads(74, Mock.wake, Mock.lookup));
+    try t.expect(webview_registry.getPtr(74).?.downloads == null);
+    try t.expectEqual(api.Status.ok, configureWebviewDownloads(71, Mock.wake, Mock.lookup));
+    try t.expectEqual(api.Status.denied, configureWebviewDownloads(71, Mock.wake, Mock.lookup));
+    try t.expectEqual(api.Status.denied, Mock.sink(73, 1, 0, 0, 0, -1, null, null, null, null));
+    try t.expectEqual(api.Status.ok, Mock.sink(71, 1, 0, 0, 0, -1, null, null, null, null));
+    try t.expectEqual(api.Status.ok, Mock.nested);
+    try t.expectEqual(@as(usize, 2), Mock.wakes);
+    try t.expectEqual(api.Status.denied, Mock.sink(71, 2, 0, 0, 0, -1, null, null, null, null));
+    try t.expectEqual(api.Status.ok, configureWebviewDownloads(73, Mock.wake, Mock.lookup));
+    shutdownWebviewEvents();
+    try t.expectEqual(api.Status.denied, Mock.sink(73, 2, 0, 0, 0, -1, null, null, null, null));
+}
+
+fn shutdownWebviewEvents() void {
+    _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    while (true) {
+        var views = webview_registry.valueIterator();
+        while (views.next()) |view| {
+            const q = view.downloads orelse continue;
+            view.downloads = null;
+            releaseWebviewDownloads(q);
+            break;
+        } else break;
+    }
+    webview_resources.closed = true;
+    while (webview_resources.scopes.count() != 0) {
+        var ids = webview_resources.scopes.keyIterator();
+        removeResourceScope(ids.next().?.*);
+    }
+    while (policy_count != 0) {
+        var views = webview_registry.valueIterator();
+        while (views.next()) |view| {
+            const p = view.policy orelse continue;
+            view.policy = null;
+            releaseWebviewPolicy(p);
+            // release may have dropped the lock while joining a wake.
+            break;
+        } else break;
+    }
+}
+
+export fn electrobunConfigureWebviewPolicy(id: u32, json: ?[*:0]const u8, wake: ?lifecycle.Wake) api.Status {
+    return configureWebviewPolicy(id, json, wake, lookupOptionalNativeSymbol);
+}
+
+fn configureWebviewPolicy(id: u32, json: ?[*:0]const u8, wake: ?lifecycle.Wake, comptime lookup: anytype) api.Status {
+    const raw = policy.bounded(json, 8192) orelse return .invalid_argument;
+    const p = policy.Policy.create(allocator, raw, wake) catch |err| return if (err == error.OutOfMemory) .failed else .invalid_argument;
+    var owned = true;
+    defer if (owned) p.destroy();
+    const install = lookup(policy.Install, "installWebviewPolicy") orelse return .unavailable;
+    const attach = lookup(lifecycle.Setter, "setWebviewLifecycleHandler") orelse return .unavailable;
+    if (p.flags & 1 != 0) p.reply = lookup(policy.Reply, "replyWebviewRequest") orelse return .unavailable;
+
+    {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null or view.downloads != null) return .denied;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+    }
+    // UI-thread dispatch must not run under the registry lock. Until the
+    // wrapper has acknowledged installation all policy callbacks deny.
+    const result = install(id, p.origin.ptr, p.flags, nativePolicyDocument, nativePolicyGrant, nativePolicyRequest);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (!view.installing_policy) return .denied;
+    view.installing_policy = false;
+    if (result != .ok) return result;
+    if (webview_event_setter == null) {
+        webview_event_setter = attach;
+        attach(nativeWebviewLifecycle);
+    }
+    view.guarded = true;
+    view.policy = p;
+    policy_count += 1;
+    owned = false;
+    return .ok;
+}
+
+export fn electrobunReadWebviewRequest(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (id == 0 or (dst == null and capacity != 0)) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    const p = view.policy orelse return .denied;
+    return p.read(dst, capacity, length);
+}
+
+export fn electrobunReplyWebviewRequest(id: u32, request_id: u64, success: bool, result: ?[*:0]const u8) api.Status {
+    const json = policy.bounded(result, 32768) orelse return .invalid_argument;
+    if (request_id == 0 or !policy.validJSON(allocator, json)) return .invalid_argument;
+    const delivery, const reply = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        const p = view.policy orelse return .denied;
+        break :blk .{ p.take(request_id) orelse return .denied, p.reply orelse return .unavailable };
+    };
+    // The wrapper rechecks its native document at actual delivery. No
+    // unscoped evaluateJavaScript fallback can safely satisfy this ABI.
+    return reply(id, delivery.epoch, delivery.native, success, result.?);
+}
+
+test "strict WebView policies survive observer detach and reject stale, mixed-view and replayed work" {
+    const t = std.testing;
+    const Native = struct {
+        const origin = "https://app.test";
+        const json =
+            \\{"origin":"https://app.test","methods":["getTheme"],"grants":["camera"]}
+        ;
+        var callback: ?lifecycle.Native = null;
+        var current: policy.Current = undefined;
+        var grant: policy.Grant = undefined;
+        var request: policy.Request = undefined;
+        var replies: usize = 0;
+        var removing = false;
+
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "installWebviewPolicy")) return install;
+            if (comptime std.mem.eql(u8, name, "setWebviewLifecycleHandler")) return attach;
+            if (comptime std.mem.eql(u8, name, "replyWebviewRequest")) return reply;
+            return null;
+        }
+
+        fn attach(next: ?lifecycle.Native) callconv(.c) void {
+            callback = next;
+        }
+        fn install(id: u32, target: [*:0]const u8, flags: u32, doc: policy.Current, allow: policy.Grant, enqueue: policy.Request) callconv(.c) api.Status {
+            if (id == 52) return .unavailable;
+            if (flags != 3 or !std.mem.eql(u8, std.mem.span(target), origin)) return .failed;
+            current = doc;
+            grant = allow;
+            request = enqueue;
+            return .ok;
+        }
+        fn reply(id: u32, epoch: u64, native: u64, success: bool, json_result: [*:0]const u8) callconv(.c) api.Status {
+            if (id != 50 or epoch != 2 or native != 17 or !success or !std.mem.eql(u8, std.mem.span(json_result), "42")) return .denied;
+            replies += 1;
+            return .ok;
+        }
+        fn wake(id: u32) callconv(.c) void {
+            if (removing) webviewRemove(id);
+        }
+        fn open(id: u32) u64 {
+            callback.?(id, 1, origin, 0, null);
+            callback.?(id, 3, origin, 0, null);
+            return current(id, origin, true);
+        }
+    };
+    defer {
+        for (50..54) |id| webviewRemove(@intCast(id));
+        shutdownWebviewEvents();
+        webview_resources.closed = false;
+    }
+    var state = std.mem.zeroes(WebviewState);
+    state.sandbox = true;
+    state.policy_eligible = true;
+    for (50..53) |id| try webview_registry.put(@intCast(id), state);
+    state.sandbox = false;
+    try webview_registry.put(53, state);
+    try t.expectEqual(api.Status.denied, configureWebviewPolicy(53, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.unavailable, configureWebviewPolicy(52, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.ok, configureWebviewPolicy(50, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.denied, configureWebviewPolicy(50, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.ok, configureWebviewPolicy(51, Native.json, Native.wake, Native.lookup));
+    const first = Native.open(50);
+    _ = Native.open(51);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Native.wake, Native.attach));
+    try t.expectEqual(api.Status.ok, electrobunSetWebviewLifecycleWakeHandler(null));
+    try t.expect(Native.callback != null);
+    try t.expectEqual(api.Status.ok, Native.grant(50, first, Native.origin, true, "camera"));
+    try t.expectEqual(api.Status.ok, Native.request(50, first, Native.origin, true, 15, "getTheme", "null"));
+    const old = policy_request_serial;
+    var buf: [1024]u8 = undefined;
+    var len: u32 = 0;
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.denied, electrobunReplyWebviewRequest(51, old, true, "42"));
+    try t.expectEqual(api.Status.ok, Native.request(50, first, Native.origin, true, 16, "getTheme", "null"));
+    const next = Native.open(50);
+    try t.expect(next > first);
+    try t.expectEqual(api.Status.denied, Native.grant(50, first, Native.origin, true, "camera"));
+    try t.expectEqual(api.Status.denied, Native.request(50, first, Native.origin, true, 17, "getTheme", "null"));
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.denied, electrobunReplyWebviewRequest(50, old, true, "42"));
+    try t.expectEqual(api.Status.ok, Native.request(50, next, Native.origin, true, 17, "getTheme", "null"));
+    const valid = policy_request_serial;
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.invalid_argument, electrobunReplyWebviewRequest(50, valid, true, "!"));
+    try t.expectEqual(api.Status.ok, electrobunReplyWebviewRequest(50, valid, true, "42"));
+    try t.expectEqual(api.Status.denied, electrobunReplyWebviewRequest(50, valid, true, "42"));
+    try t.expectEqual(1, Native.replies);
+    Native.removing = true;
+    try t.expectEqual(api.Status.ok, Native.request(50, next, Native.origin, true, 18, "getTheme", "null"));
+    try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.denied, Native.grant(50, next, Native.origin, true, "camera"));
+    webviewRemove(51);
+    try t.expect(Native.callback == null);
+}
+
+fn requireNavigationTarget(id: u32) WebviewPtr {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (webview_registry.getPtr(id)) |view| {
+        view.policy_eligible = false;
+        if (view.installing_policy) {
+            setLastError("Webview {d} policy installation in progress", .{id});
+            return null;
+        }
+        if (view.ptr) |ptr| return ptr;
+    }
+    setLastError("Webview {d} not found", .{id});
+    return null;
+}
+
+fn ignorePrivilegedBridge(_: u32, _: [*:0]const u8) callconv(.c) void {}
+
+const lifecycle = @import("webview_lifecycle.zig");
+
+// Protected by webview_registry_mutex. Native registration is an atomic
+// pointer store, never a callback. SDK wake handlers run outside the lock.
+var webview_events: lifecycle.Stream = .{ .allocator = allocator };
+var webview_event_setter: ?lifecycle.Setter = null;
+var webview_wake: ?lifecycle.Wake = null;
+var webview_dispatch_thread: ?std.Thread.Id = null;
+var webview_dispatch_complete: synchronization.Condition = .init;
+
+fn dispatchWebviewWakes() void {
+    if (webview_dispatch_thread != null) return;
+    webview_dispatch_thread = std.Thread.getCurrentId();
+    defer {
+        webview_dispatch_thread = null;
+        webview_dispatch_complete.broadcast(coreIo());
+    }
+    while (webview_wake) |wake| {
+        const id = webview_events.nextWake() orelse break;
+        webview_registry_mutex.unlock(coreIo());
+        wake(id);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+}
+
+fn nativeWebviewLifecycle(id: u32, phase: u32, url: ?[*:0]const u8, code: i32, reason: ?[*:0]const u8) callconv(.c) void {
+    if (phase < 1 or phase > 8) return;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return;
+    const event: lifecycle.Phase = @fromBackingInt(@intCast(phase));
+    if (view.policy) |p| p.transition(event, url);
+    if (webview_resources.scopes.count() != 0) webview_resources.transition(id, event, url);
+    var dismiss: ?view_output.Dismiss = null;
+    if (webview_outputs.count != 0) switch (event) {
+        .started, .committed, .failed, .cancelled, .@"renderer-gone" => {
+            if (webview_outputs.byView(id)) |job| dismiss = cancelWebviewOutputLocked(job);
+        },
+        else => {},
+    };
+    if (webview_wake != null) {
+        webview_events.record(id, event, url, code, reason);
+        dispatchWebviewWakes();
+    }
+    if (webview_resources.scopes.count() != 0) dispatchResourceWakes();
+    if (dismiss) |d| {
+        webview_registry_mutex.unlock(coreIo());
+        dismissWebviewOutput(d);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+}
+
+export fn electrobunSetWebviewLifecycleWakeHandler(handler: ?lifecycle.Wake) api.Status {
+    const setter = if (handler != null)
+        lookupOptionalNativeSymbol(lifecycle.Setter, "setWebviewLifecycleHandler") orelse return .unavailable
+    else
+        null;
+    return setWebviewLifecycleConsumer(handler, setter);
+}
+
+fn setWebviewLifecycleConsumer(handler: ?lifecycle.Wake, setter: ?lifecycle.Setter) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (webview_wake != handler) {
+        webview_events.clear();
+        webview_wake = handler;
+        if (policy_count == 0 and webview_outputs.count == 0 and webview_resources.scopes.count() == 0) {
+            if (webview_event_setter) |detach| detach(null);
+            webview_event_setter = setter;
+            if (setter) |attach| attach(nativeWebviewLifecycle);
+        }
+    }
+    // Never return from detach with an SDK callback still executing on
+    // another thread. Detach from inside a wake is safe and non-blocking.
+    while (webview_dispatch_thread != null and webview_dispatch_thread != std.Thread.getCurrentId())
+        webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+    return .ok;
+}
+
+export fn electrobunReadWebviewLifecycleEvent(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return readWebviewLifecycle(.event, id, dst, capacity, out_length);
+}
+
+export fn electrobunGetWebviewLifecycleState(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return readWebviewLifecycle(.state, id, dst, capacity, out_length);
+}
+
+fn readWebviewLifecycle(comptime source: enum { event, state }, id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (id == 0 or (capacity != 0 and dst == null)) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (webview_wake == null) return .unavailable;
+    const live = webview_registry.contains(id);
+    return switch (source) {
+        .event => webview_events.read(id, live, dst, capacity, length),
+        .state => webview_events.snapshot(id, live, dst, capacity, length),
+    };
+}
+
+test "WebView lifecycle native ingress supports nested delivery, removal and callback detach" {
+    const t = std.testing;
+    const Mock = struct {
+        var sink: ?lifecycle.Native = null;
+        var depth: usize = 0;
+        var wakes: usize = 0;
+        var ok = true;
+        fn bind(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn wake(id: u32) callconv(.c) void {
+            depth += 1;
+            defer depth -= 1;
+            wakes += 1;
+            if (depth != 1 or id != 45) ok = false;
+            if (wakes == 1) sink.?(id, 3, "views://test", 0, null);
+            var probe_length: u32 = 0;
+            if (wakes == 2 and electrobunGetWebviewLifecycleState(id, null, 0, &probe_length) != .buffer_too_small) ok = false;
+            if (wakes == 4 and electrobunGetWebviewLifecycleState(id, null, 0, &probe_length) != .invalid_handle) ok = false;
+            if (wakes == 4 and electrobunSetWebviewLifecycleWakeHandler(null) != .ok) ok = false;
+        }
+    };
+    try webview_registry.put(45, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(45);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    defer _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    const sink = Mock.sink.?;
+    sink(46, 1, null, 0, null);
+    sink(45, 9, null, 0, null);
+    try t.expectEqual(0, Mock.wakes);
+    sink(45, 1, "views://test", 0, null);
+    try t.expectEqual(2, Mock.wakes);
+    var bytes: [lifecycle.max_json]u8 = undefined;
+    var len: u32 = 0;
+    for (0..2) |_| try t.expectEqual(api.Status.ok, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewLifecycleEvent(45, null, 0, &len));
+    sink(45, 4, "views://test", 200, null);
+    webviewRemove(45);
+    try t.expectEqual(4, Mock.wakes);
+    try t.expect(Mock.ok and Mock.sink == null);
+    try t.expectEqual(api.Status.unavailable, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    sink(45, 1, "views://stale", 0, null);
+    try t.expectEqual(4, Mock.wakes);
+    try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+}
+
+test "WebView lifecycle state is scoped to a live view and the installed wake handler" {
+    const t = std.testing;
+    const Mock = struct {
+        var sink: ?lifecycle.Native = null;
+        var wakes: usize = 0;
+        fn bind(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn wake(_: u32) callconv(.c) void {
+            wakes += 1;
+        }
+        fn replacement(_: u32) callconv(.c) void {}
+    };
+    var counter = t.FailingAllocator.init(t.allocator, .{});
+    const saved = webview_events;
+    const was_closed = webview_resources.closed;
+    webview_events = .{ .allocator = counter.allocator() };
+    defer {
+        _ = electrobunSetWebviewLifecycleWakeHandler(null);
+        webview_events = saved;
+        webview_resources.closed = was_closed;
+    }
+    try webview_registry.put(47, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(47);
+    var len: u32 = 1;
+    const get = electrobunGetWebviewLifecycleState;
+    try t.expectEqual(api.Status.invalid_argument, get(0, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(api.Status.invalid_argument, get(47, null, 1, &len));
+    try t.expectEqual(api.Status.invalid_argument, get(47, null, 0, null));
+    // Policy or resource consumers can keep native ingress attached by themselves.
+    nativeWebviewLifecycle(47, 1, null, 0, null);
+    nativeWebviewLifecycle(47, 3, "views://unobserved", 0, null);
+    try t.expectEqual(api.Status.unavailable, get(47, null, 0, &len));
+    try t.expectEqual(0, counter.allocations);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    try t.expectEqual(api.Status.invalid_handle, get(48, null, 0, &len));
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    const sink = Mock.sink.?;
+    sink(47, 4, "views://unobserved", 200, null);
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    sink(47, 1, null, 0, null);
+    sink(47, 3, "views://observed", 0, null);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    var buf: [lifecycle.max_json]u8 = @splat(0xaa);
+    try t.expectEqual(api.Status.buffer_too_small, get(47, null, 0, &len));
+    const required = len;
+    try t.expect(required > 0 and required < buf.len);
+    try t.expectEqual(api.Status.buffer_too_small, get(47, &buf, required - 1, &len));
+    try t.expectEqual(required, len);
+    try t.expect(std.mem.allEqual(u8, &buf, 0xaa));
+    try t.expectEqual(api.Status.ok, get(47, &buf, required, &len));
+    try t.expectEqual(required, len);
+    try t.expectEqual(0xaa, buf[len]);
+    try t.expect(std.mem.indexOf(u8, buf[0..len], "views://observed") != null);
+    try t.expectEqual(2, Mock.wakes);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.replacement, Mock.bind));
+    try t.expectEqual(counter.allocated_bytes, counter.freed_bytes);
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewLifecycleEvent(47, null, 0, &len));
+    sink(47, 1, null, 0, null);
+    sink(47, 3, "views://second", 0, null);
+    sink(47, 4, null, 200, null);
+    for (0..3) |_| try t.expectEqual(api.Status.ok, electrobunReadWebviewLifecycleEvent(47, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.ok, get(47, &buf, buf.len, &len));
+    webviewRemove(47);
+    try t.expectEqual(api.Status.invalid_handle, get(47, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewLifecycleEvent(47, &buf, buf.len, &len));
+    try t.expect(std.mem.indexOf(u8, buf[0..len], "destroyed") != null);
+    try webview_registry.put(47, std.mem.zeroes(WebviewState));
+    try t.expectEqual(api.Status.would_block, get(47, null, 0, &len));
+    sink(47, 1, null, 0, null);
+    sink(47, 3, "views://shutdown", 0, null);
+    shutdownWebviewEvents();
+    try t.expect(Mock.sink == null);
+    try t.expectEqual(api.Status.unavailable, get(47, null, 0, &len));
+    try t.expectEqual(counter.allocated_bytes, counter.freed_bytes);
 }
 
 export fn webviewRemove(webview_id: u32) void {
@@ -4000,8 +5245,17 @@ export fn webviewRemove(webview_id: u32) void {
 
     webview_registry_mutex.lockUncancelable(coreIo());
     const removed = webview_registry.fetchRemove(webview_id);
+    if (removed) |entry| if (entry.value.downloads) |q| releaseWebviewDownloads(q);
+    if (webview_resources.scopes.contains(webview_id)) removeResourceScope(webview_id);
+    const output_cancel = if (webview_outputs.byView(webview_id)) |job| removeWebviewOutputLocked(job.token) else null;
+    if (removed) |entry| if (entry.value.policy) |p| releaseWebviewPolicy(p);
+    if (removed != null and webview_wake != null) {
+        webview_events.record(webview_id, .destroyed, null, 0, null);
+        dispatchWebviewWakes();
+    }
     webview_registry_mutex.unlock(coreIo());
 
+    if (output_cancel) |d| d.run();
     const webview = if (removed) |entry| entry.value.ptr else null;
     const socket_handle = if (removed) |entry| entry.value.socket_handle else null;
     if (socket_handle) |handle| {
@@ -4022,11 +5276,61 @@ export fn webviewRemove(webview_id: u32) void {
     webview_remove(webview);
 }
 
+const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
+
+fn storeLiveWebviewHTML(id: u32, html: [*:0]const u8, write: SetWebviewHTMLContentFn) bool {
+    // Raw wrappers support preloading by ID. Serialize this synchronous,
+    // callback-free write with fetchRemove so a late write cannot become a
+    // preload after teardown. Keep symbol lookup and navigation outside.
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id);
+    if (view == null or view.?.ptr == null) {
+        setLastError("Webview {d} not found", .{id});
+        return false;
+    }
+    write(id, html);
+    return true;
+}
+
+fn storeWebviewHTML(id: u32, html: [*:0]const u8) bool {
+    const write = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return false;
+    return storeLiveWebviewHTML(id, html, write);
+}
+
 export fn setWebviewHTMLContent(webview_id: u32, html: [*:0]const u8) void {
     clearLastError();
-    const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
-    const set_webview_html_content = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return;
-    set_webview_html_content(webview_id, html);
+    _ = storeWebviewHTML(webview_id, html);
+}
+
+test "WebView HTML writes require a live view through publication and stop at removal" {
+    const t = std.testing;
+    const Mock = struct {
+        var writes: usize = 0;
+        var serialized = true;
+        fn write(_: u32, _: [*:0]const u8) callconv(.c) void {
+            writes += 1;
+            if (comptime @hasDecl(synchronization.Mutex, "tryLock")) {
+                if (webview_registry_mutex.tryLock()) {
+                    serialized = false;
+                    webview_registry_mutex.unlock(coreIo());
+                }
+            }
+        }
+    };
+    defer clearLastError();
+    try webview_registry.put(46, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(46);
+    try t.expect(!storeLiveWebviewHTML(46, "pending", Mock.write));
+    var native_view: u8 = 0;
+    webview_registry.getPtr(46).?.ptr = &native_view;
+    try t.expect(storeLiveWebviewHTML(46, "live", Mock.write));
+    try t.expect(Mock.serialized);
+    // Suppress native teardown of the mock pointer.
+    webview_registry.getPtr(46).?.ptr = null;
+    webviewRemove(46);
+    try t.expect(!storeLiveWebviewHTML(46, "late", Mock.write));
+    try t.expectEqual(1, Mock.writes);
 }
 
 export fn webviewSetTransparent(webview_id: u32, transparent: bool) void {
@@ -4062,6 +5366,80 @@ export fn webviewSetSpellCheck(webview_id: u32, enabled: bool) bool {
         "webviewSetSpellCheck",
     ) orelse return false;
     return webview_set_spell_check(webview, enabled);
+}
+
+// Optional restricted-view contract. The native renderer owns the immutable
+// decision callback for the view's lifetime. Host callbacks are pure and
+// callable on any thread. Later rule updates may only narrow the boundary.
+const NavigationGuardInstall = *const fn (WebviewPtr, [*:0]const u8, DecideNavigationHandler) callconv(.c) u32;
+
+export fn electrobunSetWebviewNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNavigationHandler) api.Status {
+    const install = lookupOptionalNativeSymbol(NavigationGuardInstall, "installWebviewNavigationGuard");
+    return installNavigationGuard(id, rules_json, guard, install);
+}
+
+fn installNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNavigationHandler, install: ?NavigationGuardInstall) api.Status {
+    const bind = install orelse return .unavailable;
+    const check = guard orelse return .invalid_argument;
+    const raw = policy.bounded(rules_json, 16384) orelse return .invalid_argument;
+    // Serialized-rule parsers in older wrappers disagree about escapes.
+    // The Spark host decodes and normalizes the array before this call.
+    if (std.mem.indexOfScalar(u8, raw, '\\') != null) return .invalid_argument;
+    const parsed = std.json.parseFromSlice([]const []const u8, allocator, raw, .{}) catch return .invalid_argument;
+    defer parsed.deinit();
+    if (parsed.value.len > 128) return .invalid_argument;
+
+    const ptr = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null or view.downloads != null) return .denied;
+        const ptr = view.ptr orelse return .invalid_handle;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+        break :blk ptr;
+    };
+    // The caller owns this new, empty view on its UI thread. Do not hold
+    // the registry lock across native callbacks or UI dispatch.
+    const result = bind(ptr, rules_json.?, check);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (view.ptr != ptr or !view.installing_policy) return .invalid_handle;
+    view.installing_policy = false;
+    view.guarded = result == 0;
+    return std.enums.fromInt(api.Status, result) orelse .failed;
+}
+
+test "navigation guard consumes an empty sandbox once and blocks loading during install" {
+    const t = std.testing;
+    const Mock = struct {
+        var calls: usize = 0;
+        fn bind(ptr: WebviewPtr, json: [*:0]const u8, check: DecideNavigationHandler) callconv(.c) u32 {
+            std.debug.assert(@intFromPtr(ptr) == 123 and check(52, json) == 1);
+            std.debug.assert(requireNavigationTarget(52) == null);
+            calls += 1;
+            return 0;
+        }
+        fn decide(_: u32, text: [*:0]const u8) callconv(.c) u32 {
+            return @intFromBool(std.mem.eql(u8, std.mem.span(text), "[\"^*\"]"));
+        }
+    };
+    var state = std.mem.zeroes(WebviewState);
+    state.ptr = @ptrFromInt(123);
+    state.policy_eligible = true;
+    try webview_registry.put(52, state);
+    defer _ = webview_registry.remove(52);
+    defer clearLastError();
+    try t.expectEqual(api.Status.unavailable, installNavigationGuard(52, "[]", Mock.decide, null));
+    try t.expectEqual(api.Status.denied, installNavigationGuard(52, "[]", Mock.decide, Mock.bind));
+    webview_registry.getPtr(52).?.sandbox = true;
+    try t.expectEqual(api.Status.invalid_argument, installNavigationGuard(52, "[12]", Mock.decide, Mock.bind));
+    try t.expectEqual(api.Status.invalid_argument, installNavigationGuard(52, "[]", null, Mock.bind));
+    try t.expectEqual(api.Status.ok, installNavigationGuard(52, "[\"^*\"]", Mock.decide, Mock.bind));
+    try t.expectEqual(api.Status.denied, installNavigationGuard(52, "[]", Mock.decide, Mock.bind));
+    try t.expectEqual(123, @intFromPtr(requireNavigationTarget(52)));
+    try t.expectEqual(1, Mock.calls);
 }
 
 export fn setWebviewNavigationRules(webview_id: u32, rules_json: [*:0]const u8) void {
@@ -4405,6 +5783,9 @@ export fn removeWGPUView(wgpu_view_id: u32) void {
     const removed = wgpu_view_registry.fetchRemove(wgpu_view_id);
     wgpu_view_registry_mutex.unlock(coreIo());
 
+    if (removed) |entry| {
+        if (entry.value.drag) |drag| drag.destroy();
+    }
     const wgpu_view = if (removed) |entry| entry.value.ptr else null;
     if (wgpu_view == null) {
         return;
@@ -4412,6 +5793,324 @@ export fn removeWGPUView(wgpu_view_id: u32) void {
 
     const remove_wgpu_view = lookupNativeSymbol(RemoveWGPUViewFn, "wgpuViewRemove") orelse return;
     remove_wgpu_view(wgpu_view);
+}
+
+const file_drag = @import("file_drag.zig");
+var file_drags_closed = false;
+// Tokens encode their view id for O(1) completion routing. Never recycle a
+// generation, including on rejected starts or when a view id is reused.
+var file_drag_generation: u32 = 0x44000000;
+
+fn nextDragToken(id: u32) ?u64 {
+    if (file_drag_generation == 0x50000000) return null;
+    defer file_drag_generation += 1;
+    return (@as(u64, file_drag_generation) << 32) | id;
+}
+
+fn dragState(id: u32) ?*file_drag.View {
+    const state = wgpu_view_registry.getPtr(id) orelse return null;
+    return state.drag;
+}
+
+fn shutdownFileDrags() void {
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    file_drags_closed = true;
+    var views = wgpu_view_registry.valueIterator();
+    while (views.next()) |view| {
+        if (view.drag) |drag| drag.destroy();
+        view.drag = null;
+    }
+}
+
+export fn electrobunSetFileDrop(id: u32, actions: u32, wake: ?file_drag.DropWake) api.Status {
+    return setFileDrop(id, actions, wake, lookupOptionalNativeSymbol);
+}
+
+fn setFileDrop(id: u32, actions: u32, wake: ?file_drag.DropWake, comptime lookup: anytype) api.Status {
+    if (actions > 3 or (actions == 0 and wake != null)) return .invalid_argument;
+    const install = lookup(file_drag.Install, "electrobunNativeSetFileDrop") orelse return .unavailable;
+    const io = coreIo();
+    const ptr, const generation, const replacement = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        if (file_drags_closed) return .closed;
+        const view = wgpu_view_registry.getPtr(id) orelse return .invalid_handle;
+        const ptr = view.ptr orelse return .invalid_handle;
+        if (view.drag == null and actions == 0) return .ok;
+        const drag = view.ensureDrag() catch return .failed;
+        if (drag.installing != 0) return .would_block;
+        if (actions == 0 and drag.target == null) return .ok;
+        const generation = nextDragToken(id) orelse return .failed;
+        const target = if (actions == 0) null else allocator.create(file_drag.Drop) catch return .failed;
+        if (target) |drop| drop.* = .{ .generation = generation, .actions = actions, .wake = wake };
+        drag.installing = generation;
+        break :blk .{ ptr, generation, target };
+    };
+    const result = windowStatus(install(ptr, id, if (replacement == null) 0 else generation, if (replacement == null) null else deliverFileDrop));
+    var discard = replacement;
+    defer if (discard) |target| target.destroy();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    if (drag.installing != generation) return .invalid_handle;
+    drag.installing = 0;
+    if (result == .ok) {
+        discard = drag.target;
+        drag.target = replacement;
+    }
+    return result;
+}
+
+fn deliverFileDrop(id: u32, generation: u64, x: f64, y: f64, offered: u32, path: ?[*:0]const u8) callconv(.c) u32 {
+    const io = coreIo();
+    const action, const notify = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const drag = dragState(id) orelse return 0;
+        const target = drag.target orelse return 0;
+        if (drag.installing != 0 or target.generation != generation) return 0;
+        const accepted = target.accept(x, y, offered, path);
+        if (accepted == 0 or path == null or target.count > 1) return accepted;
+        break :blk .{ accepted, target.wake };
+    };
+    if (notify) |dispatch| dispatch(id);
+    return action;
+}
+
+export fn electrobunReadFileDrop(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32, out_x: ?*f64, out_y: ?*f64, out_action: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    const action = out_action orelse return .invalid_argument;
+    action.* = 0;
+    const x = out_x orelse return .invalid_argument;
+    const y = out_y orelse return .invalid_argument;
+    if (dst == null and capacity != 0) return .invalid_argument;
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    const target = drag.target orelse return .invalid_handle;
+    return target.read(dst, capacity, length, x, y, action);
+}
+
+export fn electrobunDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startDragFiles(id, paths, count, actions, if (wake) |call| .{ .token = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunDragFilesWithWake(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startDragFiles(id, paths, count, actions, if (wake) |call| .{ .plain = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+fn startDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64, comptime lookup: anytype) api.Status {
+    const handle = out orelse return .invalid_argument;
+    handle.* = 0;
+    const files = paths orelse return .invalid_argument;
+    if (actions == 0 or actions > 3 or !file_drag.valid(files, count)) return .invalid_argument;
+    const start = lookup(file_drag.Start, "electrobunNativeDragFiles") orelse return .unavailable;
+    const io = coreIo();
+    const ptr, const token = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        if (file_drags_closed) return .closed;
+        const view = wgpu_view_registry.getPtr(id) orelse return .invalid_handle;
+        const ptr = view.ptr orelse return .invalid_handle;
+        const drag = view.ensureDrag() catch return .failed;
+        if (drag.source != null) return .would_block;
+        const token = nextDragToken(id) orelse return .failed;
+        drag.source = .{ .token = token, .actions = actions, .wake = wake };
+        break :blk .{ ptr, token };
+    };
+    const result = windowStatus(start(ptr, id, files, count, actions, token, dragFilesDone));
+    const notify = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const drag = dragState(id) orelse return .invalid_handle;
+        const source = drag.find(token) orelse return .invalid_handle;
+        if (result != .ok) {
+            drag.source = null;
+            return result;
+        }
+        handle.* = token;
+        source.published = true;
+        break :blk if (source.status != .would_block) wake else null;
+    };
+    if (notify) |dispatch| dispatch.dispatch(token);
+    return .ok;
+}
+
+fn dragFilesDone(token: u64, status: u32, action: u32) callconv(.c) void {
+    const io = coreIo();
+    const notify = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const drag = dragState(@truncate(token)) orelse return;
+        const source = drag.find(token) orelse return;
+        break :blk source.finish(status, action);
+    };
+    if (notify) |dispatch| dispatch.dispatch(token);
+}
+
+export fn electrobunReadDragFiles(id: u32, token: u64, out_action: ?*u32) api.Status {
+    const action = out_action orelse return .invalid_argument;
+    action.* = 0;
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    const source = drag.find(token) orelse return .invalid_handle;
+    if (!source.published) return .invalid_handle;
+    action.* = source.action;
+    return source.status;
+}
+
+export fn electrobunReleaseDragFiles(id: u32, token: u64) api.Status {
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    const source = drag.find(token) orelse return .invalid_handle;
+    if (!source.published) return .invalid_handle;
+    drag.source = null;
+    return .ok;
+}
+
+test "file drag routes only live views, copies payloads, and preserves failed registrations" {
+    const Mock = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\résumé.txt" else "/résumé.txt";
+        const files = [_]?[*:0]const u8{path};
+        var generation: u64 = 0;
+        var drop_wakes: usize = 0;
+        var drag_wakes: usize = 0;
+        var result: u32 = 0;
+        var complete_inline = false;
+        var token: u64 = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeSetFileDrop")) return install;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeDragFiles")) return start;
+            return null;
+        }
+        fn install(ptr: WgpuViewPtr, id: u32, next: u64, callback: ?file_drag.Deliver) callconv(.c) u32 {
+            std.debug.assert(ptr == lookupWgpuViewPtr(id));
+            std.debug.assert((next == 0) == (callback == null));
+            if (result == 0) generation = next;
+            return result;
+        }
+        fn start(ptr: WgpuViewPtr, id: u32, _: file_drag.PathList, _: u32, _: u32, handle: u64, done: file_drag.Done) callconv(.c) u32 {
+            std.debug.assert(ptr == lookupWgpuViewPtr(id));
+            if (complete_inline) done(handle, 0, 1);
+            return result;
+        }
+        fn dropWake(id: u32) callconv(.c) void {
+            std.debug.assert(lookupWgpuViewPtr(id) != null);
+            drop_wakes += 1;
+        }
+        fn dragWake(handle: u64) callconv(.c) void {
+            var action: u32 = 0;
+            std.debug.assert(token == handle);
+            std.debug.assert(electrobunReadDragFiles(1, handle, &action) != .would_block);
+            drag_wakes += 1;
+        }
+        fn begin() api.Status {
+            return startDragFiles(1, &files, 1, 1, .{ .token = dragWake }, &token, lookup);
+        }
+    };
+    const t = std.testing;
+    const previous = wgpu_view_registry;
+    wgpu_view_registry = .init(t.allocator);
+    defer {
+        shutdownFileDrags();
+        file_drags_closed = false;
+        wgpu_view_registry.deinit();
+        wgpu_view_registry = previous;
+    }
+    var byte: u8 = 0;
+    try wgpu_view_registry.put(1, .{ .ptr = &byte, .window_id = 2 });
+    try t.expectEqual(.invalid_handle, setFileDrop(2, 1, null, Mock.lookup));
+    try t.expectEqual(.invalid_argument, setFileDrop(1, 4, null, Mock.lookup));
+    try t.expectEqual(.ok, setFileDrop(1, 3, Mock.dropWake, Mock.lookup));
+    const first = Mock.generation;
+    try t.expectEqual(1, deliverFileDrop(1, first, 1, 2, 3, null));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 4, null));
+    try t.expectEqual(0, deliverFileDrop(1, first, std.math.nan(f64), 2, 1, null));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 1, "relative"));
+    try t.expectEqual(0, Mock.drop_wakes);
+    var file = Mock.path.*;
+    try t.expectEqual(2, deliverFileDrop(1, first, 1.5, 2.75, 2, &file));
+    @memset(&file, 'x');
+    for (1..64) |_| try t.expectEqual(1, deliverFileDrop(1, first, 1, 2, 1, Mock.path));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 1, Mock.path));
+    try t.expectEqual(1, Mock.drop_wakes);
+    var x: f64 = 0;
+    var y: f64 = 0;
+    var length: u32 = 0;
+    var action: u32 = 0;
+    var buf: [Mock.path.len]u8 = undefined;
+    try t.expectEqual(.buffer_too_small, electrobunReadFileDrop(1, null, 0, &length, &x, &y, &action));
+    try t.expectEqual(buf.len, length);
+    try t.expectEqual(.ok, electrobunReadFileDrop(1, &buf, buf.len, &length, &x, &y, &action));
+    try t.expectEqualStrings(Mock.path, &buf);
+    try t.expect(x == 1.5 and y == 2.75 and action == 2);
+    Mock.result = 4;
+    try t.expectEqual(.failed, setFileDrop(1, 1, null, Mock.lookup));
+    try t.expectEqual(2, deliverFileDrop(1, first, 1, 2, 2, Mock.path));
+    Mock.result = 0;
+    try t.expectEqual(.ok, setFileDrop(1, 1, null, Mock.lookup));
+    try t.expectEqual(.would_block, electrobunReadFileDrop(1, null, 0, &length, &x, &y, &action));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 1, Mock.path));
+    try t.expectEqual(.ok, setFileDrop(1, 0, null, Mock.lookup));
+    try t.expectEqual(.invalid_handle, electrobunReadFileDrop(1, null, 0, &length, &x, &y, &action));
+
+    try t.expectEqual(.invalid_argument, startDragFiles(1, &Mock.files, 65, 1, null, &Mock.token, Mock.lookup));
+    try t.expectEqual(.invalid_argument, startDragFiles(1, &.{null}, 1, 1, null, &Mock.token, Mock.lookup));
+    const Plain = struct {
+        var count: u32 = 0;
+        fn ready() callconv(.c) void {
+            count += 1;
+        }
+    };
+    Mock.complete_inline = true;
+    try t.expectEqual(.ok, startDragFiles(1, &Mock.files, 1, 1, .{ .plain = Plain.ready }, &Mock.token, Mock.lookup));
+    try t.expectEqual(1, Plain.count);
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    Mock.complete_inline = false;
+    Mock.result = 2;
+    try t.expectEqual(.denied, Mock.begin());
+    try t.expectEqual(0, Mock.token);
+    Mock.result = 0;
+    Mock.complete_inline = true;
+    try t.expectEqual(.ok, Mock.begin());
+    try t.expectEqual(1, Mock.drag_wakes);
+    try t.expectEqual(.ok, electrobunReadDragFiles(1, Mock.token, &action));
+    try t.expectEqual(1, action);
+    try t.expectEqual(.invalid_handle, electrobunReleaseDragFiles(2, Mock.token));
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    Mock.complete_inline = false;
+    try t.expectEqual(.ok, Mock.begin());
+    const stale = Mock.token;
+    try t.expectEqual(.would_block, electrobunReadDragFiles(1, stale, &action));
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, stale));
+    try t.expectEqual(.ok, Mock.begin());
+    dragFilesDone(stale, 0, 1);
+    dragFilesDone(Mock.token, 3, 0);
+    dragFilesDone(Mock.token, 0, 1);
+    try t.expectEqual(.cancelled, electrobunReadDragFiles(1, Mock.token, &action));
+    try t.expectEqual(0, action);
+    try t.expectEqual(2, Mock.drag_wakes);
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    try t.expectEqual(.ok, Mock.begin());
+    dragFilesDone(Mock.token, 0, 2);
+    try t.expectEqual(.failed, electrobunReadDragFiles(1, Mock.token, &action));
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    try t.expectEqual(.ok, Mock.begin());
+    try t.expectEqual(.ok, setFileDrop(1, 1, Mock.dropWake, Mock.lookup));
+    wgpu_view_registry.getPtr(1).?.ptr = null; // avoid native library in the test
+    removeWGPUView(1);
+    dragFilesDone(Mock.token, 0, 1);
+    try t.expectEqual(3, Mock.drag_wakes);
+    try t.expectEqual(0, deliverFileDrop(1, Mock.generation, 1, 2, 1, Mock.path));
+    try t.expectEqual(.invalid_handle, electrobunReadDragFiles(1, Mock.token, &action));
 }
 
 export fn getWGPUViewNativeHandle(wgpu_view_id: u32) WgpuViewPtr {
@@ -4458,13 +6157,12 @@ export fn createTray(
         setLastError("Failed to allocate tray title: {s}", .{@errorName(err)});
         return 0;
     };
-    errdefer allocator.free(owned_title);
 
     const owned_image = dupeZ(image) catch |err| {
+        allocator.free(owned_title);
         setLastError("Failed to allocate tray image: {s}", .{@errorName(err)});
         return 0;
     };
-    errdefer allocator.free(owned_image);
 
     const tray_id = next_tray_id;
     next_tray_id += 1;
@@ -4480,6 +6178,8 @@ export fn createTray(
         .ptr = null,
         .visible = false,
     }) catch |err| {
+        allocator.free(owned_title);
+        allocator.free(owned_image);
         setLastError("Failed to store tray state: {s}", .{@errorName(err)});
         return 0;
     };
@@ -4520,7 +6220,10 @@ export fn setTrayTitle(tray_id: u32, title: [*:0]const u8) void {
     clearLastError();
 
     const SetNativeTrayTitleFn = *const fn (TrayPtr, [*:0]const u8) callconv(.c) void;
-    const state = tray_registry.getPtr(tray_id) orelse return;
+    const state = tray_registry.getPtr(tray_id) orelse {
+        setLastError("Tray {d} not found", .{tray_id});
+        return;
+    };
     if (!replaceOwnedZ(&state.title, title)) {
         return;
     }
@@ -4535,9 +6238,16 @@ export fn setTrayImage(tray_id: u32, image: [*:0]const u8) void {
     clearLastError();
 
     const SetNativeTrayImageFn = *const fn (TrayPtr, [*:0]const u8) callconv(.c) void;
-    const state = tray_registry.getPtr(tray_id) orelse return;
+    const state = tray_registry.getPtr(tray_id) orelse {
+        setLastError("Tray {d} not found", .{tray_id});
+        return;
+    };
     if (!replaceOwnedZ(&state.image, image)) {
         return;
+    }
+    if (state.native_image) |previous| {
+        state.native_image = null;
+        images.drop(previous);
     }
 
     if (state.ptr) |tray_ptr| {
@@ -4546,19 +6256,130 @@ export fn setTrayImage(tray_id: u32, image: [*:0]const u8) void {
     }
 }
 
+// Native menu builders interpret these fields as typed values, including
+// in submenus. Validate before replacing the live menu or its cached JSON.
+fn validTrayItems(value: std.json.Value, depth: u8) bool {
+    if (depth > 32 or value != .array) return false;
+    for (value.array.items) |item| {
+        if (item != .object) return false;
+        const fields = item.object;
+        if (fields.get("submenu")) |sub| if (!validTrayItems(sub, depth + 1)) return false;
+        for ([_][]const u8{ "type", "label", "action", "accelerator", "role", "tooltip" }) |key| {
+            if (fields.get(key)) |v| if (v != .string) return false;
+        }
+        for ([_][]const u8{ "enabled", "checked", "hidden" }) |key| {
+            if (fields.get(key)) |v| if (v != .bool) return false;
+        }
+        if (fields.get("modifierMask")) |v| if (v != .integer or v.integer < 0) return false;
+    }
+    return true;
+}
+
 export fn setTrayMenu(tray_id: u32, menu_config: [*:0]const u8) void {
     clearLastError();
 
     const SetNativeTrayMenuFn = *const fn (TrayPtr, [*:0]const u8) callconv(.c) void;
-    const state = tray_registry.getPtr(tray_id) orelse return;
+    const state = tray_registry.getPtr(tray_id) orelse {
+        setLastError("Tray {d} not found", .{tray_id});
+        return;
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, std.mem.span(menu_config), .{}) catch {
+        setLastError("Invalid tray menu JSON", .{});
+        return;
+    };
+    defer parsed.deinit();
+    if (!validTrayItems(parsed.value, 0)) {
+        setLastError("Invalid tray menu items", .{});
+        return;
+    }
     if (!replaceOptionalOwnedZ(&state.menu_config, menu_config)) {
         return;
     }
+    state.options.live_menu = false;
 
     if (state.ptr) |tray_ptr| {
         const set_native_tray_menu = lookupNativeSymbol(SetNativeTrayMenuFn, "setTrayMenu") orelse return;
         set_native_tray_menu(tray_ptr, state.menu_config.?.ptr);
     }
+}
+
+export fn electrobunSetTrayTooltip(id: u32, text: ?[*:0]const u8) api.Status {
+    const bytes = std.mem.span(text orelse return .invalid_argument);
+    if (bytes.len > 4096 or !std.unicode.utf8ValidateSlice(bytes)) return .invalid_argument;
+    if (builtin.os.tag == .windows and (std.unicode.calcUtf16LeLen(bytes) catch return .invalid_argument) > 127) return .invalid_argument;
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(tray_ops.TextSetter, "electrobunSetTrayTooltip") orelse return .unavailable;
+    return tray_ops.replace(allocator, &state.options.tooltip, state.ptr, set, bytes);
+}
+
+export fn electrobunSetTrayClickHandler(id: u32, handler: ?StatusItemHandler) api.Status {
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(tray_ops.ClickSetter, "electrobunSetTrayClickHandler") orelse return .unavailable;
+    if (state.ptr) |ptr| {
+        const result = tray_ops.status(set(ptr, handler));
+        if (result != .ok) return result;
+    }
+    state.options.click = handler;
+    return .ok;
+}
+
+export fn electrobunSetTrayMenuTrigger(id: u32, trigger: u32) api.Status {
+    if (trigger > 4) return .invalid_argument;
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(tray_ops.TriggerSetter, "electrobunSetTrayMenuTrigger") orelse return .unavailable;
+    if (state.ptr) |ptr| {
+        const result = tray_ops.status(set(ptr, trigger));
+        if (result != .ok) return result;
+    }
+    state.options.trigger = trigger;
+    return .ok;
+}
+
+export fn electrobunUpdateTrayMenu(id: u32, json: ?[*:0]const u8) api.Status {
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const bytes = std.mem.span(json orelse return .invalid_argument);
+    if (bytes.len > 1 << 20) return .invalid_argument;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err|
+        return if (err == error.OutOfMemory) .failed else .invalid_argument;
+    defer parsed.deinit();
+    if (!validTrayItems(parsed.value, 0)) return .invalid_argument;
+    const set = lookupOptionalNativeSymbol(tray_ops.TextSetter, "electrobunUpdateTrayMenu") orelse return .unavailable;
+    const result = tray_ops.replace(allocator, &state.menu_config, state.ptr, set, bytes);
+    if (result == .ok) state.options.live_menu = true;
+    return result;
+}
+
+export fn electrobunPopupTrayMenu(id: u32, position: u32, x: f64, y: f64) api.Status {
+    if (position > 2) return .invalid_argument;
+    if (position == 2 and (!std.math.isFinite(x) or !std.math.isFinite(y) or
+        @abs(x) > std.math.maxInt(i32) or @abs(y) > std.math.maxInt(i32))) return .invalid_argument;
+    const state = tray_registry.get(id) orelse return .invalid_handle;
+    if (state.menu_config == null or state.ptr == null) return .unavailable;
+    const popup = lookupOptionalNativeSymbol(tray_ops.Popup, "electrobunPopupTrayMenu") orelse return .unavailable;
+    // Menu actions can remove or replace this tray before the call returns.
+    return tray_ops.status(popup(state.ptr, position, if (position == 2) x else 0, if (position == 2) y else 0));
+}
+
+export fn electrobunGetTrayBounds(id: u32, out: ?*display_geometry.Rect) api.Status {
+    const rect = out orelse return .invalid_argument;
+    const state = tray_registry.get(id) orelse return .invalid_handle;
+    const ptr = state.ptr orelse return .unavailable;
+    const get = lookupOptionalNativeSymbol(tray_ops.Bounds, "electrobunGetTrayBounds") orelse return .unavailable;
+    return tray_ops.readBounds(get, ptr, rect);
+}
+
+export fn electrobunGetTrayPopupBounds(id: u32, width: f64, height: f64, gap: f64, out: ?*display_geometry.Rect) api.Status {
+    const rect = out orelse return .invalid_argument;
+    if (!(width > 0 and height > 0 and gap >= 0) or
+        !std.math.isFinite(width) or !std.math.isFinite(height) or !std.math.isFinite(gap)) return .invalid_argument;
+    var icon: display_geometry.Rect = undefined;
+    const result = electrobunGetTrayBounds(id, &icon);
+    if (result != .ok) return result;
+    const release = lookupOptionalNativeSymbol(DisplayRelease, "freeDisplayJSON") orelse return .unavailable;
+    const get = lookupOptionalNativeSymbol(DisplayGetter, "getAllDisplays") orelse return .unavailable;
+    const json = get() orelse return .failed;
+    defer release(json);
+    return tray_ops.anchor(allocator, std.mem.span(json), icon, width, height, gap, rect);
 }
 
 export fn removeTray(tray_id: u32) void {
@@ -4632,6 +6453,7 @@ export fn showNotification(
     subtitle: [*:0]const u8,
     silent: bool,
 ) void {
+    clearLastError();
     const ShowNotificationFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, bool) callconv(.c) void;
     const show_notification = lookupNativeSymbol(ShowNotificationFn, "showNotification") orelse return;
     show_notification(title, body, subtitle, silent);
@@ -4649,6 +6471,7 @@ fn nativeNotificationTrampoline(json: [*:0]const u8) callconv(.c) void {
 // Probe the actual wrapper without registering a handler or prompting the user.
 // Core forwards these optional symbols even when a legacy wrapper lacks them.
 export fn notificationCapabilities() i32 {
+    clearLastError();
     const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
     const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;
     const ShowFn = *const fn ([*:0]const u8) callconv(.c) bool;
@@ -4658,6 +6481,7 @@ export fn notificationCapabilities() i32 {
 }
 
 export fn setNotificationHandler(handler: ?WebviewPostMessageHandler) bool {
+    clearLastError();
     const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
     const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;
     const set_handler = lookupOptionalNativeSymbol(SetHandlerFn, "setNotificationHandler") orelse return false;
@@ -4669,6 +6493,7 @@ export fn setNotificationHandler(handler: ?WebviewPostMessageHandler) bool {
 }
 
 export fn showNotificationWithOptions(json: [*:0]const u8) bool {
+    clearLastError();
     const ShowFn = *const fn ([*:0]const u8) callconv(.c) bool;
     const show = lookupOptionalNativeSymbol(ShowFn, "showNotificationWithOptions") orelse return false;
     return show(json);
@@ -4728,6 +6553,697 @@ export fn isDockIconVisible() bool {
     return is_dock_icon_visible();
 }
 
+const view_output = @import("webview_output.zig");
+var webview_outputs: view_output.Registry = .{};
+
+fn detachUnusedWebviewEvents() void {
+    if (webview_outputs.count == 0 and policy_count == 0 and webview_resources.scopes.count() == 0 and webview_wake == null) {
+        if (webview_event_setter) |detach| detach(null);
+        webview_event_setter = null;
+    }
+}
+
+export fn electrobunWebviewOutputCapabilities(id: u32, out: ?*u32) api.Status {
+    const flags = out orelse return .invalid_argument;
+    flags.* = 0;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    const backend = view_output.Backend.load(lookupOptionalNativeSymbol) orelse return .unavailable;
+    return outputCapabilities(backend, id, flags);
+}
+
+fn outputCapabilities(backend: view_output.Backend, id: u32, flags: *u32) api.Status {
+    var supported: u32 = 0;
+    const status = windowStatus(backend.query(id, &supported));
+    if (status != .ok) return status;
+    flags.* = supported & 63;
+    return .ok;
+}
+
+export fn electrobunStartWebviewOutput(id: u32, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startWebviewOutput(id, null, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .token = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunStartWebviewOutputWithWake(id: u32, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startWebviewOutput(id, null, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .plain = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunGetWebviewOutputDocument(id: u32, out: ?*u64) api.Status {
+    return getWebviewOutputDocument(id, out, lookupOptionalNativeSymbol);
+}
+
+fn getWebviewOutputDocument(id: u32, out: ?*u64, comptime lookup: anytype) api.Status {
+    const document = out orelse return .invalid_argument;
+    document.* = 0;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    _ = view_output.Backend.load(lookup) orelse return .unavailable;
+    const backend = view_output.DocumentBackend.load(lookup) orelse return .unavailable;
+    var captured: u64 = 0;
+    const status = windowStatus(backend.capture(id, &captured));
+    if (status != .ok) return status;
+    if (captured == 0) return .failed;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    document.* = captured;
+    return .ok;
+}
+
+export fn electrobunStartWebviewOutputForDocument(id: u32, document: u64, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startWebviewOutput(id, document, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .token = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunStartWebviewOutputForDocumentWithWake(id: u32, document: u64, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startWebviewOutput(id, document, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .plain = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+fn startWebviewOutput(id: u32, document: ?u64, raw: u32, path: [*:0]const u8, json: [*:0]const u8, wake: ?view_output.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
+    const handle = out orelse return .invalid_argument;
+    handle.* = 0;
+    if (document == 0) return .invalid_argument;
+    const kind = std.enums.fromInt(view_output.Kind, raw) orelse return .invalid_argument;
+    const paths = @import("file_paths.zig");
+    const name = paths.bounded(path, paths.max_path) orelse return .invalid_argument;
+    if (!view_output.validPath(kind, name)) return .invalid_argument;
+    const settings = view_output.Settings.parse(json) catch return .invalid_argument;
+    if (settings != null and kind == .snapshot) return .invalid_argument;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    const backend = view_output.Backend.load(lookup) orelse return .unavailable;
+    const guarded = if (document != null) view_output.DocumentBackend.load(lookup) orelse return .unavailable else null;
+    var flags: u32 = 0;
+    const status = outputCapabilities(backend, id, &flags);
+    if (status != .ok) return status;
+    if (flags & raw == 0 or (settings != null and flags & (raw << 3) == 0)) return .unavailable;
+
+    const io = coreIo();
+    var target = if (kind != .print) view_output.Target.open(io, name) catch |err| return view_output.fileStatus(err) else null;
+    defer if (target) |dest| dest.close(io);
+    const token = blk: {
+        webview_registry_mutex.lockUncancelable(io);
+        defer webview_registry_mutex.unlock(io);
+        if (webview_outputs.closed) return .closed;
+        if (!webview_registry.contains(id)) return .invalid_handle;
+        const token = webview_outputs.reserve(id, kind, target, backend.cancel, wake) orelse return .would_block;
+        target = null;
+        if (webview_event_setter == null) {
+            webview_event_setter = backend.lifecycle;
+            backend.lifecycle(nativeWebviewLifecycle);
+        }
+        break :blk token;
+    };
+    const page = if (settings) |*value| value else null;
+    const accepted = windowStatus(if (guarded) |native|
+        native.start(id, document.?, raw, page, token, webviewOutputDone)
+    else
+        backend.start(id, raw, page, token, webviewOutputDone));
+    webview_registry_mutex.lockUncancelable(io);
+    const entry = webview_outputs.find(token) orelse {
+        webview_registry_mutex.unlock(io);
+        if (accepted == .ok) backend.cancel(token);
+        return .invalid_handle;
+    };
+    if (accepted != .ok) {
+        _ = webview_outputs.remove(io, token);
+        detachUnusedWebviewEvents();
+        webview_registry_mutex.unlock(io);
+        return accepted;
+    }
+    handle.* = token;
+    entry.published = true;
+    const result = entry.status;
+    const should_cancel = result == .cancelled and !entry.finishing;
+    webview_registry_mutex.unlock(io);
+    if (should_cancel) backend.cancel(token);
+    if (result != .would_block) notifyWebviewOutput(token);
+    return .ok;
+}
+
+fn notifyWebviewOutput(token: u64) void {
+    const io = coreIo();
+    webview_registry_mutex.lockUncancelable(io);
+    defer webview_registry_mutex.unlock(io);
+    const entry = webview_outputs.find(token) orelse return;
+    if (!entry.published) return;
+    const wake = entry.wake orelse return;
+    entry.wake = null;
+    entry.waking = std.Thread.getCurrentId();
+    webview_registry_mutex.unlock(io);
+    wake.dispatch(token);
+    webview_registry_mutex.lockUncancelable(io);
+    if (webview_outputs.find(token)) |live| live.waking = null;
+    webview_dispatch_complete.broadcast(io);
+}
+
+fn webviewOutputDone(token: u64, code: u32, bytes: ?[*]const u8, len: u32) callconv(.c) void {
+    const io = coreIo();
+    var status = switch (windowStatus(code)) {
+        .ok, .unavailable, .denied, .cancelled, .closed => |result| result,
+        else => api.Status.failed,
+    };
+    const kind, const target = blk: {
+        webview_registry_mutex.lockUncancelable(io);
+        defer webview_registry_mutex.unlock(io);
+        const entry = webview_outputs.find(token) orelse return;
+        if (entry.status != .would_block or entry.finishing) return;
+        entry.finishing = true;
+        const dest = entry.target;
+        entry.target = null;
+        break :blk .{ entry.kind, dest };
+    };
+    defer if (target) |dest| dest.close(io);
+    var file: ?std.Io.File.Atomic = null;
+    defer if (file) |*staged| staged.deinit(io);
+    if (status == .ok) {
+        if (target) |dest| {
+            file = dest.stage(io, kind, bytes, len) catch |err| blk: {
+                status = view_output.fileStatus(err);
+                break :blk null;
+            };
+        } else if (bytes != null or len != 0) status = .failed;
+    }
+    publishWebviewOutput(token, status, if (file) |*staged| staged else null);
+}
+
+fn publishWebviewOutput(token: u64, result: api.Status, file: ?*std.Io.File.Atomic) void {
+    const io = coreIo();
+    {
+        webview_registry_mutex.lockUncancelable(io);
+        defer webview_registry_mutex.unlock(io);
+        const entry = webview_outputs.find(token) orelse return;
+        if (entry.status != .would_block) return;
+        // Only the final no-replace operation races cancellation. Validation
+        // and all payload writes run outside the registry mutex.
+        entry.status = result;
+        if (file) |staged| staged.link(io) catch |err| {
+            entry.status = view_output.fileStatus(err);
+        };
+    }
+    notifyWebviewOutput(token);
+}
+
+export fn electrobunReadWebviewOutput(id: u32, token: u64) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const entry = webview_outputs.owned(id, token) orelse return .invalid_handle;
+    return entry.status;
+}
+
+fn cancelWebviewOutputLocked(entry: *view_output.Entry) ?view_output.Dismiss {
+    if (entry.status != .would_block) return null;
+    entry.status = .cancelled;
+    entry.clear(coreIo());
+    return if (entry.published) entry.dismiss() else null;
+}
+
+fn dismissWebviewOutput(dismiss: view_output.Dismiss) void {
+    dismiss.run();
+    notifyWebviewOutput(dismiss.token);
+}
+
+export fn electrobunCancelWebviewOutput(id: u32, token: u64) api.Status {
+    const dismiss = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const entry = webview_outputs.owned(id, token) orelse return .invalid_handle;
+        break :blk cancelWebviewOutputLocked(entry);
+    };
+    if (dismiss) |d| dismissWebviewOutput(d);
+    return .ok;
+}
+
+fn removeWebviewOutputLocked(token: u64) ?view_output.Dismiss {
+    const io = coreIo();
+    while (webview_outputs.find(token)) |entry| {
+        if (entry.waking == null or entry.waking == std.Thread.getCurrentId()) break;
+        webview_dispatch_complete.waitUncancelable(io, &webview_registry_mutex);
+    }
+    const dismiss = webview_outputs.remove(io, token);
+    detachUnusedWebviewEvents();
+    return dismiss;
+}
+
+export fn electrobunReleaseWebviewOutput(id: u32, token: u64) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const entry = webview_outputs.owned(id, token) orelse return .invalid_handle;
+    if (entry.status == .would_block) return .would_block;
+    _ = removeWebviewOutputLocked(token);
+    return .ok;
+}
+
+fn shutdownWebviewOutputs() void {
+    var pending: [view_output.limit]view_output.Dismiss = undefined;
+    var count: usize = 0;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    webview_outputs.closed = true;
+    for (&webview_outputs.entries) |*slot| {
+        const entry = slot.* orelse continue;
+        if (removeWebviewOutputLocked(entry.token)) |d| {
+            pending[count] = d;
+            count += 1;
+        }
+    }
+    webview_registry_mutex.unlock(coreIo());
+    for (pending[0..count]) |d| d.run();
+}
+
+test "WebView output publishes only live documents into new private files and disarms callbacks" {
+    const t = std.testing;
+    const Mock = struct {
+        const pdf = "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        var sink: ?lifecycle.Native = null;
+        var flags: u32 = 7;
+        var inline_done = false;
+        var wakes: usize = 0;
+        var cancels: usize = 0;
+        var starts: usize = 0;
+        var document: u64 = 0xf123456789ab1234;
+        var loading = false;
+        var change_on_dispatch = false;
+        var legacy_only = true;
+        fn capture(_: u32, out: *u64) callconv(.c) u32 {
+            if (loading) return 8;
+            out.* = document;
+            return 0;
+        }
+        fn guarded(id: u32, expected: u64, kind: u32, settings: ?*const view_output.Settings, token: u64, done: view_output.Done) callconv(.c) u32 {
+            if (change_on_dispatch) document += 1;
+            if (loading or expected != document) return 3;
+            return start(id, kind, settings, token, done);
+        }
+        fn delayed(expected: u64, path: [*:0]const u8, token: *u64) api.Status {
+            return startWebviewOutput(63, expected, 2, path, "", .{ .token = wake }, token, lookup);
+        }
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeGetWebviewOutputDocument")) return capture;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeStartWebviewOutputForDocument")) return if (legacy_only) null else guarded;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeWebviewOutputCapabilities")) return query;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeStartWebviewOutput")) return start;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeCancelWebviewOutput")) return cancel;
+            if (comptime std.mem.eql(u8, name, "setWebviewLifecycleHandler")) return attach;
+            return null;
+        }
+        fn query(id: u32, out: *u32) callconv(.c) u32 {
+            if (lookupWebviewState(id) == null) return 6;
+            out.* = flags;
+            return 0;
+        }
+        fn attach(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn start(id: u32, kind: u32, _: ?*const view_output.Settings, token: u64, done: view_output.Done) callconv(.c) u32 {
+            if (lookupWebviewState(id) == null) return 6;
+            starts += 1;
+            if (inline_done) {
+                if (kind == 1) done(token, 0, null, 0) else done(token, 0, pdf, pdf.len);
+            }
+            return 0;
+        }
+        fn cancel(token: u64) callconv(.c) void {
+            cancels += 1;
+            webviewOutputDone(token, 3, null, 0);
+        }
+        fn wake(token: u64) callconv(.c) void {
+            std.debug.assert(electrobunReadWebviewOutput(63, token) != .would_block);
+            wakes += 1;
+        }
+        fn begin(path: [*:0]const u8, token: *u64) api.Status {
+            return startWebviewOutput(63, null, 2, path, "", .{ .token = wake }, token, lookup);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.fs.path.joinZ(t.allocator, &.{ root, "résumé.pdf" });
+    defer t.allocator.free(path);
+    var token: u64 = 0;
+    try webview_registry.put(63, std.mem.zeroes(WebviewState));
+    defer {
+        webviewRemove(63);
+        shutdownWebviewOutputs();
+        webview_outputs = .{};
+    }
+    const page =
+        \\{"width":612,"height":792,"marginTop":0,"marginRight":0,"marginBottom":0,"marginLeft":0}
+    ;
+    try t.expectEqual(api.Status.unavailable, startWebviewOutput(63, null, 2, path, page, null, &token, Mock.lookup));
+    try t.expectEqual(api.Status.invalid_argument, startWebviewOutput(63, null, 1, path, "", null, &token, Mock.lookup));
+    try t.expectEqual(0, Mock.starts);
+    Mock.inline_done = true;
+    try t.expectEqual(api.Status.ok, startWebviewOutput(63, null, 1, "", "", .{ .token = Mock.wake }, &token, Mock.lookup));
+    try t.expectEqual(1, Mock.wakes);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    Mock.inline_done = false;
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    var other: u64 = 0;
+    try t.expectEqual(api.Status.would_block, Mock.begin(path, &other));
+    try t.expectEqual(api.Status.invalid_handle, electrobunCancelWebviewOutput(64, token));
+    try t.expectEqual(api.Status.would_block, electrobunReleaseWebviewOutput(63, token));
+    Mock.sink.?(63, 6, "https://denied", 0, null);
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewOutput(63, token));
+    Mock.sink.?(63, 1, "https://app.test", 0, null);
+    try t.expectEqual(api.Status.cancelled, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunCancelWebviewOutput(63, token));
+    try t.expectEqual(1, Mock.cancels);
+    try t.expectEqual(2, Mock.wakes);
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    webviewOutputDone(token, 0, "corrupt", 7);
+    try t.expectEqual(api.Status.failed, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    try tmp.dir.writeFile(io, .{ .sub_path = "résumé.pdf", .data = "other process" });
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    try t.expectEqual(api.Status.denied, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    try t.expectEqual(api.Status.denied, Mock.begin(path, &token));
+    const previous = try tmp.dir.readFileAlloc(io, "résumé.pdf", t.allocator, .limited(512));
+    defer t.allocator.free(previous);
+    try t.expectEqualStrings("other process", previous);
+    try tmp.dir.deleteFile(io, "résumé.pdf");
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    webviewOutputDone(token, 3, null, 0);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    const result = try tmp.dir.readFileAlloc(io, "résumé.pdf", t.allocator, .limited(512));
+    defer t.allocator.free(result);
+    try t.expectEqualStrings(Mock.pdf, result);
+    try t.expectEqual(5, Mock.wakes);
+    try tmp.dir.deleteFile(io, "résumé.pdf");
+    // Simulate cancellation while the renderer worker is writing: the file
+    // has been staged but no public destination was created.
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    {
+        const job = webview_outputs.find(token).?;
+        job.finishing = true;
+        const dest = job.target.?;
+        job.target = null;
+        defer dest.close(coreIo());
+        var staged = try dest.stage(coreIo(), .pdf, Mock.pdf, Mock.pdf.len);
+        defer staged.deinit(coreIo());
+        try t.expectEqual(api.Status.ok, electrobunCancelWebviewOutput(63, token));
+        publishWebviewOutput(token, .ok, &staged);
+        try t.expectEqual(api.Status.cancelled, electrobunReadWebviewOutput(63, token));
+        try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    }
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    webviewRemove(63);
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(3, Mock.cancels);
+    try t.expectEqual(6, Mock.wakes);
+    try t.expect(Mock.sink == null);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+
+    // Capture before the modal prompt. A missing guarded start must never
+    // downgrade to an unguarded start, even if the native capture exists.
+    var ticket: u64 = 1;
+    try t.expectEqual(api.Status.invalid_handle, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(0, ticket);
+    try webview_registry.put(63, std.mem.zeroes(WebviewState));
+    const previous_starts = Mock.starts;
+    try t.expectEqual(api.Status.unavailable, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(api.Status.unavailable, Mock.delayed(1, path, &token));
+    try t.expectEqual(api.Status.invalid_argument, Mock.delayed(0, path, &token));
+    Mock.legacy_only = false;
+    Mock.loading = true;
+    try t.expectEqual(api.Status.would_block, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(0, ticket);
+    Mock.loading = false;
+    try t.expectEqual(api.Status.ok, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(Mock.document, ticket);
+    // Same URL reload, after Core has dispatched the request to the UI.
+    Mock.change_on_dispatch = true;
+    try t.expectEqual(api.Status.cancelled, Mock.delayed(ticket, path, &token));
+    Mock.change_on_dispatch = false;
+    try t.expectEqual(api.Status.cancelled, Mock.delayed(ticket, path, &token));
+    try t.expectEqual(0, token);
+    try t.expectEqual(previous_starts, Mock.starts);
+    try t.expectEqual(6, Mock.wakes);
+    try t.expect(Mock.sink == null);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+    Mock.inline_done = true;
+    try t.expectEqual(api.Status.ok, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(api.Status.ok, Mock.delayed(ticket, path, &token));
+    try t.expectEqual(7, Mock.wakes);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+}
+
+const save_as = @import("save_as.zig");
+var save_dialogs: save_as.Registry = .{};
+
+export fn electrobunSaveAs(owner: u32, folder: ?[*:0]const u8, filename: ?[*:0]const u8, extensions: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startSaveAs(owner, folder orelse "", filename orelse "", extensions orelse "", if (wake) |call| .{ .token = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunSaveAsWithWake(owner: u32, folder: ?[*:0]const u8, filename: ?[*:0]const u8, extensions: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startSaveAs(owner, folder orelse "", filename orelse "", extensions orelse "", if (wake) |call| .{ .plain = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+fn startSaveAs(owner: u32, folder: [*:0]const u8, filename: [*:0]const u8, extensions: [*:0]const u8, wake: ?save_as.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
+    const handle = out orelse return .invalid_argument;
+    handle.* = 0;
+    if (!save_as.valid(folder, filename, extensions)) return .invalid_argument;
+    if (owner == 0) return .invalid_handle;
+    const start = lookup(save_as.Start, "electrobunNativeSaveAs") orelse return .unavailable;
+    const cancel = lookup(save_as.Cancel, "electrobunNativeCancelSaveAs") orelse return .unavailable;
+    const io = coreIo();
+    const window, const token = blk: {
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        if (save_dialogs.closed) return .closed;
+        const state = window_registry.get(owner) orelse return .invalid_handle;
+        const ptr = state.ptr orelse return .invalid_handle;
+        const id = save_dialogs.reserve(owner, cancel, wake) orelse return .would_block;
+        break :blk .{ ptr, id };
+    };
+
+    // Native code may complete inline or close the owner before returning.
+    const result = windowStatus(start(window, owner, folder, filename, extensions, token, saveAsDone));
+    window_registry_mutex.lockUncancelable(io);
+    const entry = save_dialogs.find(token) orelse {
+        window_registry_mutex.unlock(io);
+        if (result == .ok) cancel(token);
+        return .invalid_handle;
+    };
+    if (result != .ok) {
+        _ = save_dialogs.remove(owner);
+        window_registry_mutex.unlock(io);
+        return result;
+    }
+    handle.* = token;
+    entry.published = true;
+    const notify = if (entry.status != .would_block) wake else null;
+    window_registry_mutex.unlock(io);
+    if (notify) |dispatch| dispatch.dispatch(token);
+    return .ok;
+}
+
+fn saveAsDone(token: u64, code: u32, path: ?[*:0]const u8) callconv(.c) void {
+    const io = coreIo();
+    window_registry_mutex.lockUncancelable(io);
+    const notify = if (save_dialogs.find(token)) |entry| entry.complete(code, path) else null;
+    window_registry_mutex.unlock(io);
+    if (notify) |dispatch| dispatch.dispatch(token);
+}
+
+export fn electrobunReadSaveAs(owner: u32, token: u64, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (dst == null and capacity != 0) return .invalid_argument;
+    const io = coreIo();
+    window_registry_mutex.lockUncancelable(io);
+    defer window_registry_mutex.unlock(io);
+    const entry = save_dialogs.owned(owner, token) orelse return .invalid_handle;
+    return entry.read(dst, capacity, length);
+}
+
+export fn electrobunCancelSaveAs(owner: u32, token: u64) api.Status {
+    const io = coreIo();
+    const dismiss, const notify = blk: {
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        const entry = save_dialogs.owned(owner, token) orelse return .invalid_handle;
+        if (entry.status != .would_block) return .ok;
+        entry.status = .cancelled;
+        break :blk .{ entry.dismiss(), entry.wake };
+    };
+    dismiss.run();
+    if (notify) |dispatch| dispatch.dispatch(token);
+    return .ok;
+}
+
+export fn electrobunReleaseSaveAs(owner: u32, token: u64) api.Status {
+    const io = coreIo();
+    window_registry_mutex.lockUncancelable(io);
+    defer window_registry_mutex.unlock(io);
+    const entry = save_dialogs.owned(owner, token) orelse return .invalid_handle;
+    if (entry.status == .would_block) return .would_block;
+    _ = save_dialogs.remove(owner);
+    return .ok;
+}
+
+fn shutdownSaveAs() void {
+    const io = coreIo();
+    var pending: [save_as.limit]save_as.Dismiss = undefined;
+    var count: usize = 0;
+    window_registry_mutex.lockUncancelable(io);
+    save_dialogs.closed = true;
+    for (&save_dialogs.entries) |*slot| {
+        const entry = slot.* orelse continue;
+        if (save_dialogs.remove(entry.owner)) |dismiss| {
+            pending[count] = dismiss;
+            count += 1;
+        }
+    }
+    window_registry_mutex.unlock(io);
+    for (pending[0..count]) |dismiss| dismiss.run();
+}
+
+test "Save As publishes once, owns results and dismisses on teardown" {
+    const Mock = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\folder\\résumé.txt" else "/folder/résumé.txt";
+        var token: u64 = 0;
+        var notifications: usize = 0;
+        var dismissals: usize = 0;
+        var response: u32 = 0;
+        var complete_inline = false;
+        var close_inline = false;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeSaveAs")) return start;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeCancelSaveAs")) return cancel;
+            return null;
+        }
+        fn start(ptr: WindowPtr, id: u32, _: [*:0]const u8, _: [*:0]const u8, _: [*:0]const u8, handle: u64, done: save_as.Done) callconv(.c) u32 {
+            std.debug.assert(getWindowPointer(id) == ptr);
+            if (complete_inline) {
+                var bytes = path.*;
+                done(handle, 0, &bytes);
+                @memset(&bytes, 'x');
+            }
+            if (close_inline) windowCloseTrampoline(id);
+            return response;
+        }
+        fn cancel(handle: u64) callconv(.c) void {
+            dismissals += 1;
+            saveAsDone(handle, 0, path); // reentrant late completion
+        }
+        fn wake(handle: u64) callconv(.c) void {
+            std.debug.assert(handle == token);
+            var len: u32 = 0;
+            std.debug.assert(electrobunReadSaveAs(1, handle, null, 0, &len) != .would_block);
+            notifications += 1;
+        }
+        fn request() api.Status {
+            return startSaveAs(1, "", "name.txt", "txt", .{ .token = wake }, &token, lookup);
+        }
+    };
+    const t = std.testing;
+    const previous = window_registry;
+    window_registry = .init(t.allocator);
+    defer {
+        shutdownSaveAs();
+        save_dialogs = .{};
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    var id: u8 = 0;
+    var state = std.mem.zeroes(WindowState);
+    state.ptr = &id;
+    try t.expectEqual(.invalid_handle, Mock.request());
+    try window_registry.put(1, state);
+    Mock.response = 8;
+    try t.expectEqual(.would_block, Mock.request());
+    try t.expectEqual(0, Mock.token);
+    Mock.response = 0;
+    Mock.complete_inline = true;
+    try t.expectEqual(.ok, Mock.request());
+    try t.expectEqual(1, Mock.notifications);
+    const first = Mock.token;
+    var len: u32 = 42;
+    try t.expectEqual(.invalid_handle, electrobunReadSaveAs(2, first, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(.invalid_handle, electrobunCancelSaveAs(2, first));
+    try t.expectEqual(.invalid_handle, electrobunReleaseSaveAs(2, first));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, first));
+    try t.expectEqual(.buffer_too_small, electrobunReadSaveAs(1, first, null, 0, &len));
+    try t.expectEqual(Mock.path.len, len);
+    var buffer: [Mock.path.len]u8 = undefined;
+    try t.expectEqual(.ok, electrobunReadSaveAs(1, first, &buffer, buffer.len, &len));
+    try t.expectEqualStrings(Mock.path, &buffer);
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, first));
+    try t.expectEqual(.invalid_handle, electrobunReleaseSaveAs(1, first));
+    Mock.complete_inline = false;
+    try t.expectEqual(.ok, Mock.request());
+    const second = Mock.token;
+    try t.expect(first != second);
+    var other: u64 = 1;
+    try t.expectEqual(.would_block, startSaveAs(1, "", "", "", null, &other, Mock.lookup));
+    try t.expectEqual(0, other);
+    saveAsDone(first, 3, null);
+    try t.expectEqual(.would_block, electrobunReadSaveAs(1, second, null, 0, &len));
+    try t.expectEqual(.would_block, electrobunReleaseSaveAs(1, second));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, second));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, second));
+    try t.expectEqual(.cancelled, electrobunReadSaveAs(1, second, null, 0, &len));
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, second));
+    try t.expectEqual(2, Mock.notifications);
+    try t.expectEqual(1, Mock.dismissals);
+    try t.expectEqual(.ok, Mock.request());
+    saveAsDone(Mock.token, 0, "relative");
+    try t.expectEqual(.failed, electrobunReadSaveAs(1, Mock.token, null, 0, &len));
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, Mock.token));
+    try t.expectEqual(.ok, Mock.request());
+    windowCloseTrampoline(1);
+    try t.expectEqual(.invalid_handle, electrobunReadSaveAs(1, Mock.token, null, 0, &len));
+    try t.expectEqual(2, Mock.dismissals);
+    try window_registry.put(1, state);
+    Mock.close_inline = true;
+    try t.expectEqual(.invalid_handle, Mock.request());
+    try t.expectEqual(0, Mock.token);
+    try t.expectEqual(3, Mock.dismissals);
+    try window_registry.put(1, state);
+    Mock.close_inline = false;
+    const Plain = struct {
+        var count: u32 = 0;
+        fn ready() callconv(.c) void {
+            count += 1;
+        }
+    };
+    try t.expectEqual(.ok, startSaveAs(1, "", "name.txt", "txt", .{ .plain = Plain.ready }, &Mock.token, Mock.lookup));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, Mock.token));
+    try t.expectEqual(1, Plain.count);
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, Mock.token));
+    const Race = struct {
+        fn finish(handle: u64) void {
+            saveAsDone(handle, 0, Mock.path);
+        }
+    };
+    for (0..32) |_| {
+        const before = Mock.notifications;
+        try t.expectEqual(.ok, Mock.request());
+        const worker = try std.Thread.spawn(.{}, Race.finish, .{Mock.token});
+        const cancelled = electrobunCancelSaveAs(1, Mock.token);
+        worker.join();
+        try t.expectEqual(.ok, cancelled);
+        try t.expectEqual(before + 1, Mock.notifications);
+        const status = electrobunReadSaveAs(1, Mock.token, &buffer, buffer.len, &len);
+        try t.expect(status == .ok or status == .cancelled);
+        try t.expectEqual(.ok, electrobunReleaseSaveAs(1, Mock.token));
+    }
+    const before_shutdown = Mock.dismissals;
+    try t.expectEqual(.ok, Mock.request());
+    shutdownSaveAs();
+    try t.expectEqual(before_shutdown + 1, Mock.dismissals);
+    try t.expectEqual(35, Mock.notifications);
+    try t.expectEqual(.closed, Mock.request());
+}
+
 export fn openFileDialog(
     starting_folder: [*:0]const u8,
     allowed_file_types: [*:0]const u8,
@@ -4769,26 +7285,112 @@ export fn showMessageBox(
     return show_message_box(box_type, title, message, detail, buttons, default_id, cancel_id);
 }
 
+const native_image = @import("native_image.zig");
+var images: native_image.Store = .{ .gpa = allocator, .io = coreIo };
+
+// Codec calls may come from workers. Only use the wrapper already published
+// by the desktop host, never initialize platform UI machinery on a worker.
+fn imageSymbol(comptime T: type, comptime name: [:0]const u8) ?T {
+    if (!native_wrapper_loaded.load(.acquire)) return null;
+    return native_wrapper_state.lib.lookup(T, name);
+}
+
+export fn electrobunImageCreate(rgba: ?[*]const u8, len: u32, w: u32, h: u32, scale: u32, out: ?*u32) api.Status {
+    return images.create(rgba, len, w, h, scale, out);
+}
+
+export fn electrobunImageDecode(data: ?[*]const u8, len: u32, edge: u32, scale: u32, out: ?*u32) api.Status {
+    return images.decode(data, len, edge, scale, out, imageSymbol(native_image.Decode, "electrobunNativeImageDecode"));
+}
+
+export fn electrobunImageInfo(id: u32, out: ?*[3]u32) api.Status {
+    return images.info(id, out);
+}
+
+export fn electrobunImageTransform(id: u32, op: u32, x: u32, y: u32, w: u32, h: u32, out: ?*u32) api.Status {
+    return images.transform(id, op, x, y, w, h, out);
+}
+
+export fn electrobunImageCopy(id: u32, format: u32, quality: u32, dst: ?[*]u8, capacity: u32, used: ?*u32) api.Status {
+    const encode = if (format == 1) null else imageSymbol(native_image.Encode, "electrobunNativeImageEncode");
+    return images.copy(id, format, quality, dst, capacity, used, encode);
+}
+
+export fn electrobunImageCopyTo(id: u32, format: u32, quality: u32, context: ?*anyopaque, sink: ?native_image.Sink) api.Status {
+    const encode = if (format == 1) null else imageSymbol(native_image.Encode, "electrobunNativeImageEncode");
+    return images.copyTo(id, format, quality, context, sink, encode);
+}
+
+export fn electrobunImageRelease(id: u32) api.Status {
+    return images.release(id);
+}
+
+export fn electrobunWriteClipboardImage(id: u32) api.Status {
+    return images.writeClipboard(id, imageSymbol(native_image.Encode, "electrobunNativeImageEncode"), imageSymbol);
+}
+
+export fn electrobunSetTrayNativeImage(tray_id: u32, id: u32) api.Status {
+    const tray = tray_registry.getPtr(tray_id) orelse return .invalid_handle;
+    return setTrayNativeImage(tray, id, imageSymbol(native_image.Tray, "electrobunNativeSetTrayImage"));
+}
+
+fn setTrayNativeImage(state: *TrayState, id: u32, native: ?native_image.Tray) api.Status {
+    const image = images.pin(id) orelse return .invalid_handle;
+    const status: api.Status = if (native) |call|
+        if (state.ptr) |ptr| image.apply(ptr, state.is_template, call) else .ok
+    else
+        .unavailable;
+    if (status != .ok) {
+        images.drop(image);
+        return status;
+    }
+    if (state.native_image) |previous| images.drop(previous);
+    state.native_image = image;
+    return .ok;
+}
+
+const clipboard = @import("clipboard.zig");
+
+export fn electrobunWriteClipboard(text: ?[*:0]const u8, html: ?[*:0]const u8, png: ?[*]const u8, png_length: u32, files: ?file_drag.PathList, file_count: u32) api.Status {
+    return clipboard.write(text, html, png, png_length, files, file_count, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunReadClipboard(format: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return clipboard.read(allocator, format, dst, capacity, out_length, lookupOptionalNativeSymbol);
+}
+
 export fn clipboardReadText() ?[*:0]const u8 {
+    clearLastError();
     const ClipboardReadTextFn = *const fn () callconv(.c) ?[*:0]const u8;
     const clipboard_read_text = lookupNativeSymbol(ClipboardReadTextFn, "clipboardReadText") orelse return null;
     return clipboard_read_text();
 }
 
 export fn clipboardWriteText(text: [*:0]const u8) void {
+    clearLastError();
     const ClipboardWriteTextFn = *const fn ([*:0]const u8) callconv(.c) void;
     const clipboard_write_text = lookupNativeSymbol(ClipboardWriteTextFn, "clipboardWriteText") orelse return;
     clipboard_write_text(text);
 }
 
 export fn clipboardReadImage(out_size: *u64) ?*const anyopaque {
+    clearLastError();
     const ClipboardReadImageFn = *const fn (*u64) callconv(.c) ?*const anyopaque;
     const clipboard_read_image = lookupNativeSymbol(ClipboardReadImageFn, "clipboardReadImage") orelse return null;
     return clipboard_read_image(out_size);
 }
 
+// The wrapper that allocated clipboardReadImage's result must release it.
+// Cleanup deliberately preserves the caller's pending operation error.
+export fn clipboardFreeImage(data: ?*const anyopaque) void {
+    const ptr = data orelse return;
+    const release = lookupOptionalNativeSymbol(*const fn (*const anyopaque) callconv(.c) void, "clipboardFreeImage") orelse return;
+    release(ptr);
+}
+
 // Keep ownership within the allocating wrapper, including Windows static CRT builds.
 export fn clipboardCopyPNG(dest: ?[*]u8, capacity: usize) usize {
+    clearLastError();
     const release = lookupOptionalNativeSymbol(*const fn (*const anyopaque) callconv(.c) void, "clipboardFreeImage") orelse return 0;
     var size: u64 = 0;
     const ptr = clipboardReadImage(&size) orelse return 0;
@@ -4804,18 +7406,21 @@ export fn clipboardCopyPNG(dest: ?[*]u8, capacity: usize) usize {
 }
 
 export fn clipboardWriteImage(data: ?*const anyopaque, size: u64) void {
+    clearLastError();
     const ClipboardWriteImageFn = *const fn (?*const anyopaque, u64) callconv(.c) void;
     const clipboard_write_image = lookupNativeSymbol(ClipboardWriteImageFn, "clipboardWriteImage") orelse return;
     clipboard_write_image(data, size);
 }
 
 export fn clipboardClear() void {
+    clearLastError();
     const ClipboardClearFn = *const fn () callconv(.c) void;
     const clipboard_clear = lookupNativeSymbol(ClipboardClearFn, "clipboardClear") orelse return;
     clipboard_clear();
 }
 
 export fn clipboardAvailableFormats() ?[*:0]const u8 {
+    clearLastError();
     const ClipboardAvailableFormatsFn = *const fn () callconv(.c) ?[*:0]const u8;
     const clipboard_available_formats = lookupNativeSymbol(
         ClipboardAvailableFormatsFn,
@@ -4824,19 +7429,296 @@ export fn clipboardAvailableFormats() ?[*:0]const u8 {
     return clipboard_available_formats();
 }
 
+const power = @import("power.zig");
+var sleep_inhibitors: power.Inhibitors = .{};
+
+export fn electrobunGetPowerState(available: ?*u32, flags: ?*u32, percent: ?*u32) api.Status {
+    if (available == null or flags == null or percent == null) return .invalid_argument;
+    const get = lookupOptionalNativeSymbol(power.Getter, "getPowerState");
+    return power.get(get, available.?, flags.?, percent.?);
+}
+
+export fn electrobunSetPowerEventHandler(handler: ?power.Handler) api.Status {
+    if (handler == null and !power.active()) return .ok;
+    const set = lookupOptionalNativeSymbol(power.Setter, "setPowerEventHandler") orelse return .unavailable;
+    return power.set(set, handler);
+}
+
+export fn electrobunAcquireSleepInhibitor(kind: u32, reason: ?[*:0]const u8, out_token: ?*u64) api.Status {
+    return acquireSleepInhibitor(&sleep_inhibitors, kind, reason, out_token, lookupOptionalNativeSymbol);
+}
+
+fn acquireSleepInhibitor(registry: *power.Inhibitors, kind: u32, reason: ?[*:0]const u8, out_token: ?*u64, comptime lookup: anytype) api.Status {
+    const out = out_token orelse return .invalid_argument;
+    out.* = 0;
+    const text = reason orelse return .invalid_argument;
+    if (!power.validRequest(kind, text)) return .invalid_argument;
+    const end = lookup(power.Release, "releaseSleepInhibitor") orelse return .unavailable;
+    const begin = lookup(power.Acquire, "acquireSleepInhibitor") orelse return .unavailable;
+    return registry.acquire(coreIo(), begin, end, kind, text, out);
+}
+
+export fn electrobunReleaseSleepInhibitor(token: u64) api.Status {
+    return sleep_inhibitors.release(coreIo(), token);
+}
+
+export fn electrobunReleaseAllSleepInhibitors() api.Status {
+    return sleep_inhibitors.releaseAll(coreIo(), false);
+}
+
+fn shutdownPower() void {
+    _ = electrobunSetPowerEventHandler(null);
+    _ = sleep_inhibitors.releaseAll(coreIo(), true);
+}
+
+test "power state and inhibitor requests require valid inputs and a release path" {
+    const Mock = struct {
+        var has_release = false;
+        var started: usize = 0;
+        var ended: u64 = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "acquireSleepInhibitor")) return begin;
+            if (comptime std.mem.eql(u8, name, "releaseSleepInhibitor")) return if (has_release) end else null;
+            return null;
+        }
+        fn begin(_: u32, _: [*:0]const u8, out: *u64) callconv(.c) u32 {
+            started += 1;
+            out.* = 123;
+            return 0;
+        }
+        fn end(handle: u64) callconv(.c) u32 {
+            ended = handle;
+            return 0;
+        }
+    };
+    var registry: power.Inhibitors = .{};
+    var field: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunGetPowerState(&field, null, &field));
+    try std.testing.expectEqual(.ok, electrobunSetPowerEventHandler(null));
+    var token: u64 = 1;
+    try std.testing.expectEqual(.invalid_argument, acquireSleepInhibitor(&registry, 1, "ok", null, Mock.lookup));
+    try std.testing.expectEqual(.invalid_argument, acquireSleepInhibitor(&registry, 3, "unknown", &token, Mock.lookup));
+    const long: [256:0]u8 = @splat('a');
+    for ([_]?[*:0]const u8{ null, "", "\xff", &long }) |reason| {
+        try std.testing.expectEqual(.invalid_argument, acquireSleepInhibitor(&registry, 2, reason, &token, Mock.lookup));
+        try std.testing.expectEqual(0, token);
+    }
+    try std.testing.expectEqual(.unavailable, acquireSleepInhibitor(&registry, 1, "ok", &token, Mock.lookup));
+    try std.testing.expectEqual(0, Mock.started);
+    Mock.has_release = true;
+    try std.testing.expectEqual(.ok, acquireSleepInhibitor(&registry, 1, "ok", &token, Mock.lookup));
+    try std.testing.expectEqual(.ok, registry.release(coreIo(), token));
+    try std.testing.expectEqual(123, Mock.ended);
+}
+
+const appearance = @import("system_appearance.zig");
+
+export fn electrobunGetSystemAppearance(available: ?*u32, flags: ?*u32, accent: ?*u32) api.Status {
+    if (available == null or flags == null or accent == null) return .invalid_argument;
+    const get = lookupOptionalNativeSymbol(appearance.Getter, "getSystemAppearance");
+    return appearance.get(get, available.?, flags.?, accent.?);
+}
+
+export fn electrobunSetSystemAppearanceChangeHandler(handler: ?appearance.Handler) api.Status {
+    if (handler == null and !appearance.active()) return .ok;
+    const set = lookupOptionalNativeSymbol(appearance.Setter, "setSystemAppearanceChangeHandler") orelse return .unavailable;
+    return appearance.set(set, handler);
+}
+
+test "system appearance rejects missing outputs and no-op detach needs no native runtime" {
+    var out: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(null, &out, &out));
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(&out, null, &out));
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(&out, &out, null));
+    try std.testing.expectEqual(.ok, electrobunSetSystemAppearanceChangeHandler(null));
+}
+
+const display_geometry = @import("display_geometry.zig");
+const DisplayWake = *const fn () callconv(.c) void;
+const DisplaySetter = *const fn (?DisplayWake) callconv(.c) u32;
+const DisplayGetter = *const fn () callconv(.c) ?[*:0]const u8;
+const DisplayRelease = *const fn ([*:0]const u8) callconv(.c) void;
+
+// The native UI thread serializes replacement, dispatch and detach. Don't
+// hold a Core lock across synchronous UI dispatch or callback re-entry.
+var display_setter: std.atomic.Value(?DisplaySetter) = .init(null);
+
+export fn electrobunSetDisplayChangeHandler(handler: ?DisplayWake) api.Status {
+    const set = display_setter.load(.acquire) orelse blk: {
+        if (handler == null) return .ok;
+        const setter = lookupOptionalNativeSymbol(DisplaySetter, "setDisplayChangeHandler") orelse return .unavailable;
+        display_setter.store(setter, .release);
+        break :blk setter;
+    };
+    return switch (set(handler)) {
+        0 => .ok,
+        1 => .unavailable,
+        9 => .closed,
+        else => .failed,
+    };
+}
+
+fn copyDisplayJSON(get: DisplayGetter, release: DisplayRelease, dst: []u8, length: *u32) api.Status {
+    const text = get() orelse return .failed;
+    defer release(text);
+    const bytes = std.mem.span(text);
+    if (bytes.len == 0 or bytes.len > 1 << 20) return .failed;
+    length.* = @intCast(bytes.len);
+    if (dst.len < bytes.len) return .buffer_too_small;
+    @memcpy(dst[0..bytes.len], bytes);
+    return .ok;
+}
+
+/// Each call takes its own snapshot. A display change can increase the length
+/// between a probe and a retry. Release via the allocating library on all paths.
+export fn electrobunCopyDisplayJSON(primary_only: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (primary_only > 1 or (dst == null and capacity != 0)) return .invalid_argument;
+    const release = lookupOptionalNativeSymbol(DisplayRelease, "freeDisplayJSON") orelse return .unavailable;
+    const get = (if (primary_only == 1)
+        lookupOptionalNativeSymbol(DisplayGetter, "getPrimaryDisplay")
+    else
+        lookupOptionalNativeSymbol(DisplayGetter, "getAllDisplays")) orelse return .unavailable;
+    return copyDisplayJSON(get, release, if (dst) |buf| buf[0..capacity] else &.{}, length);
+}
+
+export fn electrobunBestDisplay(
+    displays: ?[*]const display_geometry.Display,
+    count: u32,
+    logical: ?*const display_geometry.Rect,
+    out_index: ?*u32,
+) api.Status {
+    const index = out_index orelse return .invalid_argument;
+    const rect = logical orelse return .invalid_argument;
+    if (!rect.valid()) return .invalid_argument;
+    if (count == 0) return .unavailable;
+    const items = displays orelse return .invalid_argument;
+    const best = display_geometry.bestDisplay(items[0..count], rect.*) orelse return .invalid_argument;
+    index.* = @intCast(best);
+    return .ok;
+}
+
+export fn electrobunLogicalToPhysical(
+    display: ?*const display_geometry.Display,
+    logical: ?*const display_geometry.Rect,
+    pixels: ?*display_geometry.Rect,
+) api.Status {
+    const output = pixels orelse return .invalid_argument;
+    if (display == null or logical == null) return .invalid_argument;
+    output.* = display_geometry.logicalToPhysical(display.?.*, logical.?.*) orelse return .invalid_argument;
+    return .ok;
+}
+
+export fn electrobunPhysicalToLogical(
+    display: ?*const display_geometry.Display,
+    pixels: ?*const display_geometry.Rect,
+    logical: ?*display_geometry.Rect,
+) api.Status {
+    const output = logical orelse return .invalid_argument;
+    if (display == null or pixels == null) return .invalid_argument;
+    output.* = display_geometry.physicalToLogical(display.?.*, pixels.?.*) orelse return .invalid_argument;
+    return .ok;
+}
+
+test "display callback detach is reentrant, optional and maps unknown statuses to failure" {
+    const Native = struct {
+        var callback: ?DisplayWake = null;
+        var status: u32 = 0;
+        fn set(handler: ?DisplayWake) callconv(.c) u32 {
+            if (status == 0) callback = handler;
+            return status;
+        }
+        fn detach() callconv(.c) void {
+            _ = electrobunSetDisplayChangeHandler(null);
+        }
+    };
+    const old = display_setter.swap(null, .acq_rel);
+    defer display_setter.store(old, .release);
+    try std.testing.expectEqual(.ok, electrobunSetDisplayChangeHandler(null));
+    display_setter.store(Native.set, .release);
+    try std.testing.expectEqual(.ok, electrobunSetDisplayChangeHandler(Native.detach));
+    Native.callback.?();
+    try std.testing.expect(Native.callback == null);
+    Native.status = 1;
+    try std.testing.expectEqual(.unavailable, electrobunSetDisplayChangeHandler(Native.detach));
+    Native.status = 9;
+    try std.testing.expectEqual(.closed, electrobunSetDisplayChangeHandler(Native.detach));
+    Native.status = 42;
+    try std.testing.expectEqual(.failed, electrobunSetDisplayChangeHandler(Native.detach));
+}
+
+test "display snapshots release native memory on probe, short buffer, copy and failure" {
+    const Native = struct {
+        var value: ?[*:0]const u8 = "[]";
+        var releases: u32 = 0;
+        fn get() callconv(.c) ?[*:0]const u8 {
+            return value;
+        }
+        fn release(ptr: [*:0]const u8) callconv(.c) void {
+            std.debug.assert(ptr == value.?);
+            releases += 1;
+        }
+    };
+    var dst: [16]u8 = @splat(0xff);
+    var len: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunCopyDisplayJSON(0, null, 1, &len));
+    try std.testing.expectEqual(.invalid_argument, electrobunCopyDisplayJSON(2, null, 0, &len));
+    try std.testing.expectEqual(.invalid_argument, electrobunCopyDisplayJSON(1, null, 0, null));
+    try std.testing.expectEqual(.buffer_too_small, copyDisplayJSON(Native.get, Native.release, &.{}, &len));
+    try std.testing.expectEqual(2, len);
+    Native.value = "[{\"id\":0}]";
+    try std.testing.expectEqual(.buffer_too_small, copyDisplayJSON(Native.get, Native.release, dst[0..len], &len));
+    try std.testing.expectEqual(0xff, dst[0]);
+    try std.testing.expectEqual(.ok, copyDisplayJSON(Native.get, Native.release, &dst, &len));
+    try std.testing.expectEqualStrings("[{\"id\":0}]", dst[0..len]);
+    try std.testing.expectEqual(0xff, dst[len]);
+    Native.value = "";
+    try std.testing.expectEqual(.failed, copyDisplayJSON(Native.get, Native.release, &dst, &len));
+    Native.value = null;
+    try std.testing.expectEqual(.failed, copyDisplayJSON(Native.get, Native.release, &dst, &len));
+    try std.testing.expectEqual(4, Native.releases);
+}
+
+test "display geometry ABI accepts packed doubles and preserves input on error" {
+    const t = std.testing;
+    const Rect = display_geometry.Rect;
+    const monitors = [_]f64{ 0, 0, 1280, 800, 1, 1, -1920, -500, 1920, 1080, 1.5, 0 };
+    const bounds = [_]f64{ -1900, -480, 20, 30 };
+    const input: *const Rect = @ptrCast(&bounds);
+    const display: *const display_geometry.Display = @ptrCast(&monitors[6]);
+    var index: u32 = 99;
+    try t.expectEqual(.unavailable, electrobunBestDisplay(null, 0, input, &index));
+    try t.expectEqual(.invalid_argument, electrobunBestDisplay(null, 1, input, &index));
+    try t.expectEqual(99, index);
+    try t.expectEqual(.ok, electrobunBestDisplay(@ptrCast(&monitors), 2, input, &index));
+    try t.expectEqual(1, index);
+    var output: Rect = undefined;
+    try t.expectEqual(.ok, electrobunLogicalToPhysical(display, input, &output));
+    try t.expectEqual(Rect{ .x = 30, .y = 30, .width = 30, .height = 45 }, output);
+    try t.expectEqual(.ok, electrobunPhysicalToLogical(display, &output, &output));
+    try t.expectEqual(input.*, output);
+    try t.expectEqual(.invalid_argument, electrobunLogicalToPhysical(null, input, &output));
+    try t.expectEqual(.invalid_argument, electrobunPhysicalToLogical(display, null, &output));
+    try t.expectEqual(input.*, output);
+}
+
 export fn getPrimaryDisplay() ?[*:0]const u8 {
+    clearLastError();
     const GetPrimaryDisplayFn = *const fn () callconv(.c) ?[*:0]const u8;
     const get_primary_display = lookupNativeSymbol(GetPrimaryDisplayFn, "getPrimaryDisplay") orelse return null;
     return get_primary_display();
 }
 
 export fn getAllDisplays() ?[*:0]const u8 {
+    clearLastError();
     const GetAllDisplaysFn = *const fn () callconv(.c) ?[*:0]const u8;
     const get_all_displays = lookupNativeSymbol(GetAllDisplaysFn, "getAllDisplays") orelse return null;
     return get_all_displays();
 }
 
 export fn getCursorScreenPoint() ?[*:0]const u8 {
+    clearLastError();
     const GetCursorScreenPointFn = *const fn () callconv(.c) ?[*:0]const u8;
     const get_cursor_screen_point = lookupNativeSymbol(
         GetCursorScreenPointFn,
@@ -4938,11 +7820,24 @@ export fn isGlobalShortcutRegistered(accelerator: [*:0]const u8) bool {
     return is_global_shortcut_registered(accelerator);
 }
 
+const session_network = @import("session_network.zig");
+var network_registry: session_network.Registry = .{};
+
+export fn electrobunConfigureSessionNetwork(partition: ?[*:0]const u8, config: ?[*:0]const u8) api.Status {
+    const install = lookupOptionalNativeSymbol(session_network.Install, "installSessionNetwork");
+    return network_registry.configure(coreIo(), allocator, partition, config, install);
+}
+
+export fn electrobunReadSessionNetwork(partition: ?[*:0]const u8, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return network_registry.read(coreIo(), partition, dst, capacity, out_length);
+}
+
 export fn sessionGetCookies(
     partition_identifier: [*:0]const u8,
     filter_json: [*:0]const u8,
 ) ?[*:0]const u8 {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return null;
     const SessionGetCookiesFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) ?[*:0]const u8;
     const session_get_cookies = lookupNativeSymbol(SessionGetCookiesFn, "sessionGetCookies") orelse return null;
     return session_get_cookies(partition_identifier, filter_json);
@@ -4953,6 +7848,7 @@ export fn sessionSetCookie(
     cookie_json: [*:0]const u8,
 ) bool {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return false;
     const SessionSetCookieFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const session_set_cookie = lookupNativeSymbol(SessionSetCookieFn, "sessionSetCookie") orelse return false;
     return session_set_cookie(partition_identifier, cookie_json);
@@ -4964,6 +7860,7 @@ export fn sessionRemoveCookie(
     cookie_name: [*:0]const u8,
 ) bool {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return false;
     const SessionRemoveCookieFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const session_remove_cookie = lookupNativeSymbol(SessionRemoveCookieFn, "sessionRemoveCookie") orelse return false;
     return session_remove_cookie(partition_identifier, url, cookie_name);
@@ -4971,6 +7868,7 @@ export fn sessionRemoveCookie(
 
 export fn sessionClearCookies(partition_identifier: [*:0]const u8) void {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return;
     const SessionClearCookiesFn = *const fn ([*:0]const u8) callconv(.c) void;
     const session_clear_cookies = lookupNativeSymbol(
         SessionClearCookiesFn,
@@ -4984,6 +7882,7 @@ export fn sessionClearStorageData(
     storage_types_json: [*:0]const u8,
 ) void {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return;
     const SessionClearStorageDataFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
     const session_clear_storage_data = lookupNativeSymbol(
         SessionClearStorageDataFn,
@@ -4992,11 +7891,195 @@ export fn sessionClearStorageData(
     session_clear_storage_data(partition_identifier, storage_types_json);
 }
 
+const instances = @import("single_instance.zig");
+const InstanceOwner = struct {
+    mutex: synchronization.Mutex = .init,
+    primary: ?*instances.Instance = null,
+    terminal: bool = false,
+
+    fn claim(self: *InstanceOwner, json: []const u8, primary: *u32) api.Status {
+        primary.* = 0;
+        if (json.len == 0 or json.len > launch.max_event) return .invalid_argument;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch return .invalid_argument;
+        if (value != .object) return .invalid_argument;
+        const identifier = value.object.get("identifier") orelse return .invalid_argument;
+        const channel = value.object.get("channel") orelse return .invalid_argument;
+        const profile = value.object.get("profile") orelse std.json.Value{ .string = "" };
+        const argv = value.object.get("argv") orelse return .invalid_argument;
+        if (identifier != .string or channel != .string or profile != .string or argv != .array or argv.array.items.len > 4096)
+            return .invalid_argument;
+        const args = a.alloc([]const u8, argv.array.items.len) catch return .failed;
+        for (argv.array.items, args) |arg, *out| {
+            if (arg != .string) return .invalid_argument;
+            out.* = arg.string;
+        }
+        const cwd = if (value.object.get("cwd")) |path| blk: {
+            if (path != .string) return .invalid_argument;
+            break :blk path.string;
+        } else originalLaunchDirectory(a) catch return .failed;
+        if (!std.fs.path.isAbsolute(cwd)) return .invalid_argument;
+
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (self.terminal) return .closed;
+        if (self.primary != null) return .invalid_argument;
+        const instance = allocator.create(instances.Instance) catch return .failed;
+        defer if (self.primary == null) allocator.destroy(instance);
+        const forwarded = instance.electWithInitial(allocator, coreIo(), .{
+            .identifier = identifier.string,
+            .channel = channel.string,
+            .profile = profile.string,
+        }, args, cwd, receiveInstance, isAssociation(args) and args.len > 2) catch |err| return switch (err) {
+            error.InvalidIdentity, error.InvalidArguments => .invalid_argument,
+            else => .failed,
+        };
+        if (forwarded) |status| return status;
+        self.primary = instance;
+        primary.* = 1;
+        return .ok;
+    }
+
+    fn stop(self: *InstanceOwner, terminal: bool) api.Status {
+        // Never join the calling listener. Its wake callback must post
+        // shutdown to the app thread, just like primary event handling.
+        if (in_instance_callback) return .would_block;
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (terminal) self.terminal = true;
+        if (self.primary) |instance| {
+            instance.stop();
+            allocator.destroy(instance);
+            self.primary = null;
+        }
+        return .ok;
+    }
+};
+
+const launch_cwd_key = "ELECTROBUN_LAUNCH_CWD";
+fn originalLaunchDirectory(a: std.mem.Allocator) ![]const u8 {
+    if (builtin.os.tag == .windows) {
+        if ((std.process.Environ{ .block = .global }).getAlloc(a, launch_cwd_key)) |path| return path else |_| {}
+    } else if (std.c.getenv(launch_cwd_key)) |path| {
+        return a.dupe(u8, std.mem.span(path));
+    }
+    return std.process.currentPathAlloc(coreIo(), a);
+}
+
+var instance_owner: InstanceOwner = .{};
+threadlocal var in_instance_callback = false;
+fn isAssociation(argv: []const []const u8) bool {
+    return (builtin.os.tag == .windows or builtin.os.tag == .linux) and launch.marked(argv);
+}
+
+fn receiveInstance(argv: []const []const u8, cwd: []const u8) api.Status {
+    in_instance_callback = true;
+    defer in_instance_callback = false;
+    if (isAssociation(argv) and argv.len > 2)
+        return launch_events.associations(coreIo(), argv[2..], builtin.os.tag == .windows);
+    return enqueueSecondInstance(if (isAssociation(argv)) &.{} else argv, cwd);
+}
+
+export fn electrobunClaimInstance(data: ?[*]const u8, len: u32, primary: ?*u32) api.Status {
+    const out = primary orelse return .invalid_argument;
+    out.* = 0;
+    if (data == null or len > launch.max_event) return .invalid_argument;
+    if (in_instance_callback) return .would_block;
+    return instance_owner.claim(data.?[0..len], out);
+}
+
+export fn electrobunReleaseInstance() api.Status {
+    return instance_owner.stop(false);
+}
+
+test "instance claims reject malformed inputs before opening a listener" {
+    var role: u32 = 42;
+    for ([_][]const u8{
+        "null",                                                       "{}",                                                                       "{\"identifier\":[],\"channel\":\"dev\",\"argv\":[]}",
+        "{\"identifier\":\"app\",\"channel\":\"dev\",\"argv\":[42]}", "{\"identifier\":\"app\",\"channel\":\"dev\",\"argv\":[],\"cwd\":\"../\"}",
+    }) |bad| {
+        try std.testing.expectEqual(.invalid_argument, electrobunClaimInstance(bad.ptr, @intCast(bad.len), &role));
+        try std.testing.expectEqual(0, role);
+    }
+    try std.testing.expectEqual(.invalid_argument, electrobunClaimInstance(null, 1, &role));
+    try std.testing.expectEqual(.ok, electrobunReleaseInstance());
+}
+
+var launch_events: launch.Queue = .{ .allocator = allocator };
+var launch_bridge_mutex: synchronization.Mutex = .init;
+var launch_bridge: enum { idle, attached, closed } = .idle;
+const NativeURLSetter = *const fn (?URLOpenHandler) callconv(.c) void;
+
+fn enqueueLaunchURL(url: []const u8) api.Status {
+    return launch_events.openURL(coreIo(), url);
+}
+
+fn enqueueSecondInstance(argv: []const []const u8, cwd: []const u8) api.Status {
+    return launch_events.secondInstance(coreIo(), argv, cwd);
+}
+
+fn nativeLaunchURL(url: [*:0]const u8) callconv(.c) void {
+    // AppKit has no backpressure channel. Never log URLs or OAuth payloads.
+    _ = enqueueLaunchURL(std.mem.span(url));
+}
+
+fn installLaunchBridge() api.Status {
+    // Windows and Linux use the launcher's association arguments. Their
+    // legacy native URL setters are stubs. AppKit buffers until registration.
+    if (builtin.os.tag != .macos) return .ok;
+    launch_bridge_mutex.lockUncancelable(coreIo());
+    defer launch_bridge_mutex.unlock(coreIo());
+    switch (launch_bridge) {
+        .closed => return .closed,
+        .attached => return .ok,
+        .idle => {},
+    }
+    const set = lookupNativeSymbol(NativeURLSetter, "setURLOpenHandler") orelse return .unavailable;
+    // Install before registering either consumer. The first native setter
+    // can synchronously deliver cold opens, which only append to our FIFO.
+    set(nativeLaunchURL);
+    launch_bridge = .attached;
+    return .ok;
+}
+
+fn shutdownLaunchEvents() void {
+    _ = instance_owner.stop(true);
+    launch_events.close(coreIo());
+    if (builtin.os.tag == .macos) {
+        launch_bridge_mutex.lockUncancelable(coreIo());
+        const attached = launch_bridge == .attached;
+        launch_bridge = .closed;
+        launch_bridge_mutex.unlock(coreIo());
+        if (attached) {
+            if (lookupOptionalNativeSymbol(NativeURLSetter, "setURLOpenHandler")) |set| set(null);
+        }
+    }
+}
+
+export fn electrobunSetLaunchWakeHandler(handler: ?launch.Wake) api.Status {
+    if (handler != null) {
+        const status = installLaunchBridge();
+        if (status != .ok) return status;
+    }
+    return launch_events.setWake(coreIo(), handler);
+}
+
+export fn electrobunReadLaunchEvent(bytes: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const len = out_length orelse return .invalid_argument;
+    if (bytes == null and capacity != 0) return .invalid_argument;
+    return launch_events.read(coreIo(), if (bytes) |data| data[0..capacity] else &.{}, len);
+}
+
 export fn setURLOpenHandler(handler: ?URLOpenHandler) void {
     clearLastError();
-    const SetURLOpenHandlerFn = *const fn (?URLOpenHandler) callconv(.c) void;
-    const set_url_open_handler = lookupNativeSymbol(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return;
-    set_url_open_handler(handler);
+    if (handler != null and installLaunchBridge() != .ok) {
+        setLastError("URL delivery unavailable", .{});
+        return;
+    }
+    if (launch_events.setLegacy(coreIo(), handler) != .ok)
+        setLastError("Launch queue closed", .{});
 }
 
 export fn setAppReopenHandler(handler: ?AppReopenHandler) void {
@@ -5025,13 +8108,221 @@ export fn setExitOnLastWindowClosed(enabled: bool) void {
     exit_on_last_window_closed = enabled;
 }
 
+// The package builder stages this library beside the executable only when
+// helpers are declared. Keep its code and all workers out of ordinary apps.
+// Publish the complete immutable table once. Never unload under an FFI call.
+const SidecarMethods = struct {
+    Start: *const @TypeOf(electrobunSidecarStart),
+    Read: *const @TypeOf(electrobunSidecarRead),
+    Ready: *const @TypeOf(electrobunSidecarReady),
+    Write: *const @TypeOf(electrobunSidecarWrite),
+    CloseInput: *const @TypeOf(electrobunSidecarCloseInput),
+    Wait: *const @TypeOf(electrobunSidecarWait),
+    Cancel: *const @TypeOf(electrobunSidecarCancel),
+    Release: *const @TypeOf(electrobunSidecarRelease),
+    Shutdown: *const @TypeOf(electrobunSidecarShutdown),
+};
+
+const SidecarLoader = struct {
+    mutex: synchronization.Mutex = .init,
+    closed: bool = false,
+    methods: SidecarMethods = undefined,
+    started: std.atomic.Value(bool) = .init(false),
+    ready: std.atomic.Value(bool) = .init(false),
+
+    fn get(self: *@This()) ?*const SidecarMethods {
+        return if (self.ready.load(.acquire)) &self.methods else null;
+    }
+
+    fn load(self: *@This()) api.Status {
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (self.closed) return .closed;
+        if (self.get() != null) return .ok;
+
+        const name = switch (builtin.os.tag) {
+            .windows => "ElectrobunSidecars.dll",
+            .macos => "libElectrobunSidecars.dylib",
+            else => "libElectrobunSidecars.so",
+        };
+        const exe = std.process.executablePathAlloc(coreIo(), allocator) catch return .failed;
+        defer allocator.free(exe);
+        const dir = std.fs.path.dirname(exe) orelse return .failed;
+        const path = std.fs.path.join(allocator, &.{ dir, name }) catch return .failed;
+        defer allocator.free(path);
+        var lib = CoreDynLib.open(path) catch return .unavailable;
+        const info = @typeInfo(SidecarMethods).@"struct";
+        inline for (info.field_names, info.field_types) |field, T| {
+            @field(self.methods, field) = lib.lookup(T, "electrobunSidecar" ++ field) orelse {
+                lib.close();
+                return .unavailable;
+            };
+        }
+        self.ready.store(true, .release);
+        return .ok;
+    }
+
+    fn shutdown(self: *@This(), grace_ms: u32) api.Status {
+        // Serialize with first launch and other exits. A racing force_exit
+        // must not terminate this process halfway through child cleanup.
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (self.closed) return .ok;
+        self.closed = true;
+        const methods = self.get() orelse return .ok;
+        return methods.Shutdown(grace_ms);
+    }
+};
+
+var sidecar_loader: SidecarLoader = .{};
+
+export fn electrobunSidecarStart(request: ?[*]const u8, len: u32, id: ?*u64) api.Status {
+    const out = id orelse return .invalid_argument;
+    out.* = 0;
+    if (request == null or len == 0 or len > 65536) return .invalid_argument;
+    const status = sidecar_loader.load();
+    if (status != .ok) return status;
+    const result = sidecar_loader.methods.Start(request, len, out);
+    if (result == .ok) sidecar_loader.started.store(true, .release);
+    return result;
+}
+
+export fn electrobunSidecarReady(id: u64, stream: u32) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Ready(id, stream);
+}
+
+export fn electrobunSidecarRead(id: u64, output: u32, dst: ?[*]u8, len: u32, used: ?*u32) api.Status {
+    const count = used orelse return .invalid_argument;
+    count.* = 0;
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Read(id, output, dst, len, count);
+}
+
+export fn electrobunSidecarWrite(id: u64, src: ?[*]const u8, len: u32, used: ?*u32) api.Status {
+    const count = used orelse return .invalid_argument;
+    count.* = 0;
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Write(id, src, len, count);
+}
+
+export fn electrobunSidecarWait(id: u64, timeout_ms: u32, kind: ?*u32, code: ?*u32) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Wait(id, timeout_ms, kind, code);
+}
+
+export fn electrobunSidecarCloseInput(id: u64) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.CloseInput(id);
+}
+
+export fn electrobunSidecarCancel(id: u64) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Cancel(id);
+}
+
+export fn electrobunSidecarRelease(id: u64) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Release(id);
+}
+
+export fn electrobunSidecarShutdown(grace_ms: u32) api.Status {
+    return sidecar_loader.shutdown(@min(grace_ms, 5000));
+}
+
+test "sidecar shutdown is terminal and never loads a helper library" {
+    var loader: SidecarLoader = .{};
+    try std.testing.expectEqual(api.Status.ok, loader.shutdown(5000));
+    try std.testing.expectEqual(api.Status.ok, loader.shutdown(0));
+    try std.testing.expectEqual(api.Status.closed, loader.load());
+    try std.testing.expect(loader.get() == null);
+}
+
+const RelaunchPhase = enum(u8) { idle, publishing, committed };
+var relaunch_phase: std.atomic.Value(RelaunchPhase) = .init(.idle);
+const RelaunchStop = *const fn () callconv(.c) void;
+
+/// Only the trusted main process may call this, after its normal quit veto
+/// checks. Failure does not begin teardown. Success takes the ordinary exit path.
+export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
+    if (json == null or len == 0 or len > relaunch.max_bytes) return .invalid_argument;
+    if (relaunch_phase.cmpxchgStrong(.idle, .publishing, .acq_rel, .acquire) != null) return .would_block;
+    defer _ = relaunch_phase.cmpxchgStrong(.publishing, .idle, .release, .monotonic);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ticket = if (builtin.os.tag == .windows)
+        (std.process.Environ{ .block = .global }).getAlloc(a, relaunch.key) catch return .unavailable
+    else
+        std.mem.span(std.c.getenv(relaunch.key) orelse return .unavailable);
+    if (!ensureNativeWrapperLoaded()) return .unavailable;
+    const stop = if (in_native_event_loop)
+        lookupNativeSymbol(RelaunchStop, "stopEventLoop") orelse return .unavailable
+    else
+        null;
+    relaunch.publish(a, coreIo(), ticket, json.?[0..len]) catch |err| return switch (err) {
+        error.InvalidTicket, error.NoMailbox => .unavailable,
+        error.OutOfMemory => .failed,
+        else => .invalid_argument,
+    };
+    if (stop != null) {
+        host_queue.shutdownWake(coreIo());
+        shutdownPower();
+        _ = setNotificationHandler(null);
+        _ = electrobunSetSystemAppearanceChangeHandler(null);
+        _ = electrobunSetDisplayChangeHandler(null);
+    }
+    return commitRelaunch(stop);
+}
+
+fn commitRelaunch(stop: ?RelaunchStop) api.Status {
+    relaunch_phase.store(.committed, .release);
+    if (stop) |stop_loop| {
+        // A desktop callback (notably Spark) must unwind so the loop can
+        // execute its queued stop. run_main_thread owns teardown and exit.
+        stop_loop();
+        return .ok;
+    }
+    quitGracefully(relaunch.exit_code, 5000);
+    return .failed;
+}
+
+test "desktop relaunch returns to the event loop with the reserved code and rejects reentry" {
+    const Loop = struct {
+        var code: c_int = 0;
+        var nested: api.Status = .ok;
+        fn stop() callconv(.c) void {
+            code = mainThreadExitCode(0);
+            nested = electrobunRelaunchApproved("[]", 2);
+        }
+    };
+    defer relaunch_phase.store(.idle, .release);
+    defer pending_graceful_exit_code.store(no_pending_exit_code, .release);
+    try std.testing.expectEqual(api.Status.ok, commitRelaunch(Loop.stop));
+    try std.testing.expectEqual(@as(c_int, relaunch.exit_code), Loop.code);
+    try std.testing.expectEqual(api.Status.would_block, Loop.nested);
+    pending_graceful_exit_code.store(1, .release);
+    try std.testing.expectEqual(@as(c_int, relaunch.exit_code), mainThreadExitCode(0));
+    try std.testing.expectEqual(@as(c_int, relaunch.exit_code), preserveRelaunchCode(3));
+}
+
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    host_queue.shutdownWake(coreIo());
+    shutdownPower();
+    shutdownFileDrags();
+    shutdownSaveAs();
+    shutdownWebviewOutputs();
+    shutdownWebviewEvents();
+    shutdownLaunchEvents();
+    _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
     updaterShutdown();
     insightsShutdown();
     clearLastError();
     pending_graceful_exit_code.store(code, .release);
     // Detach while the UI loop is still running; native registration is UI-owned.
     _ = setNotificationHandler(null);
+    _ = electrobunSetSystemAppearanceChangeHandler(null);
+    _ = electrobunSetDisplayChangeHandler(null);
 
     const StopEventLoopFn = *const fn () callconv(.c) void;
     const WaitForShutdownCompleteFn = *const fn (c_int) callconv(.c) void;
@@ -5047,11 +8338,17 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     clearPendingRuntimeCallbackPayloads();
 
     if (ensureNativeWrapperLoaded()) {
-        native_wrapper_state.force_exit(code);
+        native_wrapper_state.force_exit(preserveRelaunchCode(code));
     }
 }
 
 export fn stopEventLoop() void {
+    host_queue.shutdownWake(coreIo());
+    shutdownPower();
+    shutdownFileDrags();
+    shutdownSaveAs();
+    _ = electrobunSetSystemAppearanceChangeHandler(null);
+    _ = electrobunSetDisplayChangeHandler(null);
     clearLastError();
     const StopEventLoopFn = *const fn () callconv(.c) void;
     const stop_event_loop = lookupNativeSymbol(StopEventLoopFn, "stopEventLoop") orelse return;
@@ -5068,14 +8365,66 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
     wait_for_shutdown_complete(timeout_ms);
 }
 
+// The caller is already committed to forced process exit. A stuck event
+// loop can block UI-owned cancellation forever, so finish supervision
+// before dispatching any UI work. Keep ordinary teardown for apps that
+// have never successfully launched a helper.
+fn forceExitAfterSidecars(loader: *SidecarLoader, code: c_int, exit: ?ForceExitFn) bool {
+    _ = loader.shutdown(0);
+    if (!loader.started.load(.acquire)) return false;
+    const terminate = exit orelse return false;
+    terminate(preserveRelaunchCode(code));
+    return true;
+}
+
+test "forced exit joins sidecars before native termination and skips UI waits only after launch" {
+    const t = std.testing;
+    const Mock = struct {
+        var grace: ?u32 = null;
+        var calls: usize = 0;
+        var code: ?c_int = null;
+        fn shutdown(ms: u32) callconv(.c) api.Status {
+            calls += 1;
+            grace = ms;
+            return .ok;
+        }
+        fn terminate(value: c_int) callconv(.c) void {
+            if (grace != null) code = value;
+        }
+    };
+    var absent: SidecarLoader = .{};
+    try t.expect(!forceExitAfterSidecars(&absent, 7, Mock.terminate));
+    try t.expectEqual(api.Status.closed, absent.load());
+    try t.expect(Mock.code == null and Mock.grace == null);
+
+    var active: SidecarLoader = .{};
+    active.methods.Shutdown = Mock.shutdown;
+    active.ready.store(true, .release);
+    active.started.store(true, .release);
+    try t.expect(forceExitAfterSidecars(&active, 7, Mock.terminate));
+    try t.expectEqual(@as(?u32, 0), Mock.grace);
+    try t.expectEqual(@as(?c_int, 7), Mock.code);
+    try t.expectEqual(api.Status.ok, active.shutdown(500));
+    try t.expectEqual(@as(usize, 1), Mock.calls);
+}
+
 export fn forceExit(code: c_int) void {
+    const exit = if (native_wrapper_loaded.load(.acquire)) native_wrapper_state.force_exit else null;
+    if (forceExitAfterSidecars(&sidecar_loader, code, exit)) return;
+    host_queue.shutdownWake(coreIo());
+    shutdownPower();
+    shutdownFileDrags();
+    shutdownSaveAs();
+    shutdownWebviewOutputs();
+    shutdownWebviewEvents();
+    shutdownLaunchEvents();
     updaterShutdown();
     insightsShutdown();
     clearLastError();
     if (!ensureNativeWrapperLoaded()) {
         return;
     }
-    native_wrapper_state.force_exit(code);
+    native_wrapper_state.force_exit(preserveRelaunchCode(code));
 }
 
 export fn wgpuCreateSurfaceForView(instance: ?*anyopaque, view_ptr: ?*anyopaque) ?*anyopaque {
@@ -5501,4 +8850,255 @@ test "contended asynchronous callbacks release their owned payloads" {
     try std.testing.expect(!Callbacks.failed.load(.monotonic));
     try std.testing.expectEqual(40_000, Callbacks.received.load(.monotonic));
     try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+}
+
+test "FFI errors are borrowed on the calling thread only" {
+    defer clearLastError();
+    setLastError("caller {d}", .{42});
+    const borrowed = electrobun_core_last_error();
+    const Worker = struct {
+        fn run() void {
+            std.debug.assert(electrobun_core_last_error()[0] == 0);
+            setLastError("worker", .{});
+            clearLastError();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+    thread.join();
+    try std.testing.expectEqualStrings("caller 42", std.mem.span(borrowed));
+    try std.testing.expectEqualStrings("caller 42", std.mem.span(electrobun_core_last_error()));
+    const oversized: [4096]u8 = @splat('x');
+    setLastError("{s}", .{&oversized});
+    try std.testing.expectEqualStrings("Electrobun Core error (message too long)", std.mem.span(electrobun_core_last_error()));
+    clearLastError();
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+}
+
+test "native image tray ownership survives public release, failed replacement and hidden tray updates" {
+    const t = std.testing;
+    const Fake = struct {
+        fn set(_: *anyopaque, data: [*]const u8, w: u32, h: u32, scale: u32, template: u32) callconv(.c) u32 {
+            if (w != 1 or h != 1 or scale != 2000 or template != 1 or data[0] != 7) return 4;
+            return 0;
+        }
+    };
+    const previous = tray_registry;
+    tray_registry = .init(t.allocator);
+    defer {
+        tray_registry.deinit();
+        tray_registry = previous;
+    }
+    const initial = images.live;
+    try tray_registry.put(99, .{
+        .title = try dupeZ("Test"),
+        .image = try dupeZ(""),
+        .menu_config = null,
+        .visible = false,
+        .ptr = null,
+        .handler = null,
+        .is_template = true,
+        .width = 0,
+        .height = 0,
+    });
+    defer removeTray(99);
+    const state = tray_registry.getPtr(99).?;
+    var first: u32 = 0;
+    var second: u32 = 0;
+    try t.expectEqual(api.Status.ok, electrobunImageCreate(&.{ 7, 0, 0, 255 }, 4, 1, 1, 2000, &first));
+    try t.expectEqual(api.Status.ok, electrobunImageCreate(&.{ 9, 0, 0, 255 }, 4, 1, 1, 2000, &second));
+    try t.expectEqual(api.Status.invalid_handle, electrobunSetTrayNativeImage(999, first));
+    try t.expectEqual(api.Status.unavailable, setTrayNativeImage(state, first, null));
+    try t.expectEqual(api.Status.ok, setTrayNativeImage(state, first, Fake.set));
+    try t.expectEqual(api.Status.ok, electrobunImageRelease(first));
+    try t.expectEqual(api.Status.invalid_handle, setTrayNativeImage(state, first, Fake.set));
+    {
+        state.ptr = state;
+        defer state.ptr = null;
+        try t.expectEqual(api.Status.failed, setTrayNativeImage(state, second, Fake.set));
+        try t.expectEqual(api.Status.ok, state.native_image.?.apply(state.ptr.?, true, Fake.set));
+    }
+    try t.expectEqual(api.Status.ok, electrobunImageRelease(second));
+    try t.expectEqual(initial + 4, images.live);
+    setTrayImage(99, "restore.png");
+    try t.expectEqual(initial, images.live);
+    try t.expect(state.native_image == null);
+}
+
+test "tray replacement rejects stale IDs and preserves a valid menu after bad input" {
+    defer clearLastError();
+    const previous = tray_registry;
+    tray_registry = .init(std.testing.allocator);
+    defer {
+        tray_registry.deinit();
+        tray_registry = previous;
+    }
+    setTrayImage(1, "missing.png");
+    try std.testing.expectEqualStrings("Tray 1 not found", std.mem.span(electrobun_core_last_error()));
+    setTrayMenu(1, "[]");
+    try std.testing.expectEqualStrings("Tray 1 not found", std.mem.span(electrobun_core_last_error()));
+    try tray_registry.put(1, .{
+        .title = try dupeZ("Test"),
+        .image = try dupeZ(""),
+        .menu_config = null,
+        .visible = false,
+        .ptr = null,
+        .handler = null,
+        .is_template = false,
+        .width = 0,
+        .height = 0,
+    });
+    defer removeTray(1);
+    const good = "[{\"label\":\"Open\",\"submenu\":[]}]";
+    setTrayMenu(1, good);
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+    for ([_][*:0]const u8{ "{", "{}", "[1]", "[{\"submenu\":[1]}]", "[{\"tooltip\":1}]", "[{\"modifierMask\":false}]" }) |bad| {
+        setTrayMenu(1, bad);
+        try std.testing.expect(electrobun_core_last_error()[0] != 0);
+        try std.testing.expectEqualStrings(good, tray_registry.get(1).?.menu_config.?);
+    }
+}
+
+test "tray extensions reject stale handles and invalid input without changing hidden menus" {
+    const t = std.testing;
+    const id = 197;
+    const before = display_geometry.Rect{ .x = 2, .y = 3, .width = 4, .height = 5 };
+    var bounds = before;
+    try t.expectEqual(.invalid_handle, electrobunSetTrayClickHandler(id, null));
+    try t.expectEqual(.invalid_handle, electrobunSetTrayMenuTrigger(id, 3));
+    try t.expectEqual(.invalid_handle, electrobunSetTrayTooltip(id, ""));
+    try t.expectEqual(.invalid_handle, electrobunGetTrayBounds(id, &bounds));
+    try t.expectEqual(.invalid_handle, electrobunGetTrayPopupBounds(id, 1, 2, 0, &bounds));
+    const previous = tray_registry;
+    tray_registry = .init(t.allocator);
+    defer {
+        tray_registry.deinit();
+        tray_registry = previous;
+    }
+    try tray_registry.put(id, .{
+        .title = try dupeZ("T"),
+        .image = try dupeZ(""),
+        .menu_config = try dupeZ("[]"),
+        .is_template = false,
+        .width = 16,
+        .height = 16,
+        .visible = false,
+        .ptr = null,
+        .handler = null,
+    });
+    defer removeTray(id);
+    try t.expectEqual(.invalid_argument, electrobunSetTrayMenuTrigger(id, 5));
+    try t.expectEqual(.invalid_argument, electrobunSetTrayTooltip(id, null));
+    try t.expectEqual(.invalid_argument, electrobunSetTrayTooltip(id, "\xff"));
+    const oversized: [4097:0]u8 = @splat(97);
+    try t.expectEqual(.invalid_argument, electrobunSetTrayTooltip(id, &oversized));
+    try t.expectEqual(.invalid_argument, electrobunPopupTrayMenu(id, 3, 0, 0));
+    try t.expectEqual(.invalid_argument, electrobunPopupTrayMenu(id, 2, std.math.nan(f64), 0));
+    try t.expectEqual(.unavailable, electrobunPopupTrayMenu(id, 2, -500, -100));
+    try t.expectEqual(.invalid_argument, electrobunGetTrayBounds(id, null));
+    try t.expectEqual(.unavailable, electrobunGetTrayBounds(id, &bounds));
+    try t.expectEqual(.invalid_argument, electrobunGetTrayPopupBounds(id, 0, 2, 1, &bounds));
+    try t.expectEqual(.invalid_argument, electrobunGetTrayPopupBounds(id, 1, 2, std.math.inf(f64), &bounds));
+    try t.expectEqual(.unavailable, electrobunGetTrayPopupBounds(id, 1, 2, 3, &bounds));
+    try t.expectEqual(before, bounds);
+    try t.expectEqual(.invalid_argument, electrobunUpdateTrayMenu(id, "[{\"submenu\":[{\"label\":1}]}]"));
+    try t.expectEqualStrings("[]", tray_registry.get(id).?.menu_config.?);
+}
+
+test "launch ABI validates storage and consumes exactly one complete payload" {
+    defer {
+        launch_events.close(coreIo());
+        launch_events = .{ .allocator = allocator };
+    }
+    try std.testing.expectEqual(.ok, enqueueSecondInstance(&.{ "one", "two" }, "/tmp"));
+    var n: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunReadLaunchEvent(null, 0, null));
+    try std.testing.expectEqual(.invalid_argument, electrobunReadLaunchEvent(null, 1, &n));
+    try std.testing.expectEqual(.buffer_too_small, electrobunReadLaunchEvent(null, 0, &n));
+    const bytes = try std.testing.allocator.alloc(u8, n);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(.ok, electrobunReadLaunchEvent(bytes.ptr, n, &n));
+    try std.testing.expectEqualStrings("{\"kind\":\"second-instance\",\"argv\":[\"one\",\"two\"],\"cwd\":\"/tmp\"}", bytes);
+    try std.testing.expectEqual(.would_block, electrobunReadLaunchEvent(null, 0, &n));
+}
+
+test "instance claims forward once and release permits a new primary" {
+    const t = std.testing;
+    var nonce: [16]u8 = undefined;
+    try t.io.randomSecure(&nonce);
+    const name = std.fmt.bytesToHex(nonce, .lower);
+    const cwd = if (builtin.os.tag == .windows) "C:\\Launch 雪" else "/Launch 雪";
+    const args = [_][]const u8{ "--", "", "same", "same" };
+    const request = try std.json.Stringify.valueAlloc(t.allocator, .{
+        .identifier = @as([]const u8, &name),
+        .channel = "dev",
+        .argv = args,
+        .cwd = cwd,
+    }, .{});
+    defer t.allocator.free(request);
+    defer {
+        launch_events.close(coreIo());
+        launch_events = .{ .allocator = allocator };
+    }
+    var first: InstanceOwner = .{};
+    var second: InstanceOwner = .{};
+    defer _ = first.stop(true);
+    defer _ = second.stop(true);
+    var role: u32 = 42;
+    try t.expectEqual(.ok, first.claim(request, &role));
+    try t.expectEqual(1, role);
+    try t.expectEqual(.invalid_argument, first.claim(request, &role));
+    try t.expectEqual(.ok, second.claim(request, &role));
+    try t.expectEqual(0, role);
+    var bytes: [512]u8 = undefined;
+    var n: u32 = 0;
+    try t.expectEqual(.ok, electrobunReadLaunchEvent(&bytes, bytes.len, &n));
+    const expected = try std.json.Stringify.valueAlloc(t.allocator, .{ .kind = "second-instance", .argv = args, .cwd = cwd }, .{});
+    defer t.allocator.free(expected);
+    try t.expectEqualStrings(expected, bytes[0..n]);
+    try t.expectEqual(.would_block, electrobunReadLaunchEvent(null, 0, &n));
+    try t.expectEqual(.ok, first.stop(false));
+    try t.expectEqual(.ok, second.claim(request, &role));
+    try t.expectEqual(1, role);
+}
+
+comptime {
+    if (builtin.is_test) _ = @import("streams.zig");
+}
+
+fn loginItem(request: ?bool, out: ?*u32) api.Status {
+    const state = out orelse return .invalid_argument;
+    state.* = 3;
+    if (builtin.os.tag == .macos) {
+        const Get = *const fn (*u32) callconv(.c) u32;
+        const Set = *const fn (bool, *u32) callconv(.c) u32;
+        const code = if (request) |enable| blk: {
+            const set = lookupNativeSymbol(Set, "electrobunNativeSetLoginItem") orelse return .unavailable;
+            break :blk set(enable, state);
+        } else blk: {
+            const get = lookupNativeSymbol(Get, "electrobunNativeGetLoginItem") orelse return .unavailable;
+            break :blk get(state);
+        };
+        if (state.* > 3) {
+            state.* = 3;
+            return .failed;
+        }
+        return std.enums.fromInt(api.Status, code) orelse .failed;
+    }
+    const login = if (builtin.os.tag == .windows) @import("login_windows.zig") else @import("login_linux.zig");
+    return if (request) |enabled| login.set(coreIo(), enabled, state) else login.get(coreIo(), state);
+}
+
+export fn electrobunGetLoginItem(state: ?*u32) api.Status {
+    return loginItem(null, state);
+}
+
+export fn electrobunSetLoginItem(enabled: bool, state: ?*u32) api.Status {
+    return loginItem(enabled, state);
+}
+
+test "login item ABI requires caller storage even for a change request" {
+    try std.testing.expectEqual(.invalid_argument, electrobunGetLoginItem(null));
+    try std.testing.expectEqual(.invalid_argument, electrobunSetLoginItem(true, null));
+    _ = @import("login_linux.zig");
+    _ = @import("login_windows.zig");
 }

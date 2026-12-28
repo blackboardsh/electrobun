@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { desktopTemplateIds, mobileOnlyTemplateIds } from "./desktop-catalog.mjs";
+import { checkStudioStyles, studioStyles } from "./studio-styles.mjs";
 
 type TemplateManifest = {
 	dependencies?: Record<string, string>;
@@ -124,120 +125,155 @@ function collectTemplateTextFiles(directory: string): string[] {
 	return files;
 }
 
+describe("Spark Component Studio styles", () => {
+	test("the standalone starter contains the current GPU UI components", () => {
+		checkStudioStyles();
+	});
+
+	test("refreshing the shared prefix preserves the Studio section and is idempotent", () => {
+		const studio = "/* Studio */\n.studio { padding: 1px; }\n";
+		for (const eol of ["\n", "\r\n"]) {
+			const shared = ".eb-spinner { animation: none; }" + eol;
+			const current = studioStyles("old rule\n", studio);
+			const updated = studioStyles(shared, current);
+			expect(updated).toBe(shared + eol + studio);
+			expect(studioStyles(shared, updated)).toBe(updated);
+			expect(studioStyles(shared.trimEnd(), updated)).toBe(shared.trimEnd() + "\n\n" + studio);
+		}
+	});
+
+	test("an ambiguous template cannot overwrite Studio rules", () => {
+		for (const input of ["no section", "prefix /* Studio */", "/* Studio */\n/* Studio */"]) {
+			expect(() => studioStyles("updated", input)).toThrow("Expected one");
+		}
+	});
+});
+
 describe("Electrobun template package boundaries", () => {
-	test("package manifests and selected lockfiles contain only application dependencies", () => {
+	// Keep the normal per-test deadline even on cold, IO-constrained VMs.
+	// The catalog contract remains independent of the individual file checks.
+	const hopWithPackages = new Set([
+		"spark-angular", "spark-react-tailwind-vite", "spark-solid", "spark-sqlite-crud",
+		"spark-svelte", "spark-tailwind-vanilla", "spark-vanilla-vite", "spark-vue",
+	]);
+	const hopNames = templateNames.filter(name => !name.startsWith("spark-") && name !== "rust-bvh")
+		.map(name => "spark-" + name).concat(
+			"spark-bvh", "spark-clouds", "spark-ui-kitchen-sink",
+			"spark-drift-belt", "spark-rally-club", "spark-prism-break",
+			"spark-moonfall", "spark-cursor-bunny", "spark-light-garden",
+		).sort();
+	const packageFree = new Set([
+		...expectedPackageFreeTemplates,
+		...hopNames.filter(name => !hopWithPackages.has(name)),
+	]);
+	test("catalog includes all Spark and package-free templates", () => {
+		expect(templateNames.filter(name => name.startsWith("spark-"))).toEqual(hopNames);
+		expect(templateNames.filter(name => packageFree.has(name))).toEqual([...packageFree].sort());
+	});
+
+	test.each(hopNames)("%s provides the Spark entrypoint and assets", name => {
+		const config = readFileSync(join(templatesRoot, name, "electrobun.config.ts"), "utf8");
+		expect(config).toContain('mainProcess: "spark"');
+		for (const file of ["main.ts", "view.html", "style.css", "icon.png", "icon.ico"])
+			expect(existsSync(join(templatesRoot, name, file))).toBe(true);
+	});
+
+	function manifestIssues(templateName: string): string[] {
 		const invalidManifests: string[] = [];
-		const packageFreeTemplates: string[] = [];
-
-		for (const templateName of templateNames) {
-			const templateRoot = join(templatesRoot, templateName);
-			const manifest = readManifest(templateName);
-			const hutchPath = join(templateRoot, "hutch.config.ts");
-			const hutch = existsSync(hutchPath) ? readFileSync(hutchPath, "utf8") : "";
-			const selectedManager = configuredPackageManager(hutch);
-			const existingLockfiles = knownPackageManagerLockfiles.filter((lockfile) =>
-				existsSync(join(templateRoot, lockfile)),
+		const templateRoot = join(templatesRoot, templateName);
+		const manifest = readManifest(templateName);
+		expect(manifest === undefined).toBe(packageFree.has(templateName));
+		const hutchPath = join(templateRoot, "hutch.config.ts");
+		const hutch = existsSync(hutchPath) ? readFileSync(hutchPath, "utf8") : "";
+		const selectedManager = configuredPackageManager(hutch);
+		const existingLockfiles = knownPackageManagerLockfiles.filter((lockfile) =>
+			existsSync(join(templateRoot, lockfile)),
+		);
+		if (!manifest) {
+			if (selectedManager !== undefined) {
+				invalidManifests.push(
+					`${templateName}: package-free template selects ${selectedManager}`,
+				);
+			}
+			for (const lockfile of existingLockfiles) {
+				invalidManifests.push(
+					`${templateName}: package-free template contains ${lockfile}`,
+				);
+			}
+			return invalidManifests;
+		}
+		// Hutch's built-in resolver is the default; templates only declare
+		// a packageManager to opt out of it.
+		const effectiveManager = selectedManager ?? "hutch";
+		if (!isBuiltInPackageManager(effectiveManager)) {
+			invalidManifests.push(
+				`${templateName}: release template uses unsupported package manager ${effectiveManager}`,
 			);
-			if (!manifest) {
-				packageFreeTemplates.push(templateName);
-				if (selectedManager !== undefined) {
-					invalidManifests.push(
-						`${templateName}: package-free template selects ${selectedManager}`,
-					);
-				}
-				for (const lockfile of existingLockfiles) {
-					invalidManifests.push(
-						`${templateName}: package-free template contains ${lockfile}`,
-					);
-				}
-				continue;
+			return invalidManifests;
+		}
+		const hasAnyDependencies = (
+			["dependencies", "devDependencies", "optionalDependencies"] as const
+		).some((field) => Object.keys(manifest[field] ?? {}).length > 0);
+		if (hasAnyDependencies) {
+			for (const issue of lockfileSelectionIssues(
+				effectiveManager,
+				existingLockfiles,
+			)) {
+				invalidManifests.push(`${templateName}: ${issue}`);
 			}
-			// Hutch's built-in resolver is the default; templates only declare
-			// a packageManager to opt out of it.
-			const effectiveManager = selectedManager ?? "hutch";
-			if (!isBuiltInPackageManager(effectiveManager)) {
+		} else {
+			for (const lockfile of existingLockfiles) {
 				invalidManifests.push(
-					`${templateName}: release template uses unsupported package manager ${effectiveManager}`,
-				);
-				continue;
-			}
-			const hasAnyDependencies = (
-				["dependencies", "devDependencies", "optionalDependencies"] as const
-			).some((field) => Object.keys(manifest[field] ?? {}).length > 0);
-			if (hasAnyDependencies) {
-				for (const issue of lockfileSelectionIssues(
-					effectiveManager,
-					existingLockfiles,
-				)) {
-					invalidManifests.push(`${templateName}: ${issue}`);
-				}
-			} else {
-				for (const lockfile of existingLockfiles) {
-					invalidManifests.push(
-						`${templateName}: dependency-free template contains ${lockfile}`,
-					);
-				}
-			}
-			if (manifest.scripts !== undefined) {
-				invalidManifests.push(`${templateName}: package.json contains scripts`);
-			}
-			for (const field of [
-				"dependencies",
-				"devDependencies",
-				"optionalDependencies",
-			] as const) {
-				if (manifest[field]?.electrobun !== undefined) {
-					invalidManifests.push(
-						`${templateName}: package.json ${field} contains electrobun`,
-					);
-				}
-			}
-
-			if (effectiveManager !== "hutch") {
-				continue;
-			}
-			const lockPath = join(templateRoot, "hutch.lock");
-			if (!existsSync(lockPath)) continue;
-			// hutch.lock allows trailing commas; strip them before parsing.
-			const lock = JSON.parse(
-				readFileSync(lockPath, "utf8").replace(/,(\s*[}\]])/g, "$1"),
-			) as HutchLock;
-			if (lock.lockfileVersion !== 1) {
-				invalidManifests.push(
-					`${templateName}: expected hutch.lock v1, received ${lock.lockfileVersion}`,
+					`${templateName}: dependency-free template contains ${lockfile}`,
 				);
 			}
-			const lockRoot = lock.workspaces?.[""];
-			for (const field of [
-				"dependencies",
-				"devDependencies",
-				"optionalDependencies",
-			] as const) {
-				if (JSON.stringify(lockRoot?.[field] ?? {}) !== JSON.stringify(manifest[field] ?? {})) {
-					invalidManifests.push(
-						`${templateName}: hutch.lock ${field} does not match package.json`,
-					);
-				}
+		}
+		if (manifest.scripts !== undefined) {
+			invalidManifests.push(`${templateName}: package.json contains scripts`);
+		}
+		for (const field of [
+			"dependencies",
+			"devDependencies",
+			"optionalDependencies",
+		] as const) {
+			if (manifest[field]?.electrobun !== undefined) {
+				invalidManifests.push(
+					`${templateName}: package.json ${field} contains electrobun`,
+				);
 			}
 		}
 
-		expect(invalidManifests).toEqual([]);
-		const hopWithPackages = new Set([
-			"spark-angular", "spark-react-tailwind-vite", "spark-solid", "spark-sqlite-crud",
-			"spark-svelte", "spark-tailwind-vanilla", "spark-vanilla-vite", "spark-vue",
-		]);
-		const hopNames = templateNames.filter(name => !name.startsWith("spark-") && name !== "rust-bvh").map(name => "spark-" + name).concat("spark-bvh", "spark-clouds", "spark-ui-kitchen-sink");
-		expect(templateNames.filter(name => name.startsWith("spark-"))).toEqual(hopNames.sort());
-		for (const name of hopNames) {
-			const config = readFileSync(join(templatesRoot, name, "electrobun.config.ts"), "utf8");
-			expect(config).toContain('mainProcess: "spark"');
-			for (const file of ["main.ts", "view.html", "style.css", "icon.png", "icon.ico"])
-				expect(existsSync(join(templatesRoot, name, file))).toBe(true);
+		if (effectiveManager !== "hutch") {
+			return invalidManifests;
 		}
-		expect(packageFreeTemplates).toEqual([
-			...expectedPackageFreeTemplates,
-			...hopNames.filter(name => !hopWithPackages.has(name)),
-		].sort());
+		const lockPath = join(templateRoot, "hutch.lock");
+		if (!existsSync(lockPath)) return invalidManifests;
+		// hutch.lock allows trailing commas; strip them before parsing.
+		const lock = JSON.parse(
+			readFileSync(lockPath, "utf8").replace(/,(\s*[}\]])/g, "$1"),
+		) as HutchLock;
+		if (lock.lockfileVersion !== 1) {
+			invalidManifests.push(
+				`${templateName}: expected hutch.lock v1, received ${lock.lockfileVersion}`,
+			);
+		}
+		const lockRoot = lock.workspaces?.[""];
+		for (const field of [
+			"dependencies",
+			"devDependencies",
+			"optionalDependencies",
+		] as const) {
+			if (JSON.stringify(lockRoot?.[field] ?? {}) !== JSON.stringify(manifest[field] ?? {})) {
+				invalidManifests.push(
+					`${templateName}: hutch.lock ${field} does not match package.json`,
+				);
+			}
+		}
+		return invalidManifests;
+	}
+
+	test.each(templateNames)("%s manifests and selected lockfiles contain only application dependencies", name => {
+		expect(manifestIssues(name)).toEqual([]);
 	});
 
 	test("Bun is a first-class package-manager and lockfile selection", () => {
@@ -252,100 +288,100 @@ describe("Electrobun template package boundaries", () => {
 		]);
 	});
 
-	test("Hutch owns template tasks and release metadata", () => {
+	function configIssues(templateName: string): string[] {
 		const invalidConfigs: string[] = [];
-
-		for (const templateName of templateNames) {
-			const templateRoot = join(templatesRoot, templateName);
-			const hasManifest = existsSync(join(templateRoot, "package.json"));
-			const hutchPath = join(templateRoot, "hutch.config.ts");
-			const electrobunPath = join(templateRoot, "electrobun.config.ts");
-			const tsconfigPath = join(templateRoot, "tsconfig.json");
-			const gitignorePath = join(templateRoot, ".gitignore");
-			if (!existsSync(hutchPath)) {
-				invalidConfigs.push(`${templateName}: missing hutch.config.ts`);
-				continue;
-			}
-			const hutch = readFileSync(hutchPath, "utf8");
-			// Repository templates are local-development inputs. Publication
-			// stamps the exact product version into the staged archive copy.
-			if (pragmaPins(hutch) !== "") {
-				invalidConfigs.push(`${templateName}: templates must not carry a // @hutch pragma`);
-			}
-			const selectedManager = configuredPackageManager(hutch);
-			const hasInstallTask = /\binstall\s*:/.test(hutch);
-			const hasFrozenInstall =
-				/\binstall\s*:\s*\["hutch", "install", "--frozen-lockfile"\]/.test(
-					hutch,
-				);
-			const hardcodedPackageManagerCommand =
-				/\[\s*["'](?:npm|bun|pnpm|yarn)["']\s*,/.test(hutch) ||
-				/:\s*["'](?:npm|bun|pnpm|yarn)\s+(?:ci|install|exec|x|run)\b/.test(
-					hutch,
-				);
-			if (hasManifest) {
-				// Templates use Hutch's built-in resolver; selecting an external
-				// package manager is a deliberate opt-out, not the default.
-				if (selectedManager !== undefined) {
-					invalidConfigs.push(
-						`${templateName}: template selects ${selectedManager} instead of the built-in resolver`,
-					);
-				}
-				if (!hasFrozenInstall) {
-					invalidConfigs.push(
-						`${templateName}: install is not a frozen hutch install`,
-					);
-				}
-				if (hardcodedPackageManagerCommand) {
-					invalidConfigs.push(
-						`${templateName}: task hardcodes a package-manager executable`,
-					);
-				}
-			} else {
-				if (selectedManager !== undefined) {
-					invalidConfigs.push(
-						`${templateName}: package-free template selects ${selectedManager}`,
-					);
-				}
-				if (hasInstallTask) {
-					invalidConfigs.push(
-						`${templateName}: package-free template contains an install task`,
-					);
-				}
-			}
-
-			const electrobun = readFileSync(electrobunPath, "utf8");
-			if (electrobunProductConfigPattern.test(hutch)) {
+		const templateRoot = join(templatesRoot, templateName);
+		const hasManifest = existsSync(join(templateRoot, "package.json"));
+		const hutchPath = join(templateRoot, "hutch.config.ts");
+		const electrobunPath = join(templateRoot, "electrobun.config.ts");
+		const tsconfigPath = join(templateRoot, "tsconfig.json");
+		const gitignorePath = join(templateRoot, ".gitignore");
+		if (!existsSync(hutchPath)) {
+			invalidConfigs.push(`${templateName}: missing hutch.config.ts`);
+			return invalidConfigs;
+		}
+		const hutch = readFileSync(hutchPath, "utf8");
+		// Repository templates are local-development inputs. Publication
+		// stamps the exact product version into the staged archive copy.
+		if (pragmaPins(hutch) !== "") {
+			invalidConfigs.push(`${templateName}: templates must not carry a // @hutch pragma`);
+		}
+		const selectedManager = configuredPackageManager(hutch);
+		const hasInstallTask = /\binstall\s*:/.test(hutch);
+		const hasFrozenInstall =
+			/\binstall\s*:\s*\["hutch", "install", "--frozen-lockfile"\]/.test(
+				hutch,
+			);
+		const hardcodedPackageManagerCommand =
+			/\[\s*["'](?:npm|bun|pnpm|yarn)["']\s*,/.test(hutch) ||
+			/:\s*["'](?:npm|bun|pnpm|yarn)\s+(?:ci|install|exec|x|run)\b/.test(
+				hutch,
+			);
+		if (hasManifest) {
+			// Templates use Hutch's built-in resolver; selecting an external
+			// package manager is a deliberate opt-out, not the default.
+			if (selectedManager !== undefined) {
 				invalidConfigs.push(
-					`${templateName}: repository template sources must not pin electrobun.version; publication stamps the staged copy`,
+					`${templateName}: template selects ${selectedManager} instead of the built-in resolver`,
 				);
 			}
-			if (electrobunProductConfigPattern.test(electrobun)) {
+			if (!hasFrozenInstall) {
 				invalidConfigs.push(
-					`${templateName}: electrobun.config.ts contains product selection`,
+					`${templateName}: install is not a frozen hutch install`,
 				);
 			}
-
-			if (!existsSync(tsconfigPath)) {
-				invalidConfigs.push(`${templateName}: missing tsconfig.json`);
-			} else {
-				const tsconfig = JSON.parse(readFileSync(tsconfigPath, "utf8")) as {
-					extends?: string;
-				};
-				if (tsconfig.extends !== "./.hutch/devkit/tsconfig.json") {
-					invalidConfigs.push(`${templateName}: tsconfig does not extend the devkit`);
-				}
+			if (hardcodedPackageManagerCommand) {
+				invalidConfigs.push(
+					`${templateName}: task hardcodes a package-manager executable`,
+				);
 			}
-
-			if (
-				!existsSync(gitignorePath) ||
-				!readFileSync(gitignorePath, "utf8").split(/\r?\n/).includes(".hutch/")
-			) {
-				invalidConfigs.push(`${templateName}: .hutch is not ignored`);
+		} else {
+			if (selectedManager !== undefined) {
+				invalidConfigs.push(
+					`${templateName}: package-free template selects ${selectedManager}`,
+				);
+			}
+			if (hasInstallTask) {
+				invalidConfigs.push(
+					`${templateName}: package-free template contains an install task`,
+				);
 			}
 		}
 
-		expect(invalidConfigs).toEqual([]);
+		const electrobun = readFileSync(electrobunPath, "utf8");
+		if (electrobunProductConfigPattern.test(hutch)) {
+			invalidConfigs.push(
+				`${templateName}: repository template sources must not pin electrobun.version; publication stamps the staged copy`,
+			);
+		}
+		if (electrobunProductConfigPattern.test(electrobun)) {
+			invalidConfigs.push(
+				`${templateName}: electrobun.config.ts contains product selection`,
+			);
+		}
+
+		if (!existsSync(tsconfigPath)) {
+			invalidConfigs.push(`${templateName}: missing tsconfig.json`);
+		} else {
+			const tsconfig = JSON.parse(readFileSync(tsconfigPath, "utf8")) as {
+				extends?: string;
+			};
+			if (tsconfig.extends !== "./.hutch/devkit/tsconfig.json") {
+				invalidConfigs.push(`${templateName}: tsconfig does not extend the devkit`);
+			}
+		}
+
+		if (
+			!existsSync(gitignorePath) ||
+			!readFileSync(gitignorePath, "utf8").split(/\r?\n/).includes(".hutch/")
+		) {
+			invalidConfigs.push(`${templateName}: .hutch is not ignored`);
+		}
+		return invalidConfigs;
+	}
+
+	test.each(templateNames)("Hutch owns %s tasks and release metadata", name => {
+		expect(configIssues(name)).toEqual([]);
 	});
 
 	test("every template exposes a stable build through hutch run build", () => {
@@ -628,6 +664,7 @@ test("mobile examples have their native or Spark entrypoint and the expected UI"
 		const entry = native ? build.mobile.entrypoint : build.spark.entrypoint;
 		expect(entry).toBe(native ? (id === "mobile-zig" ? "src/main.zig" : "src/main.rs") : "main.ts");
 		expect(existsSync(join(root, entry))).toBe(true);
+		expect(build.spark?.managedUpdateControls).toBeUndefined();
 		expect(build.mobile?.webview).toBe(webview ? "index.html" : undefined);
 		for (const file of webview ? ["index.html"] : ["view.html", "style.css"]) {
 			expect(existsSync(join(root, file))).toBe(true);
@@ -646,6 +683,7 @@ test("JavaScript templates select Cottontail for UI and Bun otherwise, preservin
      if (name.startsWith("spark-")) {
        expect(config.build.mainProcess).toBe("spark");
        expect(config.build.spark.entrypoint).toBe("main.ts");
+       expect(config.build.spark.managedUpdateControls).toBe(true);
        expect(config.build.bun).toBeUndefined();
        expect(config.build.cottontail).toBeUndefined();
        continue;

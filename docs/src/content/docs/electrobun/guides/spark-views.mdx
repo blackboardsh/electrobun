@@ -145,9 +145,145 @@ The constructor takes a window ID, URL, optional event handler, partition name a
 | Layout | `setFrame`, `setMask`, `clearMask`, `focus`, `setHidden`, `setTransparent`, `setPassthrough` |
 | Reading | `setPageZoom`, `getPageZoom`, `findInPage`, `stopFind`, `setSpellCheck` |
 | Inspect | `openDevTools`, `toggleDevTools`, `closeDevTools` |
-| Lifetime | `onEvent`, `exists`, `remove` |
+| Native output | `outputCapabilities`, `print`, `savePDF`, `saveSnapshot`, `cancelOutput` |
+| Lifetime | `onEvent`, `onLifecycle`, `getLifecycleState`, `exists`, `remove` |
 
 Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
+
+## Observe navigation and recover a lost renderer
+
+Call `onLifecycle` immediately after constructing a view, before the desktop
+loop creates its native peer. Check the result. Browser previews, older hosts
+and views created before the host installed observers can return `false`.
+Pass an empty handler name to unsubscribe. The existing `onEvent` handler
+continues to receive page messages, RPC and creation errors independently.
+
+Read `BrowserView.lifecycle(id)` inside the exported callback. It returns
+`null` outside that callback or for another view. The callback receives the
+same Spark handle you already hold. Native main document phases include
+`started`, `redirected`, `committed`, `finished`, `failed`, `blocked`,
+`cancelled`, `renderer-gone` and `destroyed`. Page messages cannot generate
+these records. Availability of individual phases and codes varies by backend.
+
+Use `navigationId` to group a navigation, `documentEpoch` to distinguish
+committed documents and `sequence` to detect gaps when the bounded queue
+overflows. `url` and `reason` can be empty. `code` can carry an HTTP status
+on completion or a native error on failure, with zero for unknown values.
+
+After a gap, call `page.getLifecycleState()` to read the latest main-document
+state without consuming events. This also works outside the callback.
+The result includes the Spark view ID, `sequence`, `documentEpoch`,
+`navigationId` (zero when idle), `loading`, `rendererGone` and
+`committedURL`. A redirect during a provisional load leaves the last
+committed URL intact. The URL is empty when unavailable or outside the
+view's original scheme. The query returns `null` before the first observation,
+after removal and on hosts without this capability.
+
+A lost renderer is terminal. Remove that view and wait for `destroyed` to
+create a fresh one. This example retries once and checks the parent window
+before opening a replacement.
+
+```ts sdk=spark
+import { BrowserWindow, BrowserView, WindowEvent } from "electrobun"
+
+let shell!: BrowserWindow
+let page!: BrowserView
+let retry = false
+let retried = false
+
+export function start(): void {
+  shell = new BrowserWindow("Preview", 800, 600, "onWindow")
+}
+
+export function onWindow(id: i32, event: i32): void {
+  if (event == WindowEvent.Ready) openPage()
+}
+
+function openPage(): void {
+  page = new BrowserView(shell.id, "https://example.org/")
+  if (!page.onLifecycle("onNavigation")) shell.setTitle("No navigation events")
+}
+
+export function onNavigation(id: i32): void {
+  if (id != page.id) return
+  const e = BrowserView.lifecycle(id)
+  if (!e) return
+  if (e.phase == "failed") shell.setTitle("Load failed " + e.code.toString())
+  if (e.phase == "renderer-gone") {
+    shell.setTitle("Renderer stopped")
+    retry = page.remove() && !retried
+  }
+  if (e.phase == "destroyed" && retry && shell.exists()) {
+    retry = false
+    retried = true
+    openPage()
+  }
+}
+```
+
+Reapply settings and create fresh RPC state for the new view. Use an
+app-selected URL for recovery. HTTPS views retain their existing restrictions
+on messaging, script execution and preloads.
+
+## Export a bundled document
+
+Register for navigation events at creation. After `finished`, check
+`outputCapabilities()` again at the time of the user's action. This
+example uses the application menu on platforms with a menu bar.
+
+```ts sdk=spark
+import { BrowserWindow, BrowserView, WindowEvent, WebviewOutputCapability, setApplicationMenu } from "electrobun"
+
+let shell!: BrowserWindow
+let page!: BrowserView
+let ready = false
+
+export function start(): void {
+  shell = new BrowserWindow("Report", 800, 600, "onWindow")
+}
+
+export function onWindow(id: i32, event: i32): void {
+  if (event != WindowEvent.Ready) return
+  page = new BrowserView(id, "views://mainview/report.html")
+  if (page.onLifecycle("onNavigation")) {
+    setApplicationMenu('[{"label":"File","submenu":[{"label":"Save PDF…","action":"saveReport"}]}]')
+  }
+}
+
+export function onNavigation(id: i32): void {
+  const e = BrowserView.lifecycle(id)
+  if (id == page.id && e && e.phase != "blocked") ready = e.phase == "finished"
+}
+
+export function saveReport(): void {
+  if (!ready || !(page.outputCapabilities() & WebviewOutputCapability.PDF)) return
+  const status = page.savePDF("completed")
+  if (status < 0) shell.setTitle("Request rejected " + status.toString())
+}
+
+export function completed(id: i32, status: i32): void {
+  if (id == page.id && shell.exists()) {
+    shell.setTitle(status == 0 ? "Saved" : "Save ended " + status.toString())
+  }
+}
+```
+
+A zero return accepts one request per view. A negative `WebviewOutputStatus`
+rejects the call without a callback. `savePDF` and `saveSnapshot` open
+Save As for a new PDF or PNG file. The latter captures the visible webview
+viewport. Existing files are protected. The native host keeps the selected
+path private. Query capabilities after the page commits. The host hides
+file output when it cannot verify the document. Navigation during Save As
+cancels the operation, including a reload of the same URL.
+Only native Spark apps with bundled views can request output. Keep these
+actions out of page message handlers. Browser previews lack this import.
+
+`print` opens the system print UI. When `PrintDialogOnly` is set, success
+reports that the UI opened. Submission is unknown. Use `WebviewPageSettings`
+as a second argument to `print` or `savePDF` only if the corresponding
+`PrintSettings` or `PDFSettings` bit is set. Dimensions and margins are
+in points. `cancelOutput()` requests cancellation but cannot recall a
+submitted job or reliably dismiss a platform dialog.
 
 ## Route keyboard input to a tab
 
@@ -208,7 +344,23 @@ Spark OS renders a static subset of the markup. Reloading restores the original 
 
 ## Content and platform limits
 
-Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Use `setNavigationRules` with a JSON array of Electrobun glob rules to further restrict navigation.
+Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Native Spark creates an empty sandbox and installs the navigation guard before loading the first URL. If the Core or renderer lacks guard support, creation reports an error and the page stays unloaded.
+
+Call `setNavigationRules` in the same synchronous turn as the constructor to restrict the first load. This example allows only pages under the specified HTTPS host. The last matching rule wins.
+
+```ts sdk=spark
+import { BrowserView } from "electrobun"
+
+export function openDocs(windowId: i32): bool {
+  const page = new BrowserView(windowId, "https://docs.example.org/", "", "persist:docs-v1")
+  if (!page.id) return false
+  return page.setNavigationRules('["^*", "https://docs.example.org/*"]')
+}
+```
+
+Check the returned boolean. Malformed initial rules prevent loading. A later call with `"[]"` clears the optional rules while keeping the original scheme restriction. Neither rules nor redirects can grant a remote page Spark messaging, a preload or native APIs.
+
+Native Spark denies new camera, microphone and location requests. On Windows, WebView2 may reuse a previously stored HTTPS permission without issuing a new request. Spark preserves partition names and cookies. To exclude old permissions, choose a fresh app-specific partition such as `persist:docs-v1` and keep it separate from any views that can receive grants. A fresh partition starts with separate cookies and session data.
 
 Spell checking and developer tools depend on the platform's system webview. Spark OS can preview bundled pages and a subset of remote sites. Test scripts, messaging, custom partitions and platform-specific features in native builds.
 

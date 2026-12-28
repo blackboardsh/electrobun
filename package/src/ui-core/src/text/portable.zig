@@ -32,12 +32,31 @@ const Backing = union(enum) {
     borrowed,
     owned: []u8,
     mapped: std.Io.File.MemoryMap,
+    collection: u32,
+};
+
+const Generation = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+    ctime: std.Io.Timestamp,
+
+    fn read(file: std.Io.File, i: std.Io) ?Generation {
+        const st = file.stat(i) catch return null;
+        if (st.inode == 0) return null;
+        return .{ .inode = st.inode, .size = st.size, .mtime = st.mtime, .ctime = st.ctime };
+    }
+};
+
+const Collection = struct {
+    mapping: std.Io.File.MemoryMap,
+    generation: Generation,
+    refs: usize,
 };
 
 const Face = struct {
     font: otf.Font,
     backing: Backing,
-    file: ?std.Io.File = null,
     family: []u8,
     weight: u16,
     italic: bool,
@@ -69,6 +88,7 @@ const SysEntry = struct {
     /// index into `faces` once loaded
     face: ?u32 = null,
     failed: bool = false,
+    collection: ?u32 = null,
 };
 
 const Instance = struct {
@@ -88,6 +108,7 @@ pub const PortableBackend = struct {
     threaded: ?std.Io.Threaded = null,
     faces: std.ArrayList(*Face) = .empty,
     sys: std.ArrayList(SysEntry) = .empty,
+    collections: std.ArrayList(?Collection) = .empty,
     sys_scanned: bool = false,
     instances: std.ArrayList(Instance) = .empty,
     inst_map: std.AutoHashMapUnmanaged(u64, FontId) = .empty,
@@ -129,6 +150,7 @@ pub const PortableBackend = struct {
         const s = me(p);
         for (s.faces.items) |f| s.freeFace(f);
         s.faces.deinit(s.gpa);
+        s.collections.deinit(s.gpa);
         for (s.sys.items) |e| {
             s.gpa.free(e.path);
             s.gpa.free(e.family);
@@ -148,12 +170,19 @@ pub const PortableBackend = struct {
         switch (f.backing) {
             .borrowed => {},
             .owned => |b| s.gpa.free(b),
+            .collection => |slot| {
+                const c = &s.collections.items[slot].?;
+                c.refs -= 1;
+                if (c.refs == 0) {
+                    c.mapping.destroy(s.io());
+                    s.collections.items[slot] = null;
+                }
+            },
             .mapped => |*m| {
                 var mm = m.*;
                 mm.destroy(s.io());
             },
         }
-        if (f.file) |file| file.close(s.io());
         if (f.kern) |k| s.gpa.free(k);
         s.gpa.free(f.family);
         s.gpa.destroy(f);
@@ -165,6 +194,10 @@ pub const PortableBackend = struct {
 
     /// Add font data that outlives the backend (e.g. @embedFile).
     pub fn addBorrowed(s: *PortableBackend, data: []const u8) !void {
+        // A new face can satisfy an earlier fallback miss. Even a malformed
+        // collection may already have contributed some usable faces.
+        const before = s.faces.items.len;
+        defer if (s.faces.items.len != before) s.fallback.clearRetainingCapacity();
         const n = @max(1, otf.faceCount(data));
         for (0..n) |i| _ = try s.addFace(data, @intCast(i), .borrowed, null);
     }
@@ -182,6 +215,7 @@ pub const PortableBackend = struct {
             .weight = f.weight(),
             .italic = f.isItalic(),
         };
+        errdefer s.gpa.free(face.family);
         try s.faces.append(s.gpa, face);
         return @intCast(s.faces.items.len - 1);
     }
@@ -258,6 +292,9 @@ pub const PortableBackend = struct {
         for (s.faces.items, 0..) |f, i| {
             if (!std.ascii.eqlIgnoreCase(f.family, family)) continue;
             const sc = matchScore(f.weight, f.italic, weight, italic);
+            // Scores are nonnegative and ties keep the first face. An exact
+            // match needs neither first-use discovery nor another index walk.
+            if (sc == 0) return @intCast(i);
             if (sc < best_score) {
                 best_score = sc;
                 best = @intCast(i);
@@ -272,6 +309,7 @@ pub const PortableBackend = struct {
             if (sc < best_score) {
                 best_score = sc;
                 best_sys = i;
+                if (sc == 0) break;
             }
         }
         if (best_sys) |i| if (s.loadSys(i)) |fi| return fi;
@@ -311,63 +349,92 @@ pub const PortableBackend = struct {
         }
     }
 
-    /// Read just the tables needed to describe each face in a font file.
+    // One read covers a standalone SFNT header and all supported table
+    // records. A collection's face directories are independent of its prefix.
+    const index_prefix = 12 + 64 * 16;
+
     fn indexFile(s: *PortableBackend, path: []const u8) void {
         const i = s.io();
-        var file = std.Io.Dir.cwd().openFile(i, path, .{}) catch return;
+        const file = std.Io.Dir.cwd().openFile(i, path, .{}) catch return;
         defer file.close(i);
-        var head: [12]u8 = undefined;
-        if ((file.readPositionalAll(i, &head, 0) catch 0) != 12) return;
-        var offsets: [64]u32 = undefined;
-        var nfaces: usize = 1;
-        offsets[0] = 0;
-        if (std.mem.eql(u8, head[0..4], "ttcf")) {
-            const n = std.mem.readInt(u32, head[8..12], .big);
-            nfaces = @min(n, offsets.len);
-            var tbl: [256]u8 = undefined;
-            const got = file.readPositionalAll(i, tbl[0 .. nfaces * 4], 12) catch return;
-            if (got != nfaces * 4) return;
-            for (0..nfaces) |k| offsets[k] = std.mem.readInt(u32, tbl[k * 4 ..][0..4], .big);
+        var buf: [index_prefix]u8 = undefined;
+        const prefix = buf[0 .. file.readPositionalAll(i, &buf, 0) catch return];
+        if (prefix.len < 12) return;
+        if (!std.mem.eql(u8, prefix[0..4], "ttcf")) {
+            s.indexFace(file, path, prefix, prefix, 0);
+            return;
         }
-        for (0..nfaces) |k| s.indexFace(&file, path, offsets[k], @intCast(k));
+        const n = @min(std.mem.readInt(u32, prefix[8..12], .big), 64);
+        if (prefix.len < 12 + @as(usize, n) * 4) return;
+        const first = s.sys.items.len;
+        for (0..n) |k| {
+            const offset = std.mem.readInt(u32, prefix[12 + k * 4 ..][0..4], .big);
+            var face: [index_prefix]u8 = undefined;
+            const got = file.readPositionalAll(i, &face, offset) catch continue;
+            s.indexFace(file, path, prefix, face[0..got], @intCast(k));
+        }
+        // Associate only siblings discovered in this scan of one file.
+        // Indices survive array growth and avoid searching other loaded faces.
+        if (s.sys.items.len - first > 1) {
+            const slot: u32 = @intCast(s.collections.items.len);
+            s.collections.append(s.gpa, null) catch return;
+            for (s.sys.items[first..]) |*entry| entry.collection = slot;
+        }
     }
 
-    fn indexFace(s: *PortableBackend, file: *std.Io.File, path: []const u8, off: u32, index: u32) void {
-        const i = s.io();
-        var hdr: [12]u8 = undefined;
-        if ((file.readPositionalAll(i, &hdr, off) catch 0) != 12) return;
-        const ntables = std.mem.readInt(u16, hdr[4..6], .big);
-        if (ntables == 0 or ntables > 64) return;
-        var dir: [64 * 16]u8 = undefined;
-        const dlen = @as(usize, ntables) * 16;
-        if ((file.readPositionalAll(i, dir[0..dlen], off + 12) catch 0) != dlen) return;
-        var name_t: []u8 = &.{};
-        var os2_t: []u8 = &.{};
-        var head_t: []u8 = &.{};
-        defer s.gpa.free(name_t);
-        defer s.gpa.free(os2_t);
-        defer s.gpa.free(head_t);
-        var has_outlines = false;
-        for (0..ntables) |t| {
-            const rec = dir[t * 16 ..][0..16];
-            const tg = rec[0..4];
-            const toff = std.mem.readInt(u32, rec[8..12], .big);
-            const tlen = std.mem.readInt(u32, rec[12..16], .big);
-            if (std.mem.eql(u8, tg, "glyf") or std.mem.eql(u8, tg, "CFF ") or std.mem.eql(u8, tg, "CBDT") or std.mem.eql(u8, tg, "sbix")) has_outlines = true;
-            const which: ?*[]u8 = if (std.mem.eql(u8, tg, "name")) &name_t else if (std.mem.eql(u8, tg, "OS/2")) &os2_t else if (std.mem.eql(u8, tg, "head")) &head_t else null;
-            if (which) |w| {
-                if (tlen > 1 << 20) continue;
-                const b = s.gpa.alloc(u8, tlen) catch return;
-                if ((file.readPositionalAll(i, b, toff) catch 0) != tlen) {
-                    s.gpa.free(b);
-                    continue;
-                }
-                w.* = b;
-            }
+    const IndexTable = struct {
+        bytes: []const u8 = &.{},
+        owned: ?[]u8 = null,
+
+        fn release(table: IndexTable, gpa: Allocator) void {
+            if (table.owned) |bytes| gpa.free(bytes);
         }
-        // fonts with nothing to draw (e.g. bitmap formats we don't read)
-        if (!has_outlines or name_t.len == 0) return;
-        const f = otf.Font{ .data = &.{}, .tables = .{ .name = name_t, .os2 = os2_t, .head = head_t }, .units_per_em = 1000, .num_glyphs = 0, .num_hmetrics = 0, .loca_long = false };
+    };
+
+    // Table offsets are file-relative even in a collection. Prefer the last
+    // completely readable matching record, as before, without retaining the
+    // overwritten allocations of malformed fonts with duplicate tags.
+    fn indexTable(s: *PortableBackend, file: std.Io.File, prefix: []const u8, dir: []const u8, tag: []const u8, scratch: []u8) !IndexTable {
+        var end = dir.len;
+        while (end != 0) {
+            end -= 16;
+            const rec = dir[end..][0..16];
+            if (!std.mem.eql(u8, rec[0..4], tag)) continue;
+            const off = std.mem.readInt(u32, rec[8..12], .big);
+            const len = std.mem.readInt(u32, rec[12..16], .big);
+            if (len > 1 << 20) continue;
+            if (off <= prefix.len and len <= prefix.len - off)
+                return .{ .bytes = prefix[off..][0..len] };
+            const owned = if (len > scratch.len) try s.gpa.alloc(u8, len) else null;
+            const bytes = owned orelse scratch[0..len];
+            if ((file.readPositionalAll(s.io(), bytes, off) catch 0) == len)
+                return .{ .bytes = bytes, .owned = owned };
+            if (owned) |b| s.gpa.free(b);
+        }
+        return .{};
+    }
+
+    fn indexFace(s: *PortableBackend, file: std.Io.File, path: []const u8, prefix: []const u8, face: []const u8, index: u32) void {
+        if (face.len < 12) return;
+        const ntables = std.mem.readInt(u16, face[4..6], .big);
+        if (ntables == 0 or ntables > 64 or face.len < 12 + ntables * 16) return;
+        const dir = face[12..][0 .. ntables * 16];
+        for (0..ntables) |t| {
+            const tg = dir[t * 16 ..][0..4];
+            if (std.mem.eql(u8, tg, "glyf") or std.mem.eql(u8, tg, "CFF ") or std.mem.eql(u8, tg, "CBDT") or std.mem.eql(u8, tg, "sbix")) break;
+        } else return;
+        var name_buf: [2048]u8 = undefined;
+        const name = s.indexTable(file, prefix, dir, "name", &name_buf) catch return;
+        defer name.release(s.gpa);
+        if (name.bytes.len == 0) return;
+        var os2_buf: [128]u8 = undefined;
+        const os2 = s.indexTable(file, prefix, dir, "OS/2", &os2_buf) catch return;
+        defer os2.release(s.gpa);
+        // isItalic only consults head.macStyle if OS/2 lacks fsSelection.
+        var head_buf: [64]u8 = undefined;
+        const head: IndexTable = if (os2.bytes.len < 64) s.indexTable(file, prefix, dir, "head", &head_buf) catch return else .{};
+        defer head.release(s.gpa);
+        const f = otf.Font{ .data = &.{}, .tables = .{ .name = name.bytes, .os2 = os2.bytes, .head = head.bytes }, .units_per_em = 1000, .num_glyphs = 0, .num_hmetrics = 0, .loca_long = false };
         var nb: [256]u8 = undefined;
         const fam = f.familyName(&nb) orelse return;
         const p = s.gpa.dupe(u8, path) catch return;
@@ -388,33 +455,47 @@ pub const PortableBackend = struct {
         e.failed = true; // until it loads
         const i = s.io();
         const file = std.Io.Dir.cwd().openFile(i, e.path, .{}) catch return null;
-        const len = file.length(i) catch {
-            file.close(i);
-            return null;
-        };
-        if (len == 0 or len > 1 << 31) {
-            file.close(i);
-            return null;
-        }
-        var mm = std.Io.File.MemoryMap.create(i, file, .{ .len = @intCast(len), .protection = .{ .read = true, .write = false }, .populate = false }) catch {
-            file.close(i);
-            return null;
-        };
-        mm.read(i) catch {
-            mm.destroy(i);
-            file.close(i);
-            return null;
-        };
-        const fi = s.addFace(mm.memory, e.index, .{ .mapped = mm }, e.family) catch {
-            mm.destroy(i);
-            file.close(i);
-            return null;
-        };
-        s.faces.items[fi].file = file;
+        defer file.close(i);
+        const fi = s.loadFileFace(e, file, i) orelse return null;
         s.faces.items[fi].weight = e.weight;
         s.faces.items[fi].italic = e.italic;
         e.face = fi;
         e.failed = false;
+        return fi;
+    }
+
+    fn loadFileFace(s: *PortableBackend, e: *const SysEntry, file: std.Io.File, i: std.Io) ?u32 {
+        // Reopen even for siblings. A changed or unverifiable generation
+        // loads privately without invalidating views into an older mapping.
+        const generation = if (e.collection != null) Generation.read(file, i) else null;
+        const len = if (generation) |g| g.size else file.length(i) catch return null;
+        var share: ?u32 = null;
+        if (generation) |g| {
+            const slot = e.collection.?;
+            if (s.collections.items[slot]) |*c| {
+                if (std.meta.eql(c.generation, g)) {
+                    const fi = s.addFace(c.mapping.memory, e.index, .{ .collection = slot }, e.family) catch return null;
+                    c.refs += 1;
+                    return fi;
+                }
+            } else share = slot;
+        }
+        if (len == 0 or len > 1 << 31) return null;
+        // Threaded creates either a read-only mapping or an initialized
+        // heap copy. We only access memory and destroy it; neither requires
+        // a live file. A second read would copy the entire fallback again.
+        var mm = std.Io.File.MemoryMap.create(i, file, .{
+            .len = @intCast(len),
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+            .undefined_contents = false,
+        }) catch return null;
+        const backing: Backing = if (share) |slot| .{ .collection = slot } else .{ .mapped = mm };
+        const fi = s.addFace(mm.memory, e.index, backing, e.family) catch {
+            mm.destroy(i);
+            return null;
+        };
+        if (share) |slot| s.collections.items[slot] = .{ .mapping = mm, .generation = generation.?, .refs = 1 };
         return fi;
     }
 
@@ -980,6 +1061,346 @@ fn testBackend() !font.Backend {
     try s.addBorrowed(testdata.fonts.roboto);
     try s.addBorrowed(testdata.fonts.source_sans);
     return b;
+}
+
+// Synthetic metadata only. Discovery does not need a drawable glyph.
+const IndexFixture = struct {
+    data: [4096]u8 = @splat(0),
+
+    fn u16be(f: *IndexFixture, at: usize, value: u16) void {
+        std.mem.writeInt(u16, f.data[at..][0..2], value, .big);
+    }
+
+    fn u32be(f: *IndexFixture, at: usize, value: u32) void {
+        std.mem.writeInt(u32, f.data[at..][0..4], value, .big);
+    }
+
+    fn record(f: *IndexFixture, face: usize, slot: usize, tag: *const [4]u8, offset: u32, len: u32) void {
+        const pos = face + 12 + slot * 16;
+        @memcpy(f.data[pos..][0..4], tag);
+        f.u32be(pos + 8, offset);
+        f.u32be(pos + 12, len);
+    }
+
+    fn family(f: *IndexFixture, at: usize, text: *const [4]u8) void {
+        f.u16be(at + 2, 1);
+        f.u16be(at + 4, 18);
+        f.u16be(at + 6, 1); // Mac Roman
+        f.u16be(at + 12, 1); // Family name
+        f.u16be(at + 14, 4);
+        @memcpy(f.data[at + 18 ..][0..4], text);
+    }
+
+    fn standard(f: *IndexFixture, face: usize) void {
+        f.u16be(face + 4, 4);
+        f.record(face, 0, "glyf", 0, 0);
+        f.record(face, 1, "name", 1100, 22);
+        f.family(1100, "Test");
+        f.record(face, 2, "head", 1124, 54);
+        f.u16be(1124 + 44, 2); // macStyle: italic
+        f.record(face, 3, "OS/2", 4000, 96);
+        f.u16be(4000 + 4, 700); // fsSelection is zero, overriding macStyle.
+    }
+
+    const Expected = struct { index: u32 = 0, family: []const u8 = "Test", weight: u16 = 700, italic: bool = false };
+
+    fn check(f: *const IndexFixture, len: usize, expected: []const Expected) !void {
+        const t = std.testing;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "fixture.ttf", .data = f.data[0..len] });
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        const backend = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+        defer backend.deinit();
+        const loader = PortableBackend.me(backend.ptr);
+        loader.scanSystem();
+        loader.scanSystem();
+        try t.expectEqual(expected.len, loader.sys.items.len);
+        for (expected, loader.sys.items) |want, entry| {
+            try t.expectEqual(want.index, entry.index);
+            try t.expectEqualStrings(want.family, entry.family);
+            try t.expectEqual(want.weight, entry.weight);
+            try t.expectEqual(want.italic, entry.italic);
+        }
+    }
+};
+
+test "portable font index distinguishes a short OS/2 table from a short read" {
+    var f: IndexFixture = .{};
+    f.standard(0);
+    try f.check(f.data.len, &.{.{}});
+    // The weight and fsSelection bytes exist, but the advertised table is truncated.
+    try f.check(4095, &.{.{ .weight = 400, .italic = true }});
+    f.record(0, 3, "OS/2", 4000, 63);
+    try f.check(4063, &.{.{ .italic = true }});
+    f.record(0, 3, "OS/2", 4000, 64);
+    try f.check(4064, &.{.{}});
+    f.record(0, 3, "OS/2", 4000, 5);
+    f.record(0, 2, "head", 1124, 45);
+    try f.check(4005, &.{.{ .weight = 400 }});
+}
+
+test "portable font index preserves the last readable duplicate and rejects malformed tables" {
+    var f: IndexFixture = .{};
+    f.standard(0);
+    f.u16be(4, 7);
+    f.family(1400, "Last");
+    f.record(0, 4, "name", 1400, 2300); // Larger than the stack scratch.
+    f.record(0, 5, "name", 1900, 2300); // Incomplete duplicate.
+    f.record(0, 6, "OS/2", 4, (1 << 20) + 1);
+    try f.check(f.data.len, &.{.{ .family = "Last" }});
+    f.record(0, 5, "name", 1100, 22);
+    try f.check(f.data.len, &.{.{}});
+    f.record(0, 5, "name", 1100, 2); // Readable but malformed wins as before.
+    try f.check(f.data.len, &.{});
+    f.record(0, 5, "name", 1100, 22);
+    f.record(0, 0, "junk", 0, 0); // No supported outlines.
+    try f.check(f.data.len, &.{});
+}
+
+test "portable font index honors absolute TTC table offsets and skips bad face directories" {
+    var f: IndexFixture = .{};
+    @memcpy(f.data[0..4], "ttcf");
+    f.u32be(8, 3);
+    f.u32be(12, 64);
+    f.u32be(16, 0xfffffffc);
+    f.u32be(20, 1200);
+    f.standard(64);
+    f.standard(1200);
+    f.family(300, "Twin");
+    f.record(1200, 1, "name", 300, 22);
+    f.record(1200, 3, "OS/2", 4000, 6);
+    try f.check(f.data.len, &.{ .{}, .{ .index = 2, .family = "Twin", .italic = true } });
+    try f.check(23, &.{}); // Short collection offset array.
+}
+
+test "portable font index checks the header and directory bounds before reading records" {
+    var f: IndexFixture = .{};
+    f.standard(0);
+    try f.check(11, &.{});
+    f.u16be(4, 0);
+    try f.check(f.data.len, &.{});
+    f.u16be(4, 64);
+    try f.check(f.data.len, &.{.{}});
+    try f.check(12 + 64 * 16 - 1, &.{});
+    f.u16be(4, 65);
+    try f.check(f.data.len, &.{});
+}
+
+test "portable font index defers discovery until a registered face needs a fallback glyph" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular.ttf", .data = testdata.fonts.roboto });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "emoji.ttf", .data = testdata.fonts.noto_emoji });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    // Both a second registration and the font on disk tie with the first.
+    try t.expect(b.registerFont("Roboto", testdata.fonts.source_sans, 400, false));
+    try t.expect(b.registerFont("roboto", testdata.fonts.source_sans, 400, false));
+    const spec: font.FontSpec = .{ .families = &.{" 'ROBOTO' "}, .size = 16 };
+    const id = b.resolve(spec);
+    try t.expectEqual(@as(u32, 0), s.instances.items[id].face.?);
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(t.allocator);
+    try b.shape(id, "ABC", &out, t.allocator);
+    try t.expect(!s.sys_scanned and s.threaded == null);
+    out.clearRetainingCapacity();
+    // The registered subset has no Greek. Discover and load the system
+    // face for the missing character, then choose color for emoji.
+    try b.shape(id, "AΩ😀", &out, t.allocator);
+    try t.expect(s.sys_scanned and s.sys.items.len == 2);
+    try t.expectEqual(3, out.items.len);
+    try t.expect(out.items[0].font == id and out.items[1].font != id and out.items[1].id != 0);
+    try t.expect(b.isColor(out.items[2].font));
+    try t.expectEqual(id, b.resolve(spec));
+}
+
+test "portable font index still compares earlier families and better system styles" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular.ttf", .data = testdata.fonts.roboto });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    try t.expect(b.registerFont(platform.sans[0], testdata.fonts.source_sans, 400, false));
+    const generic_id = b.resolve(.{ .families = &.{"system-ui"}, .size = 16 });
+    try t.expectEqual(@as(u32, 0), s.instances.items[generic_id].face.?);
+    try t.expect(!s.sys_scanned);
+    try t.expect(b.registerFont("Roboto", testdata.fonts.source_sans, 500, false));
+    try t.expect(b.registerFont("Roboto", testdata.fonts.source_sans, 400, true));
+    const families: []const []const u8 = &.{ "Roboto", "system-ui" };
+    const italic = b.resolve(.{ .families = families, .size = 16, .italic = true });
+    try t.expectEqual(@as(u32, 2), s.instances.items[italic].face.?);
+    try t.expect(!s.sys_scanned);
+    // A 500 face scores close to 400, but a regular face on disk wins.
+    const regular = b.resolve(.{ .families = families, .size = 16 });
+    try t.expect(s.sys_scanned);
+    try t.expectEqual(s.sys.items[0].face.?, s.instances.items[regular].face.?);
+    try t.expect(regular != generic_id and regular != italic);
+    try t.expectEqual(regular, b.resolve(.{ .families = &.{"Roboto"}, .size = 16 }));
+}
+
+test "portable font index discards cached fallback misses after borrowing another font" {
+    const t = std.testing;
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    try s.addBorrowed(testdata.fonts.source_sans);
+    const id = b.resolve(.{ .families = &.{"Source Sans 3"}, .size = 16 });
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(t.allocator);
+    try b.shape(id, "Ω", &out, t.allocator);
+    try t.expectEqual(0, out.items[0].id);
+    try s.addBorrowed(testdata.fonts.roboto);
+    out.clearRetainingCapacity();
+    try b.shape(id, "Ω", &out, t.allocator);
+    try t.expect(out.items[0].id != 0 and out.items[0].font != id);
+}
+
+test "portable font index releases face metadata on failed registration" {
+    const Fixture = struct {
+        fn load(gpa: Allocator) !void {
+            const b = try PortableBackend.create(gpa, .{ .system_fonts = false });
+            defer b.deinit();
+            try PortableBackend.me(b.ptr).addBorrowed(testdata.fonts.roboto);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.load, .{});
+}
+
+test "portable font index retains usable glyphs after releasing each source file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular.ttf", .data = testdata.fonts.roboto });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    for ([_]bool{ false, true }) |copy| {
+        var witness: ?std.Io.File = null;
+        defer if (witness) |file| file.close(t.io);
+        {
+            const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+            defer b.deinit();
+            const s = PortableBackend.me(b.ptr);
+            s.threaded = .init(t.allocator, .{ .disable_memory_mapping = copy });
+            const id = b.resolve(.{ .families = &.{"Roboto"}, .size = 16 });
+            const face = s.faces.items[s.instances.items[id].face.?];
+            if (copy) try t.expect(face.backing.mapped.section == null);
+            if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                const source = face.backing.mapped.file.handle;
+                try t.expect(std.c.fcntl(source, std.c.F.GETFD, @as(c_int, 0)) == -1);
+            }
+            // The OS can reuse the source descriptor immediately. The
+            // font and its destructor must not depend on that descriptor.
+            witness = try tmp.dir.openFile(t.io, "regular.ttf", .{});
+            var out: std.ArrayList(font.Glyph) = .empty;
+            defer out.deinit(t.allocator);
+            try b.shape(id, "AΩ", &out, t.allocator);
+            try t.expectEqual(2, out.items.len);
+            const bm = b.rasterize(id, out.items[1].id, 1, 0).?;
+            try t.expect(bm.width > 0 and bm.height > 0);
+        }
+        try t.expectEqual(testdata.fonts.roboto.len, try witness.?.length(t.io));
+    }
+}
+
+// Relocate the two standalone fixture fonts into a real collection. SFNT
+// directory offsets are absolute, all offsets inside tables stay relative.
+fn testCollection() ![]u8 {
+    const fonts = [_][]const u8{ testdata.fonts.roboto, testdata.fonts.source_sans };
+    const starts = [_]usize{ 20, std.mem.alignForward(usize, 20 + fonts[0].len, 4) };
+    const data = try std.testing.allocator.alloc(u8, starts[1] + fonts[1].len);
+    @memset(data, 0);
+    @memcpy(data[0..4], "ttcf");
+    std.mem.writeInt(u32, data[4..8], 0x10000, .big);
+    std.mem.writeInt(u32, data[8..12], 2, .big);
+    for (fonts, starts, 0..) |bytes, start, k| {
+        const base: u32 = @intCast(start);
+        std.mem.writeInt(u32, data[12 + k * 4 ..][0..4], base, .big);
+        @memcpy(data[start..][0..bytes.len], bytes);
+        for (0..std.mem.readInt(u16, bytes[4..6], .big)) |table| {
+            const off = data[start + 20 + table * 16 ..][0..4];
+            std.mem.writeInt(u32, off, base + std.mem.readInt(u32, off, .big), .big);
+        }
+    }
+    return data;
+}
+
+test "portable font index shares TTC storage without coupling face order or lifetime" {
+    const t = std.testing;
+    const data = try testCollection();
+    defer t.allocator.free(data);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pair.ttc", .data = data });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "pair.ttc", t.allocator);
+    defer t.allocator.free(path);
+    for ([_]bool{ false, true }) |copy| {
+        const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false });
+        defer b.deinit();
+        const s = PortableBackend.me(b.ptr);
+        s.threaded = .init(t.allocator, .{ .disable_memory_mapping = copy });
+        s.indexFile(path);
+        try t.expectEqual(2, s.sys.items.len);
+        try t.expectEqual(1, s.collections.items.len);
+        try t.expectEqual(0, s.loadSys(1).?);
+        try t.expect(s.sys.items[0].face == null);
+        try t.expectEqual(1, s.loadSys(0).?);
+        try t.expectEqual(0, s.loadSys(1).?);
+        try t.expectEqual(2, s.collections.items[0].?.refs);
+        try t.expect(s.faces.items[0].font.data.ptr == s.faces.items[1].font.data.ptr);
+        try t.expect(!s.covers(0, 'Ω') and s.covers(1, 'Ω'));
+        // Release the face that first acquired the mapping.
+        s.freeFace(s.faces.swapRemove(0));
+        s.sys.items[1].face = null;
+        s.sys.items[0].face = 0;
+        try t.expectEqual(1, s.collections.items[0].?.refs);
+        try t.expect(s.covers(0, 'Ω'));
+        s.sys.items[1].index = 2;
+        try t.expect(s.loadSys(1) == null);
+        try t.expectEqual(1, s.collections.items[0].?.refs);
+        s.freeFace(s.faces.pop().?);
+        s.sys.items[0].face = null;
+        try t.expect(s.collections.items[0] == null);
+        try s.addBorrowed(data);
+        for (s.faces.items) |face| {
+            try t.expect(face.backing == .borrowed);
+            try t.expect(face.font.data.ptr == data.ptr);
+        }
+    }
+}
+
+test "portable font index checks for a replaced TTC before sharing" {
+    const t = std.testing;
+    const data = try testCollection();
+    defer t.allocator.free(data);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pair.ttc", .data = data });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "pair.ttc", t.allocator);
+    defer t.allocator.free(path);
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    s.threaded = .init(t.allocator, .{ .disable_memory_mapping = true });
+    s.indexFile(path);
+    try t.expectEqual(0, s.loadSys(0).?);
+    // Same name and length, new file with both entries pointing to Roboto.
+    try tmp.dir.rename("pair.ttc", tmp.dir, "old.ttc", t.io);
+    @memcpy(data[16..20], data[12..16]);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pair.ttc", .data = data });
+    try t.expectEqual(1, s.loadSys(1).?);
+    try t.expect(s.covers(0, 'Ω') and s.covers(1, 'Ω'));
+    try t.expect(s.faces.items[0].font.data.ptr != s.faces.items[1].font.data.ptr);
+    try t.expectEqual(1, s.collections.items[0].?.refs);
 }
 
 test "resolve families, generic fallback and synthetic styles" {

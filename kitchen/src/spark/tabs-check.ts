@@ -3,13 +3,14 @@
 const left = "views://mainview/left.html"
 const right = "views://mainview/right.html"
 const detail = "views://mainview/detail.html"
-let step = 0
+let step = -1
 let polls = 0
 let firstView!: app.BrowserView
 let secondView!: app.BrowserView
 
 let leftReady = false
 let rightReady = false
+let detailReady = false
 let retained = false
 let typed = false
 export function tabProbe(id: i32): void {
@@ -17,6 +18,7 @@ export function tabProbe(id: i32): void {
     const msg = app.BrowserView.eventDetail(id)
     if (msg == "left" && id == firstView.id) { leftReady = true; return }
     if (msg == "right" && id == secondView.id) { rightReady = true; return }
+    if (msg == "detail" && id == secondView.id) { detailReady = true; return }
     if (id != firstView.id) unreachable()
     if (msg == "typed") { typed = true; return }
     if (!typed || msg != "first tab") unreachable()
@@ -32,7 +34,7 @@ function probePage(view: app.BrowserView, title: string): void {
 }
 
 export function start(): void {
-  openBrowser([left, right])
+  interactiveStart()
   if (!app.setInterval("verifyTabs", 60)) unreachable()
 }
 
@@ -40,6 +42,15 @@ export function verifyTabs(): void {
   if (++polls > 500) unreachable()
   const tab = tabs[selected]
   const view = tab.view
+  if (step == -1) {
+    // New tabs render locally until the first navigation creates a view.
+    if (selected != 0 || tabs.length != 1 || view != null || tab.url.length != 0) unreachable()
+    const bounds = primary.getContentBounds()
+    if (!bounds || bounds.width <= 0 || bounds.height <= chromeHeight) return
+    navigate(left)
+    step = 0
+    return
+  }
   if (!view || !view.exists()) return
   if (step == 0) {
     const bounds = primary.getContentBounds()
@@ -60,7 +71,9 @@ export function verifyTabs(): void {
     bookmark()
     if (menuOpen || pin != detail) unreachable()
     app.setValue("address", "unfinished.example")
-    second()
+    add()
+    if (selected != 1 || tabs.length != 2 || tabs[1].view != null || tabs[1].url.length != 0) unreachable()
+    navigate(right)
   } else if (step == 2) {
     secondView = view
     if (!rightReady) { probePage(view, "right"); return }
@@ -68,6 +81,9 @@ export function verifyTabs(): void {
         view.canGoBack() || app.value("address") != right) unreachable()
     restore()
   } else if (step == 3) {
+    // restore() updates tab.url immediately. Do not hide this tab until
+    // the second document and its own message bridge have answered.
+    if (!detailReady) { probePage(view, "detail"); return }
     if (!view.canGoBack()) return
     if (tab.url != detail) unreachable()
     first()

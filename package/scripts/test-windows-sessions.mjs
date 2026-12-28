@@ -42,7 +42,20 @@ if (process.platform !== "win32") {
     const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
     assert.match(output, /PASS: real WebView2 live\/offline partition isolation/);
     assert.match(output, /PASS: real hidden WGPU child remains hidden/);
+    assert.match(output, /PASS: WGPU reattachment isolates input and preserves the replacement frame/);
     console.log(output);
+
+    // Stage the fake only after the normal WebView2 and UI tests have exited.
+    // The second process resolves the DLL beside the disposable executable.
+    const fixture = join(directory, "webgpu_dawn.dll");
+    run("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT", "/LD", "/DNOMINMAX", "/UNDEBUG",
+      `/I${join(packageRoot, "vendors", "wgpu", `win-${arch}`, "include")}`,
+      join(packageRoot, "src/native/shared/windows_cube_test.cpp"),
+      `/Fo${join(directory, "windows_cube_test.obj")}`, `/Fe${fixture}`, "user32.lib",
+      "/link", `/IMPLIB:${join(directory, "webgpu_dawn.lib")}`], env, 180_000);
+    const cube = run(executable, [wrapper, fixture], { ...env, LOCALAPPDATA: join(directory, "cube-appdata") }, 45_000);
+    assert.match(cube, /PASS: Windows cube timers, late completions, view replacement and shutdown/);
+    console.log(cube);
   } finally {
     const target = resolve(directory);
     assert.equal(dirname(target).toLowerCase(), temporaryRoot.toLowerCase());

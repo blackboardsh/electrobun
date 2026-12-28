@@ -1,0 +1,99 @@
+---
+title: Thunder and Thumper
+description: Explore a mesh in Hello Spark, draw vertices with Thunder and check how a scene behaves on different graphics backends.
+---
+
+In a Spark app, **GPU UI** lays out the controls and the `<gpuview>`
+where a scene appears. **Thumper** gives you objects such as cameras,
+meshes and materials. **Thunder** draws the scene. You can also submit
+vertices directly to Thunder.
+
+Start with the [template gallery](/electrobun/guides/spark-gallery/#pick-another-template)
+in Dash or run a template locally. Each example below changes an existing
+app, so keep its other files and exports.
+
+## Resize a mesh with Thumper
+
+Open [Hello Spark](/electrobun/guides/hello-world-spark/). Drag the cube and
+release it. In `cube.ts`, find `new THREE.BoxGeometry(1, 1, 1)`. Change
+the dimensions to `new THREE.BoxGeometry(1.4, 0.5, 1)` and save. Spin the
+box again to see the shorter side.
+
+The template imports `electrobun/thumper` under the local name `THREE`.
+Follow the rendering path through three files.
+
+1. In `view.html`, `<gpuview id="scene">` reserves the drawing area.
+   The counter and webview have their own layout alongside it.
+2. In `main.ts`, `start()` calls `setup()` and the module re-exports
+   `frame` from `cube.ts`. The host calls that function each frame.
+3. In `cube.ts`, `setup()` adds the mesh to the scene. Each frame updates
+   the camera aspect and rotation before `renderer.render(scene, camera)`.
+   Dragging changes the rotation. After release, the angle advances by
+   angular velocity times elapsed seconds.
+
+Resize the window. If the object stretches, check that the camera uses the
+current aspect ratio. If it spins faster on a faster display, check that
+automatic movement uses the frame time `dt`.
+
+## Draw with Thunder
+
+Open **Triangle**. Choose **Pause / play**, drag the scene, resume playback
+and choose **Reverse**. In `main.ts`, find the `Frame` imported from
+`electrobun/thunder`. The template creates it once, calls `batch.vertex`
+three times per frame and submits the triangle with `batch.present()`.
+
+Change the first vertex color from `0x39e4c6` to `0xff3355`. Save and
+watch the red corner travel around the center. The angle changes with
+`dx` during a drag and with `dt * speed` during playback. The horizontal
+coordinate is divided by the aspect ratio to keep the triangle in proportion.
+
+## Read scene input
+
+Click the scene to focus it. In a browser preview you can also use Tab
+to move into or out of the scene. Import `Key`, `keyDown`, `pointerX`
+and `pointerY` from `electrobun/thunder` and read them inside `frame`.
+For example, `keyDown(Key.W) || keyDown(Key.Up)` lets players move
+forward with either key. Multiply movement speed by `dt` while held.
+
+In regular triangle and indexed scenes, a key tap or primary click
+between frames remains available for the next frame. The fifth argument
+to `frame` reports the primary button. For a quick click, `pointerX()`
+and `pointerY()` give the press position even if the pointer has moved.
+The center is `(0, 0)` and the top right is `(1, 1)`. Multiple taps of
+the same key between frames count as one press. Keep a visible control
+for actions such as restarting so players can also use the keyboard or
+an assistive device outside the scene.
+
+## Check the graphics backend
+
+Open **Clouds**, choose **Inspect** and switch back to **Composite** to
+see the finished scene. This template needs programmable graphics passes.
+Spark OS uses WebGL 2 for Clouds. Desktop builds use platform shader
+packages. If you edit its GLSL, follow the
+[shader regeneration instructions](https://github.com/blackboardsh/electrobun/tree/main/templates/spark-clouds#native-shaders)
+and test on each target.
+
+The built-in CPU fallback can draw basic triangles and UI controls but
+cannot execute these shaders. Keep essential actions accessible outside
+the scene. Check [the desktop backends and fallback](/electrobun/guides/hello-world-spark/#what-works-without-a-gpu)
+before shipping. For a more advanced example, see
+[BVH ray queries](/electrobun/guides/thunder-bvh/).
+
+## Let a native scene wait for input
+
+Native overlays drawn with `Pass` normally receive continuous `frame()`
+calls. **Clouds** keeps running while it builds the volume and while a
+paused image accumulates 16 samples. Only then does it call
+`waitForSceneInput()` from `electrobun`. You can call it after
+`Pass.present()` or on a frame that has nothing to draw.
+
+The scene keeps its last image while GPU UI controls repaint. Scene pointer
+or key input and resizing wake it. Each wake resumes continuous frames,
+so call `waitForSceneInput()` again once the scene settles. Keep running
+while held keys or animation need more frames.
+
+When a button, timer or background result changes scene data, call
+`requestSceneFrame()` from `electrobun` for the primary window or pass
+the child window's guest ID to `requestSceneFrame(id)`. Closed windows
+return `false`. Browser builds and older runners with no scheduling support
+return `false` for both calls and keep their usual frame pacing.

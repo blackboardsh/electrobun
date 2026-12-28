@@ -201,6 +201,36 @@ test("desktop discovery excludes only designated mobile examples and still valid
 	assert.deepEqual(desktopTemplateIds(root), ["mobile-desktop", "new-desktop", "spark-mobile-desktop"]);
 });
 
+const standaloneStarters = [
+	["spark-drift-belt", "Drift Belt"],
+	["spark-rally-club", "Rally Club"],
+	["spark-prism-break", "Prism Break"],
+	["spark-moonfall", "Moonfall"],
+	["spark-cursor-bunny", "Cursor Bunny"],
+	["spark-light-garden", "Light Garden"],
+];
+
+test("the portable Spark kit ships the standalone starters with separate PNG icons", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "template-starters-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	stageHopCatalog(root);
+	const staged = join(root, "templates");
+	const catalog = JSON.parse(readFileSync(join(staged, "index.json"), "utf8"));
+	assert.deepEqual(
+		catalog.filter((entry) => Object.hasOwn(entry, "icon")).sort((a, b) => a.id.localeCompare(b.id)),
+		standaloneStarters.map(([id, label]) => ({ id, label, icon: true })).sort((a, b) => a.id.localeCompare(b.id)),
+	);
+	for (const [id] of standaloneStarters) {
+		const source = join(repositoryRoot, "templates", id);
+		const files = JSON.parse(readFileSync(join(staged, id + ".json"), "utf8"));
+		assert.deepEqual(Object.keys(files).sort(), ["artwork.ts", "main.ts", "style.css", "view.html"]);
+		for (const [name, contents] of Object.entries(files)) {
+			assert.equal(contents, readFileSync(join(source, name), "utf8"), id + "/" + name);
+		}
+		assert.deepEqual(readFileSync(join(staged, id + ".png")), readFileSync(join(source, "icon.png")), id);
+	}
+});
+
 test("the portable Spark kit retains all three GPU UI mobile previews", (t) => {
 	const root = mkdtempSync(join(tmpdir(), "template-previews-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -264,9 +294,14 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 	assert.equal(catalog.templates[0].name, "Hello Spark");
 	assert.match(catalog.templates[0].description, /counter/);
 	assert.ok(spark.every(t => t.name.includes("Spark")));
-	assert.deepEqual(spark.filter(t => t.id !== "spark-bvh" && t.id !== "spark-clouds" && t.id !== "spark-ui-kitchen-sink").map(t => t.id).sort(),
+	const unpaired = new Set(["spark-bvh", "spark-clouds", "spark-ui-kitchen-sink"]);
+	for (const [id, label] of standaloneStarters) {
+		assert.equal(spark.find(t => t.id === id)?.name, label + " · Spark", id);
+		unpaired.add(id);
+	}
+	assert.deepEqual(spark.filter(t => !unpaired.has(t.id)).map(t => t.id).sort(),
 		catalog.templates.filter(t => t.mainProcess !== "spark" && t.id !== "rust-bvh").map(t => "spark-" + t.id).sort());
-	assert.equal(catalog.templates.length, 72);
+	assert.equal(catalog.templates.length, 78);
 	assert.match(spark.find(t => t.id === "spark-bvh").name, /BVH Ray Queries/);
 	for (const file of ["ray/bvh.cpp", "ray/bvh.h", "ray/batch.spv.inc", "ray/batch.hlsl.inc", "ray/batch.metal.inc", "ray/metal.mm", "ray/thunder_ray.h", "ray/compile.py", "ray/query.wgsl", "src/main.rs", "src/query.rs", "src/query.metal"]) {
 		assert.ok(existsSync(join(repositoryRoot, ".template-release", "stage", "rust-bvh", file)), file);

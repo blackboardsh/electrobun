@@ -67,9 +67,13 @@ jobs:
           test "$(uname -m)" = "$expected_machine"
           test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
           node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+      - name: Restore x64 desktop Python on hosted Windows ARM64
+        if: matrix.runner == 'windows-11-arm' && runner.environment == 'github-hosted'
+        id: desktop-python
+        uses: ./.github/actions/windows-arm-desktop-python
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: ${{ steps.desktop-python.outputs.version || '3.12' }}
           architecture: ${{ matrix.python }}
       - name: Free disk space (Linux)
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
@@ -163,48 +167,10 @@ jobs:
       - name: Prepare Windows desktop shell
         if: runner.os == 'Windows'
         shell: powershell
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && (matrix.runner == 'windows-11-arm' || matrix.runner == 'windows-2025') && 'github' || 'unsupported' }}
         run: |
-          # Windows ARM images can leave first-sign-in privacy setup covering
-          # all app windows and blocking Shell_NotifyIcon, even with Explorer
-          # running. Suppress that experience on this disposable CI machine.
-          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
-          foreach ($root in @('HKLM:', 'HKCU:')) {
-            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
-            New-Item -Path $policy -Force | Out-Null
-            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
-          }
-          $runnerSession = (Get-Process -Id $PID).SessionId
-          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
-          if ($setupProcesses) {
-            $setupProcesses | Stop-Process -Force
-            Start-Sleep -Seconds 3
-          }
-          # First-login setup can leave a Start menu flyout covering the apps.
-          Add-Type -AssemblyName System.Windows.Forms
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          Start-Sleep -Seconds 1
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class DesktopShell {
-            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-            public static extern IntPtr FindWindow(string className, string title);
-          }
-          '@
-          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
-          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            Write-Host 'Starting Explorer for notification-area tests.'
-            Start-Process "$env:WINDIR\explorer.exe"
-          }
-          $deadline = (Get-Date).AddSeconds(30)
-          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            if ((Get-Date) -gt $deadline) {
-              throw 'Windows shell notification area is unavailable in the runner session.'
-            }
-            Start-Sleep -Milliseconds 500
-          }
-          Write-Host 'Windows shell notification area is ready.'
+          & ./scripts/prepare-windows-desktop.ps1
 
       - uses: ./.github/actions/install-hutch
         with:
@@ -226,6 +192,9 @@ jobs:
         run: |
           hutch run install
           hutch build:dev
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux'
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
       - name: Check native text bitmap (macOS)
         if: runner.os == 'macOS'
         working-directory: package

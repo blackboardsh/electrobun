@@ -1,8 +1,10 @@
 #pragma once
 #import <AppKit/AppKit.h>
+#include "file_drag.h"
 
 // UI Core assigns a never-reused token per gesture. Returning to this view
 // uses the same retained gesture as before it crossed the window edge.
+using EBFileDropCallback = bool (*)(void *, double, double, const char *);
 using EBTextDragCallback = bool (*)(uintptr_t, uint32_t, double, double, uint32_t);
 enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
 @class EBTextDragView;
@@ -17,6 +19,13 @@ enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
 @end
 
 @interface EBTextDragView : NSView
+@property(nonatomic, strong) EBFileReceiver *ebReceiver;
+@property(nonatomic, strong) EBFileDrag *ebFileDrag;
+@property(nonatomic, strong) NSEvent *ebFileMouseDown;
+- (void)ebCloseFileDrags;
+@property(nonatomic, assign) EBFileDropCallback ebFileDrop;
+@property(nonatomic, assign) void *ebFileContext;
+- (void)ebUpdateDragTypes;
 @property(nonatomic, strong) NSEvent *ebDragEvent;
 @property(nonatomic, strong) EBTextDrag *ebTextDrag;
 - (uint32_t)modifierMaskFromEvent:(NSEvent *)event;
@@ -59,6 +68,11 @@ enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
 @end
 
 @implementation EBTextDragView
+- (void)ebUpdateDragTypes {
+  if (self.ebTextDrag) [self registerForDraggedTypes:@[NSPasteboardTypeString]];
+  else if (self.ebReceiver || self.ebFileDrop) [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+  else [self unregisterDraggedTypes];
+}
 - (uint32_t)modifierMaskFromEvent:(NSEvent *)event {
   uint32_t mods = 0;
   if ([event modifierFlags] & NSEventModifierFlagShift) mods |= 1;
@@ -72,17 +86,32 @@ enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
   if (!drag || drag.token != token) return;
   [drag invalidate];
   self.ebTextDrag = nil;
-  [self unregisterDraggedTypes];
+  [self ebUpdateDragTypes];
+}
+- (void)setEbReceiver:(EBFileReceiver *)receiver {
+  if (_ebReceiver == receiver) return;
+  [_ebReceiver invalidate];
+  _ebReceiver = receiver;
+  [self ebUpdateDragTypes];
+}
+- (void)ebCloseFileDrags {
+  self.ebReceiver = nil;
+  self.ebFileMouseDown = nil;
+  [self.ebFileDrag finish:9 action:0];
+  self.ebFileDrag = nil;
 }
 - (void)viewWillMoveToWindow:(NSWindow *)window {
-  if (!window) [self ebCancelDrag:self.ebTextDrag.token];
+  if (!window) {
+    [self ebCloseFileDrags];
+    [self ebCancelDrag:self.ebTextDrag.token];
+  }
   [super viewWillMoveToWindow:window];
 }
 - (BOOL)ebBeginDrag:(NSString *)text allowMove:(BOOL)move
               token:(uintptr_t)token callback:(EBTextDragCallback)send {
   NSEvent *event = self.ebDragEvent;
   if (!event || event != NSApp.currentEvent || event.type != NSEventTypeLeftMouseDragged ||
-      !self.window || event.window != self.window || self.ebTextDrag ||
+      !self.window || event.window != self.window || self.ebTextDrag || self.ebFileDrag.done ||
       !text.length || !token || !send || !send(token, EBDragAuthorize, 0, 0, 0))
     return NO;
   NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
@@ -100,7 +129,7 @@ enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
   [image setDraggingFrame:NSMakeRect(at.x - 4, at.y - 4, 24, 24)
                  contents:[NSImage imageNamed:NSImageNameMultipleDocuments]];
   self.ebTextDrag = drag;
-  [self registerForDraggedTypes:@[NSPasteboardTypeString]];
+  [self ebUpdateDragTypes];
   if (![self beginDraggingSessionWithItems:@[image] event:event source:drag]) {
     [self ebCancelDrag:token];
     return NO;
@@ -111,9 +140,33 @@ enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
 // window's source with the one that temporarily registered this view.
 - (NSDragOperation)ebRouteDrag:(id<NSDraggingInfo>)info kind:(uint32_t)kind {
   EBTextDrag *drag = self.ebTextDrag;
-  if (!drag || info.draggingSource != drag || !drag.send) return NSDragOperationNone;
   NSPoint p = [self convertPoint:info.draggingLocation fromView:nil];
   double y = self.isFlipped ? p.y : self.bounds.size.height - p.y;
+  if (!drag) {
+    __attribute__((objc_precise_lifetime)) EBFileReceiver *receiver = self.ebReceiver;
+    if (receiver) {
+      NSRect bounds = self.bounds;
+      NSPoint local = NSMakePoint(p.x - NSMinX(bounds),
+          self.isFlipped ? p.y - NSMinY(bounds) : NSMaxY(bounds) - p.y);
+      return [receiver route:info at:local drop:kind == EBDragDrop];
+    }
+    EBFileDropCallback callback = self.ebFileDrop;
+    void *ctx = self.ebFileContext;
+    if (!callback || !(info.draggingSourceOperationMask & NSDragOperationCopy) ||
+        ![info.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL] ||
+        !callback(ctx, p.x, y, nullptr)) return NSDragOperationNone;
+    if (kind != EBDragDrop) return NSDragOperationCopy;
+    NSArray *files = [info.draggingPasteboard readObjectsForClasses:@[[NSURL class]]
+      options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    bool accepted = false;
+    for (NSURL *url in files) {
+      if (!url.isFileURL || !ebLocalFilePath(url.absoluteString)) continue;
+      const char *path = url.fileSystemRepresentation;
+      if (path && path[0] == '/') accepted |= callback(ctx, p.x, y, path);
+    }
+    return accepted ? NSDragOperationCopy : NSDragOperationNone;
+  }
+  if (info.draggingSource != drag || !drag.send) return NSDragOperationNone;
   uint32_t mods = [self modifierMaskFromEvent:NSApp.currentEvent];
   if (!drag.send(drag.token, kind, p.x, y, mods)) return NSDragOperationNone;
   return drag.allowMove && !(mods & (2 | 4)) ? NSDragOperationMove : NSDragOperationCopy;

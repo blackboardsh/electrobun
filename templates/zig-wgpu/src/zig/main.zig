@@ -72,6 +72,47 @@ const vertex_buffer_size = vertex_count * vertex_stride;
 const GpuPipeline = struct {
     pipeline: ?*anyopaque,
     vertex_buffer: ?*anyopaque,
+
+    fn release(self: GpuPipeline, api: WgpuApi) void {
+        api.buffer_release(self.vertex_buffer);
+        api.render_pipeline_release(self.pipeline);
+    }
+};
+
+const Renderer = struct {
+    view_id: u32,
+    ctx: electrobun.WgpuContext,
+    queue: *anyopaque,
+    pipeline: GpuPipeline,
+    settings: SurfaceSettings,
+    width: u32,
+    height: u32,
+
+    fn prepare(core: *electrobun.Core, native: *electrobun.WgpuNative, api: WgpuApi, view_id: u32, width: u32, height: u32) !Renderer {
+        var ctx = try electrobun.WgpuContext.createForWgpuView(core, native, view_id);
+        errdefer ctx.release(core, native);
+        const queue = ctx.getQueue(native) orelse return error.MissingQueue;
+        errdefer api.queue_release(queue);
+        const settings = try selectSurfaceSettings(api, ctx);
+        const pipeline = try createMandelbrotPipeline(api, ctx, settings.format);
+        errdefer pipeline.release(api);
+        try configureSurface(core, ctx, width, height, settings);
+        return .{
+            .view_id = view_id,
+            .ctx = ctx,
+            .queue = queue,
+            .pipeline = pipeline,
+            .settings = settings,
+            .width = width,
+            .height = height,
+        };
+    }
+
+    fn release(self: *Renderer, core: *electrobun.Core, native: *electrobun.WgpuNative, api: WgpuApi) void {
+        self.pipeline.release(api);
+        api.queue_release(self.queue);
+        self.ctx.release(core, native);
+    }
 };
 
 const mandelbrot_shader: [:0]const u8 =
@@ -185,6 +226,11 @@ const WgpuApi = struct {
     queue_write_buffer: QueueWriteBufferFn,
     queue_submit: QueueSubmitFn,
     instance_process_events: InstanceProcessEventsFn,
+    queue_release: ReleaseFn,
+    shader_module_release: ReleaseFn,
+    render_pipeline_release: ReleaseFn,
+    buffer_release: ReleaseFn,
+    render_pass_encoder_release: ReleaseFn,
     texture_release: ReleaseFn,
     texture_view_release: ReleaseFn,
     command_buffer_release: ReleaseFn,
@@ -226,6 +272,11 @@ const WgpuApi = struct {
             .queue_write_buffer = native.lookup(QueueWriteBufferFn, "wgpuQueueWriteBuffer") orelse return error.MissingWgpuSymbol,
             .queue_submit = native.lookup(QueueSubmitFn, "wgpuQueueSubmit") orelse return error.MissingWgpuSymbol,
             .instance_process_events = native.lookup(InstanceProcessEventsFn, "wgpuInstanceProcessEvents") orelse return error.MissingWgpuSymbol,
+            .queue_release = native.lookup(ReleaseFn, "wgpuQueueRelease") orelse return error.MissingWgpuSymbol,
+            .shader_module_release = native.lookup(ReleaseFn, "wgpuShaderModuleRelease") orelse return error.MissingWgpuSymbol,
+            .render_pipeline_release = native.lookup(ReleaseFn, "wgpuRenderPipelineRelease") orelse return error.MissingWgpuSymbol,
+            .buffer_release = native.lookup(ReleaseFn, "wgpuBufferRelease") orelse return error.MissingWgpuSymbol,
+            .render_pass_encoder_release = native.lookup(ReleaseFn, "wgpuRenderPassEncoderRelease") orelse return error.MissingWgpuSymbol,
             .texture_release = native.lookup(ReleaseFn, "wgpuTextureRelease") orelse return error.MissingWgpuSymbol,
             .texture_view_release = native.lookup(ReleaseFn, "wgpuTextureViewRelease") orelse return error.MissingWgpuSymbol,
             .command_buffer_release = native.lookup(ReleaseFn, "wgpuCommandBufferRelease") orelse return error.MissingWgpuSymbol,
@@ -539,6 +590,7 @@ fn createMandelbrotPipeline(api: WgpuApi, context: electrobun.WgpuContext, surfa
     var shader_source = makeShaderSourceWGSL(mandelbrot_shader);
     var shader_descriptor = makeShaderModuleDescriptor(ptrFromBytes(shader_source[0..]));
     const shader_module = api.device_create_shader_module(context.device_ptr, ptrFromBytes(shader_descriptor[0..])) orelse return error.MissingShaderModule;
+    defer api.shader_module_release(shader_module);
 
     var attributes: [32 * 4]u8 = @splat(0);
     writeVertexAttribute(attributes[0..], 0, 0, 0, WGPUVertexFormat_Float32x2);
@@ -555,6 +607,7 @@ fn createMandelbrotPipeline(api: WgpuApi, context: electrobun.WgpuContext, surfa
     var pipeline_descriptor = makeRenderPipelineDescriptor(&vertex_state, &primitive_state, &multisample_state, ptrFromBytes(fragment_state[0..]));
 
     const pipeline = api.device_create_render_pipeline(context.device_ptr, ptrFromBytes(pipeline_descriptor[0..])) orelse return error.MissingRenderPipeline;
+    errdefer api.render_pipeline_release(pipeline);
     var vertex_buffer_descriptor = makeBufferDescriptor(vertex_buffer_size);
     const vertex_buffer = api.device_create_buffer(context.device_ptr, ptrFromBytes(vertex_buffer_descriptor[0..])) orelse return error.MissingVertexBuffer;
 
@@ -562,6 +615,43 @@ fn createMandelbrotPipeline(api: WgpuApi, context: electrobun.WgpuContext, surfa
         .pipeline = pipeline,
         .vertex_buffer = vertex_buffer,
     };
+}
+
+test "Mandelbrot pipeline releases partial resources and transfers completed buffers" {
+    const Probe = struct {
+        var fail_buffer = true;
+        var released: [6]usize = @splat(0);
+        var count: usize = 0;
+
+        fn shader(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return @ptrFromInt(1);
+        }
+        fn pipeline(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return @ptrFromInt(2);
+        }
+        fn buffer(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return if (fail_buffer) null else @ptrFromInt(3);
+        }
+        fn record(ptr: ?*anyopaque) callconv(.c) void {
+            released[count] = @intFromPtr(ptr);
+            count += 1;
+        }
+    };
+    var api: WgpuApi = undefined;
+    api.device_create_shader_module = Probe.shader;
+    api.device_create_render_pipeline = Probe.pipeline;
+    api.device_create_buffer = Probe.buffer;
+    api.shader_module_release = Probe.record;
+    api.render_pipeline_release = Probe.record;
+    api.buffer_release = Probe.record;
+    const ctx = std.mem.zeroes(electrobun.WgpuContext);
+    try std.testing.expectError(error.MissingVertexBuffer, createMandelbrotPipeline(api, ctx, 1));
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, Probe.released[0..Probe.count]);
+    Probe.fail_buffer = false;
+    const ready = try createMandelbrotPipeline(api, ctx, 1);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1, 1 }, Probe.released[0..Probe.count]);
+    ready.release(api);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1, 1, 3, 2 }, Probe.released[0..Probe.count]);
 }
 
 fn makeFrameVertices(frame: u64, width: u32, height: u32, mode: u32, motion: u32) [vertex_count * floats_per_vertex]f32 {
@@ -600,17 +690,16 @@ fn renderFrame(core: *electrobun.Core, api: WgpuApi, context: electrobun.WgpuCon
     var vertices = makeFrameVertices(frame, width, height, mode, motion);
     api.queue_write_buffer(queue, pipeline.vertex_buffer, 0, @ptrCast(&vertices), vertex_buffer_size);
 
-    var surface_texture: [24]u8 = @splat(0);
-    try core.wgpuSurfaceGetCurrentTextureMainThread(context.surface_ptr, ptrFromBytes(surface_texture[0..]));
-    const texture_ptr: ?*anyopaque = @ptrFromInt(std.mem.readInt(u64, surface_texture[8..][0..8], .little));
-    const status = std.mem.readInt(u32, surface_texture[16..][0..4], .little);
-    if (status != 1 and status != 2) {
-        return error.SurfaceTextureUnavailable;
-    }
-    if (texture_ptr == null) {
-        return error.MissingSurfaceTexture;
-    }
-    defer api.texture_release(texture_ptr);
+    var acquired: extern struct {
+        next: ?*anyopaque = null,
+        texture: ?*anyopaque = null,
+        status: u32 = 0,
+    } = .{};
+    const result = core.wgpuSurfaceGetCurrentTextureMainThread(context.surface_ptr, &acquired);
+    defer if (acquired.texture) |ptr| api.texture_release(ptr);
+    try result;
+    if (acquired.status != 1 and acquired.status != 2) return error.SurfaceTextureUnavailable;
+    const texture_ptr = acquired.texture orelse return error.MissingSurfaceTexture;
 
     const texture_view = api.texture_create_view(texture_ptr, null) orelse return error.MissingTextureView;
     defer api.texture_view_release(texture_view);
@@ -638,6 +727,7 @@ fn renderFrame(core: *electrobun.Core, api: WgpuApi, context: electrobun.WgpuCon
     api.render_pass_encoder_set_vertex_buffer(pass, 0, pipeline.vertex_buffer, 0, vertex_buffer_size);
     api.render_pass_encoder_draw(pass, vertex_count, 1, 0, 0);
     api.render_pass_encoder_end(pass);
+    api.render_pass_encoder_release(pass);
     const command_buffer = api.command_encoder_finish(encoder, null) orelse return error.MissingCommandBuffer;
     defer api.command_buffer_release(command_buffer);
 
@@ -660,13 +750,8 @@ fn gpuRenderLoop() void {
         return;
     };
 
-    var active_view_id: u32 = 0;
-    var context: ?electrobun.WgpuContext = null;
-    var pipeline: ?GpuPipeline = null;
-    var queue: ?*anyopaque = null;
-    var settings: SurfaceSettings = undefined;
-    var configured_width: u32 = 0;
-    var configured_height: u32 = 0;
+    var active: ?Renderer = null;
+    defer if (active) |*renderer| renderer.release(state.core, &native, api);
     var frame: u64 = 0;
 
     while (host_queue_running.load(.acquire)) {
@@ -682,54 +767,35 @@ fn gpuRenderLoop() void {
         const motion = current_state.gpu.motion;
         current_state.gpu.mutex.unlock();
 
-        if (!running or view_id == 0) {
+        if (!running or view_id == 0 or width == 0 or height == 0) {
             sleepMs(16);
             continue;
         }
 
-        if (context == null or active_view_id != view_id) {
-            context = electrobun.WgpuContext.createForWgpuView(current_state.core, &native, view_id) catch |err| {
-                std.debug.print("[zig-wgpu] failed to create WGPU context: {s}\n", .{@errorName(err)});
+        if (active == null or active.?.view_id != view_id) {
+            // Preserve the previous renderer if any replacement stage fails.
+            const next = Renderer.prepare(current_state.core, &native, api, view_id, width, height) catch |err| {
+                std.debug.print("[zig-wgpu] failed to prepare renderer: {s}\n", .{@errorName(err)});
                 sleepMs(250);
                 continue;
             };
-            queue = context.?.getQueue(&native);
-            if (queue == null) {
-                std.debug.print("[zig-wgpu] failed to get WGPU queue\n", .{});
-                context = null;
-                sleepMs(250);
-                continue;
-            }
-            settings = selectSurfaceSettings(api, context.?) catch |err| {
-                std.debug.print("[zig-wgpu] failed to query surface capabilities: {s}\n", .{@errorName(err)});
-                context = null;
-                sleepMs(250);
-                continue;
-            };
-            active_view_id = view_id;
-            pipeline = createMandelbrotPipeline(api, context.?, settings.format) catch |err| {
-                std.debug.print("[zig-wgpu] failed to create Mandelbrot pipeline: {s}\n", .{@errorName(err)});
-                context = null;
-                queue = null;
-                sleepMs(250);
-                continue;
-            };
-            configured_width = 0;
-            configured_height = 0;
+            if (active) |*previous| previous.release(current_state.core, &native, api);
+            active = next;
             std.debug.print("[zig-wgpu] WGPU context ready for view {d}\n", .{view_id});
         }
 
-        if (configured_width != width or configured_height != height) {
-            configureSurface(current_state.core, context.?, width, height, settings) catch |err| {
+        const renderer = &active.?;
+        if (renderer.width != width or renderer.height != height) {
+            configureSurface(current_state.core, renderer.ctx, width, height, renderer.settings) catch |err| {
                 std.debug.print("[zig-wgpu] failed to configure surface: {s}\n", .{@errorName(err)});
                 sleepMs(250);
                 continue;
             };
-            configured_width = width;
-            configured_height = height;
+            renderer.width = width;
+            renderer.height = height;
         }
 
-        renderFrame(current_state.core, api, context.?, pipeline.?, queue, frame, width, height, mode, motion) catch |err| {
+        renderFrame(current_state.core, api, renderer.ctx, renderer.pipeline, renderer.queue, frame, width, height, mode, motion) catch |err| {
             std.debug.print("[zig-wgpu] failed to render frame: {s}\n", .{@errorName(err)});
             sleepMs(100);
             continue;

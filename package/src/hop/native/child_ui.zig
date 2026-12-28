@@ -41,6 +41,11 @@ fn lookup(handle: i32) ?*Document {
     return null;
 }
 
+pub fn mountedView(handle: i32, native: u32) ?u32 {
+    const doc = lookup(handle) orelse return null;
+    return if (doc.attached and doc.native == native and doc.view != 0) doc.view else null;
+}
+
 pub fn removeForWindow(native: u32) void {
     if (native == 0) return;
     for (&documents) |*doc| if (doc.native == native) doc.dispose();
@@ -146,7 +151,7 @@ pub fn ChildUI(comptime Caller: type, comptime Host: type) type {
         }
         fn place(doc: *Document, ctx: ?*anyopaque, pane: ?@import("electrobun").Rect, bounds: @import("electrobun").Rect) !void {
             if (std.meta.eql(doc.gpu.frame, pane)) return;
-            try doc.gpu.place(pane, true, doc.native, ctx, attachScene);
+            try doc.gpu.place(pane, doc.handle, doc.native, ctx, attachScene);
             if (@import("builtin").os.tag == .linux) {
                 const masks = if (pane) |rect| try std.json.Stringify.valueAlloc(a, .{rect}, .{}) else "[]";
                 defer if (masks.len > 2) a.free(masks);
@@ -157,10 +162,17 @@ pub fn ChildUI(comptime Caller: type, comptime Host: type) type {
 
         pub fn command(c: *Caller, op: i32, handle: i32, p: i32, aux: i32, capacity: i32) i32 {
             if (op == 6) return current;
-            if (handle <= 0) return 0;
+            // No guest pointers, renderer slots or native IDs cross this
+            // boundary. Only the currently executing overlay can yield.
+            if (op == 7) return @intFromBool(handle == 0 and aux == 0 and capacity == 0 and presenter.waitForSceneInput());
+            if (handle < 0 or (handle == 0 and op != 8)) return 0;
             ui.capi.lock();
             defer ui.capi.unlock();
             const native = windows.resolve(handle) orelse return 0;
+            if (op == 8) {
+                if (aux != 0 or capacity != 0 or (handle != 0 and mountedView(handle, native) == null)) return 0;
+                return @intFromBool(presenter.requestSceneFrame(handle));
+            }
             const found = lookup(handle);
             if (op == 1) return @intFromBool(found != null and found.?.attached);
             const name = Host.read(c, p) catch return 0;

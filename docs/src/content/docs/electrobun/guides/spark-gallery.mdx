@@ -1,0 +1,117 @@
+---
+title: Spark component gallery
+description: Try Component Studio, trace a button press through GPU UI and explore the Thunder and Thumper graphics templates.
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+Open **Welcome → All templates → Component Studio** in the
+[Dash Web](https://dash.electrobun.dev/) Canary app builder. Name the project,
+save it and open **Spark OS**. The template is an interactive gallery.
+Its form, editor and log data live in memory. Try a change, then restart
+the preview to return to the original samples.
+
+To run the same gallery locally, [install Hutch](/electrobun/guides/quick-start/#install-hutch)
+and use the Spark beta catalog.
+
+```sh
+hutch electrobun init studio --beta --template=spark-ui-kitchen-sink
+cd studio
+hutch run dev
+```
+
+## Explore the gallery
+
+Select **Paper**, **Ink** or **Forest** to compare themes. Choose a tab
+below for a short exercise on the matching screen in Component Studio.
+
+<Tabs>
+  <TabItem label="Controls">
+
+Type a guest name and choose **Motion**. Increase the guest count to eight
+and check that the plus button disables. Toggle **Send a reminder** and
+open **Review pass**. The ticket and dialog should show the same details.
+
+In `view.html`, find `oninput={rename}`. The exported `rename()` in
+`main.ts` reads `value("guest")`. The input ID identifies the control.
+The `name` binding supplies the displayed text in both places.
+
+  </TabItem>
+  <TabItem label="Workspace">
+
+Select `style.css` in **File tree**. Check the filename beneath the tree.
+Indent a line in **Code editor** and undo it. This editor holds sample
+text. To change the gallery itself, edit the actual project in Dash or
+your editor.
+
+In `view.html`, inspect `<file-tree>` and the `data-code-editor`
+attribute on the textarea. In `main.ts`, find the tab-separated file
+records passed to `text("files", …)`.
+
+  </TabItem>
+  <TabItem label="Logs">
+
+Scroll the build events, select a row and use **Next page**. Check how
+the position changes. The sample generates 80 of its 2,000 events per
+page. The `<virtual-list>` recycles visible rows as you scroll.
+
+For a large list of your own, keep row height consistent with the
+`row-height` attribute and test long labels in a narrow window.
+
+  </TabItem>
+</Tabs>
+
+## Change a component
+
+In `main.ts`, lower the guest limit from eight to four in **both** places.
+
+1. In `add()`, change `min<i32>(8, seats + 1)` to `min<i32>(4, seats + 1)`.
+   This limits the value even if another action calls the handler.
+2. In `render()`, change `seats == 8` to `seats == 4`. This updates the
+   `last` signal that controls `disabled={last}` on the plus button.
+3. Save and try the stepper. At four the button should disable. Remove one
+   guest and check that it becomes available again.
+
+To reuse the control, copy its markup, the matching handler and signal
+updates, and the relevant styles. The shared component rules are at the
+start of `style.css`. Studio's layout and theme overrides follow them.
+GPU UI supports a subset of HTML and CSS. Use a [browser view](/electrobun/guides/spark-views/)
+for a component that depends on the DOM.
+
+## Pick another template
+
+| Try this | Template name in Dash | Local template ID |
+| --- | --- | --- |
+| Mix a button, a 3D scene and a web page | Hello Spark | `spark-hello-world` |
+| Build a task list | Task Tracker | `spark-bun-ui` |
+| Draw and rotate a triangle | Triangle | `spark-wgpu` |
+| Explore a programmable shader | Clouds | `spark-clouds` |
+| Experiment with a desktop tray | Tray App | `spark-tray-app` |
+
+Use the ID in place of `spark-ui-kitchen-sink` in the command above and
+give each new project a different folder. For graphics, continue with
+[Thunder and Thumper](/electrobun/guides/spark-graphics/).
+
+## Upcoming Spark templates
+
+These projects are in development. The IDs below are for reference until
+the templates ship in a future catalog.
+
+| Project | What to explore | Planned template ID |
+| --- | --- | --- |
+| Rally Club | Play a paddle match solo or with a second player. | `spark-rally-club` |
+| Drift Belt | Turn, thrust and fire through a field of space rocks. | `spark-drift-belt` |
+| Moonfall | Balance thrust and tilt to land on the Moon. | `spark-moonfall` |
+| Prism Break | Angle a paddle shot to break rows of jewels. | `spark-prism-break` |
+| Light Garden | Paint with light and see how it travels through the scene using reciprocal holographic radiance cascades. | `spark-light-garden` |
+| Cursor Bunny | Follow the pointer with a transparent window that lets clicks pass through. | `spark-cursor-bunny` |
+
+### Planned updates to existing templates
+
+- **Sky Hop** (`spark-wgpu-babylon`) gets a side-scrolling course with enemies, bricks and coins.
+- **Tab Browser** (`spark-multitab-browser`) adds a sunset view for new tabs and a random Wikipedia article.
+- **Task Tracker** saves your list between sessions and lets you undo a deletion.
+- **Hello Spark** adds lighting and arrow-key controls to the draggable cube.
+
+In Dash, **Pixel Cat** is also becoming a desktop pet. It’s exclusive to
+Dash and has no Hutch template ID.

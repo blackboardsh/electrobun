@@ -7,7 +7,43 @@ Spark uses the [native updater](/electrobun/apis/updater-native/) on macOS, Wind
 and Linux. Set `release.baseUrl` for static hosting or `release.managed.appId`
 for [managed hosting](/electrobun/guides/managed-deploys/) in the build configuration.
 The core reads the installed bundle's metadata and reconciles earlier attempts at
-startup. Your app chooses when to check the network.
+startup.
+
+## Built-in update controls
+
+New Spark desktop templates set `build.spark.managedUpdateControls` to `true`
+in `electrobun.config.ts`. To opt in from an existing project, add
+`managedUpdateControls: true` alongside your Spark entrypoint. Set it to
+`false` or remove it to provide your own controls.
+
+If you packaged a managed Spark app with Hutch `0.32.0-canary.12`, the
+**Updates…** command can be missing even when enabled. In the project
+directory, run `hutch self pin 0.32.0-canary.13`, then rebuild the package
+and install it again. You can keep Electrobun `2.0.9-beta.62`.
+
+The **Updates…** command appears in installed managed Canary and Stable apps
+with direct update authority. Development builds, Spark OS, mobile apps and
+sidecars don't get this command. The setting doesn't enable Insights or
+schedule background checks.
+
+- **macOS** — Open the app menu and choose **Updates…**.
+- **Windows** — Press **Alt+Space** or right-click the title bar and choose **Updates…**.
+  For a frameless window without a tray, Spark adds a tray icon with the same command.
+- **Linux** — Focus the main Spark window and press **F10**. This also works
+  after clicking inside an embedded WebKit page.
+- **Tray-only or transparent apps** — Look above **Quit** in the built-in tray menu.
+
+Choose **Check for Updates** to contact the server. If a new version is
+available, choose **Download** unless it's already prepared. Save your work,
+close secondary windows and choose **Install and Restart** or **Not now**.
+
+For a private invitation, choose **Copy installation ID**, then **Copy ID**.
+Share it only with the developer and clear your clipboard afterwards.
+
+Spark leaves updates to your app if the compiled guest imports the updater
+or `onQuitRequested`. On macOS and Linux this also applies to
+`setApplicationMenu`. Spark leaves custom low-level trays alone. If a
+custom tray is your only menu, use the APIs below to build your own flow.
 
 ## Check for updates
 

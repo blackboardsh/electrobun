@@ -142,10 +142,13 @@ function signalExitStatus(signal: NodeJS.Signals): number {
 	return 1;
 }
 
+export const windowsTaskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+
 export async function runCommandWithSignalForwarding(
 	command: DevCommand,
 	options: {
 		onOutput?: (stream: "stdout" | "stderr", chunk: Buffer) => void;
+		stopWindowsTree?: boolean;
 	} = {},
 ): Promise<void> {
 	console.log(`[dev] ${command.label}...`);
@@ -154,6 +157,19 @@ export async function runCommandWithSignalForwarding(
 		env: commandEnvironment(command.env),
 		stdio: options.onOutput ? ["inherit", "pipe", "pipe"] : "inherit",
 	});
+	const stop = (signal?: NodeJS.Signals) => {
+		if (child.exitCode !== null || child.signalCode !== null) return;
+		// A concurrent check may still have a compiler or an app holding
+		// the capture pipes. Target this live child's tree only.
+		if (options.stopWindowsTree && process.platform === "win32" && child.pid) {
+			const result = spawnSync(windowsTaskkill, ["/PID", String(child.pid), "/T", "/F"], {
+				stdio: "ignore", timeout: 10_000, windowsHide: true,
+			});
+			if (result.status === 0) return;
+			console.error(`[dev] Could not stop ${command.label} descendants, terminating the direct child`);
+		}
+		child.kill(signal);
+	};
 	let outputError: Error | null = null;
 	if (options.onOutput) {
 		for (const stream of ["stdout", "stderr"] as const) {
@@ -164,7 +180,7 @@ export async function runCommandWithSignalForwarding(
 					options.onOutput!(stream, chunk);
 				} catch (error) {
 					outputError = error instanceof Error ? error : new Error(String(error));
-					child.kill("SIGKILL");
+					stop("SIGKILL");
 				}
 			});
 		}
@@ -173,9 +189,7 @@ export async function runCommandWithSignalForwarding(
 	const forwardSignal = (signal: NodeJS.Signals) => {
 		if (interruptedBy) return;
 		interruptedBy = signal;
-		if (child.exitCode === null && child.signalCode === null) {
-			child.kill(process.platform === "win32" ? undefined : signal);
-		}
+		stop(process.platform === "win32" ? undefined : signal);
 	};
 	const onSigint = () => forwardSignal("SIGINT");
 	const onSigterm = () => forwardSignal("SIGTERM");

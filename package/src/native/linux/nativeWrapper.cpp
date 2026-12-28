@@ -5,8 +5,9 @@
 #include <libsoup/soup.h>
 #include <jsc/jsc.h>
 #include "notifications.h"
+#include "global_shortcuts.h"
 #ifndef NO_APPINDICATOR
-#include <libayatana-appindicator/app-indicator.h>
+#include "tray_menu.h"
 #endif
 #include <gdk/gdkx.h>
 #include <X11/Xlib.h>
@@ -24,6 +25,8 @@
 #include <memory>
 #include <pthread.h>
 #include <map>
+#include <optional>
+#include <unordered_map>
 #include <iostream>
 #include <cstring>
 #include <dlfcn.h>
@@ -41,10 +44,20 @@
 #include "../shared/pending_resize_queue.h"
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
+#include "ui_menu_input.h"
+#include "ui_shift_input.h"
+#include "ui_frame.h"
+#include "x11_event_source.h"
+#include "x11_parent_connection.h"
+#include "cef_deferred_close.h"
+#include "process_executable.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
+#include "webkit_session_network.h"
 #include "webkit_mask.h"
 #include "webkit_focus.h"
+#include "webkit_lifecycle.h"
+#include "webkit_navigation_guard.h"
 #include <gio/gio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -57,6 +70,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include "dawn/webgpu.h"
+#include "../shared/wgpu_cube.h"
+#include "../shared/wgpu_request.h"
+#include "../shared/wgpu_readback.h"
 
 // Shared cross-platform utilities
 #include "../shared/glob_match.h"
@@ -66,9 +82,12 @@
 #include "../shared/mime_types.h"
 #include "../shared/ui_ime.h"
 #include "../shared/asar.h"
+#include "view_asset.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
+#include "../shared/cef_asset_access.h"
+#include "../shared/webview_init.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -82,12 +101,26 @@
 #include "../shared/cache_migration.h"
 #include "../shared/console_forwarding.h"
 #include "native_file_dialog.h"
+#include "save_as.h"
+#include "secret_service.h"
+#include "native_file_drag.h"
 #include "../shared/dialog_paths.h"
 #include "../shared/cef_find_session.h"
 #include "../shared/linux_dpi.h"
 #include "../shared/linux_x11_geometry.h"
 #include "wayland_screen_capture.h"
 #include "window_resize_handles.h"
+#include "pointer_passthrough.h"
+#include "window_management.h"
+#include "display_observer.h"
+#include "system_appearance.h"
+#include "power.h"
+#include "clipboard_formats.h"
+#include "webkit_output.h"
+#include "image_codec.h"
+#ifndef NO_APPINDICATOR
+#include "tray_image.h"
+#endif
 
 using namespace electrobun;
 
@@ -111,7 +144,9 @@ static std::string popupEventData(const std::string& url, bool userGesture) {
 
 // Global ASAR archive handle (lazy-loaded) with thread-safe initialization
 // ASAR C FFI declarations are in shared/asar.h
-static AsarArchive* g_asarArchive = nullptr;
+// The UI icon path can observe initialization by a CEF worker without
+// participating in the scheme loaders' call_once.
+static std::atomic<AsarArchive*> g_asarArchive{nullptr};
 static std::once_flag g_asarArchiveInitFlag;
 static std::mutex g_asarReadMutex; // Mutex to protect ASAR read operations
 
@@ -124,6 +159,14 @@ static std::atomic<bool> g_shuttingDown{false};
 static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
 static std::atomic<bool> g_eventLoopStopping{false};
+static electrobun::shortcuts::Controller shortcutController;
+static screens::Observer displayObserver;
+static appearance::Observer appearanceObserver;
+static power::Observer powerObserver;
+static screens::Observer::Wake displayWake = nullptr;
+static void deliverDisplayChange() {
+    if (!g_eventLoopStopping.load() && displayWake) displayWake();
+}
 
 // Thread that runs the UI event loop. GLib context ownership alone cannot
 // identify it: CefRunMessageLoop runs Chromium tasks (process messages,
@@ -146,9 +189,7 @@ static int g_sigint_count = 0;
 static std::atomic<int> g_activeOperations{0};
 static std::mutex g_cefBrowserMutex;
 
-// Map from CEF browser identifier to electrobun webviewId, used by scheme handlers
-static std::map<int, uint32_t> g_browserIdToWebviewId;
-static std::mutex g_browserIdToWebviewIdMutex;
+static electrobun::CefAssetRegistry browserAssets;
 
 // Use OperationGuard from shared/shutdown_guard.h
 using electrobun::OperationGuard;
@@ -162,6 +203,8 @@ using electrobun::OperationGuard;
 #include "include/views/cef_display.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_task.h"
+#include "../shared/webview_output_cef.h"
+#include "../shared/webview_resources_cef.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_keyboard_handler.h"
@@ -170,6 +213,7 @@ using electrobun::OperationGuard;
 #include "include/cef_permission_handler.h"
 #include "include/cef_dialog_handler.h"
 #include "../shared/permissions_cef.h"
+#include "../shared/cef_capture_consent.h"
 #include "../shared/partition_context.h"
 #include "include/cef_download_handler.h"
 #include "include/wrapper/cef_helpers.h"
@@ -253,9 +297,7 @@ static std::mutex g_menuItemsMutex;
 static std::string g_applicationMenuConfig;
 static ZigStatusItemHandler g_applicationMenuHandler = nullptr;
 
-// Webview content storage (replaces JSCallback approach)
-static std::map<uint32_t, std::string> webviewHTMLContent;
-static std::mutex webviewHTMLMutex;
+static electrobun::WebviewHTML webviewHTML;
 
 // Global variables for CEF cache path isolation
 static std::string g_electrobunChannel = "";
@@ -306,13 +348,6 @@ extern "C" ELECTROBUN_EXPORT void setWebviewHTMLContent(uint32_t webviewId, cons
 // MIME type detection function is in shared/mime_types.h
 // Permission cache types and functions are in shared/permissions.h
 
-// Linux-specific permission request helper
-std::string getOriginFromPermissionRequest(WebKitPermissionRequest* request) {
-    // For views:// scheme, use a constant origin since these are local files
-    // For other schemes, you would use webkit_permission_request_get_requesting_origin() when available
-    return "views://";
-}
-
 // Menu JSON structure is now defined in shared/json_menu_parser.h
 // Alias for backward compatibility with existing code
 using MenuJsonValue = MenuItemJson;
@@ -327,6 +362,10 @@ GtkWidget* createMenuFromParsedItems(const std::vector<MenuJsonValue>& items, Zi
 GtkWidget* createApplicationMenuBar(const std::vector<MenuJsonValue>& items, ZigStatusItemHandler clickHandler);
 void applyApplicationMenuToWindow(GtkWidget* window);
 void initializeGTK();
+
+class ElectrobunClient;
+using OSRInput = X11OSRInput<CefRefPtr<ElectrobunClient>>;
+using X11Connection = X11ParentConnection<CefRefPtr<ElectrobunClient>>;
 
 // X11 Window structure to replace GTK windows
 struct X11Window {
@@ -344,7 +383,9 @@ struct X11Window {
     WindowKeyHandler keyCallback;
     std::vector<Window> childWindows;  // For managing webviews
     ContainerView* containerView = nullptr;  // Associated container for webview management
+    windows::X11Policy policy;
     bool transparent = false;  // Track if window is transparent
+    bool retiring = false;
 
     // The WM applies move/resize requests asynchronously, so an immediate
     // XGetWindowAttributes still reports the old geometry. Report the latest
@@ -384,6 +425,10 @@ struct X11Window {
             requestedGeometry.hasSize = false;
         }
     }
+
+    // Destroy the watch before releasing its borrowed Display.
+    std::shared_ptr<X11Connection> connection;
+    X11EventSource events;
 
     X11Window() : display(nullptr), window(0), windowId(0), x(0), y(0), width(800), height(600), closeCallback(nullptr), shouldCloseCallback(nullptr), moveCallback(nullptr), resizeCallback(nullptr), focusCallback(nullptr), blurCallback(nullptr), keyCallback(nullptr), transparent(false) {}
 };
@@ -501,6 +546,7 @@ static std::atomic<bool> g_checkedForCEF{false};
 
 // Browser views and WGPU views have independent ID allocators. Keep their
 // ownership registries separate so equal IDs cannot replace one another.
+static PendingResizeQueue<AbstractView> g_pendingResizeQueue;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_webviewMap;
 static std::mutex g_webviewMapMutex;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_wgpuViewMap;
@@ -508,7 +554,13 @@ static std::mutex g_wgpuViewMapMutex;
 static std::map<uint32_t, std::string> g_webviewViewsRoot;
 static std::mutex g_webviewViewsRootMutex;
 static constexpr const char* kWebviewIdDataKey = "electrobun-webview-id";
-struct AllowedProtocols { bool views = true; bool appData = false; };
+struct AllowedProtocols {
+    bool views = true;
+    bool appData = false;
+    // The policy is installed before construction so initial loads can
+    // consult it. A retiring owner must leave a new pending policy alone.
+    const AbstractView* owner = nullptr;
+};
 static std::map<uint32_t, AllowedProtocols> g_allowedProtocols;
 static std::mutex g_allowedProtocolsMutex;
 
@@ -524,28 +576,6 @@ static std::filesystem::path appDataRoot() {
     if (xdg && *xdg) base = xdg;
     else if (const char* home = g_get_home_dir()) base = std::string(home) + "/.local/share";
     return buildAppDataPath(base, g_electrobunIdentifier, g_electrobunChannel);
-}
-
-static bool readContainedFile(const std::filesystem::path& rootPath,
-                              const std::string& relative,
-                              std::string& data) {
-    if (relative.empty()) return false;
-    std::error_code ec;
-    const auto root = std::filesystem::weakly_canonical(rootPath, ec);
-    if (ec) return false;
-    const auto target = std::filesystem::weakly_canonical(root / relative, ec);
-    if (ec) return false;
-    auto rootIt = root.begin(), targetIt = target.begin();
-    for (; rootIt != root.end(); ++rootIt, ++targetIt) {
-        if (targetIt == target.end() || *rootIt != *targetIt) return false;
-    }
-    if (!std::filesystem::is_regular_file(target, ec) || ec) return false;
-    std::ifstream stream(target, std::ios::binary);
-    if (!stream) return false;
-    data.assign(
-        std::istreambuf_iterator<char>(stream),
-        std::istreambuf_iterator<char>());
-    return true;
 }
 
 // CefShutdown requires every browser to have completed OnBeforeClose first.
@@ -581,34 +611,13 @@ static bool IsPortAvailable(int port) {
 
 // Get the directory of the current executable
 std::string getExecutableDir() {
-    char path[1024];
-    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (len != -1) {
-        path[len] = '\0';
-        std::string exePath(path);
-        size_t lastSlash = exePath.find_last_of('/');
-        if (lastSlash != std::string::npos) {
-            return exePath.substr(0, lastSlash);
-        }
-    }
-    return "."; // fallback to current directory
+    const auto path = electrobun::linuxProcessExecutable();
+    return path.empty() ? "." : path.parent_path().string();
 }
 
 std::string getExecutableBaseName() {
-    char path[1024];
-    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (len != -1) {
-        path[len] = '\0';
-        std::string exePath(path);
-        size_t lastSlash = exePath.find_last_of('/');
-        std::string fileName = lastSlash != std::string::npos
-            ? exePath.substr(lastSlash + 1)
-            : exePath;
-        if (!fileName.empty()) {
-            return fileName;
-        }
-    }
-    return "bun";
+    const auto path = electrobun::linuxProcessExecutable();
+    return path.empty() ? "bun" : path.filename().string();
 }
 
 static bool x11GetWindowAttributesSafe(Display* display, Window window, XWindowAttributes* outAttrs) {
@@ -664,163 +673,76 @@ bool isCEFAvailable() {
 // CEF Response Filter for preload script injection (Mac-style clean approach)
 #include "../shared/cef_response_filter.h"
 
+// Both engines prefer the view's custom root, then the packaged archive,
+// then the loose tree. App-data and inline HTML use separate policies.
+static bool readViewFile(uint32_t id, const std::string& path, std::string& data) {
+    if (path.empty()) return false;
+    std::string root;
+    if (id) {
+        std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
+        const auto it = g_webviewViewsRoot.find(id);
+        if (it != g_webviewViewsRoot.end()) root = it->second;
+    }
+    if (!root.empty() && readContainedFile(root, path, data)) return true;
+
+    g_autofree gchar* cwd = g_get_current_dir();
+    g_autofree gchar* resources = g_build_filename(cwd, "..", "Resources", nullptr);
+    g_autofree gchar* archivePath = g_build_filename(resources, "app.asar", nullptr);
+    if (g_file_test(archivePath, G_FILE_TEST_EXISTS)) {
+        std::call_once(g_asarArchiveInitFlag, [archivePath] {
+            g_asarArchive.store(asar_open(archivePath));
+            if (!g_asarArchive.load()) fprintf(stderr, "Failed to open ASAR archive: %s\n", archivePath);
+        });
+        if (auto* archive = g_asarArchive.load()) {
+            const auto entry = "views/" + path;
+            std::lock_guard<std::mutex> lock(g_asarReadMutex);
+            size_t size = 0;
+            const auto* bytes = asar_read_file(archive, entry.c_str(), &size);
+            if (bytes) {
+                auto release = [size](const uint8_t* ptr) { asar_free_buffer(ptr, size); };
+                std::unique_ptr<const uint8_t, decltype(release)> buffer(bytes, release);
+                // Empty archive entries have always fallen back to loose files.
+                if (size) {
+                    data.assign(reinterpret_cast<const char*>(buffer.get()), size);
+                    return true;
+                }
+            }
+        }
+    }
+    g_autofree gchar* views = g_build_filename(resources, "app", "views", nullptr);
+    return readContainedFile(views, path, data);
+}
+
 // CEF views:// scheme handler implementation
 class ViewsResourceHandler : public CefResourceHandler {
 public:
-    explicit ViewsResourceHandler(uint32_t webviewId) : offset_(0), webviewId_(webviewId) {}
-    
+    explicit ViewsResourceHandler(electrobun::CefAssetRegistry::Grant grant)
+        : response_(std::move(grant)) {}
+
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
-        std::string url = request->GetURL();
-        const bool appData = url.rfind("appdata://", 0) == 0;
-        if (!protocolAllowed(webviewId_, appData)) {
-            handle_request = false;
-            return false;
-        }
-        
-        // Parse the URI to get everything after views://
-        std::string fullPath = normalizeViewsRelativePath(url);
-        if (appData) {
-            if (!readContainedFile(appDataRoot(), fullPath, data_)) {
-                handle_request = false;
-                return false;
+        handle_request = true; // false on failure would invoke legacy ProcessRequest
+        const std::string url = request->GetURL();
+        return response_.open(url, [&](uint32_t id, bool appData, electrobun::WebviewResponseBody& body) {
+            const auto path = normalizeViewsRelativePath(url);
+            auto& file = body.startFile();
+            if (!appData && path == "internal/index.html") {
+                body.startHTML(webviewHTML.snapshot(id));
+                mimeType_ = "text/html";
+                return true;
             }
-            mimeType_ = getMimeTypeFromUrl(fullPath);
-            handle_request = true;
+            if (appData ? !readContainedFile(appDataRoot(), path, file)
+                        : !readViewFile(id, path, file)) return false;
+            mimeType_ = mimeTypeForPath(path);
             return true;
-        }
-        
-        // Check if this is the internal HTML request
-        if (fullPath == "internal/index.html") {
-            // Use stored HTML content for this specific webview
-            const char* htmlContent = getWebviewHTMLContent(webviewId_);
-            if (htmlContent) {
-                data_ = std::string(htmlContent);
-                mimeType_ = "text/html";
-                free((void*)htmlContent); // Free the strdup'd memory
-                handle_request = true;
-                return true;
-            } else {
-                data_ = "<html><body>No content set</body></html>";
-                mimeType_ = "text/html";
-                handle_request = true;
-                return true;
-            }
-        }
-        
-        // Check if this webview has a custom viewsRoot
-        std::string viewsRootPath;
-        {
-            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-            auto it = g_webviewViewsRoot.find(webviewId_);
-            if (it != g_webviewViewsRoot.end()) {
-                viewsRootPath = it->second;
-            }
-        }
-        
-        // If viewsRoot is set, try to read from that directory first
-        if (!viewsRootPath.empty()) {
-            if (readContainedFile(viewsRootPath, fullPath, data_)) {
-                    // Determine MIME type
-                    std::string mimeType = "application/octet-stream";
-                    if (fullPath.find(".html") != std::string::npos) mimeType = "text/html";
-                    else if (fullPath.find(".css") != std::string::npos) mimeType = "text/css";
-                    else if (fullPath.find(".js") != std::string::npos) mimeType = "text/javascript";
-                    else if (fullPath.find(".json") != std::string::npos) mimeType = "application/json";
-                    else if (fullPath.find(".png") != std::string::npos) mimeType = "image/png";
-                    else if (fullPath.find(".jpg") != std::string::npos || fullPath.find(".jpeg") != std::string::npos) mimeType = "image/jpeg";
-                    else if (fullPath.find(".svg") != std::string::npos) mimeType = "image/svg+xml";
-                    else if (fullPath.find(".woff") != std::string::npos) mimeType = "font/woff";
-                    else if (fullPath.find(".woff2") != std::string::npos) mimeType = "font/woff2";
-                    else if (fullPath.find(".ttf") != std::string::npos) mimeType = "font/ttf";
-                    mimeType_ = mimeType;
-                    
-                    handle_request = true;
-                    return true;
-            }
-        }
-
-        // Build paths relative to current directory (bin)
-        char* cwd = g_get_current_dir();
-        gchar* resourcesDir = g_build_filename(cwd, "..", "Resources", nullptr);
-        gchar* asarPath = g_build_filename(resourcesDir, "app.asar", nullptr);
-
-        // Check if ASAR archive exists
-        if (g_file_test(asarPath, G_FILE_TEST_EXISTS)) {
-            // Thread-safe lazy-load ASAR archive on first use
-            std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-                g_asarArchive = asar_open(asarPath);
-                if (!g_asarArchive) {
-                    printf("ERROR CEF loadViewsFile: Failed to open ASAR archive at %s\n", asarPath);
-                }
-            });
-
-            // If ASAR archive is loaded, try to read from it
-            if (g_asarArchive) {
-                // The ASAR contains the entire app directory, so prepend "views/" to the path
-                std::string asarFilePath = "views/" + fullPath;
-
-                size_t fileSize = 0;
-                const uint8_t* fileData = nullptr;
-                
-                // Protect ASAR read operations with mutex
-                {
-                    std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                    fileData = asar_read_file(g_asarArchive, asarFilePath.c_str(), &fileSize);
-                    
-                    if (fileData && fileSize > 0) {
-                        // Create std::string that copies the buffer while holding the lock
-                        data_ = std::string(reinterpret_cast<const char*>(fileData), fileSize);
-                        // Free the ASAR buffer before releasing the lock
-                        asar_free_buffer(fileData, fileSize);
-                    }
-                }
-
-                if (!data_.empty()) {
-
-                    // Determine MIME type
-                    std::string mimeType = "application/octet-stream";
-                    if (fullPath.find(".html") != std::string::npos) mimeType = "text/html";
-                    else if (fullPath.find(".css") != std::string::npos) mimeType = "text/css";
-                    else if (fullPath.find(".js") != std::string::npos) mimeType = "text/javascript";
-                    else if (fullPath.find(".json") != std::string::npos) mimeType = "application/json";
-                    else if (fullPath.find(".png") != std::string::npos) mimeType = "image/png";
-                    else if (fullPath.find(".jpg") != std::string::npos || fullPath.find(".jpeg") != std::string::npos) mimeType = "image/jpeg";
-                    else if (fullPath.find(".svg") != std::string::npos) mimeType = "image/svg+xml";
-                    else if (fullPath.find(".woff") != std::string::npos) mimeType = "font/woff";
-                    else if (fullPath.find(".woff2") != std::string::npos) mimeType = "font/woff2";
-                    else if (fullPath.find(".ttf") != std::string::npos) mimeType = "font/ttf";
-                    mimeType_ = mimeType;
-
-                    g_free(cwd);
-                    g_free(resourcesDir);
-                    g_free(asarPath);
-
-                    handle_request = true;
-                    return true;
-                } else {
-                    // Fall through to flat file reading
-                }
-            }
-        }
-
-        // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-        gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
-        if (readContainedFile(viewsDir, fullPath, data_)) {
-                mimeType_ = getMimeTypeFromUrl(fullPath);
-                g_free(cwd);
-                g_free(viewsDir);
-                handle_request = true;
-                return true;
-        }
-        
-        g_free(cwd);
-        g_free(viewsDir);
-        
-        handle_request = false;
-        return false;
+        });
     }
-    
+
     void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& response_length, CefString& redirectUrl) override {
+        if (!response_.ready()) {
+            response->SetStatus(404);
+            response_length = 0;
+            return;
+        }
         response->SetStatus(200);
         response->SetMimeType(mimeType_);
         response->SetStatusText("OK");
@@ -828,34 +750,18 @@ public:
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = data_.length();
+        response_length = static_cast<int64_t>(response_.size());
     }
-    
+
     bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        bool has_data = false;
-        bytes_read = 0;
-        
-        if (offset_ < data_.length()) {
-            int transfer_size = std::min(bytes_to_read, static_cast<int>(data_.length() - offset_));
-            memcpy(data_out, data_.c_str() + offset_, transfer_size);
-            offset_ += transfer_size;
-            bytes_read = transfer_size;
-            has_data = true;
-        }
-        
-        return has_data;
+        return response_.read(data_out, bytes_to_read, bytes_read);
     }
-    
-    void Cancel() override {
-        // Nothing to cancel
-    }
-    
+
+    void Cancel() override { response_.cancel(); }
+
 private:
-    std::string data_;
+    electrobun::CefAssetResponse response_;
     std::string mimeType_;
-    size_t offset_;
-    uint32_t webviewId_;
-    
     IMPLEMENT_REFCOUNTING(ViewsResourceHandler);
 };
 
@@ -864,18 +770,10 @@ class ViewsSchemeHandlerFactory : public CefSchemeHandlerFactory {
 public:
     CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, 
                                        const CefString& scheme_name, CefRefPtr<CefRequest> request) override {
-        // Resolve the webviewId for the browser making this request
-        uint32_t webviewId = 0;
-        if (browser) {
-            std::lock_guard<std::mutex> lock(g_browserIdToWebviewIdMutex);
-            auto it = g_browserIdToWebviewId.find(browser->GetIdentifier());
-            if (it != g_browserIdToWebviewId.end()) {
-                webviewId = it->second;
-            }
-        }
-        return new ViewsResourceHandler(webviewId);
+        // A null handler falls back to default handling. Deny unowned requests explicitly.
+        return new ViewsResourceHandler(browser ? browserAssets.find(browser->GetIdentifier()) : nullptr);
     }
-    
+
 private:
     IMPLEMENT_REFCOUNTING(ViewsSchemeHandlerFactory);
 };
@@ -1061,6 +959,7 @@ private:
     std::atomic<bool> owner_detached_{false};
     std::atomic<bool> initial_browser_creation_pending_{false};
     electrobun::DeferredNavigation navigation_;
+    lifecycle::CefNavigation lifecycle_;
     guint layout_interval_source_id_ = 0;
     
     // OSR (Off-Screen Rendering) members for transparency
@@ -1073,9 +972,13 @@ private:
     
     // Parent window handle for proper CEF window parenting
     Window parent_window_handle_;
-    Display* parent_display_;
+    std::shared_ptr<Display> parent_display_;
 
 public:
+    CefWebviewResources resources;
+    std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
+    CefWebviewOutput output;
+
     ElectrobunClient(uint32_t webviewId,
                      HandlePostMessage eventBridgeHandler,
                      HandlePostMessage bunBridgeHandler,
@@ -1121,7 +1024,7 @@ public:
         browser_ = browser;
     }
     
-    void SetParentWindowHandle(Window parent_window, Display* parent_display) {
+    void SetParentWindowHandle(Window parent_window, const std::shared_ptr<Display>& parent_display) {
         parent_window_handle_ = parent_window;
         parent_display_ = parent_display;
     }
@@ -1203,7 +1106,10 @@ public:
     }
 
     void DetachOwnerCallbacks() {
+        if (assetOwner) assetOwner->retire();
         owner_detached_.store(true);
+        output.retire();
+        resources.revoke();
         navigation_.cancel();
         CancelLayoutInterval();
         DisableOSR();
@@ -1327,7 +1233,7 @@ public:
             return false;
         }
 
-        Display* display = display_ ? display_ : parent_display_;
+        Display* display = display_ ? display_ : parent_display_.get();
         Window window = x11_window_ ? x11_window_ : parent_window_handle_;
         if (!display || !window) {
             return false;
@@ -1389,6 +1295,7 @@ public:
                 break;
         }
 
+        WakeBufferedX11Input wake{display};
         Cursor nextCursor = XCreateFontCursor(display, cursorShape);
         if (!nextCursor) {
             return false;
@@ -1407,6 +1314,11 @@ public:
     // Static debounce timestamp for ctrl+click handling
     static double lastCtrlClickTime;
 
+    bool observesBrowser(CefRefPtr<CefBrowser> browser) const {
+        // DevTools can share this CefClient with the application browser.
+        return !owner_detached_.load() && !g_shuttingDown.load() && !browser->IsPopup();
+    }
+
     // Handle navigation requests
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
@@ -1414,6 +1326,11 @@ public:
                        bool user_gesture,
                        bool is_redirect) override {
         std::string url = request->GetURL().ToString();
+
+        if (frame->IsMain()) {
+            resources.begin(browser, url);
+            output.beginNavigation(browser);
+        }
 
         // Check for Ctrl key using GDK (must use pointer device, not keyboard, for gdk_device_get_state)
         GdkDisplay* display = gdk_display_get_default();
@@ -1447,6 +1364,8 @@ public:
                 std::string eventData = "{\"url\":\"" + escapedUrl +
                                        "\",\"isCmdClick\":true,\"modifierFlags\":0}";
                 // Use strdup to create persistent copies for the FFI callback
+                if (frame->IsMain() && observesBrowser(browser))
+                    lifecycle_.before(webview_id_, url, false, false);
                 webview_event_handler_(webview_id_, strdup("new-window-open"), strdup(eventData.c_str()));
                 traceCEFNavigation(webview_id_, "cancel-modifier-navigation", url);
                 return true;  // Cancel navigation
@@ -1465,6 +1384,8 @@ public:
             }
         }
 
+        if (frame->IsMain() && observesBrowser(browser))
+            lifecycle_.before(webview_id_, url, shouldAllow, is_redirect);
         // Fire will-navigate event with allowed status
         if (webview_event_handler_) {
             // Escape URL for JSON
@@ -1493,6 +1414,9 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
+        if (auto handler = resources.intercept(browser, frame, request, is_navigation,
+                                                is_download, request_initiator, disable_default_handling))
+            return handler;
         return this;
     }
     
@@ -1519,10 +1443,15 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
-        if (frame->IsMain() && webview_event_handler_) {
+        output.commit(browser, frame);
+        if (frame->IsMain()) resources.commit(browser, frame);
+        if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-start", url);
-            webview_event_handler_(webview_id_, strdup("did-commit-navigation"), strdup(url.c_str()));
+            if (observesBrowser(browser) && !resources.ignoreBootstrap(url))
+                lifecycle_.commit(webview_id_, url);
+            if (webview_event_handler_)
+                webview_event_handler_(webview_id_, strdup("did-commit-navigation"), strdup(url.c_str()));
         }
         if (frame->IsMain() && !owner_detached_.load() && load_commit_callback_) {
             load_commit_callback_();
@@ -1532,10 +1461,13 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                   CefRefPtr<CefFrame> frame,
                   int httpStatusCode) override {
-        if (frame->IsMain() && webview_event_handler_) {
+        output.loaded(browser, frame, httpStatusCode);
+        if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-end", url, httpStatusCode);
-            webview_event_handler_(webview_id_, strdup("did-navigate"), strdup(url.c_str()));
+            if (observesBrowser(browser)) lifecycle_.finish(webview_id_, url, httpStatusCode);
+            if (webview_event_handler_)
+                webview_event_handler_(webview_id_, strdup("did-navigate"), strdup(url.c_str()));
         }
         
         // Call load end callback for deferred operations (like transparency)
@@ -1549,8 +1481,13 @@ public:
                      ErrorCode errorCode, const CefString& errorText,
                      const CefString& failedUrl) override {
         if (frame->IsMain()) {
+            output.failed(browser);
+            const auto url = failedUrl.ToString();
+            if (observesBrowser(browser)) resources.revoke();
+            if (observesBrowser(browser))
+                lifecycle_.fail(webview_id_, url, static_cast<int>(errorCode), errorCode == ERR_ABORTED);
             traceCEFNavigation(webview_id_, "load-error",
-                               failedUrl.ToString() + " " + errorText.ToString(),
+                               url + " " + errorText.ToString(),
                                static_cast<int>(errorCode));
         }
     }
@@ -1558,6 +1495,14 @@ public:
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                    TerminationStatus status, int errorCode,
                                    const CefString& errorString) override {
+        output.invalidate(browser);
+        if (observesBrowser(browser)) {
+            resources.revoke();
+            const char* reason = status == TS_PROCESS_OOM ? "memory-limit" :
+                status == TS_PROCESS_WAS_KILLED ? "killed" :
+                status == TS_PROCESS_CRASHED ? "crashed" : "terminated";
+            lifecycle_.rendererGone(webview_id_, errorCode ? errorCode : static_cast<int>(status), reason);
+        }
         traceCEFNavigation(webview_id_, "renderer-terminated",
                            "status=" + std::to_string(static_cast<int>(status)) +
                            " " + errorString.ToString(), errorCode);
@@ -1673,6 +1618,8 @@ public:
         traceCEFNavigation(webview_id_, "browser-created", "");
         
         // Set the browser reference
+        output.attach(browser);
+        resources.attach(browser);
         SetBrowser(browser);
         ResolveInitialBrowserCreationPending();
 
@@ -1683,17 +1630,11 @@ public:
             g_liveCefBrowsers[browser->GetIdentifier()] = browser;
         }
         
-        // Register browser ID → webviewId so scheme handlers can look up content
-        {
-            std::lock_guard<std::mutex> lock(g_browserIdToWebviewIdMutex);
-            g_browserIdToWebviewId[browser->GetIdentifier()] = webview_id_;
-        }
-        
-        // A view can be removed before asynchronous browser creation finishes.
-        // In that case the client owns the only safe reference and must close
-        // the new browser instead of leaving it orphaned.
-        if (g_shuttingDown.load() || owner_detached_.load()) {
-            browser->GetHost()->CloseBrowser(g_shuttingDown.load());
+        // Initial navigation follows publication. A closing owner cannot
+        // authorize a late OnAfterCreated, even after numeric ID reuse.
+        if (g_shuttingDown.load() || owner_detached_.load() ||
+            !browserAssets.publish(browser->GetIdentifier(), assetOwner)) {
+            electrobun::deferCreatedBrowserClose(browser);
             return;
         }
 
@@ -1710,7 +1651,7 @@ public:
         auto* interval_data = new LayoutIntervalData{
             this,
             browser,
-            parent_display_,
+            parent_display_.get(),
             g_get_monotonic_time(), // microseconds since arbitrary point
         };
 
@@ -1777,7 +1718,7 @@ public:
         
         // Validate the CEF window handle and ensure proper parenting
         if (cefWindow) {
-            Display* display = parent_display_;
+            Display* display = parent_display_.get();
             if (!display) {
                 fprintf(stderr, "CEF: parent X11 Display is unavailable\n");
             } else {
@@ -1843,6 +1784,9 @@ public:
 
     // Critical: Handle browser cleanup to prevent use-after-free
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        browserAssets.close(browser->GetIdentifier());
+        output.close(browser);
+        if (observesBrowser(browser)) resources.revoke();
         traceCEFNavigation(webview_id_, "browser-close", "");
         navigation_.cancel();
         printf("CEF: OnBeforeClose called for browser %d\n", browser->GetIdentifier());
@@ -1853,12 +1797,6 @@ public:
         {
             std::lock_guard<std::mutex> lock(g_liveCefBrowsersMutex);
             g_liveCefBrowsers.erase(browser->GetIdentifier());
-        }
-        
-        // Remove browser ID → webviewId mapping
-        {
-            std::lock_guard<std::mutex> lock(g_browserIdToWebviewIdMutex);
-            g_browserIdToWebviewId.erase(browser->GetIdentifier());
         }
         
         // Clear browser reference to prevent use-after-free
@@ -1879,7 +1817,9 @@ public:
                             bool isLoading,
                             bool canGoBack,
                             bool canGoForward) override {
+        if (owner_detached_.load()) return;
         if (!isLoading) {
+            output.settled(browser);
             // Notify browser of resize when loading completes to ensure OOPIFs are positioned
             browser->GetHost()->WasResized();
             
@@ -1889,8 +1829,8 @@ public:
             if (cefWindow) {
    
                 
-                Display* display = parent_display_;
-                if (!display) return;
+                Display* display = parent_display_.get();
+                if (!display || owner_detached_.load()) return;
                 XWindowAttributes attrs = {};
                 int result = XGetWindowAttributes(display, cefWindow, &attrs);
                 
@@ -2011,12 +1951,24 @@ public:
     }
     
     // Permission Handler methods for CEF
+    bool denyBootstrapPermission(CefRefPtr<CefBrowser> browser) const {
+        if (owner_detached_.load() || g_shuttingDown.load()) return true;
+        if (!is_sandboxed_) return false;
+        auto main = browser ? browser->GetMainFrame() : nullptr;
+        return !main || isBootstrapDocument(main->GetURL().ToString().c_str());
+    }
+
     virtual bool OnRequestMediaAccessPermission(
         CefRefPtr<CefBrowser> browser,
         CefRefPtr<CefFrame> frame,
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefMediaAccessCallback> callback) override {
+        if (electrobun::rejectNonDeviceMedia(requested_permissions, callback)) return true;
+        if (denyBootstrapPermission(browser)) {
+            callback->Cancel();
+            return true;
+        }
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Media access permission requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -2094,6 +2046,11 @@ public:
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefPermissionPromptCallback> callback) override {
+        if (electrobun::rejectCapturedSurfaceControl(requested_permissions, callback)) return true;
+        if (denyBootstrapPermission(browser)) {
+            callback->Continue(CEF_PERMISSION_RESULT_DENY);
+            return true;
+        }
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Permission prompt requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -2423,6 +2380,7 @@ public:
             converted_buffer[i] = (a << 24) | (r << 16) | (g << 8) | b;
         }
         
+        WakeBufferedX11Input wake{display_};
         // Get window attributes to ensure we have the right visual
         XWindowAttributes win_attrs = {};
         if (!XGetWindowAttributes(display_, x11_window_, &win_attrs)) {
@@ -2470,25 +2428,6 @@ private:
 // Initialize static debounce timestamp for ctrl+click handling
 double ElectrobunClient::lastCtrlClickTime = 0;
 
-static std::mutex g_osrClientsMutex;
-static std::map<uint32_t, CefRefPtr<ElectrobunClient>> g_osrClientsByWindowId;
-
-static void registerOSRClientForWindow(uint32_t windowId, CefRefPtr<ElectrobunClient> client) {
-    if (!windowId) return;
-    std::lock_guard<std::mutex> lock(g_osrClientsMutex);
-    if (client) {
-        g_osrClientsByWindowId[windowId] = client;
-    } else {
-        g_osrClientsByWindowId.erase(windowId);
-    }
-}
-
-static CefRefPtr<ElectrobunClient> getOSRClientForWindow(uint32_t windowId) {
-    std::lock_guard<std::mutex> lock(g_osrClientsMutex);
-    auto it = g_osrClientsByWindowId.find(windowId);
-    return it != g_osrClientsByWindowId.end() ? it->second : nullptr;
-}
-
 static int cefEventModifiersFromXState(unsigned int state) {
     int modifiers = EVENTFLAG_NONE;
     if (state & ShiftMask) modifiers |= EVENTFLAG_SHIFT_DOWN;
@@ -2507,45 +2446,14 @@ static int cefButtonModifier(unsigned int button) {
     return EVENTFLAG_NONE;
 }
 
-struct OSRClickState {
-    Window window = 0;
-    unsigned int button = 0;
-    Time time = 0;
-    int x = 0;
-    int y = 0;
-    int clickCount = 0;
-};
-
-static std::map<Window, OSRClickState> g_osrClickStates;
-
-static int osrClickCountForEvent(Window window, const XButtonEvent& buttonEvent, bool pressed) {
-    auto& state = g_osrClickStates[window];
-    if (!pressed) {
-        return std::max(1, state.clickCount);
-    }
-
-    const Time doubleClickMs = 500;
-    bool sameButton = state.window == window && state.button == buttonEvent.button;
-    bool closeInTime = state.time != 0 && buttonEvent.time >= state.time && (buttonEvent.time - state.time) <= doubleClickMs;
-    bool closeInSpace = std::abs(buttonEvent.x - state.x) <= 4 && std::abs(buttonEvent.y - state.y) <= 4;
-
-    int clickCount = (sameButton && closeInTime && closeInSpace) ? std::min(state.clickCount + 1, 3) : 1;
-    state.window = window;
-    state.button = buttonEvent.button;
-    state.time = buttonEvent.time;
-    state.x = buttonEvent.x;
-    state.y = buttonEvent.y;
-    state.clickCount = clickCount;
-    return clickCount;
-}
-
-static void forwardX11EventToOSRClient(const XEvent& event, Display* display, Window window, CefRefPtr<ElectrobunClient> client) {
-    if (!client) return;
+static void forwardX11EventToOSRClient(const XEvent& event, X11Window& parent) {
+    auto target = parent.connection->osr.current();
+    if (!target) return;
 
     CefRefPtr<CefBrowser> browser;
     {
         std::lock_guard<std::mutex> lock(g_cefBrowserMutex);
-        browser = client->GetBrowser();
+        browser = target->client->GetBrowser();
     }
     if (!browser) return;
 
@@ -2575,7 +2483,7 @@ static void forwardX11EventToOSRClient(const XEvent& event, Display* display, Wi
             if (!mouseUp) {
                 mouse_event.modifiers |= cefButtonModifier(event.xbutton.button);
             }
-            int clickCount = osrClickCountForEvent(window, event.xbutton, !mouseUp);
+            int clickCount = target->clickCount(event.xbutton, !mouseUp);
             host->SendMouseClickEvent(mouse_event, button_type, mouseUp, clickCount);
             break;
         }
@@ -2593,8 +2501,8 @@ static void forwardX11EventToOSRClient(const XEvent& event, Display* display, Wi
             break;
         case EnterNotify:
             host->SetFocus(true);
-            if (display && window) {
-                XSetInputFocus(display, window, RevertToParent, CurrentTime);
+            if (parent.events.current()) {
+                XSetInputFocus(parent.display, parent.window, RevertToParent, CurrentTime);
             }
             break;
         case Expose:
@@ -2616,45 +2524,19 @@ bool initializeCEF() {
     // CEF internally calls GTK initialization, so we must do this first
     gtk_disable_setlocale();
     
-    // Get command line arguments
-    int argc = 0;
-    char** argv = nullptr;
-    
-    // Read /proc/self/cmdline for arguments
-    FILE* cmdline = fopen("/proc/self/cmdline", "r");
-    if (cmdline) {
-        fseek(cmdline, 0, SEEK_END);
-        long size = ftell(cmdline);
-        fseek(cmdline, 0, SEEK_SET);
-        
-        char* buffer = (char*)malloc(size + 1);
-        fread(buffer, 1, size, cmdline);
-        buffer[size] = '\0';
-        fclose(cmdline);
-        
-        // Count arguments
-        for (long i = 0; i < size; i++) {
-            if (buffer[i] == '\0') argc++;
-        }
-        
-        argv = (char**)malloc(sizeof(char*) * argc);
-        int argIndex = 0;
-        char* start = buffer;
-        
-        for (long i = 0; i <= size; i++) {
-            if (buffer[i] == '\0') {
-                argv[argIndex++] = strdup(start);
-                start = buffer + i + 1;
-            }
-        }
-        free(buffer);
-    }
-    
-    CefMainArgs main_args(argc, argv);
+    // App arguments belong to the host. Chromium switches come from the
+    // package configuration in OnBeforeCommandLineProcessing. procfs cmdline
+    // is not a seekable argument list and reports a zero file size.
+    auto executable = electrobun::linuxProcessExecutable();
+    if (executable.empty()) executable = "./bun";
+    const std::string execDir = executable.parent_path().string();
+    std::string program = executable.string();
+    char* argv[] = {program.data(), nullptr};
+    CefMainArgs main_args(1, argv);
     g_app = new ElectrobunApp();
 
     // Read user-defined chromium flags from build.json
-    std::string buildJsonPath = getExecutableDir() + "/../Resources/build.json";
+    std::string buildJsonPath = execDir + "/../Resources/build.json";
     std::string buildJsonContent = electrobun::readFileToString(buildJsonPath);
     if (!buildJsonContent.empty()) {
         g_userChromiumFlags = electrobun::parseChromiumFlags(buildJsonContent);
@@ -2693,14 +2575,13 @@ bool initializeCEF() {
     initializeGTK();
     
     // Set the resource directory to where CEF files are located
-    std::string execDir = getExecutableDir();
     // Resources are in the same directory as the executable for Linux
     CefString(&settings.resources_dir_path) = execDir;
     CefString(&settings.locales_dir_path) = execDir + "/locales";
     
     // Match the helper name to the actual host executable (Cottontail or native main).
     CefString(&settings.browser_subprocess_path) =
-        execDir + "/" + getExecutableBaseName() + " Helper";
+        executable.string() + " Helper";
     
     // Set cache path with identifier/channel structure (consistent with CLI and updater)
     // Use ~/.cache/identifier/channel/CEF
@@ -2722,14 +2603,6 @@ bool initializeCEF() {
     
     bool result = CefInitialize(main_args, settings, g_app.get(), nullptr);
 
-    // Cleanup
-    if (argv) {
-        for (int i = 0; i < argc; i++) {
-            free(argv[i]);
-        }
-        free(argv);
-    }
-    
     if (!result) {
         printf("CEF: [INIT] ERROR - CefInitialize failed\n");
         return false;
@@ -2763,9 +2636,11 @@ public:
     bool pendingStartPassthrough = false;
     bool isReceivingInput = true;
     bool isRemoved = false;  // Flag to prevent operations on removed webviews
+    bool removalRequested = false; // guarded by g_webviewMapMutex until UI removal
     std::string maskJSON;
     GdkRectangle visualBounds = {};
     bool creationFailed = false;
+    std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
 
     // Pending resize state (cross-thread)
     std::mutex pendingResizeMutex;
@@ -2784,58 +2659,12 @@ public:
     AbstractView(uint32_t webviewId) : webviewId(webviewId) {}
     virtual ~AbstractView() {}
 
-    // Set navigation rules from JSON array string
     void setNavigationRulesFromJSON(const char* rulesJson) {
-        navigationRules.clear();
-        if (!rulesJson || strlen(rulesJson) == 0) {
-            return;
-        }
-
-        // Simple JSON array parser for string arrays: ["rule1", "rule2", ...]
-        std::string json(rulesJson);
-        size_t pos = json.find('[');
-        if (pos == std::string::npos) return;
-
-        pos++;
-        while (pos < json.length()) {
-            // Find start of string
-            size_t strStart = json.find('"', pos);
-            if (strStart == std::string::npos) break;
-
-            // Find end of string (handle escaped quotes)
-            size_t strEnd = strStart + 1;
-            while (strEnd < json.length()) {
-                if (json[strEnd] == '"' && json[strEnd - 1] != '\\') break;
-                strEnd++;
-            }
-            if (strEnd >= json.length()) break;
-
-            // Extract string value
-            std::string rule = json.substr(strStart + 1, strEnd - strStart - 1);
-            navigationRules.push_back(rule);
-
-            pos = strEnd + 1;
-        }
+        electrobun::setSerializedNavigationRules(navigationRules, rulesJson);
     }
 
-    // Check if URL should be allowed based on navigation rules
     bool shouldAllowNavigationToURL(const std::string& url) {
-        if (navigationRules.empty()) {
-            return true; // Default allow if no rules
-        }
-
-        bool allowed = true; // Default allow if no rules match
-
-        for (const std::string& rule : navigationRules) {
-            bool isBlockRule = !rule.empty() && rule[0] == '^';
-            std::string pattern = isBlockRule ? rule.substr(1) : rule;
-
-            if (electrobun::globMatch(pattern, url)) {
-                allowed = !isBlockRule; // Last match wins
-            }
-        }
-
-        return allowed;
+        return electrobun::checkNavigationRulesForUrl(navigationRules, url);
     }
     
     // Pure virtual methods that must be implemented by derived classes
@@ -2903,28 +2732,68 @@ public:
     }
 };
 
+// Publish the matching protocol and path metadata with the browser owner.
+// Release a displaced owner outside the locks, as teardown can run callbacks.
+static void registerBrowserView(const std::shared_ptr<AbstractView>& view, const char* viewsRoot) {
+    const auto id = view->webviewId;
+    if (viewsRoot) view->viewsRoot = viewsRoot;
+    std::shared_ptr<AbstractView> previous;
+    {
+        std::scoped_lock lock(g_webviewMapMutex, g_allowedProtocolsMutex, g_webviewViewsRootMutex);
+        auto& slot = g_webviewMap[id];
+        previous = std::move(slot);
+        if (previous && previous->assetOwner) previous->assetOwner->retire();
+        webviewHTML.attach(id, view.get());
+        g_pendingResizeQueue.track(view, previous);
+        slot = view;
+        auto policy = g_allowedProtocols.find(id);
+        if (view->assetOwner) g_allowedProtocols.erase(id);
+        else if (policy != g_allowedProtocols.end()) policy->second.owner = view.get();
+        if (view->viewsRoot.empty()) g_webviewViewsRoot.erase(id);
+        else g_webviewViewsRoot[id] = view->viewsRoot;
+        if (view->assetOwner) view->assetOwner->activate();
+    }
+}
+
+// Both cleanup helpers require g_webviewMapMutex and a retained owner.
+static void retireBrowserMetadataLocked(const AbstractView* view) {
+    if (view->assetOwner) view->assetOwner->retire();
+    std::scoped_lock lock(g_allowedProtocolsMutex, g_webviewViewsRootMutex);
+    auto policy = g_allowedProtocols.find(view->webviewId);
+    if (policy != g_allowedProtocols.end()) {
+        if (policy->second.owner != view) return;
+        g_allowedProtocols.erase(policy);
+    }
+    g_webviewViewsRoot.erase(view->webviewId);
+}
+
+static void unregisterBrowserViewLocked(const AbstractView* view) {
+    auto it = g_webviewMap.find(view->webviewId);
+    if (it == g_webviewMap.end() || it->second.get() != view) return;
+    retireBrowserMetadataLocked(view);
+    webviewHTML.retire(view->webviewId, view);
+    g_webviewMap.erase(it);
+}
+
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 
 static void drainPendingResizes() {
     g_pendingResizeScheduled.store(false);
-    auto items = g_pendingResizeQueue.drain();
-    for (void* item : items) {
-        AbstractView* view = static_cast<AbstractView*>(item);
-        if (!view) continue;
+    g_pendingResizeQueue.drain([](AbstractView& view) {
+        if (view.isRemoved) return;
         LogicalRect frame = {};
         std::string masks;
-        if (view->consumePendingResize(frame, masks)) {
+        if (view.consumePendingResize(frame, masks)) {
             if (frame.width == -1 && frame.height == -1) {
-                view->maskJSON = masks;
-                if (masks.empty() || masks == "[]") view->removeMasks();
-                else view->applyVisualMask();
+                view.maskJSON = masks;
+                if (masks.empty() || masks == "[]") view.removeMasks();
+                else view.applyVisualMask();
             } else {
-                view->resizeLogical(frame, masks.c_str());
+                view.resizeLogical(frame, masks.c_str());
             }
         }
-    }
+    });
 }
 
 static void schedulePendingResizeDrain() {
@@ -2933,6 +2802,13 @@ static void schedulePendingResizeDrain() {
         drainPendingResizes();
         return G_SOURCE_REMOVE;
     }, nullptr);
+}
+
+static void queueResize(AbstractView* handle, const LogicalRect& frame, const char* masks) {
+    const bool first = g_pendingResizeQueue.enqueue(handle, [&](AbstractView* view) {
+        view->storePendingResize(frame, masks);
+    });
+    if (first) schedulePendingResizeDrain();
 }
 
 // Helper function implementation - calls AbstractView's navigation rules method
@@ -3087,6 +2963,9 @@ public:
     bool isHidden = false;
     
     // Navigation state tracking
+    WebKitLifecycle lifecycle{webviewId};
+    WebKitOutput output;
+    WebKitNavigationGuard navigationGuard;
     bool lastNavigationWasBlocked = false;
     
     WebKitWebViewImpl(uint32_t webviewId,
@@ -3254,6 +3133,8 @@ public:
         
         // Connect navigation decision handler for both navigation callbacks AND navigation rules
         g_signal_connect(webview, "decide-policy", G_CALLBACK(onDecidePolicy), this);
+        output.watch(WEBKIT_WEB_VIEW(webview));
+        lifecycle.watch(WEBKIT_WEB_VIEW(webview));
         
         // Page focus is native GTK state, independent of the page's JS bridges.
         electrobun::WebKitFocus::watch(webview, webviewId,
@@ -3276,11 +3157,7 @@ public:
         // Handle file chooser requests for <input type="file">
         g_signal_connect(webview, "run-file-chooser", G_CALLBACK(onRunFileChooser), this);
 
-        // Handle downloads
-        WebKitWebContext* defaultContext = webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview));
-        if (defaultContext) {
-            g_signal_connect(defaultContext, "download-started", G_CALLBACK(onDownloadStarted), this);
-        }
+        WebKitDownloads::watch(WEBKIT_WEB_VIEW(webview), webviewId, onDownloadStarted);
 
         // Note: Removed visibility override for stability
         
@@ -3312,6 +3189,10 @@ public:
     ~WebKitWebViewImpl() {
         releasePartitionContextIfNeeded();
         if (webview) {
+            output.detach(WEBKIT_WEB_VIEW(webview));
+            WebKitDownloads::block(WEBKIT_WEB_VIEW(webview));
+            lifecycle.retire(WEBKIT_WEB_VIEW(webview));
+            g_signal_handlers_disconnect_by_data(webview, this);
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;
         }
@@ -3355,6 +3236,11 @@ public:
     
     void loadURL(const char* urlString) override {
         if (webview && urlString) {
+            if (!navigationGuard.allows(webviewId, urlString, navigationRules)) {
+                lifecycle::emit(webviewId, lifecycle::blocked, urlString, 0, "policy");
+                return;
+            }
+            navigationGuard.noteLoad(urlString);
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webview), urlString);
         } else {
             fprintf(stderr, "ERROR: Cannot load URL - webview=%p, urlString=%s\n", webview, urlString ? urlString : "NULL");
@@ -3363,6 +3249,12 @@ public:
     
     void loadHTML(const char* htmlString) override {
         if (webview && htmlString) {
+            // load_html may bypass navigation policy callbacks altogether.
+            if (navigationGuard.installed()) {
+                lifecycle::emit(webviewId, lifecycle::blocked, nullptr, 0, "policy");
+                return;
+            }
+            navigationGuard.noteHtmlLoad();
             webkit_web_view_load_html(WEBKIT_WEB_VIEW(webview), htmlString, nullptr);
         } else {
             fprintf(stderr, "ERROR: Cannot load HTML - webview=%p, htmlString=%s\n", webview, htmlString ? htmlString : "NULL");
@@ -3395,7 +3287,7 @@ public:
         // Remove from global webview map first
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            g_webviewMap.erase(webviewId);
+            unregisterBrowserViewLocked(this);
         }
         
         // Mark as removed to prevent further operations
@@ -3409,6 +3301,10 @@ public:
             auto* wrapper = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(webview), "wrapper"));
             GtkWidget* widget_to_destroy = wrapper && wrapper == gtk_widget_get_parent(webview)
                 ? wrapper : webview;
+            output.detach(WEBKIT_WEB_VIEW(webview));
+            WebKitDownloads::block(WEBKIT_WEB_VIEW(webview));
+            lifecycle.retire(WEBKIT_WEB_VIEW(webview));
+            g_signal_handlers_disconnect_by_data(webview, this);
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;  // Clear our reference immediately
             
@@ -3637,6 +3533,21 @@ public:
     static gboolean onDecidePolicy(WebKitWebView* webview, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type, gpointer user_data) {
         WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
 
+        if (impl->focusRetired.load()) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        if (impl->navigationGuard.reject(impl->webviewId, decision, type, impl->navigationRules)) {
+            if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+                auto* action = webkit_navigation_policy_decision_get_navigation_action(
+                    WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+                impl->lifecycle.policy(webview,
+                    webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)), false);
+            }
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+
         if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
             auto* action = webkit_navigation_policy_decision_get_navigation_action(
                 WEBKIT_NAVIGATION_POLICY_DECISION(decision));
@@ -3654,20 +3565,9 @@ public:
             WebKitNavigationAction* action = webkit_navigation_policy_decision_get_navigation_action(nav_decision);
             WebKitURIRequest* request = webkit_navigation_action_get_request(action);
             const char* uri = webkit_uri_request_get_uri(request);
+            impl->navigationGuard.noteLoad(uri);
 
-            // Check for Ctrl key using GDK (must use pointer device, not keyboard, for gdk_device_get_state)
-            GdkDisplay* display = gdk_display_get_default();
-            GdkSeat* seat = display ? gdk_display_get_default_seat(display) : nullptr;
-            GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
-            GdkModifierType modifiers = (GdkModifierType)0;
-            bool isCtrlHeld = false;
-
-            if (pointer) {
-                gdk_device_get_state(pointer, gdk_get_default_root_window(), NULL, &modifiers);
-                isCtrlHeld = (modifiers & GDK_CONTROL_MASK) != 0;
-            }
-
-            if (isCtrlHeld && impl->eventHandler) {
+            if (WebKitNavigationGuard::controlClick(action) && impl->eventHandler) {
                 // Debounce: ignore ctrl+click navigations within 500ms
                 double now = g_get_monotonic_time() / 1000000.0;
 
@@ -3688,6 +3588,7 @@ public:
                     std::string eventData = "{\"url\":\"" + escapedUrl +
                                            "\",\"isCmdClick\":true,\"modifierFlags\":0}";
                     // Use strdup to create persistent copies for the FFI callback
+                    impl->lifecycle.policy(webview, uri, false);
                     impl->eventHandler(impl->webviewId, strdup("new-window-open"), strdup(eventData.c_str()));
 
                     webkit_policy_decision_ignore(decision);
@@ -3706,6 +3607,7 @@ public:
                 }
             }
 
+            impl->lifecycle.policy(webview, uri, shouldAllow);
             // Fire will-navigate event with allowed status
             if (impl->eventHandler) {
                 // Escape URL for JSON
@@ -3794,114 +3696,18 @@ public:
     }
     
     static gboolean onPermissionRequest(WebKitWebView* webview, WebKitPermissionRequest* request, gpointer user_data) {
-        WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
-        
-        // Check if this is a user media permission request (camera/microphone)
-        if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
-            std::string origin = getOriginFromPermissionRequest(request);
-            
-            // Check cache first
-            PermissionStatus cachedStatus = getPermissionFromCache(origin, PermissionType::USER_MEDIA);
-            
-            if (cachedStatus == PermissionStatus::ALLOWED) {
-                printf("Using cached permission: User previously allowed camera/microphone access for %s\n", origin.c_str());
-                webkit_permission_request_allow(request);
-                return TRUE;
-            } else if (cachedStatus == PermissionStatus::DENIED) {
-                printf("Using cached permission: User previously blocked camera/microphone access for %s\n", origin.c_str());
-                webkit_permission_request_deny(request);
-                return TRUE;
-            }
-            
-            // No cached permission, show dialog
-            printf("No cached permission found for %s, showing dialog\n", origin.c_str());
-            
-            // Create camera/microphone permission dialog
-            std::string message = "This page wants to access your camera and/or microphone.\n\nDo you want to allow this?";
-            std::string title = "Camera & Microphone Access";
-            
-            // Create permission dialog with custom buttons
-            GtkWidget* dialog = gtk_dialog_new_with_buttons(
-                title.c_str(),
-                nullptr,
-                GTK_DIALOG_MODAL,
-                "Allow", GTK_RESPONSE_YES,
-                "Block", GTK_RESPONSE_NO,
-                nullptr
-            );
-            
-            // Add message label
-            GtkWidget* content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-            GtkWidget* label = gtk_label_new(message.c_str());
-            gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-            gtk_widget_set_margin_top(label, 10);
-            gtk_widget_set_margin_bottom(label, 10);
-            gtk_widget_set_margin_start(label, 10);
-            gtk_widget_set_margin_end(label, 10);
-            gtk_container_add(GTK_CONTAINER(content_area), label);
-            gtk_widget_show_all(dialog);
-            
-            gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
-            
-            // Show dialog and get response
-            gint response = gtk_dialog_run(GTK_DIALOG(dialog));
-            gtk_widget_destroy(dialog);
-            
-            // Handle response and cache the decision
-            if (response == GTK_RESPONSE_YES) {
-                webkit_permission_request_allow(request);
-                cachePermission(origin, PermissionType::USER_MEDIA, PermissionStatus::ALLOWED);
-                printf("User allowed camera/microphone access for %s (cached)\n", origin.c_str());
-            } else {
-                webkit_permission_request_deny(request);
-                cachePermission(origin, PermissionType::USER_MEDIA, PermissionStatus::DENIED);
-                printf("User blocked camera/microphone access for %s (cached)\n", origin.c_str());
-            }
-            
-            return TRUE;
-        }
-        
-        // For other permission types (geolocation, notifications, etc.)
-        std::string message = "This page is requesting additional permissions.\n\nDo you want to allow this?";
-        std::string title = "Permission Request";
-        
-        // Create permission dialog with custom buttons
-        GtkWidget* dialog = gtk_dialog_new_with_buttons(
-            title.c_str(),
-            nullptr,
-            GTK_DIALOG_MODAL,
-            "Allow", GTK_RESPONSE_YES,
-            "Block", GTK_RESPONSE_NO,
-            nullptr
-        );
-        
-        // Add message label
-        GtkWidget* content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-        GtkWidget* label = gtk_label_new(message.c_str());
-        gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-        gtk_widget_set_margin_top(label, 10);
-        gtk_widget_set_margin_bottom(label, 10);
-        gtk_widget_set_margin_start(label, 10);
-        gtk_widget_set_margin_end(label, 10);
-        gtk_container_add(GTK_CONTAINER(content_area), label);
-        gtk_widget_show_all(dialog);
-        
-        gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
-        
-        gint response = gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        
-        if (response == GTK_RESPONSE_YES) {
+        auto* impl = static_cast<WebKitWebViewImpl*>(user_data);
+        if (!impl->focusRetired.load() && !g_shuttingDown.load() &&
+            impl->navigationGuard.askPermission(webview, impl->isSandboxed,
+                WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request),
+                WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request))) {
             webkit_permission_request_allow(request);
-            printf("User allowed permission request\n");
         } else {
             webkit_permission_request_deny(request);
-            printf("User blocked permission request\n");
         }
-        
         return TRUE;
     }
-    
+
     static gboolean onRunFileChooser(WebKitWebView* webview, WebKitFileChooserRequest* request, gpointer user_data) {
         WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
         
@@ -3981,17 +3787,17 @@ public:
     }
 
     // Download handling callbacks
-    static gboolean onDecideDestination(WebKitDownload* download, gchar* suggested_filename, gpointer user_data) {
-        WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
+    static gboolean onDecideDestination(WebKitDownload* download, gchar* suggested_filename, gpointer) {
         fprintf(stderr, "WebKit2GTK: Deciding destination for download: %s\n", suggested_filename);
 
         // Get the Downloads directory
         const gchar* downloadsDir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        g_autofree gchar* fallbackDir = nullptr;
         if (!downloadsDir) {
             // Fallback to home directory + Downloads
             downloadsDir = g_get_home_dir();
             if (downloadsDir) {
-                gchar* fallbackDir = g_build_filename(downloadsDir, "Downloads", nullptr);
+                fallbackDir = g_build_filename(downloadsDir, "Downloads", nullptr);
                 downloadsDir = fallbackDir;
             }
         }
@@ -4044,27 +3850,26 @@ public:
         return TRUE; // We handled the signal
     }
 
-    static void onDownloadFinished(WebKitDownload* download, gpointer user_data) {
+    static void onDownloadFinished(WebKitDownload* download, gpointer) {
         const gchar* destination = webkit_download_get_destination(download);
         fprintf(stderr, "WebKit2GTK: Download finished - %s\n", destination ? destination : "unknown");
     }
 
-    static void onDownloadFailed(WebKitDownload* download, GError* error, gpointer user_data) {
+    static void onDownloadFailed(WebKitDownload* download, GError* error, gpointer) {
         fprintf(stderr, "WebKit2GTK ERROR: Download failed - %s\n", error ? error->message : "unknown error");
     }
 
-    static void onDownloadStarted(WebKitWebContext* context, WebKitDownload* download, gpointer user_data) {
-        WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
+    static void onDownloadStarted(WebKitDownload* download, uint32_t /* webviewId */) {
         WebKitURIRequest* request = webkit_download_get_request(download);
         const gchar* uri = webkit_uri_request_get_uri(request);
         fprintf(stderr, "WebKit2GTK: Download started for %s\n", uri);
 
         // Connect to decide-destination signal
-        g_signal_connect(download, "decide-destination", G_CALLBACK(onDecideDestination), user_data);
+        g_signal_connect(download, "decide-destination", G_CALLBACK(onDecideDestination), nullptr);
 
         // Connect to finished/failed signals for logging
-        g_signal_connect(download, "finished", G_CALLBACK(onDownloadFinished), user_data);
-        g_signal_connect(download, "failed", G_CALLBACK(onDownloadFailed), user_data);
+        g_signal_connect(download, "finished", G_CALLBACK(onDownloadFinished), nullptr);
+        g_signal_connect(download, "failed", G_CALLBACK(onDownloadFailed), nullptr);
     }
 
     void findInPage(const char* searchText, bool forward, bool matchCase) override {
@@ -4151,34 +3956,42 @@ typedef uint32_t (*UIViewKeyCallback)(void* ctx, uint32_t keyCode,
 typedef void (*UIViewTextCallback)(void* ctx, uint32_t kind, const char* text,
                                    uint32_t selLoc);
 typedef void (*UIViewFrameCallback)(void* ctx, double timestamp);
+typedef void (*UIViewMotionCallback)(void* ctx, bool reduced);
 typedef void (*UIViewDestroyCallback)(void* ctx);
 typedef void (*UIViewA11yRequestCallback)(void* ctx);
 typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId,
                                          uint32_t action, const char* value);
 
+using UIFileDropCallback = bool (*)(void*, double, double, const char*);
 struct UIViewHandlers {
     void* ctx = nullptr;
     UIViewPointerCallback pointer = nullptr;
     UIViewKeyCallback key = nullptr;
     UIViewTextCallback text = nullptr;
     UIViewFrameCallback frame = nullptr;
+    UIFileDropCallback fileDrop = nullptr;
+    UIViewMotionCallback motion = nullptr;
 };
 
-// UI-core state of one WGPU view. `handlers` is set from any thread (under
-// `mutex`) and read on the main thread, which copies it and invokes the
-// callbacks without holding the mutex; everything else is main-thread only.
+// Handlers and the frame timer are protected by mutex. The event thread
+// invokes callbacks without the mutex; everything else is event-thread only.
 struct UIViewHost {
     std::mutex mutex;
     UIViewHandlers handlers;
+    bool retired = false; // protected by mutex
     void* destroyCtx = nullptr;
     UIViewDestroyCallback destroy = nullptr;
+    GtkSettings* motionGtk = nullptr;
+    GSettings* motionDesktop = nullptr;
+    gulong motionGtkSignal = 0, motionDesktopSignal = 0;
+    std::optional<bool> reducedMotion;
     bool installed = false;      // input mask/XIC set up on the X window
-    bool frameRequested = false;
-    guint frameSource = 0;
+    electrobun::UIFrameTimer frames;
     double lastFrameStart = 0;
     XIC xic = nullptr;
     std::u32string preedit;
     std::set<unsigned int> keysDown;
+    electrobun::UIShiftInput shift;
     // the UI view takes keyboard focus whenever its toplevel is focused (it
     // is the window's first responder, as on macOS) until the user clicks
     // into another view of the window
@@ -4192,8 +4005,10 @@ struct UIViewHost {
 class WGPUViewImpl;
 // defined with the exports, inside their extern "C" block
 extern "C" {
-static void uiHostViewResized(WGPUViewImpl* view);
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0, guint64 queuedFor = 0);
 static void uiHostViewRemoved(WGPUViewImpl* view);
+static void stopWgpuTestForView(WGPUViewImpl* view);
+static void onGpuTestSurfaceUnrealize(GtkWidget* widget, gpointer);
 static bool uiHostIsInputWindow(Window window);
 static bool uiHostHandleXEvent(XEvent* event);
 static gboolean uiOnToplevelFocusIn(GtkWidget* widget, GdkEvent* event, gpointer data);
@@ -4203,6 +4018,12 @@ static gboolean uiOnToplevelFocusIn(GtkWidget* widget, GdkEvent* event, gpointer
 class WGPUViewImpl : public AbstractView {
 public:
     GtkWidget* viewWidget = nullptr;
+    std::shared_ptr<X11Connection> connection; // empty for GDK-owned displays
+    std::weak_ptr<ContainerView> container; // GTK owns the view, never the reverse
+    gulong focusHandler = 0;
+    WebKitFocus::MenuKey webKitMenuKey;
+    unsigned cubeSessions = 0;
+    bool pendingSurfaceDestroy = false;
     Display* xDisplay = nullptr;
     Window parentXWindow = 0;
     Window xWindow = 0;
@@ -4213,6 +4034,7 @@ public:
     // windows (already physical)
     int xScale = 1;
     UIViewHost ui;
+    file_drag::Registration fileDrop; // event thread only
 
     WGPUViewImpl(uint32_t webviewId)
         : AbstractView(webviewId) {}
@@ -4327,6 +4149,17 @@ public:
         return false;
     }
 
+    // Event thread only. Dawn can retire a Vulkan swapchain on a later
+    // device tick, after SurfaceRelease and the last parent reference.
+    // Mesa still borrows the XCB connection then. Use GDK's long-lived
+    // Display just as GTK views do, keeping CEF input on its private one.
+    Display* presentationDisplay(Display* owner) const {
+        if (!connection) return owner;
+        // XFlush alone cannot order requests on different connections.
+        XSync(owner, False);
+        return connection->presentationDisplay;
+    }
+
     void setInputShape(Display* display, Window window, const std::vector<MaskRect>& masks) {
         if (!display || !window) {
             return;
@@ -4439,7 +4272,7 @@ public:
             }
             XFlush(xDisplay);
             visualBounds = frame;
-            uiHostViewResized(this);
+            if (ui.installed) uiScheduleFrame(this);
         } else if (viewWidget) {
             if (fullSize) {
                 gtk_widget_set_size_request(viewWidget, -1, -1);
@@ -4548,6 +4381,10 @@ public:
     }
 
     void setHidden(bool hidden) override {
+        {
+            std::lock_guard<std::mutex> lock(ui.mutex);
+            ui.frames.setHidden(hidden);
+        }
         if (xDisplay && xWindow) {
             if (hidden) {
                 if (inputXWindow) {
@@ -4564,6 +4401,9 @@ public:
         } else if (viewWidget) {
             hidden ? gtk_widget_hide(viewWidget) : gtk_widget_show(viewWidget);
         }
+        // Resume even if input installation is still queued. The current
+        // handler, not the X11 input mask, determines frame readiness.
+        if (!hidden) uiScheduleFrame(this);
     }
 
     void setTransparent(bool transparent) override {
@@ -4590,14 +4430,26 @@ public:
     void toggleDevTools() override {}
 
     void remove() override {
+        if (isRemoved) return;
+        isRemoved = true;
+        stopWgpuTestForView(this);
         uiHostViewRemoved(this);
+        // A present callback can remove the view it is drawing into.
+        // Its session must release Dawn's surface before the native XID.
+        if (cubeSessions) pendingSurfaceDestroy = true;
+        else destroyDrawingSurface();
+    }
+
+    void destroyDrawingSurface() {
         if (xDisplay && xWindow) {
-            stopWgpuTestForWindow(xWindow);
+            XWindowAttributes attrs{};
             if (inputXWindow) {
-                x11DestroyWindowSafe(xDisplay, inputXWindow);
+                if (!pendingSurfaceDestroy || x11GetWindowAttributesSafe(xDisplay, inputXWindow, &attrs))
+                    x11DestroyWindowSafe(xDisplay, inputXWindow);
                 inputXWindow = 0;
             }
-            x11DestroyWindowSafe(xDisplay, xWindow);
+            if (!pendingSurfaceDestroy || x11GetWindowAttributesSafe(xDisplay, xWindow, &attrs))
+                x11DestroyWindowSafe(xDisplay, xWindow);
             if (inputCursor) {
                 XFreeCursor(xDisplay, inputCursor);
                 inputCursor = 0;
@@ -4616,12 +4468,30 @@ public:
             viewWidget = nullptr;
             widget = nullptr;
         }
-        isRemoved = true;
     }
 
     bool canGoBack() override { return false; }
     bool canGoForward() override { return false; }
 };
+
+// Opaque SDK addresses are never safe to dereference before lookup. The
+// weak index shares the ID registry's mutex and does not keep a removed
+// CEF connection alive while queued work waits for the UI thread.
+static std::unordered_map<const void*, std::weak_ptr<WGPUViewImpl>> g_wgpuHandles;
+
+static std::weak_ptr<WGPUViewImpl> lookupWGPUView(const void* handle) {
+    std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+    auto it = g_wgpuHandles.find(handle);
+    if (it == g_wgpuHandles.end()) return {};
+    return it->second;
+}
+
+// Event thread only. A retained owner can outlive its native surface.
+static std::shared_ptr<WGPUViewImpl> liveWGPUView(const std::weak_ptr<WGPUViewImpl>& owner) {
+    auto view = owner.lock();
+    if (!view || view->isRemoved) return {};
+    return view;
+}
 
 // WebKit gets focus explicitly through webviewFocus or a real GTK press.
 // Automatic focus during window creation must not displace a GPU input child.
@@ -4720,13 +4590,14 @@ public:
     // For deferred browser creation
     GtkWidget* gtkWindow = nullptr;
     std::string deferredUrl;
+    bool resourceBootstrap = true;
     double deferredX = 0, deferredY = 0, deferredWidth = 0, deferredHeight = 0;
     
     // Track if parent window is transparent
     bool parentTransparent = false;
     
     // Transparent OSR input is forwarded by the shared X11 event source.
-    uint32_t osr_window_id_ = 0;
+    std::shared_ptr<OSRInput::Target> osr_input_;
     
     CEFWebViewImpl(uint32_t webviewId,
                    GtkWidget* window,
@@ -4744,7 +4615,8 @@ public:
                    const char* customPreloadScript,
                    bool sandbox,
                    bool startTransparent,
-                   bool startPassthrough)
+                   bool startPassthrough,
+                   AllowedProtocols policy)
         : AbstractView(webviewId), navigationCallback(navigationCallback),
           eventHandler(webviewEventHandler), eventBridgeHandler(eventBridgeHandler),
           bunBridgeHandler(bunBridgeHandler),
@@ -4753,6 +4625,7 @@ public:
           customPreloadScript(customPreloadScript ? customPreloadScript : ""),
           partition(partitionIdentifier ? partitionIdentifier : "")
     {
+        assetOwner = std::make_shared<electrobun::CefAssetOwner>(webviewId, policy.views, policy.appData);
         // This must be known before SetAsChild computes its initial bounds.
         this->fullSize = autoResize;
 
@@ -4775,17 +4648,13 @@ public:
         // Native window teardown can release the last shared_ptr without going
         // through remove(). Detach every callback that captures this before the
         // owner storage becomes invalid.
+        osr_input_.reset();
         if (client) {
             client->DetachOwnerCallbacks();
         }
         if (!isRemoved && browser) {
             browser->GetHost()->CloseBrowser(false);
             browser = nullptr;
-        }
-
-        if (osr_window_id_) {
-            registerOSRClientForWindow(osr_window_id_, nullptr);
-            osr_window_id_ = 0;
         }
     }
 
@@ -4891,7 +4760,8 @@ public:
         rememberLogicalBounds(initialBounds);
         
         // Store the parameters
-        this->deferredUrl = url && url[0] ? url : "https://www.wikipedia.org";
+        this->deferredUrl = url && url[0] ? url : (isSandboxed ? "about:blank" : "https://www.wikipedia.org");
+        resourceBootstrap = deferredUrl == "about:blank";
         this->deferredX = initialBounds.x;
         this->deferredY = initialBounds.y;
         this->deferredWidth = initialBounds.width;
@@ -4953,8 +4823,10 @@ public:
             isSandboxed
         );
         
+        client->assetOwner = assetOwner;
+
         // Set parent window handle for proper CEF window parenting
-        client->SetParentWindowHandle(x11win->window, x11win->display);
+        client->SetParentWindowHandle(x11win->window, x11win->connection->display);
         
         // Enable OSR for transparent windows
         if (x11win->transparent) {
@@ -4966,7 +4838,7 @@ public:
         }
         
         // Set up browser creation callback to notify CEFWebViewImpl when browser is ready
-        client->SetBrowserCreatedCallback([this, x11win](CefRefPtr<CefBrowser> browser) {
+        client->SetBrowserCreatedCallback([this, connection = std::weak_ptr<X11Connection>(x11win->connection)](CefRefPtr<CefBrowser> browser) {
             this->findSession.reset();
             this->browser = browser;
             
@@ -5001,10 +4873,10 @@ public:
             }
             
             // For transparent OSR windows, setup event handling
-            if (this->parentTransparent && x11win && x11win->transparent) {
-                this->osr_window_id_ = x11win->windowId;
-                registerOSRClientForWindow(x11win->windowId, this->client);
-                printf("CEF: Transparent window input handling enabled for window %u\n", x11win->windowId);
+            if (this->parentTransparent) {
+                if (auto parent = connection.lock()) {
+                    osr_input_ = parent->osr.attach(client);
+                }
             }
 
             // Creation is asynchronous: loadURL/loadHTML may have replaced the
@@ -5017,6 +4889,7 @@ public:
         // Set up browser close callback to clear browser reference
         client->SetBrowserCloseCallback([this]() {
             // Don't acquire the mutex here - OnBeforeClose already has it
+            this->osr_input_.reset();
             this->findSession.reset();
             this->browser = nullptr;
             printf("CEF: Browser reference cleared in CEFWebViewImpl\n");
@@ -5209,6 +5082,7 @@ public:
     void loadURL(const char* urlString) override {
         OperationGuard guard;
         if (!guard.isValid() || !urlString) return;
+        if (*urlString && std::strcmp(urlString, "about:blank")) resourceBootstrap = false;
         
         std::lock_guard<std::mutex> lock(g_cefBrowserMutex);
         if (browser) {
@@ -5264,11 +5138,14 @@ public:
         // OperationGuard intentionally rejects new work in that state, but a
         // parent XID may not be destroyed until paint/input callbacks detach.
         isRemoved = true;
+        osr_input_.reset();
+        // A parent close can bypass webviewRemove on the FFI thread.
+        g_pendingResizeQueue.remove(this);
 
         // Remove from global webview map first
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            g_webviewMap.erase(webviewId);
+            unregisterBrowserViewLocked(this);
         }
 
         CefRefPtr<CefBrowser> browser_to_close;
@@ -5292,8 +5169,8 @@ public:
             client->DetachOwnerCallbacks();
         }
 
-        // Parent destruction and global shutdown cannot leave a close request
-        // queued behind the XDestroyWindow that invalidates the child XID.
+        // A retired parent or global shutdown cannot leave a cancellable
+        // close request holding the private X11 connection indefinitely.
         if (browser_to_close) {
             if (parentIsBeingDestroyed || g_shuttingDown.load()) {
                 browser_to_close->GetHost()->CloseBrowser(true);
@@ -5386,6 +5263,7 @@ public:
     void addPreloadScriptToWebView(const char* jsString) override {
         electrobunPreloadScript = jsString ? jsString : "";
         if (client) {
+            if (!electrobunPreloadScript.empty()) client->resources.revoke();
             client->AddPreloadScript(electrobunPreloadScript);
         }
     }
@@ -5393,6 +5271,7 @@ public:
     void updateCustomPreloadScript(const char* jsString) override {
         customPreloadScript = jsString ? jsString : "";
         if (client) {
+            if (!customPreloadScript.empty()) client->resources.revoke();
             client->UpdateCustomPreloadScript(customPreloadScript);
         }
     }
@@ -5764,6 +5643,9 @@ public:
     GtkWidget* overlay;
     std::vector<std::shared_ptr<AbstractView>> abstractViews;
     AbstractView* activeWebView = nullptr;
+    bool retiring = false;
+    unsigned cubeSessions = 0;
+    bool pendingWindowDestroy = false;
     uint32_t windowId;
     WindowCloseCallback closeCallback;
     WindowShouldCloseHandler shouldCloseCallback;
@@ -5993,6 +5875,7 @@ static gboolean onWindowDeleteEvent(GtkWidget* widget, GdkEvent* event, gpointer
             container->shouldCloseCallback(container->windowId);
             return TRUE;
         }
+        windows::closing(GTK_WINDOW(widget));
         if (container->closeCallback) {
             container->closeCallback(container->windowId);
         }
@@ -6007,7 +5890,7 @@ static gboolean onWindowDeleteEvent(GtkWidget* widget, GdkEvent* event, gpointer
         GtkWidget* window = GTK_WIDGET(data);
         gtk_widget_destroy(window);
         return G_SOURCE_REMOVE;
-    }, widget, nullptr);
+    }, g_object_ref(widget), g_object_unref);
     
     // Return TRUE to prevent the default handler from running
     // We're handling the destruction ourselves
@@ -6024,6 +5907,7 @@ public:
     ZigStatusItemHandler clickHandler;
     std::string title;
     std::string imagePath;
+    images::TrayImage nativeImage;
     
     TrayItem(uint32_t id, const char* title, const char* pathToImage, bool isTemplate, ZigStatusItemHandler handler) 
         : trayId(id), indicator(nullptr), menu(nullptr), clickHandler(handler),
@@ -6078,6 +5962,7 @@ public:
         imagePath = newImage ? newImage : "";
         if (indicator && !imagePath.empty()) {
             app_indicator_set_icon_full(indicator, imagePath.c_str(), "Electrobun Tray Icon");
+            nativeImage.clear();
         }
     }
     
@@ -6164,37 +6049,71 @@ static std::map<Window, uint32_t> g_x11_window_to_id;
 static std::map<Window, uint32_t> g_x11_child_window_to_parent_id;
 static std::mutex g_x11WindowsMutex;
 
-static void removeWGPUViewsForParentWindow(Window parent_window) {
-    std::vector<std::shared_ptr<WGPUViewImpl>> views_to_remove;
+// All native view publication and retirement runs on the event thread.
+// Unlink by identity before invoking any callbacks: a destroy handler may
+// remove again or publish a third owner under the same SDK ID.
+static void retireWGPUView(const std::shared_ptr<WGPUViewImpl>& view) {
+    if (!view || view->isRemoved) return;
     {
         std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-        for (auto it = g_wgpuViewMap.begin(); it != g_wgpuViewMap.end();) {
-            auto wgpu_view = std::dynamic_pointer_cast<WGPUViewImpl>(it->second);
-            if (wgpu_view && wgpu_view->parentXWindow == parent_window &&
-                !wgpu_view->isRemoved) {
-                views_to_remove.push_back(wgpu_view);
-                it = g_wgpuViewMap.erase(it);
-            } else {
-                ++it;
-            }
+        auto it = g_wgpuViewMap.find(view->webviewId);
+        if (it != g_wgpuViewMap.end() && it->second.get() == view.get()) g_wgpuViewMap.erase(it);
+        g_wgpuHandles.erase(view.get());
+    }
+    g_pendingResizeQueue.remove(view.get());
+    if (view->connection) {
+        std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+        g_x11_child_window_to_parent_id.erase(view->xWindow);
+        g_x11_child_window_to_parent_id.erase(view->inputXWindow);
+    }
+    if (auto container = view->container.lock()) {
+        if (container->activeWebView == view.get()) container->activeWebView = nullptr;
+        std::erase(container->abstractViews, view);
+        view->webKitMenuKey.set(container->window, nullptr);
+        if (view->focusHandler && g_signal_handler_is_connected(container->window, view->focusHandler)) {
+            g_signal_handler_disconnect(container->window, view->focusHandler);
+            view->focusHandler = 0;
         }
     }
+    view->remove();
+}
 
-    // The resize queue and X11 child routing table both store non-owning view
-    // state, so detach them before releasing the registry's shared_ptr.
-    for (const auto& view : views_to_remove) {
-        g_pendingResizeQueue.remove(view.get());
-
-        if (view->xWindow) {
-            std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-            g_x11_child_window_to_parent_id.erase(view->xWindow);
-            if (view->inputXWindow) {
-                g_x11_child_window_to_parent_id.erase(view->inputXWindow);
-            }
-        }
-
-        view->remove();
+static AbstractView* publishWGPUView(const std::shared_ptr<WGPUViewImpl>& view) {
+    std::shared_ptr<WGPUViewImpl> previous;
+    {
+        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+        auto& slot = g_wgpuViewMap[view->webviewId];
+        previous = std::dynamic_pointer_cast<WGPUViewImpl>(slot);
+        g_pendingResizeQueue.track(view, slot);
+        if (previous) g_wgpuHandles.erase(previous.get());
+        slot = view;
+        g_wgpuHandles[view.get()] = view;
     }
+    retireWGPUView(previous);
+    return view->isRemoved ? nullptr : view.get();
+}
+
+// With no parent the event loop is shutting down. Detach outstanding UI
+// callbacks before the event sources and the private X11 connections go away.
+static void retireWGPUViews(Display* display = nullptr, Window parent = 0) {
+    std::vector<std::shared_ptr<WGPUViewImpl>> views;
+    {
+        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+        for (const auto& [id, entry] : g_wgpuViewMap) {
+            auto view = std::dynamic_pointer_cast<WGPUViewImpl>(entry);
+            if (view && (!display || (view->xDisplay == display && view->parentXWindow == parent)))
+                views.push_back(std::move(view));
+        }
+    }
+    for (const auto& view : views) retireWGPUView(view);
+}
+
+static void removeWGPUViewsForContainer(ContainerView* container) {
+    container->retiring = true;
+    // GTK drawing areas have no parentXWindow. Snapshot before retirement,
+    // since both detach and the user callback can mutate abstractViews.
+    const auto views = container->abstractViews;
+    for (const auto& view : views) retireWGPUView(std::dynamic_pointer_cast<WGPUViewImpl>(view));
 }
 
 static uint32_t modifiersFromX11State(unsigned int state) {
@@ -6240,6 +6159,27 @@ static std::shared_ptr<ContainerView> getContainerViewForWindow(GtkWidget* windo
         }
     }
     return nullptr;
+}
+
+// GTK_IS_WIDGET dereferences a GTypeInstance. Opaque SDK handles can
+// instead point to a plain X11Window. Compare pointer identities first:
+// createGTKWindow is also callable directly in CEF-enabled processes.
+static bool usesGtkWindow(void* raw) {
+    // Only inspect the opposite registry, normally empty.
+    if (isCEFAvailable()) {
+        std::lock_guard<std::mutex> lock(g_containersMutex);
+        for (const auto& entry : g_containers) {
+            if (entry.second && entry.second->window == raw) return true;
+        }
+        return false;
+    }
+    // GTK teardown may have unregistered the container already. Keep that
+    // path working without ever asking GTK to inspect a live X11 parent.
+    std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+    for (const auto& entry : g_x11_windows) {
+        if (entry.second.get() == raw) return false;
+    }
+    return true;
 }
 
 // Menu item click callback
@@ -6377,25 +6317,39 @@ void applyApplicationMenuToX11Window(X11Window* x11win) {
     fflush(stdout);
 }
 
-static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request) {
+static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request, uint32_t* registeredId = nullptr) {
+    if (registeredId) *registeredId = 0;
     WebKitWebView* requestingWebView = webkit_uri_scheme_request_get_web_view(request);
     if (!requestingWebView) return 0;
     const uint32_t storedWebviewId = GPOINTER_TO_UINT(
         g_object_get_data(G_OBJECT(requestingWebView), kWebviewIdDataKey));
-    if (storedWebviewId != 0) return storedWebviewId;
+    if (storedWebviewId && !registeredId) return storedWebviewId;
     std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+    if (storedWebviewId != 0) {
+        // Initial loads can precede registration. Once registered, a numeric
+        // ID alone must not expose a replacement view's HTML or custom root.
+        const auto it = g_webviewMap.find(storedWebviewId);
+        if (it == g_webviewMap.end()) return storedWebviewId;
+        auto* owner = dynamic_cast<WebKitWebViewImpl*>(it->second.get());
+        if (!owner || owner->webview != GTK_WIDGET(requestingWebView)) return 0;
+        *registeredId = storedWebviewId;
+        return storedWebviewId;
+    }
     for (auto& [id, view] : g_webviewMap) {
         auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
-        if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) return id;
+        if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) {
+            if (registeredId) *registeredId = id;
+            return id;
+        }
     }
     return 0;
 }
 
 static void finishSchemeResponse(WebKitURISchemeRequest* request,
-                                 gchar* contents,
-                                 gsize size,
+                                 std::string contents,
                                  const char* mimeType) {
-    GInputStream* stream = g_memory_input_stream_new_from_data(contents, size, g_free);
+    const auto size = contents.size();
+    GInputStream* stream = viewAssetStream(std::move(contents));
 #if WEBKIT_CHECK_VERSION(2, 36, 0)
     WebKitURISchemeResponse* response = webkit_uri_scheme_response_new(stream, size);
     webkit_uri_scheme_response_set_content_type(response, mimeType);
@@ -6428,13 +6382,15 @@ static void handleAppDataURIScheme(WebKitURISchemeRequest* request, gpointer use
         g_error_free(error);
         return;
     }
-    gchar* contents = static_cast<gchar*>(g_memdup2(data.data(), data.size()));
-    finishSchemeResponse(request, contents, data.size(), getMimeTypeFromUrl(relative).c_str());
+    finishSchemeResponse(request, std::move(data), mimeTypeForPath(relative));
 }
 
 // views:// URI scheme handler callback
 static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_data) {
-    const uint32_t requestingWebviewId = webviewIdForSchemeRequest(request);
+    // The stored ID can authorize packaged views before registration.
+    // Only a registered widget can select per-view HTML or a custom root.
+    uint32_t registeredId;
+    const uint32_t requestingWebviewId = webviewIdForSchemeRequest(request, &registeredId);
     if (!protocolAllowed(requestingWebviewId, false)) {
         GError* error = g_error_new(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "views:// is not enabled");
         webkit_uri_scheme_request_finish_error(request, error);
@@ -6443,175 +6399,34 @@ static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_
     }
     const char* uri = webkit_uri_scheme_request_get_uri(request);
     
-    // Parse the full URI to get everything after views://
-    // For views://webviewtag/index.html, we want "webviewtag/index.html"
-    std::string fullPathString = normalizeViewsRelativePath(uri ? std::string(uri) : std::string());
-    const char* fullPath = fullPathString.c_str();
-    
-    // Check if this is the internal HTML request
-    if (strcmp(fullPath, "internal/index.html") == 0) {
-        fflush(stdout);
-        
-        // Resolve the webviewId by matching the requesting WebKitWebView to g_webviewMap
-        uint32_t webviewId = 0;
-        WebKitWebView* requestingWebView = webkit_uri_scheme_request_get_web_view(request);
-        if (requestingWebView) {
-            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            for (auto& [id, view] : g_webviewMap) {
-                auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
-                if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) {
-                    webviewId = id;
-                    break;
-                }
-            }
+    const auto path = normalizeViewsRelativePath(uri ? uri : "");
+    if (path == "internal/index.html") {
+        auto html = webviewHTML.snapshot(registeredId);
+        if (!html) {
+            static const auto fallback = std::make_shared<const std::string>(
+                "<html><body>No content set</body></html>");
+            html = fallback;
         }
-        
-        // Use stored HTML content for this specific webview
-        const char* htmlContent = getWebviewHTMLContent(webviewId);
-        if (htmlContent) {
-            gsize contentLength = strlen(htmlContent);
-            GInputStream* stream = g_memory_input_stream_new_from_data(g_strdup(htmlContent), contentLength, g_free);
-            webkit_uri_scheme_request_finish(request, stream, contentLength, "text/html");
-            g_object_unref(stream);
-            free((void*)htmlContent); // Free the strdup'd memory
-            fflush(stdout);
-            return;
-        } else {
-            fflush(stdout);
-            const char* fallbackHTML = "<html><body>No content set</body></html>";
-            gsize contentLength = strlen(fallbackHTML);
-            GInputStream* stream = g_memory_input_stream_new_from_data(g_strdup(fallbackHTML), contentLength, g_free);
-            webkit_uri_scheme_request_finish(request, stream, contentLength, "text/html");
-            g_object_unref(stream);
-            return;
-        }
-    }
-    
-    // Check if this webview has a custom viewsRoot
-    std::string viewsRootPath;
-    {
-        // First get the webviewId for the requesting WebKitWebView
-        uint32_t webviewId = 0;
-        WebKitWebView* requestingWebView = webkit_uri_scheme_request_get_web_view(request);
-        if (requestingWebView) {
-            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            for (auto& [id, view] : g_webviewMap) {
-                auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
-                if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) {
-                    webviewId = id;
-                    break;
-                }
-            }
-        }
-        
-        // Now check if this webview has a custom viewsRoot
-        if (webviewId > 0) {
-            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-            auto it = g_webviewViewsRoot.find(webviewId);
-            if (it != g_webviewViewsRoot.end()) {
-                viewsRootPath = it->second;
-            }
-        }
-    }
-    
-    gchar* fileContents = nullptr;
-    gsize fileSize = 0;
-    bool foundFile = false;
-    
-    // If viewsRoot is set, try to read from that directory first
-    if (!viewsRootPath.empty()) {
-        std::string contents;
-        if (readContainedFile(viewsRootPath, fullPath, contents)) {
-            fileContents = static_cast<gchar*>(g_memdup2(contents.data(), contents.size()));
-            fileSize = contents.size();
-            foundFile = true;
-        }
-    }
-    
-    // Build paths relative to current directory (bin)
-    char* cwd = g_get_current_dir();
-    gchar* resourcesDir = g_build_filename(cwd, "..", "Resources", nullptr);
-    gchar* asarPath = g_build_filename(resourcesDir, "app.asar", nullptr);
-
-    // Check if ASAR archive exists (only if file not found in viewsRoot)
-    if (!foundFile && g_file_test(asarPath, G_FILE_TEST_EXISTS)) {
-        // Thread-safe lazy-load ASAR archive on first use
-        std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-            g_asarArchive = asar_open(asarPath);
-            if (g_asarArchive) {
-                fflush(stdout);
-            } else {
-                printf("ERROR WebKit loadViewsFile: Failed to open ASAR archive at %s\n", asarPath);
-                fflush(stdout);
-            }
-        });
-
-        // If ASAR archive is loaded, try to read from it
-        if (g_asarArchive) {
-            // The ASAR contains the entire app directory, so prepend "views/" to the path
-            std::string asarFilePath = "views/" + std::string(fullPath);
-
-            size_t asarFileSize = 0;
-            const uint8_t* fileData = nullptr;
-            
-            // Protect ASAR read operations with mutex
-            {
-                std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                fileData = asar_read_file(g_asarArchive, asarFilePath.c_str(), &asarFileSize);
-                
-                if (fileData && asarFileSize > 0) {
-                    fflush(stdout);
-                    // Copy the data (glib will free it)
-                    fileContents = (gchar*)g_memdup2(fileData, asarFileSize);
-                    fileSize = asarFileSize;
-                    foundFile = true;
-                    // Free the ASAR buffer before releasing the lock
-                    asar_free_buffer(fileData, asarFileSize);
-                }
-            }
-            
-            if (!foundFile) {
-                fflush(stdout);
-                // Fall through to flat file reading
-            }
-        }
-    }
-
-    // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-    if (!foundFile) {
-        gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
-        std::string contents;
-        if (readContainedFile(viewsDir, fullPath, contents)) {
-            fileContents = static_cast<gchar*>(g_memdup2(contents.data(), contents.size()));
-            fileSize = contents.size();
-            foundFile = true;
-        }
-        g_free(viewsDir);
-    }
-
-    // Send response if file was found
-    if (foundFile && fileContents) {
-        // Determine MIME type using shared function
-        std::string mimeTypeStr = getMimeTypeFromUrl(fullPath);
-        const char* mimeType = mimeTypeStr.c_str();
-
-        GInputStream* stream = g_memory_input_stream_new_from_data(
-            fileContents,
-            fileSize,
-            g_free);
-        webkit_uri_scheme_request_finish(request, stream, fileSize, mimeType);
+        const auto size = html->size();
+        GInputStream* stream = viewAssetStream(std::move(html));
+        webkit_uri_scheme_request_finish(request, stream, size, "text/html");
         g_object_unref(stream);
-    } else {
-        // Return 404 error
-        GError* responseError = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s", fullPath);
-        webkit_uri_scheme_request_finish_error(request, responseError);
-        g_error_free(responseError);
+        return;
     }
 
-    // Cleanup
-    g_free(cwd);
-    g_free(resourcesDir);
-    g_free(asarPath);
+    std::string contents;
+    // WebKit historically rejected zero-length files (g_memdup2 returned
+    // null), while empty inline HTML and CEF files remain valid responses.
+    if (!readViewFile(registeredId, path, contents) || contents.empty()) {
+        GError* error = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s", path.c_str());
+        webkit_uri_scheme_request_finish_error(request, error);
+        g_error_free(error);
+        return;
+    }
+    const auto size = contents.size();
+    GInputStream* stream = viewAssetStream(std::move(contents));
+    webkit_uri_scheme_request_finish(request, stream, size, mimeTypeForPath(path));
+    g_object_unref(stream);
 }
 
 void initializeGTK() {
@@ -6621,9 +6436,10 @@ void initializeGTK() {
             // Shared Display contract: XInitThreads must precede gtk_init/CEF
             // and every XOpenDisplay. Each X11Window owns its Display, ordinary
             // event/mutation work runs on the GLib main context, and OSR paint
-            // and cursor callbacks are the deliberate cross-thread users. Xlib
-            // serializes individual calls; Electrobun map locks only protect
-            // C++ lifetimes and are never held across Xlib/CEF/application
+            // and cursor callbacks also use the private Display. Dawn borrows
+            // GDK's Display for both CEF and GTK surfaces. Xlib serializes
+            // individual calls. Electrobun map locks only protect C++
+            // lifetimes and are never held across Xlib/CEF/application
             // callbacks. OSR's state mutex closes the parent/paint race.
             ensureXlibThreadSupport();
 
@@ -6800,6 +6616,7 @@ void dispatch_async_main_void(Func&& func) {
 }
 
 // Store for partition-specific contexts (for session storage synchronization)
+static WebKitSessionNetwork sessionNetwork;
 static std::map<std::string, WebKitWebContext*> g_partitionContexts;
 // Non-persistent WebKit partitions should share while live, then reset after the last webview closes.
 static std::map<std::string, size_t> g_ephemeralPartitionContextRefCounts;
@@ -6826,7 +6643,7 @@ static void autoSetWindowIcon(void* window) {
     GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(iconPath, &error);
     
     if (pixbuf) {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             gtk_window_set_icon(GTK_WINDOW(window), pixbuf);
         } else {
             // For X11/CEF windows
@@ -6939,10 +6756,12 @@ static WebKitWebContext* getContextForPartition(const char* partitionIdentifier)
                 );
             }
 
+            sessionNetwork.use(partition, dataManager);
             context = createPartitionWebKitContext(dataManager);
             g_object_unref(dataManager);
         } else {
             WebKitWebsiteDataManager* dataManager = webkit_website_data_manager_new_ephemeral();
+            sessionNetwork.use(partition, dataManager);
             context = createPartitionWebKitContext(dataManager);
             g_object_unref(dataManager);
         }
@@ -7012,6 +6831,63 @@ static void releaseContextForPartition(const std::string& partition) {
     }
 }
 
+// Lookup on the UI thread: SDK pointers may have gone stale while dispatching.
+// Never ask GTK to inspect a raw X11Window or hold a registry lock across GTK.
+struct ManagedLinuxWindow {
+    GtkWindow* gtk = nullptr;
+    std::shared_ptr<X11Window> x11;
+
+    static ManagedLinuxWindow lookup(void* raw, uint32_t id) {
+        if (!raw || !id) return {};
+        {
+            std::lock_guard<std::mutex> lock(g_containersMutex);
+            auto it = g_containers.find(id);
+            if (it != g_containers.end() && it->second && it->second->window == raw)
+                return {static_cast<GtkWindow*>(raw), nullptr};
+        }
+        std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+        auto it = g_x11_windows.find(id);
+        if (it != g_x11_windows.end() && it->second.get() == raw && it->second->window)
+            return {nullptr, it->second};
+        return {};
+    }
+};
+
+static void closingX11Window(X11Window& closing) {
+    closing.retiring = true;
+    // X11 transient hints do not own the parent. Explicitly clear them before
+    // destroying its XID, which the server can eventually reuse.
+    std::vector<std::shared_ptr<X11Window>> children;
+    {
+        std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+        for (auto& entry : g_x11_windows) {
+            if (entry.second && entry.second->policy.parent == closing.window)
+                children.push_back(entry.second);
+        }
+    }
+    for (const auto& child : children)
+        child->policy.setParent(child->display, child->window, None, false);
+
+    const Window parent = closing.policy.parent;
+    if (!parent) return;
+    auto* display = closing.display;
+    Window focus = None;
+    int revert = 0;
+    XGetInputFocus(display, &focus, &revert);
+    // CEF and GPU views can hold focus on an embedded child XID.
+    while (focus != None && focus != PointerRoot && focus != closing.window) {
+        Window root, ancestor, *childrenList = nullptr;
+        unsigned count;
+        if (!XQueryTree(display, focus, &root, &ancestor, &childrenList, &count)) return;
+        if (childrenList) XFree(childrenList);
+        focus = ancestor;
+    }
+    if (focus != closing.window) return;
+    XWindowAttributes attrs{};
+    if (XGetWindowAttributes(display, parent, &attrs) && attrs.map_state == IsViewable)
+        focusX11Window(display, parent);
+}
+
 extern "C" {
 
 // Constructor to run when library is loaded
@@ -7034,7 +6910,7 @@ static bool cefBrowsersFinishedClosing() {
 static gboolean drainCEFForShutdown(gpointer) {
     // OnBeforeClose removes the browser from g_liveCefBrowsers. Pending
     // CreateBrowser calls are also part of the barrier because OnAfterCreated
-    // must get a chance to immediately close them during shutdown.
+    // must get a chance to schedule their close during shutdown.
     if (!cefBrowsersFinishedClosing()) {
         return G_SOURCE_CONTINUE;
     }
@@ -7147,30 +7023,28 @@ void syncCEFViewsForParentGeometry(
     }
 }
 
-// X11 event processing function
-gboolean process_x11_events(gpointer data) {
-    OperationGuard guard;
-    if (!guard.isValid()) {
-        return G_SOURCE_REMOVE;
-    }
-    
-    // Collect windows to process with proper synchronization
-    std::vector<std::pair<uint32_t, std::shared_ptr<X11Window>>> windows_to_process;
-    
+// Run only on the UI thread. Stop watches even when a quiet display
+// would never dispatch again. The Display is still borrowed by CEF and WGPU.
+static void stopX11EventSources() {
+    std::vector<std::shared_ptr<X11Window>> windows;
     {
         std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-        for (auto& [windowId, x11win] : g_x11_windows) {
-            if (x11win && x11win->display) {
-                windows_to_process.push_back({windowId, x11win});
-            }
-        }
+        for (const auto& entry : g_x11_windows) windows.push_back(entry.second);
     }
-    
-    // Process events for all X11 windows safely
+    for (const auto& window : windows) window->events.stop();
+}
+
+gboolean process_x11_events(gpointer data) {
+    OperationGuard guard;
+    if (!guard.isValid() || g_shuttingDown.load()) return G_SOURCE_REMOVE;
+
+    // Keep the window alive through reentrant callbacks without creating a
+    // cycle between the registry, source and callback.
+    auto x11win = static_cast<std::weak_ptr<X11Window>*>(data)->lock();
+    if (!x11win || !x11win->events.current()) return G_SOURCE_REMOVE;
+    const uint32_t windowId = x11win->windowId;
     std::vector<uint32_t> windows_to_close;
-    
-    for (auto& [windowId, x11win] : windows_to_process) {
-        if (!x11win || !x11win->display) continue;
+    {
         LinuxX11GeometryReducer geometryReducer({
             x11win->x,
             x11win->y,
@@ -7178,14 +7052,9 @@ gboolean process_x11_events(gpointer data) {
             x11win->height,
         });
         
-        // Check if we're still valid during processing
-        if (g_shuttingDown.load()) {
-            break;
-        }
-        
-        while (XPending(x11win->display)) {
-            XEvent event;
-            XNextEvent(x11win->display, &event);
+        XEvent event;
+        while (x11win->events.next(event)) {
+            if (g_shuttingDown.load()) return G_SOURCE_REMOVE;
 
             // Input-method protocol traffic (XIM). Key events are filtered
             // by their consumer (uiHostHandleXEvent), as GDK does.
@@ -7200,7 +7069,7 @@ gboolean process_x11_events(gpointer data) {
                 auto childIt = g_x11_child_window_to_parent_id.find(event.xany.window);
                 if (childIt != g_x11_child_window_to_parent_id.end()) {
                     auto parentIt = g_x11_windows.find(childIt->second);
-                    if (parentIt != g_x11_windows.end()) {
+                    if (parentIt != g_x11_windows.end() && parentIt->second == x11win) {
                         childParentWindow = parentIt->second;
                     }
                 }
@@ -7220,7 +7089,7 @@ gboolean process_x11_events(gpointer data) {
                         childParentWindow->focusCallback(childParentWindow->windowId);
                     }
                 }
-                if (uiInput) {
+                if (uiInput && x11win->events.current()) {
                     uiHostHandleXEvent(&event);
                 }
                 continue;
@@ -7246,10 +7115,8 @@ gboolean process_x11_events(gpointer data) {
             }
 
             if (x11win->transparent) {
-                CefRefPtr<ElectrobunClient> osrClient = getOSRClientForWindow(windowId);
-                if (osrClient) {
-                    forwardX11EventToOSRClient(event, x11win->display, x11win->window, osrClient);
-                }
+                forwardX11EventToOSRClient(event, *x11win);
+                if (!x11win->events.current()) return G_SOURCE_REMOVE;
             }
             
             switch (event.type) {
@@ -7338,7 +7205,7 @@ gboolean process_x11_events(gpointer data) {
                 x11win->moveCallback(
                     x11win->windowId, x11win->x, x11win->y);
             }
-            if (!windowIsStillRegistered()) continue;
+            if (!windowIsStillRegistered()) return G_SOURCE_REMOVE;
             if (resized && x11win->resizeCallback) {
                 x11win->resizeCallback(
                     x11win->windowId,
@@ -7347,7 +7214,7 @@ gboolean process_x11_events(gpointer data) {
                     x11win->width,
                     x11win->height);
             }
-            if (!windowIsStillRegistered()) continue;
+            if (!windowIsStillRegistered()) return G_SOURCE_REMOVE;
 
             if (moved || resized) {
                 // This is intentionally separate from public resize delivery:
@@ -7374,7 +7241,7 @@ gboolean process_x11_events(gpointer data) {
         {
             std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
             auto winIt = g_x11_windows.find(windowId);
-            if (winIt != g_x11_windows.end()) {
+            if (winIt != g_x11_windows.end() && winIt->second == x11win) {
                 closingWindow = winIt->second;
                 if (closingWindow) {
                     for (auto childIt = g_x11_child_window_to_parent_id.begin();
@@ -7392,13 +7259,14 @@ gboolean process_x11_events(gpointer data) {
         }
 
         if (closingWindow && closingWindow->display && closingWindow->window) {
+            closingWindow->events.stop();
+            closingX11Window(*closingWindow);
             // Disable/detach paint callbacks before invalidating their XID.
             // This function takes registry locks internally, so it must remain
             // outside g_x11WindowsMutex.
             removeCEFViewsForParentWindow(closingWindow->window);
-            removeWGPUViewsForParentWindow(closingWindow->window);
-            XDestroyWindow(closingWindow->display, closingWindow->window);
-            XFlush(closingWindow->display);
+            retireWGPUViews(closingWindow->display, closingWindow->window);
+            closingWindow->connection->retireParent(closingWindow->window);
         }
     }
     
@@ -7420,14 +7288,16 @@ void runCEFEventLoop() {
         fprintf(stderr, "CEF: initialization failed; running GTK loop for clean shutdown\n");
         initializeGTK();
         gtk_main();
+        g_eventLoopStopping.store(true);
+        retireWGPUViews();
         g_shutdownComplete.store(true);
         return;
     }
     
-    // Set up X11 event processing
-    g_timeout_add(10, process_x11_events, nullptr); // Process X11 events every 10ms
-
     CefRunMessageLoop();
+    g_eventLoopStopping.store(true);
+    retireWGPUViews();
+    stopX11EventSources();
     
     // Cleanup CEF on shutdown
 
@@ -7445,6 +7315,8 @@ void runGTKEventLoop() {
     // Note: GDK_BACKEND=x11 forced for Wayland compatibility
 
     gtk_main();
+    g_eventLoopStopping.store(true);
+    retireWGPUViews();
     g_shutdownComplete.store(true);
 }
 
@@ -7471,11 +7343,18 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
             
             // Create X11 window
             ensureXlibThreadSupport();
-            Display* display = XOpenDisplay(nullptr);
+            // Pin the private connection to GDK's server even if DISPLAY
+            // changes after GTK startup. Preserve raw X11 window creation
+            // without a GDK X11 display, but never lend that socket to Dawn.
+            auto* gdk = gdk_display_get_default();
+            Display* presentation = gdk && GDK_IS_X11_DISPLAY(gdk)
+                ? gdk_x11_display_get_xdisplay(gdk) : nullptr;
+            Display* display = XOpenDisplay(presentation ? DisplayString(presentation) : nullptr);
             if (!display) {
                 printf("ERROR: Failed to open X11 display\n");
                 return nullptr;
             }
+            auto connection = std::make_shared<X11Connection>(display, presentation);
             
             int screen = DefaultScreen(display);
             Window root = RootWindow(display, screen);
@@ -7536,7 +7415,6 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
             
             if (!x11_window) {
                 printf("ERROR: Failed to create X11 window\n");
-                XCloseDisplay(display);
                 return nullptr;
             }
             
@@ -7598,6 +7476,7 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
             
             // Create X11Window structure
             auto x11win = std::make_shared<X11Window>();
+            x11win->connection = std::move(connection);
             x11win->display = display;
             x11win->window = x11_window;
             x11win->windowId = windowId;
@@ -7622,8 +7501,11 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
                 g_x11_window_to_id[x11_window] = windowId;
             }
             
-            // X11/CEF mode doesn't need GTK containers - CEF manages its own windows
-            // CEF webviews will be direct children of the X11 window
+            // Never register a GDK-owned display here. All CEF parent and
+            // child XIDs on this connection share the same event consumer.
+            x11win->events.attach(display, process_x11_events,
+                new std::weak_ptr<X11Window>(x11win),
+                [](gpointer data) { delete static_cast<std::weak_ptr<X11Window>*>(data); });
             
             // Apply application menu if one has been set
             applyApplicationMenuToX11Window(x11win.get());
@@ -7716,16 +7598,24 @@ ELECTROBUN_EXPORT void* createGTKWindow(uint32_t windowId, double x, double y, d
         // Connect window delete event to handle X button clicks properly
         g_signal_connect(window, "delete-event", G_CALLBACK(onWindowDeleteEvent), container.get());
 
-        // Connect destroy signal to clean up the container.
-        // Note: cleanupWebviewsForWindow() may have already erased the container from
-        // g_containers. We guard with windowId > 0 and hold g_containersMutex so the
-        // erase is safe and idempotent.
-        g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget* widget, gpointer user_data) {
-            ContainerView* container = static_cast<ContainerView*>(user_data);
-            if (container && container->windowId > 0) {
-                std::lock_guard<std::mutex> lock(g_containersMutex);
-                g_containers.erase(container->windowId);
-            }
+        // Keep callback data valid even when a close handler reuses this
+        // window's numeric ID. The container owns no reference to the widget.
+        g_object_set_data_full(G_OBJECT(window), "electrobun-container",
+            new std::shared_ptr<ContainerView>(container), [](gpointer data) {
+                delete static_cast<std::shared_ptr<ContainerView>*>(data);
+            });
+        g_signal_connect(window, "unrealize", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            removeWGPUViewsForContainer(static_cast<ContainerView*>(data));
+        }), container.get());
+        g_signal_connect(window, "realize", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            static_cast<ContainerView*>(data)->retiring = false;
+        }), container.get());
+        g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            auto* container = static_cast<ContainerView*>(data);
+            removeWGPUViewsForContainer(container);
+            std::lock_guard<std::mutex> lock(g_containersMutex);
+            auto it = g_containers.find(container->windowId);
+            if (it != g_containers.end() && it->second.get() == container) g_containers.erase(it);
         }), container.get());
 
         // Connect window focus event
@@ -7837,7 +7727,7 @@ void setGTKWindowTitle(void* window, const char* title) {
 
 // Cross-platform compatible function for Linux
 ELECTROBUN_EXPORT void setWindowTitle(void* window, const char* title) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         setX11WindowTitle(window, title);
     } else {
         setGTKWindowTitle(window, title);
@@ -7923,8 +7813,19 @@ void activateGTKWindow(void* window) {
     });
 }
 
+// Spark calls this optional entry point once, before showing the primary window.
+ELECTROBUN_EXPORT bool enableWindowPointerPassthrough(void* window) {
+    if (!window) return false;
+    return dispatch_sync_main([&]() {
+        if (usesGtkWindow(window))
+            return electrobun::enableGtkPointerPassthrough(GTK_WIDGET(window));
+        auto* x11 = static_cast<X11Window*>(window);
+        return electrobun::enableX11PointerPassthrough(x11->display, x11->window);
+    });
+}
+
 ELECTROBUN_EXPORT void showWindow(void* window, bool activate) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         if (activate) {
             showX11Window(window);
         } else {
@@ -7940,7 +7841,7 @@ ELECTROBUN_EXPORT void showWindow(void* window, bool activate) {
 }
 
 ELECTROBUN_EXPORT void activateWindow(void* window) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         activateX11Window(window);
     } else {
         activateGTKWindow(window);
@@ -7964,7 +7865,7 @@ void hideGTKWindow(void* window) {
 }
 
 ELECTROBUN_EXPORT void hideWindow(void* window) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         hideX11Window(window);
     } else {
         hideGTKWindow(window);
@@ -7991,7 +7892,7 @@ bool isGTKWindowVisible(void* window) {
 }
 
 ELECTROBUN_EXPORT bool isWindowVisible(void* window) {
-    return isCEFAvailable() ? isX11WindowVisible(window) : isGTKWindowVisible(window);
+    return !usesGtkWindow(window) ? isX11WindowVisible(window) : isGTKWindowVisible(window);
 }
 
 // Cross-platform compatible function for Linux - return dummy style mask
@@ -8009,7 +7910,8 @@ ELECTROBUN_EXPORT uint32_t getWindowStyle(bool borderless, bool titled, bool clo
 // Webview functions
 
 
-AbstractView* initCEFWebview(uint32_t webviewId,
+static AbstractView* createCEFWebview(AllowedProtocols policy,
+                         uint32_t webviewId,
                          void* window,
                          const char* renderer,
                          const char* url,
@@ -8039,7 +7941,7 @@ AbstractView* initCEFWebview(uint32_t webviewId,
                 partitionIdentifier, navigationCallback, webviewEventHandler,
                 eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
                 electrobunPreloadScript, customPreloadScript, sandbox,
-                startTransparent, startPassthrough
+                startTransparent, startPassthrough, policy
             );
             
             if (webview->creationFailed) {
@@ -8048,16 +7950,6 @@ AbstractView* initCEFWebview(uint32_t webviewId,
                 return nullptr;
             }
             
-            // Store the viewsRoot for views:// protocol resolution
-            if (viewsRoot && strlen(viewsRoot) > 0) {
-                webview->viewsRoot = std::string(viewsRoot);
-                // Also store in the separate map for access by handlers
-                {
-                    std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-                    g_webviewViewsRoot[webviewId] = std::string(viewsRoot);
-                }
-            }
-        
             // For CEF, we need to manually trigger position sync since there's no container       
             CEFWebViewImpl* cefView = dynamic_cast<CEFWebViewImpl*>(webview.get());
             if (cefView) {
@@ -8076,11 +7968,7 @@ AbstractView* initCEFWebview(uint32_t webviewId,
             }
            
             
-            // Store the webview in global map to keep it alive
-            {
-                std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-                g_webviewMap[webviewId] = webview;
-            }
+            registerBrowserView(webview, viewsRoot);
 
             // Apply deferred initial transparent/passthrough state now that view is ready
             if (webview->pendingStartTransparent) {
@@ -8101,12 +7989,33 @@ AbstractView* initCEFWebview(uint32_t webviewId,
     return result;
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-    bool startTransparent;
-    bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-static AllowedProtocols g_nextAllowedProtocols = {true, false};
+// Preserve the legacy entry point. Only initWebview supplies an explicit
+// protocol policy; direct construction must not inherit another view's grant.
+AbstractView* initCEFWebview(uint32_t webviewId,
+                         void* window,
+                         const char* renderer,
+                         const char* url,
+                         double x, double y,
+                         double width, double height,
+                         bool autoResize,
+                         const char* partitionIdentifier,
+                         DecideNavigationCallback navigationCallback,
+                         WebviewEventHandler webviewEventHandler,
+                         HandlePostMessage eventBridgeHandler,
+                         HandlePostMessage bunBridgeHandler,
+                         HandlePostMessage internalBridgeHandler,
+                         const char* electrobunPreloadScript,
+                         const char* customPreloadScript,
+                         const char* viewsRoot,
+                         bool sandbox,
+                         bool startTransparent,
+                         bool startPassthrough) {
+    return createCEFWebview({false, false}, webviewId, window, renderer, url,
+        x, y, width, height, autoResize, partitionIdentifier, navigationCallback,
+        webviewEventHandler, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
+        electrobunPreloadScript, customPreloadScript, viewsRoot, sandbox,
+        startTransparent, startPassthrough);
+}
 
 AbstractView* initGTKWebkitWebview(uint32_t webviewId,
                          void* window,
@@ -8145,21 +8054,7 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
             // Set fullSize flag for auto-resize functionality
             webview->fullSize = autoResize;
             
-            // Store the viewsRoot for views:// protocol resolution
-            if (viewsRoot && strlen(viewsRoot) > 0) {
-                webview->viewsRoot = std::string(viewsRoot);
-                // Also store in the separate map for access by handlers
-                {
-                    std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-                    g_webviewViewsRoot[webviewId] = std::string(viewsRoot);
-                }
-            }
-            
-            // Store the webview in global map to keep it alive and for navigation rules
-            {
-                std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-                g_webviewMap[webviewId] = webview;
-            }
+            registerBrowserView(webview, viewsRoot);
             
             // Webview created successfully
             
@@ -8185,12 +8080,13 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
 }
 
 ELECTROBUN_EXPORT void setNextWebviewFlags(bool startTransparent, bool startPassthrough) {
-    g_nextWebviewFlags.startTransparent = startTransparent;
-    g_nextWebviewFlags.startPassthrough = startPassthrough;
+    electrobun::nextWebviewInit.startTransparent = startTransparent;
+    electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 ELECTROBUN_EXPORT void setNextWebviewAllowedProtocols(bool allowViews, bool allowAppData) {
-    g_nextAllowedProtocols = {allowViews, allowAppData};
+    electrobun::nextWebviewInit.views = allowViews;
+    electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
@@ -8211,17 +8107,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                          const char* viewsRoot,
                          bool transparent,
                          bool sandbox) {
-    // Read and clear pre-set flags
-    bool startTransparent = g_nextWebviewFlags.startTransparent;
-    bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-    g_nextWebviewFlags = {false, false};
-    const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
-    g_nextAllowedProtocols = {true, false};
-    {
-        std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
-        g_allowedProtocols[webviewId] = allowedProtocols;
-    }
-
+    const auto options = electrobun::takeWebviewInit();
+    const bool startTransparent = options.startTransparent;
+    const bool startPassthrough = options.startPassthrough;
+    const AllowedProtocols allowedProtocols{options.views, options.appData};
     // TODO: Implement transparent handling for Linux
 
     // Null pointer checks
@@ -8235,12 +8124,21 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
 
     AbstractView* view = nullptr;
     if (isCEFAvailable()) {
-        view = initCEFWebview(webviewId, window, renderer, url, x, y, width, height, autoResize,
+        if (!sessionNetwork.use(partitionIdentifier ? partitionIdentifier : "", nullptr)) {
+            return nullptr;
+        }
+        view = createCEFWebview(allowedProtocols, webviewId, window, renderer, url, x, y, width, height, autoResize,
                               partitionIdentifier, navigationCallback, webviewEventHandler,
                               eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
                               electrobunPreloadScript, customPreloadScript, viewsRoot, sandbox,
                               startTransparent, startPassthrough);
     } else {
+        // GTK can load before registration. CEF instead carries its own
+        // policy through async creation without publishing a pending ID.
+        {
+            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
+            g_allowedProtocols[webviewId] = allowedProtocols;
+        }
         view = initGTKWebkitWebview(webviewId, window, renderer, url, x, y, width, height, autoResize,
                                     partitionIdentifier, navigationCallback, webviewEventHandler,
                                     eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
@@ -8248,8 +8146,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                                     startTransparent, startPassthrough);
     }
 
-    // Flags are now set in the constructor, no need to set them here
-
+    if (!view) {
+        std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
+        g_allowedProtocols.erase(webviewId);
+    }
     return view;
 
 }
@@ -8266,23 +8166,30 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         return nullptr;
     }
 
+    if (g_eventLoopStopping.load()) return nullptr;
     waitForGTKInit();
 
-    auto view = std::make_shared<WGPUViewImpl>(webviewId);
-    view->fullSize = autoResize;
-    view->pendingStartTransparent = startTransparent;
-    view->pendingStartPassthrough = startPassthrough;
+    return dispatch_sync_main([&]() -> AbstractView* {
+        if (g_eventLoopStopping.load()) return nullptr;
+        auto view = std::make_shared<WGPUViewImpl>(webviewId);
+        view->fullSize = autoResize;
+        view->pendingStartTransparent = startTransparent;
+        view->pendingStartPassthrough = startPassthrough;
 
-    dispatch_sync_main_void([&]() {
         GdkRectangle frame = {(int)x, (int)y, (int)width, (int)height};
-        if (isCEFAvailable()) {
-            X11Window* x11win = static_cast<X11Window*>(window);
-            if (!x11win || !x11win->display || !x11win->window) {
-                fprintf(stderr, "ERROR: Failed to create X11-backed WGPUView\n");
-                view->creationFailed = true;
-                return;
+        auto* windowWidget = static_cast<GtkWidget*>(window);
+        auto container = getContainerViewForWindow(windowWidget);
+        if (!container) {
+            std::shared_ptr<X11Window> x11win;
+            {
+                std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+                for (const auto& [id, parent] : g_x11_windows) {
+                    if (parent.get() == window) { x11win = parent; break; }
+                }
             }
+            if (!x11win || x11win->retiring || !x11win->display || !x11win->window) return nullptr;
 
+            view->connection = x11win->connection;
             if (!view->createX11Child(
                 x11win->display,
                 x11win->window,
@@ -8292,8 +8199,7 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                 height,
                 "CEF"
             )) {
-                view->creationFailed = true;
-                return;
+                return nullptr;
             }
             if (!view->createX11InputChild(
                 x11win->display,
@@ -8326,16 +8232,11 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                 view->pendingStartPassthrough = false;
             }
             XFlush(x11win->display);
-            return;
+            return publishWGPUView(view);
         }
 
-        GtkWidget* windowWidget = static_cast<GtkWidget*>(window);
-        auto container = getContainerViewForWindow(windowWidget);
-        if (!container) {
-            fprintf(stderr, "ERROR: Failed to create container for WGPUView\n");
-            view->creationFailed = true;
-            return;
-        }
+        if (container->retiring || gtk_widget_in_destruction(windowWidget)) return nullptr;
+        view->container = container;
 
         // GTK transparent toplevels use an RGBA visual, while Dawn/Vulkan expects
         // the WGPU surface window to support opaque alpha. Use a default-visual
@@ -8352,13 +8253,14 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
             view->xScale = std::max(1, gdk_window_get_scale_factor(parentGdkWindow));
 
             if (view->createX11Child(display, parentXWindow, x, y, width, height, "GTK")) {
+                file_drag::observePresses(display);
                 if (!view->createX11InputChild(display, parentXWindow, x, y, width, height, "GTK")) {
                     fprintf(stderr, "WARNING: WGPUView will use drawing-window input for GTK\n");
                 }
                 container->abstractViews.insert(container->abstractViews.begin(), view);
                 // a native-UI view takes keyboard focus with its window
-                g_signal_connect(windowWidget, "focus-in-event", G_CALLBACK(uiOnToplevelFocusIn),
-                                 GUINT_TO_POINTER(webviewId));
+                view->focusHandler = g_signal_connect(windowWidget, "focus-in-event",
+                    G_CALLBACK(uiOnToplevelFocusIn), GUINT_TO_POINTER(webviewId));
                 XMapRaised(display, view->xWindow);
                 if (view->inputXWindow) {
                     XMapRaised(display, view->inputXWindow);
@@ -8374,7 +8276,7 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                     view->pendingStartPassthrough = false;
                 }
                 XFlush(display);
-                return;
+                return publishWGPUView(view);
             }
         }
 
@@ -8389,6 +8291,17 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         view->xWindow = 0;
         view->viewWidget = gtk_drawing_area_new();
         view->widget = view->viewWidget;
+        g_signal_connect(view->viewWidget, "unrealize", G_CALLBACK(onGpuTestSurfaceUnrealize), nullptr);
+        // A parent can destroy the fallback widget before the SDK retires its view.
+        g_signal_connect_data(view->viewWidget, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            if (auto owner = static_cast<std::weak_ptr<WGPUViewImpl>*>(data)->lock()) {
+                owner->viewWidget = nullptr;
+                owner->widget = nullptr;
+                retireWGPUView(owner);
+            }
+        }), new std::weak_ptr<WGPUViewImpl>(view), [](gpointer data, GClosure*) {
+            delete static_cast<std::weak_ptr<WGPUViewImpl>*>(data);
+        }, GConnectFlags(0));
 
         gtk_widget_set_size_request(
             view->viewWidget,
@@ -8406,18 +8319,8 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
             view->setPassthrough(true);
             view->pendingStartPassthrough = false;
         }
+        return publishWGPUView(view);
     });
-
-    if (view->creationFailed) {
-        return nullptr;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-        g_wgpuViewMap[webviewId] = view;
-    }
-
-    return view.get();
 }
 
 ELECTROBUN_EXPORT void loadURLInWebView(AbstractView* abstractView, const char* urlString) {
@@ -8431,69 +8334,42 @@ ELECTROBUN_EXPORT void loadURLInWebView(AbstractView* abstractView, const char* 
 
 ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView* abstractView, double x, double y, double width, double height) {
     if (!abstractView) return;
-    LogicalRect frame = {x, y, width, height};
-    abstractView->storePendingResize(frame, "");
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, {x, y, width, height}, "");
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView* abstractView, bool transparent) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([&]() {
-        abstractView->setTransparent(transparent);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || g_eventLoopStopping.load()) return;
+    dispatch_sync_main_void([owner, transparent]() {
+        if (auto view = liveWGPUView(owner)) view->setTransparent(transparent);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetPassthrough(AbstractView* abstractView, bool enablePassthrough) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([&]() {
-        abstractView->setPassthrough(enablePassthrough);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || g_eventLoopStopping.load()) return;
+    dispatch_sync_main_void([owner, enablePassthrough]() {
+        if (auto view = liveWGPUView(owner)) view->setPassthrough(enablePassthrough);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetHidden(AbstractView* abstractView, bool hidden) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([&]() {
-        abstractView->setHidden(hidden);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || g_eventLoopStopping.load()) return;
+    dispatch_sync_main_void([owner, hidden]() {
+        if (auto view = liveWGPUView(owner)) view->setHidden(hidden);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewRemove(AbstractView* abstractView) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([abstractView]() {
-        std::shared_ptr<AbstractView> retainedView;
-        {
-            std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-            auto it = std::find_if(
-                g_wgpuViewMap.begin(),
-                g_wgpuViewMap.end(),
-                [abstractView](const auto& entry) {
-                    return entry.second.get() == abstractView;
-                });
-            if (it == g_wgpuViewMap.end()) {
-                return;
-            }
-            retainedView = it->second;
-            g_wgpuViewMap.erase(it);
-        }
-
-        g_pendingResizeQueue.remove(retainedView.get());
-
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(retainedView.get());
-        if (view && view->xWindow) {
-            std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-            g_x11_child_window_to_parent_id.erase(view->xWindow);
-            if (view->inputXWindow) {
-                g_x11_child_window_to_parent_id.erase(view->inputXWindow);
-            }
-        }
-        retainedView->remove();
-    });
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || (g_eventLoopStopping.load() && !isEventLoopThread())) return;
+    dispatch_sync_main_void([owner]() { retireWGPUView(owner.lock()); });
 }
 
 ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView* abstractView) {
     if (!abstractView) return nullptr;
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return nullptr;
     if (view->xWindow) {
         return reinterpret_cast<void*>(static_cast<uintptr_t>(view->xWindow));
@@ -8508,7 +8384,7 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView* abstractView) {
 }
 
 ELECTROBUN_EXPORT void* wgpuViewGetNativeDisplay(AbstractView* abstractView) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return nullptr;
     if (view->xDisplay) return view->xDisplay;
     if (view->viewWidget) {
@@ -8516,6 +8392,17 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeDisplay(AbstractView* abstractView) {
         if (gdkWindow) return gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
     }
     return nullptr;
+}
+
+// UI-core resolves both handles on the event thread before attaching.
+// NativeDisplay remains the owner connection for input and non-Dawn users.
+ELECTROBUN_EXPORT void* wgpuViewGetPresentationDisplay(AbstractView* abstractView) {
+    if (!isEventLoopThread() || g_eventLoopStopping.load()) return nullptr;
+    auto view = liveWGPUView(lookupWGPUView(abstractView));
+    Display* display;
+    Window window;
+    if (!view || !view->resolveX11DrawingSurface(display, window)) return nullptr;
+    return view->presentationDisplay(display);
 }
 
 // ----------------------- Native UI core host -----------------------
@@ -8586,12 +8473,13 @@ static UIViewHandlers uiHandlersOf(WGPUViewImpl* view) {
     return view->ui.handlers;
 }
 
-static WGPUViewImpl* uiViewForInputWindow(Window window) {
+static std::shared_ptr<WGPUViewImpl> uiViewForInputWindow(Window window) {
     if (!window || g_uiHostViewCount.load() == 0) return nullptr;
     std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
     for (auto& [id, abstractView] : g_wgpuViewMap) {
         auto* view = dynamic_cast<WGPUViewImpl*>(abstractView.get());
-        if (view && view->ui.installed && view->xDisplay && uiInputWindowOf(view) == window) return view;
+        if (view && view->ui.installed && view->xDisplay && uiInputWindowOf(view) == window)
+            return std::static_pointer_cast<WGPUViewImpl>(abstractView);
     }
     return nullptr;
 }
@@ -8604,51 +8492,102 @@ static double uiScaleOf(WGPUViewImpl* view) {
     return uiScaleFactor(view->xDisplay);
 }
 
+static bool uiFileTarget(Display* display, Window parent, Window child, int dx, int dy,
+                         file_drag::Target& target) {
+    std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+    for (const auto& [id, entry] : g_wgpuViewMap) {
+        auto* view = dynamic_cast<WGPUViewImpl*>(entry.get());
+        if (!view || view->isRemoved || view->xDisplay != display ||
+            view->parentXWindow != parent || uiInputWindowOf(view) != child) continue;
+        const auto h = uiHandlersOf(view);
+        const double scale = uiScaleOf(view);
+        target = {view->fileDrop, id, h.ctx, h.fileDrop, dx / scale, dy / scale};
+        return target.registration.deliver || (view->ui.installed && h.fileDrop);
+    }
+    return false;
+}
+static void uiInstallFileDestination(WGPUViewImpl* view) {
+    if (auto* w = file_drag::toplevel(view->xDisplay, view->parentXWindow))
+        file_drag::install(w, uiFileTarget);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetFileDrop(
+    void* raw, uint32_t id, uint64_t generation, file_drag::Deliver deliver) {
+    if (g_eventLoopStopping.load()) return 9;
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto* view = uiViewById(id);
+        if (!view || view != raw || view->isRemoved) return 6;
+        if (deliver) {
+            auto* w = file_drag::toplevel(view->xDisplay, view->parentXWindow);
+            if (!w) return 1;
+            file_drag::install(w, uiFileTarget);
+        }
+        view->fileDrop = {generation, deliver};
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
+    void* raw, uint32_t id, const char* const* paths, uint32_t count,
+    uint32_t actions, uint64_t token, file_drag::Done done) {
+    if (g_eventLoopStopping.load()) return 9;
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto* view = uiViewById(id);
+        if (!view || view != raw || view->isRemoved) return 6;
+        auto* w = file_drag::toplevel(view->xDisplay, view->parentXWindow);
+        if (!w) return 1;
+        const auto result = file_drag::begin(w, uiInputWindowOf(view), paths, count, actions, token, done);
+        if (!result) view->ui.pressValid = false;
+        return result;
+    });
+}
+
 // ---- frames ----
 
 static gboolean uiFrameTick(gpointer data) {
     WGPUViewImpl* view = uiViewById(GPOINTER_TO_UINT(data));
-    if (!view) return G_SOURCE_REMOVE;
-    view->ui.frameSource = 0;
-    view->ui.frameRequested = false;
+    if (!view || view->isRemoved) return G_SOURCE_REMOVE;
+    UIViewHandlers h;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (!view->ui.frames.consume()) return G_SOURCE_REMOVE;
+        h = view->ui.handlers;
+    }
     view->ui.lastFrameStart = uiMonotonicSeconds();
-    UIViewHandlers h = uiHandlersOf(view);
     if (h.frame) h.frame(h.ctx, view->ui.lastFrameStart);
     return G_SOURCE_REMOVE;
 }
 
-// Schedule one frame callback at the next refresh tick; repeated requests
-// coalesce, and a request made during a frame schedules the next one.
-static void uiScheduleFrame(WGPUViewImpl* view) {
-    if (view->ui.frameRequested || view->isRemoved) return;
-    if (!uiHandlersOf(view).frame) return;
-    view->ui.frameRequested = true;
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs, guint64 queuedFor) {
+    if (view->isRemoved) return false;
     const double wait = view->ui.lastFrameStart + uiRefreshInterval() - uiMonotonicSeconds();
     // An overdue frame must still yield to GTK. A continuously ready default
     // priority timeout starves resize and layout on slower renderers.
     const guint ms = wait > 0 ? (guint)std::ceil(wait * 1000.0) : 1;
-    view->ui.frameSource = g_timeout_add_full(
-        G_PRIORITY_DEFAULT, ms, uiFrameTick, GUINT_TO_POINTER(view->webviewId), nullptr);
-}
-
-static void uiHostViewResized(WGPUViewImpl* view) {
-    if (view->ui.installed) uiScheduleFrame(view);
+    std::lock_guard<std::mutex> lock(view->ui.mutex);
+    return view->ui.handlers.frame && view->ui.frames.request(view->webviewId, ms, delayMs, uiFrameTick, queuedFor);
 }
 
 // ---- input method (XIM, on-the-spot preedit) ----
 
-struct UIXim {
-    Display* display;
-    XIM im;
-    XIMStyle style;
-};
+// GDK's connection is process-wide. A private CEF connection owns its own
+// cache so a recycled Display address can never pick up a stale XIM.
 static std::vector<UIXim> g_uiXims;
 
-static XIM uiXimFor(Display* display, XIMStyle* style) {
-    for (auto& x : g_uiXims) {
-        if (x.display == display) {
+static XIM uiXimFor(WGPUViewImpl* view, XIMStyle* style) {
+    auto* display = view->xDisplay;
+    if (view->connection) {
+        const auto& x = view->connection->xim;
+        if (x.display) {
             *style = x.style;
             return x.im;
+        }
+    } else {
+        for (const auto& x : g_uiXims) {
+            if (x.display == display) {
+                *style = x.style;
+                return x.im;
+            }
         }
     }
     UIXim entry = {display, nullptr, 0};
@@ -8696,7 +8635,8 @@ static XIM uiXimFor(Display* display, XIMStyle* style) {
             entry.im = nullptr;
         }
     }
-    g_uiXims.push_back(entry);
+    if (view->connection) view->connection->xim = entry;
+    else g_uiXims.push_back(entry);
     *style = entry.style;
     return entry.im;
 }
@@ -8748,12 +8688,13 @@ static void uiSendPreedit(WGPUViewImpl* view, size_t caret) {
 }
 
 static int uiPreeditStart(XIC, XPointer clientData, XPointer) {
-    if (WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData)) view->ui.preedit.clear();
+    if (auto view = lookupWGPUView(clientData).lock()) view->ui.preedit.clear();
     return -1;
 }
 
 static void uiPreeditDone(XIC, XPointer clientData, XPointer) {
-    WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
+    auto owner = lookupWGPUView(clientData).lock();
+    auto* view = owner.get();
     if (!view || view->ui.preedit.empty()) return;
     view->ui.preedit.clear();
     uiSendPreedit(view, 0);
@@ -8773,7 +8714,8 @@ static void uiResetPreedit(WGPUViewImpl* view) {
 }
 
 static void uiPreeditDraw(XIC, XPointer clientData, XPointer callData) {
-    WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
+    auto owner = lookupWGPUView(clientData).lock();
+    auto* view = owner.get();
     auto* draw = (XIMPreeditDrawCallbackStruct*)callData;
     if (!view || !draw) return;
     std::u32string& preedit = view->ui.preedit;
@@ -8793,7 +8735,8 @@ static void uiPreeditDraw(XIC, XPointer clientData, XPointer callData) {
 }
 
 static void uiPreeditCaret(XIC, XPointer clientData, XPointer callData) {
-    WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
+    auto owner = lookupWGPUView(clientData).lock();
+    auto* view = owner.get();
     auto* caret = (XIMPreeditCaretCallbackStruct*)callData;
     if (!view || !caret) return;
     if (caret->direction == XIMAbsolutePosition) {
@@ -8816,9 +8759,11 @@ static void uiUpdateImeSpot(WGPUViewImpl* view) {
 static void uiCreateXic(WGPUViewImpl* view, Window window, long* filterMask) {
     *filterMask = 0;
     XIMStyle style = 0;
-    XIM im = uiXimFor(view->xDisplay, &style);
+    XIM im = uiXimFor(view, &style);
     if (!im) return;
-    XPointer client = (XPointer)(uintptr_t)view->webviewId;
+    // Retiring the old XIC can fire callbacks after its numeric ID was
+    // reused. Resolve the original attachment by address instead.
+    XPointer client = reinterpret_cast<XPointer>(view);
     XIMCallback start = {client, (XIMProc)uiPreeditStart};
     XIMCallback done = {client, (XIMProc)uiPreeditDone};
     XIMCallback draw = {client, (XIMProc)uiPreeditDraw};
@@ -8943,7 +8888,7 @@ static void uiHandleKey(WGPUViewImpl* view, XKeyEvent* ev, bool marked) {
     if (!uiIsPrintable(text)) text.clear();
     const uint32_t handled = h.key(h.ctx, 0, mods, down ? 1 : 0, repeat ? 1 : 0,
                                    down ? text.c_str() : "", key.c_str());
-    if (down && !handled && !text.empty() && h.text) {
+    if (down && !handled && !text.empty() && h.text && !view->isRemoved) {
         h.text(h.ctx, 0, text.c_str(), 0);
     }
 }
@@ -9021,7 +8966,8 @@ static gboolean uiOnToplevelFocusIn(GtkWidget*, GdkEvent*, gpointer data) {
 // while it already has focus, without a focus-in-event): take it back,
 // unless the user clicked into another view (wantsFocus is then false).
 static gboolean uiReclaimFocus(gpointer data) {
-    WGPUViewImpl* view = uiViewById(GPOINTER_TO_UINT(data));
+    auto owner = liveWGPUView(*static_cast<std::weak_ptr<WGPUViewImpl>*>(data));
+    auto* view = owner.get();
     if (!view || !view->ui.installed || !view->ui.wantsFocus || !view->xDisplay) return G_SOURCE_REMOVE;
     electrobun::focusChildOfCurrentToplevel(view->xDisplay, view->parentXWindow, uiInputWindowOf(view));
     return G_SOURCE_REMOVE;
@@ -9029,7 +8975,8 @@ static gboolean uiReclaimFocus(gpointer data) {
 
 static bool uiHostHandleXEvent(XEvent* event) {
     if (g_uiHostViewCount.load() == 0) return false;
-    WGPUViewImpl* view = uiViewForInputWindow(event->xany.window);
+    auto owner = uiViewForInputWindow(event->xany.window);
+    auto* view = owner.get();
     if (!view) {
         if (event->type == ButtonPress) uiReleaseFocusOnPressElsewhere(event->xany.window);
         if (event->type == FocusIn) uiRedirectFocus(&event->xfocus);
@@ -9063,6 +9010,7 @@ static bool uiHostHandleXEvent(XEvent* event) {
         const double button = b.button == 1 ? 0 : b.button == 3 ? 1 : 2;
         if (event->type == ButtonPress) {
             uiResetPreedit(view);
+            if (view->isRemoved) return true;
             uiReleaseFocusOnPressElsewhere(event->xany.window);
             view->ui.wantsFocus = true;
             electrobun::WebKitFocus::focusGPU(view->xDisplay, view->parentXWindow);
@@ -9091,7 +9039,16 @@ static bool uiHostHandleXEvent(XEvent* event) {
         // Consumed by the input method, except Xlib's fabricated commit event
         // (keycode 0): Xlib recognizes it by a one-shot flag that an
         // intervening forwarded key event can clear, so never drop it.
-        if (XFilterEvent(event, None) && event->xkey.keycode != 0) return true;
+        const bool filtered = XFilterEvent(event, None);
+        if (view->isRemoved) return true;
+        // Shift is a scene control, never an inserted character. Release
+        // an owned press even if a shortcut or composition has since begun.
+        if (view->ui.shift.route(event->xkey, modifiersFromX11State(event->xkey.state),
+                                 marked || filtered, [view](unsigned mods, bool down) {
+            const auto h = uiHandlersOf(view);
+            if (h.key) h.key(h.ctx, 0, mods, down, 0, "", "Shift");
+        })) return true;
+        if (filtered && event->xkey.keycode != 0) return true;
         uiHandleKey(view, &event->xkey, marked);
         return true;
     }
@@ -9100,10 +9057,13 @@ static bool uiHostHandleXEvent(XEvent* event) {
         return true;
     case FocusOut:
         if (event->xfocus.mode == NotifyNormal) uiResetPreedit(view);
+        if (view->isRemoved) return true;
         if (view->ui.xic) XUnsetICFocus(view->ui.xic);
         view->ui.keysDown.clear();
+        view->ui.shift = {};
         if (event->xfocus.mode == NotifyNormal && view->ui.wantsFocus)
-            g_idle_add(uiReclaimFocus, GUINT_TO_POINTER(view->webviewId));
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, uiReclaimFocus, new std::weak_ptr(owner),
+                [](gpointer data) { delete static_cast<std::weak_ptr<WGPUViewImpl>*>(data); });
         return true;
     default:
         return false;
@@ -9111,7 +9071,9 @@ static bool uiHostHandleXEvent(XEvent* event) {
 }
 
 static GdkFilterReturn uiGdkFilter(GdkXEvent* xevent, GdkEvent*, gpointer) {
-    return uiHostHandleXEvent((XEvent*)xevent) ? GDK_FILTER_REMOVE : GDK_FILTER_CONTINUE;
+    auto* event = static_cast<XEvent*>(xevent);
+    if (routeGtkMenuKeyPress(event, uiHostIsInputWindow)) return GDK_FILTER_REMOVE;
+    return uiHostHandleXEvent(event) ? GDK_FILTER_REMOVE : GDK_FILTER_CONTINUE;
 }
 
 // Select pointer/keyboard input on the view's input window and create its
@@ -9154,11 +9116,6 @@ static void uiInstallInput(WGPUViewImpl* view) {
 }
 
 static void uiUninstallInput(WGPUViewImpl* view) {
-    if (view->ui.frameSource) {
-        g_source_remove(view->ui.frameSource);
-        view->ui.frameSource = 0;
-    }
-    view->ui.frameRequested = false;
     if (!view->ui.installed) return;
     view->ui.installed = false;
     g_uiHostViewCount.fetch_sub(1);
@@ -9168,10 +9125,86 @@ static void uiUninstallInput(WGPUViewImpl* view) {
     }
     view->ui.preedit.clear();
     view->ui.keysDown.clear();
+    view->ui.shift = {};
     view->ui.wantsFocus = true;
 }
 
+static void uiStopMotion(WGPUViewImpl* view) {
+    auto& ui = view->ui;
+    if (ui.motionGtk) {
+        g_signal_handler_disconnect(ui.motionGtk, ui.motionGtkSignal);
+        g_clear_object(&ui.motionGtk);
+    }
+    if (ui.motionDesktop) {
+        g_signal_handler_disconnect(ui.motionDesktop, ui.motionDesktopSignal);
+        g_clear_object(&ui.motionDesktop);
+    }
+    ui.reducedMotion.reset();
+}
+
+// Match the Linux UI preference sampler. Either the desktop or the toolkit
+// can suppress animations. Avoid the separate appearance observer's portal IPC.
+static GSettings* uiDesktopMotionSettings() {
+    auto* source = g_settings_schema_source_get_default();
+    if (!source) return nullptr;
+    auto* schema = g_settings_schema_source_lookup(source, "org.gnome.desktop.interface", TRUE);
+    if (!schema) return nullptr;
+    GSettings* settings = nullptr;
+    if (g_settings_schema_get_path(schema) && g_settings_schema_has_key(schema, "enable-animations")) {
+        auto* key = g_settings_schema_get_key(schema, "enable-animations");
+        if (g_variant_type_equal(g_settings_schema_key_get_value_type(key), G_VARIANT_TYPE_BOOLEAN))
+            settings = g_settings_new_full(schema, nullptr, nullptr);
+        g_settings_schema_key_unref(key);
+    }
+    g_settings_schema_unref(schema);
+    return settings;
+}
+
+static void uiPublishMotion(WGPUViewImpl* view, void* ctx) {
+    auto& ui = view->ui;
+    if (g_eventLoopStopping.load() || (!ui.motionGtk && !ui.motionDesktop)) return;
+    gboolean enabled = TRUE;
+    if (ui.motionGtk) g_object_get(ui.motionGtk, "gtk-enable-animations", &enabled, nullptr);
+    // Read both sources on first use so GSettings starts notifying even
+    // when GTK already suppresses animations.
+    const bool desktop = !ui.motionDesktop || g_settings_get_boolean(ui.motionDesktop, "enable-animations");
+    const bool reduced = !enabled || !desktop;
+    const auto h = uiHandlersOf(view);
+    if (!h.motion || h.ctx != ctx || ui.reducedMotion == reduced) return;
+    ui.reducedMotion = reduced;
+    h.motion(ctx, reduced); // May detach or remove this view.
+}
+
+struct UIMotionWatch {
+    std::weak_ptr<WGPUViewImpl> owner;
+    void* ctx;
+    std::thread::id thread = std::this_thread::get_id();
+};
+
+static void uiMotionChanged(gpointer data) {
+    auto deliver = +[](gpointer data) -> gboolean {
+        const auto& watch = *static_cast<UIMotionWatch*>(data);
+        if (auto view = liveWGPUView(watch.owner)) uiPublishMotion(view.get(), watch.ctx);
+        return G_SOURCE_REMOVE;
+    };
+    // A GSettings writer can temporarily own the GLib context. Only the
+    // thread that installed the handler may deliver a change inline.
+    const auto& watch = *static_cast<UIMotionWatch*>(data);
+    if (watch.thread == std::this_thread::get_id()) deliver(data);
+    else g_idle_add_full(G_PRIORITY_DEFAULT, deliver, new UIMotionWatch(watch),
+        [](gpointer data) { delete static_cast<UIMotionWatch*>(data); });
+}
+
 static void uiHostViewRemoved(WGPUViewImpl* view) {
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        view->ui.retired = true;
+        view->ui.frames.bind(false);
+        view->ui.handlers = {};
+    }
+    uiStopMotion(view);
+    view->fileDrop = {};
+    file_drag::cancel(file_drag::toplevel(view->xDisplay, view->parentXWindow), uiInputWindowOf(view));
     // Retire the UI attachment while its native surface is still valid. Both
     // registration and removal run on the event thread. Clear the hook before
     // invoking it, and hold no mutex: detach reenters the handler setters.
@@ -9180,10 +9213,6 @@ static void uiHostViewRemoved(WGPUViewImpl* view) {
     view->ui.destroy = nullptr;
     view->ui.destroyCtx = nullptr;
     if (destroy) destroy(destroyCtx);
-    {
-        std::lock_guard<std::mutex> lock(view->ui.mutex);
-        view->ui.handlers = {};
-    }
     uiUninstallInput(view);
 }
 
@@ -9194,10 +9223,21 @@ ELECTROBUN_EXPORT void uiRunOnMainThread(void (*callback)(void*), void* ctx) {
     dispatch_sync_main_void([callback, ctx]() { callback(ctx); });
 }
 
+// Only a GTK parent has embedded WebKit pages. The standalone X11 path
+// continues to use the presenter's key callback.
+ELECTROBUN_EXPORT void wgpuViewSetWebKitMenuKeyHandler(AbstractView* abstractView,
+                                                      WebKitFocus::MenuKey::Handler callback) {
+    if (!isEventLoopThread()) return;
+    auto view = liveWGPUView(lookupWGPUView(abstractView));
+    if (!view) return;
+    if (auto container = view->container.lock())
+        view->webKitMenuKey.set(container->window, callback);
+}
+
 // Called on the native event thread by the UI host, outside the UI core lock.
 ELECTROBUN_EXPORT void wgpuViewSetUIDestroyHandler(AbstractView* abstractView, void* ctx,
                                                    UIViewDestroyCallback destroy) {
-    auto* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     view->ui.destroyCtx = ctx;
     view->ui.destroy = destroy;
@@ -9209,33 +9249,97 @@ ELECTROBUN_EXPORT void wgpuViewSetUIDestroyHandler(AbstractView* abstractView, v
 ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* ctx,
                                              UIViewPointerCallback pointer, UIViewKeyCallback key,
                                              UIViewTextCallback text, UIViewFrameCallback frame) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (view->ui.retired) return;
+        view->ui.frames.bind(frame != nullptr);
         view->ui.handlers = {ctx, pointer, key, text, frame};
     }
-    const uint32_t id = view->webviewId;
-    const bool enable = pointer || key || text || frame;
-    dispatch_async_main_void([id, enable]() {
-        WGPUViewImpl* view = uiViewById(id);
-        if (!view) return;
-        if (enable) {
-            uiInstallInput(view);
+    dispatch_async_main_void([owner = std::weak_ptr(view)]() {
+        auto current = liveWGPUView(owner);
+        if (!current) return;
+        const auto h = uiHandlersOf(current.get());
+        if (!h.motion) uiStopMotion(current.get());
+        if (h.pointer || h.key || h.text || h.frame) {
+            uiInstallInput(current.get());
         } else {
-            uiUninstallInput(view);
+            uiUninstallInput(current.get());
         }
+    });
+}
+
+// Installed on the event thread immediately after the main UI handlers.
+ELECTROBUN_EXPORT void wgpuViewSetUIMotionHandler(AbstractView* abstractView, void* ctx,
+                                                   UIViewMotionCallback callback) {
+    if (!isEventLoopThread() || g_eventLoopStopping.load()) return;
+    auto view = liveWGPUView(lookupWGPUView(abstractView));
+    if (!view) return;
+    auto& ui = view->ui;
+    {
+        std::lock_guard<std::mutex> lock(ui.mutex);
+        auto& h = ui.handlers;
+        if (ui.retired || h.ctx != ctx || !(h.pointer || h.key || h.text || h.frame)) return;
+        h.motion = callback;
+    }
+    uiStopMotion(view.get());
+    if (!callback) return;
+
+    auto watch = [&](gpointer settings, const char* signal, GCallback notify) {
+        return g_signal_connect_data(settings, signal, notify, new UIMotionWatch{view, ctx},
+            [](gpointer data, GClosure*) { delete static_cast<UIMotionWatch*>(data); }, GConnectFlags(0));
+    };
+    // Private X11 parents have no GtkWidget, but the CEF loop initializes GTK.
+    auto parent = view->container.lock();
+    auto* gtk = parent ? gtk_widget_get_settings(parent->window) :
+        (gdk_display_get_default() ? gtk_settings_get_default() : nullptr);
+    if (gtk && g_object_class_find_property(G_OBJECT_GET_CLASS(gtk), "gtk-enable-animations")) {
+        ui.motionGtk = GTK_SETTINGS(g_object_ref(gtk));
+        ui.motionGtkSignal = watch(gtk, "notify::gtk-enable-animations",
+            G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) { uiMotionChanged(data); }));
+    }
+    ui.motionDesktop = uiDesktopMotionSettings();
+    if (ui.motionDesktop) {
+        ui.motionDesktopSignal = watch(ui.motionDesktop, "changed::enable-animations",
+            G_CALLBACK(+[](GSettings*, gchar*, gpointer data) { uiMotionChanged(data); }));
+    }
+    uiPublishMotion(view.get(), ctx);
+}
+
+ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
+                                                     UIFileDropCallback callback) {
+    auto view = lookupWGPUView(abstractView).lock();
+    if (!view) return;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (ctx != view->ui.handlers.ctx || !view->ui.handlers.pointer) return;
+        view->ui.handlers.fileDrop = callback;
+    }
+    dispatch_async_main_void([owner = std::weak_ptr(view), ctx]() {
+        auto current = liveWGPUView(owner);
+        if (current && uiHandlersOf(current.get()).ctx == ctx) uiInstallFileDestination(current.get());
     });
 }
 
 // Request one frame callback at the next refresh tick (any thread).
 ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     const uint32_t id = view->webviewId;
-    dispatch_async_main_void([id]() {
-        if (WGPUViewImpl* view = uiViewById(id)) uiScheduleFrame(view);
+    const auto token = view->ui.frames.token();
+    if (!token) return;
+    dispatch_async_main_void([id, token]() {
+        if (WGPUViewImpl* view = uiViewById(id)) uiScheduleFrame(view, 0, token);
     });
+}
+
+// Optional Dawn caret deadline. Called at the end of a frame on the event
+// thread, so the caller can fall back immediately if scheduling fails.
+ELECTROBUN_EXPORT bool wgpuViewRequestFrameAfter(AbstractView* abstractView, uint32_t delayMs) {
+    if (!delayMs || !isEventLoopThread()) return false;
+    auto view = lookupWGPUView(abstractView).lock();
+    return view && uiScheduleFrame(view.get(), delayMs);
 }
 
 // View size in logical px and the device scale. Main thread.
@@ -9244,9 +9348,9 @@ ELECTROBUN_EXPORT void wgpuViewGetMetrics(AbstractView* abstractView, double* wi
     *width = 0;
     *height = 0;
     *scale = 1;
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view || !view->xDisplay) return;
-    *scale = uiScaleOf(view);
+    *scale = uiScaleOf(view.get());
     *width = view->visualBounds.width / *scale;
     *height = view->visualBounds.height / *scale;
 }
@@ -9254,17 +9358,16 @@ ELECTROBUN_EXPORT void wgpuViewGetMetrics(AbstractView* abstractView, double* wi
 // Caret rectangle (view coordinates, logical px) for the IME candidate window.
 ELECTROBUN_EXPORT void wgpuViewSetImeRect(AbstractView* abstractView, double x, double y, double w,
                                           double h) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
-    if (!view) return;
-    const uint32_t id = view->webviewId;
-    dispatch_async_main_void([id, x, y, w, h]() {
-        WGPUViewImpl* view = uiViewById(id);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired()) return;
+    dispatch_async_main_void([owner, x, y, w, h]() {
+        auto view = liveWGPUView(owner);
         if (!view) return;
         view->ui.imeX = x;
         view->ui.imeY = y;
         view->ui.imeW = w;
         view->ui.imeH = h;
-        uiUpdateImeSpot(view);
+        uiUpdateImeSpot(view.get());
     });
 }
 
@@ -9274,10 +9377,10 @@ ELECTROBUN_EXPORT void wgpuViewSetImeRect(AbstractView* abstractView, double x, 
 // the window manager via _NET_WM_MOVERESIZE and returns true) or the button
 // is released (returns false, so the press still counts as a click).
 ELECTROBUN_EXPORT bool wgpuViewBeginWindowDrag(AbstractView* abstractView) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view || !view->xDisplay || !view->ui.pressValid) return false;
     Display* display = view->xDisplay;
-    const Window window = uiInputWindowOf(view);
+    const Window window = uiInputWindowOf(view.get());
     const int threshold = 4;
     int rootX = view->ui.pressRootX;
     int rootY = view->ui.pressRootY;
@@ -9376,9 +9479,6 @@ typedef int32_t (*PFN_wgpuSurfacePresent)(void* surface);
 typedef WGPUFuture (*PFN_wgpuQueueOnSubmittedWorkDone)(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo callbackInfo);
 typedef WGPUFuture (*PFN_wgpuBufferMapAsync)(WGPUBuffer buffer, WGPUMapMode mode, size_t offset, size_t size, WGPUBufferMapCallbackInfo callbackInfo);
 typedef WGPUWaitStatus (*PFN_wgpuInstanceWaitAny)(WGPUInstance instance, size_t futureCount, WGPUFutureWaitInfo* futures, uint64_t timeoutNS);
-typedef void* (*PFN_wgpuBufferGetMappedRange)(WGPUBuffer buffer, size_t offset, size_t size);
-typedef void* (*PFN_wgpuBufferGetConstMappedRange)(WGPUBuffer buffer, size_t offset, size_t size);
-typedef void (*PFN_wgpuBufferUnmap)(WGPUBuffer buffer);
 
 static void* wgpuLibHandle = nullptr;
 static PFN_wgpuInstanceCreateSurface p_wgpuInstanceCreateSurface = nullptr;
@@ -9388,11 +9488,11 @@ static PFN_wgpuSurfacePresent p_wgpuSurfacePresent = nullptr;
 static PFN_wgpuQueueOnSubmittedWorkDone p_wgpuQueueOnSubmittedWorkDone = nullptr;
 static PFN_wgpuBufferMapAsync p_wgpuBufferMapAsync = nullptr;
 static PFN_wgpuInstanceWaitAny p_wgpuInstanceWaitAny = nullptr;
-static PFN_wgpuBufferGetMappedRange p_wgpuBufferGetMappedRange = nullptr;
-static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange = nullptr;
-static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
 
 static void* loadWgpuLibrary() {
+    // The UI renderer and SDK shims can request the library concurrently.
+    static std::mutex loadMutex;
+    std::lock_guard<std::mutex> lock(loadMutex);
     if (wgpuLibHandle) return wgpuLibHandle;
     std::string execDir = getExecutableDir();
     std::vector<std::string> candidates = {
@@ -9413,11 +9513,12 @@ static void* loadWgpuLibrary() {
 }
 
 static bool ensureWgpuSymbols() {
-    if (p_wgpuInstanceCreateSurface && p_wgpuSurfaceConfigure && p_wgpuSurfaceGetCurrentTexture && p_wgpuSurfacePresent
-        && p_wgpuQueueOnSubmittedWorkDone && p_wgpuBufferMapAsync && p_wgpuInstanceWaitAny
-        && p_wgpuBufferGetMappedRange && p_wgpuBufferUnmap) {
-        return true;
-    }
+    // Publish the entire table together. Failed loads remain retryable.
+    static std::atomic<bool> ready{false};
+    if (ready.load(std::memory_order_acquire)) return true;
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (ready.load(std::memory_order_relaxed)) return true;
     void* handle = loadWgpuLibrary();
     if (!handle) return false;
     p_wgpuInstanceCreateSurface = (PFN_wgpuInstanceCreateSurface)dlsym(handle, "wgpuInstanceCreateSurface");
@@ -9427,16 +9528,13 @@ static bool ensureWgpuSymbols() {
     p_wgpuQueueOnSubmittedWorkDone = (PFN_wgpuQueueOnSubmittedWorkDone)dlsym(handle, "wgpuQueueOnSubmittedWorkDone");
     p_wgpuBufferMapAsync = (PFN_wgpuBufferMapAsync)dlsym(handle, "wgpuBufferMapAsync");
     p_wgpuInstanceWaitAny = (PFN_wgpuInstanceWaitAny)dlsym(handle, "wgpuInstanceWaitAny");
-    p_wgpuBufferGetMappedRange = (PFN_wgpuBufferGetMappedRange)dlsym(handle, "wgpuBufferGetMappedRange");
-    p_wgpuBufferGetConstMappedRange = (PFN_wgpuBufferGetConstMappedRange)dlsym(handle, "wgpuBufferGetConstMappedRange");
-    p_wgpuBufferUnmap = (PFN_wgpuBufferUnmap)dlsym(handle, "wgpuBufferUnmap");
     if (!p_wgpuInstanceCreateSurface || !p_wgpuSurfaceConfigure || !p_wgpuSurfaceGetCurrentTexture || !p_wgpuSurfacePresent
-        || !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync || !p_wgpuInstanceWaitAny
-        || !p_wgpuBufferGetMappedRange || !p_wgpuBufferUnmap) {
+        || !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync || !p_wgpuInstanceWaitAny) {
         fprintf(stderr, "WGPU: missing symbols (create=%p configure=%p getTexture=%p present=%p)\n",
                 p_wgpuInstanceCreateSurface, p_wgpuSurfaceConfigure, p_wgpuSurfaceGetCurrentTexture, p_wgpuSurfacePresent);
         return false;
     }
+    ready.store(true, std::memory_order_release);
     return true;
 }
 
@@ -9450,504 +9548,22 @@ static void wgpu_log(const char* fmt, ...) {
     fflush(stderr);
 }
 
-typedef WGPUInstance (*PFN_wgpuCreateInstance)(WGPUInstanceDescriptor const* descriptor);
-typedef WGPUFuture (*PFN_wgpuInstanceRequestAdapter)(WGPUInstance instance, WGPURequestAdapterOptions const* options, WGPURequestAdapterCallbackInfo callbackInfo);
-typedef WGPUFuture (*PFN_wgpuAdapterRequestDevice)(WGPUAdapter adapter, WGPUDeviceDescriptor const* descriptor, WGPURequestDeviceCallbackInfo callbackInfo);
-typedef WGPUQueue (*PFN_wgpuDeviceGetQueue)(WGPUDevice device);
-typedef void (*PFN_wgpuSurfaceGetCapabilities2)(WGPUSurface surface, WGPUAdapter adapter, WGPUSurfaceCapabilities* capabilities);
-typedef void (*PFN_wgpuSurfaceCapabilitiesFreeMembers2)(WGPUSurfaceCapabilities capabilities);
-typedef WGPUShaderModule (*PFN_wgpuDeviceCreateShaderModule)(WGPUDevice device, WGPUShaderModuleDescriptor const* descriptor);
-typedef WGPURenderPipeline (*PFN_wgpuDeviceCreateRenderPipeline)(WGPUDevice device, WGPURenderPipelineDescriptor const* descriptor);
-typedef void (*PFN_wgpuDeviceSetLabel)(WGPUDevice device, WGPUStringView label);
-typedef WGPUBuffer (*PFN_wgpuDeviceCreateBuffer)(WGPUDevice device, WGPUBufferDescriptor const* descriptor);
-typedef void (*PFN_wgpuQueueWriteBuffer)(WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset, void const* data, size_t size);
-typedef WGPUCommandEncoder (*PFN_wgpuDeviceCreateCommandEncoder)(WGPUDevice device, WGPUCommandEncoderDescriptor const* descriptor);
-typedef WGPURenderPassEncoder (*PFN_wgpuCommandEncoderBeginRenderPass)(WGPUCommandEncoder encoder, WGPURenderPassDescriptor const* descriptor);
-typedef void (*PFN_wgpuRenderPassEncoderSetPipeline)(WGPURenderPassEncoder pass, WGPURenderPipeline pipeline);
-typedef void (*PFN_wgpuRenderPassEncoderSetVertexBuffer)(WGPURenderPassEncoder pass, uint32_t slot, WGPUBuffer buffer, uint64_t offset, uint64_t size);
-typedef void (*PFN_wgpuRenderPassEncoderDraw)(WGPURenderPassEncoder pass, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
-typedef void (*PFN_wgpuRenderPassEncoderEnd)(WGPURenderPassEncoder pass);
-typedef WGPUCommandBuffer (*PFN_wgpuCommandEncoderFinish)(WGPUCommandEncoder encoder, WGPUCommandBufferDescriptor const* descriptor);
-typedef void (*PFN_wgpuQueueSubmit)(WGPUQueue queue, size_t commandCount, WGPUCommandBuffer const* commands);
-typedef WGPUTextureView (*PFN_wgpuTextureCreateView)(WGPUTexture texture, WGPUTextureViewDescriptor const* descriptor);
-typedef void (*PFN_wgpuTextureViewRelease)(WGPUTextureView view);
-typedef void (*PFN_wgpuTextureRelease)(WGPUTexture texture);
-typedef void (*PFN_wgpuCommandBufferRelease)(WGPUCommandBuffer buffer);
-typedef void (*PFN_wgpuCommandEncoderRelease)(WGPUCommandEncoder encoder);
-
-static PFN_wgpuCreateInstance p_wgpuCreateInstance = nullptr;
-static PFN_wgpuInstanceRequestAdapter p_wgpuInstanceRequestAdapter = nullptr;
-static PFN_wgpuAdapterRequestDevice p_wgpuAdapterRequestDevice = nullptr;
-static PFN_wgpuDeviceGetQueue p_wgpuDeviceGetQueue = nullptr;
-static PFN_wgpuSurfaceGetCapabilities2 p_wgpuSurfaceGetCapabilities = nullptr;
-static PFN_wgpuSurfaceCapabilitiesFreeMembers2 p_wgpuSurfaceCapabilitiesFreeMembers = nullptr;
-static PFN_wgpuDeviceCreateShaderModule p_wgpuDeviceCreateShaderModule = nullptr;
-static PFN_wgpuDeviceCreateRenderPipeline p_wgpuDeviceCreateRenderPipeline = nullptr;
-static PFN_wgpuDeviceSetLabel p_wgpuDeviceSetLabel = nullptr;
-static PFN_wgpuDeviceCreateBuffer p_wgpuDeviceCreateBuffer = nullptr;
-static PFN_wgpuQueueWriteBuffer p_wgpuQueueWriteBuffer = nullptr;
-static PFN_wgpuDeviceCreateCommandEncoder p_wgpuDeviceCreateCommandEncoder = nullptr;
-static PFN_wgpuCommandEncoderBeginRenderPass p_wgpuCommandEncoderBeginRenderPass = nullptr;
-static PFN_wgpuRenderPassEncoderSetPipeline p_wgpuRenderPassEncoderSetPipeline = nullptr;
-static PFN_wgpuRenderPassEncoderSetVertexBuffer p_wgpuRenderPassEncoderSetVertexBuffer = nullptr;
-static PFN_wgpuRenderPassEncoderDraw p_wgpuRenderPassEncoderDraw = nullptr;
-static PFN_wgpuRenderPassEncoderEnd p_wgpuRenderPassEncoderEnd = nullptr;
-static PFN_wgpuCommandEncoderFinish p_wgpuCommandEncoderFinish = nullptr;
-static PFN_wgpuQueueSubmit p_wgpuQueueSubmit = nullptr;
-static PFN_wgpuTextureCreateView p_wgpuTextureCreateView = nullptr;
-static PFN_wgpuTextureViewRelease p_wgpuTextureViewRelease = nullptr;
-static PFN_wgpuTextureRelease p_wgpuTextureRelease = nullptr;
-static PFN_wgpuCommandBufferRelease p_wgpuCommandBufferRelease = nullptr;
-static PFN_wgpuCommandEncoderRelease p_wgpuCommandEncoderRelease = nullptr;
-
-static bool ensureWgpuTestSymbols() {
-    if (!ensureWgpuSymbols()) return false;
+static WGPUProc lookupWgpuSymbol(const char* name) {
     void* handle = loadWgpuLibrary();
-    if (!handle) return false;
-#define LOAD_TEST_SYM(name) \
-    p_##name = (decltype(p_##name))dlsym(handle, #name); \
-    if (!p_##name) { \
-        wgpu_log("missing symbol: " #name); \
-        return false; \
-    }
-    LOAD_TEST_SYM(wgpuCreateInstance);
-    LOAD_TEST_SYM(wgpuInstanceRequestAdapter);
-    LOAD_TEST_SYM(wgpuAdapterRequestDevice);
-    LOAD_TEST_SYM(wgpuDeviceGetQueue);
-    LOAD_TEST_SYM(wgpuSurfaceGetCapabilities);
-    LOAD_TEST_SYM(wgpuSurfaceCapabilitiesFreeMembers);
-    LOAD_TEST_SYM(wgpuDeviceCreateShaderModule);
-    LOAD_TEST_SYM(wgpuDeviceCreateRenderPipeline);
-    LOAD_TEST_SYM(wgpuDeviceSetLabel);
-    LOAD_TEST_SYM(wgpuDeviceCreateBuffer);
-    LOAD_TEST_SYM(wgpuQueueWriteBuffer);
-    LOAD_TEST_SYM(wgpuDeviceCreateCommandEncoder);
-    LOAD_TEST_SYM(wgpuCommandEncoderBeginRenderPass);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderSetPipeline);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderSetVertexBuffer);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderDraw);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderEnd);
-    LOAD_TEST_SYM(wgpuCommandEncoderFinish);
-    LOAD_TEST_SYM(wgpuQueueSubmit);
-    LOAD_TEST_SYM(wgpuTextureCreateView);
-    LOAD_TEST_SYM(wgpuTextureViewRelease);
-    LOAD_TEST_SYM(wgpuTextureRelease);
-    LOAD_TEST_SYM(wgpuCommandBufferRelease);
-    LOAD_TEST_SYM(wgpuCommandEncoderRelease);
-#undef LOAD_TEST_SYM
-    return true;
+    if (!handle) return nullptr;
+    auto proc = reinterpret_cast<WGPUProc>(dlsym(handle, name));
+    if (!proc) wgpu_log("missing symbol: %s", name);
+    return proc;
 }
 
 ELECTROBUN_EXPORT void wgpuSurfaceCapabilitiesFreeMembersShim(void* capabilitiesPtr) {
-    if (!capabilitiesPtr || !ensureWgpuTestSymbols()) return;
+    if (!capabilitiesPtr) return;
+    auto p_wgpuSurfaceCapabilitiesFreeMembers = reinterpret_cast<WGPUProcSurfaceCapabilitiesFreeMembers>(
+        lookupWgpuSymbol("wgpuSurfaceCapabilitiesFreeMembers"));
+    if (!p_wgpuSurfaceCapabilitiesFreeMembers) return;
     WGPUSurfaceCapabilities* capabilities = (WGPUSurfaceCapabilities*)capabilitiesPtr;
     p_wgpuSurfaceCapabilitiesFreeMembers(*capabilities);
     *capabilities = {};
-}
-
-struct GPUTestState {
-    WGPUInstance instance = nullptr;
-    WGPUSurface surface = nullptr;
-    WGPUAdapter adapter = nullptr;
-    WGPUDevice device = nullptr;
-    WGPUQueue queue = nullptr;
-    WGPURenderPipeline pipelineA = nullptr;
-    WGPURenderPipeline pipelineB = nullptr;
-    WGPUBuffer vertexBuffer = nullptr;
-    WGPUTextureFormat surfaceFormat = WGPUTextureFormat_BGRA8Unorm;
-    WGPUCompositeAlphaMode alphaMode = WGPUCompositeAlphaMode_Opaque;
-    Display* display = nullptr;
-    Window window = 0;
-    guint timerId = 0;
-    float angle = 0.0f;
-    uint32_t lastWidth = 0;
-    uint32_t lastHeight = 0;
-    bool surfaceConfigured = false;
-    bool useAlt = false;
-    bool running = false;
-    WGPUViewImpl* view = nullptr;
-};
-
-static GPUTestState g_gpuTest;
-
-static const float kCubeVertices[] = {
-    -0.5f,-0.5f, 0.5f,  0.5f,-0.5f, 0.5f,  0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f, 0.5f,  0.5f, 0.5f, 0.5f, -0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f, 0.5f,-0.5f,  0.5f, 0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f, 0.5f,-0.5f,  0.5f,-0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f,-0.5f, 0.5f, -0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f, 0.5f, 0.5f, -0.5f, 0.5f,-0.5f,
-     0.5f,-0.5f,-0.5f,  0.5f, 0.5f,-0.5f,  0.5f, 0.5f, 0.5f,
-     0.5f,-0.5f,-0.5f,  0.5f, 0.5f, 0.5f,  0.5f,-0.5f, 0.5f,
-    -0.5f, 0.5f,-0.5f, -0.5f, 0.5f, 0.5f,  0.5f, 0.5f, 0.5f,
-    -0.5f, 0.5f,-0.5f,  0.5f, 0.5f, 0.5f,  0.5f, 0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f,-0.5f,-0.5f,  0.5f,-0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f,-0.5f, 0.5f, -0.5f,-0.5f, 0.5f,
-};
-
-static constexpr size_t kCubeFloatCount = sizeof(kCubeVertices) / sizeof(float);
-static constexpr size_t kCubeVertexCount = kCubeFloatCount / 3;
-static constexpr size_t kGpuTestStrideFloats = 7;
-
-static void buildRotatedVertices(float angle, float* out, size_t count) {
-    const float sinY = sinf(angle);
-    const float cosY = cosf(angle);
-    const float sinX = sinf(angle * 0.7f);
-    const float cosX = cosf(angle * 0.7f);
-    for (size_t i = 0; i < count; i += 3) {
-        float x = kCubeVertices[i];
-        float y = kCubeVertices[i + 1];
-        float z = kCubeVertices[i + 2];
-        float x1 = x * cosY + z * sinY;
-        float z1 = -x * sinY + z * cosY;
-        float y1 = y * cosX - z1 * sinX;
-        float z2 = y * sinX + z1 * cosX;
-        float depth = z2 + 2.5f;
-        float proj = 1.2f / depth;
-        out[i] = x1 * proj;
-        out[i + 1] = y1 * proj;
-        out[i + 2] = 0.0f;
-    }
-}
-
-static float clamp01f(float value) {
-    if (value < 0.0f) return 0.0f;
-    if (value > 1.0f) return 1.0f;
-    return value;
-}
-
-static void gpuTestGetMouseState(GPUTestState* state, float* outX, float* outY, float* outDown) {
-    if (outX) *outX = 0.5f;
-    if (outY) *outY = 0.5f;
-    if (outDown) *outDown = 0.0f;
-    if (!state || !state->display || !state->window) return;
-
-    Window root = 0;
-    Window child = 0;
-    int rootX = 0;
-    int rootY = 0;
-    int winX = 0;
-    int winY = 0;
-    unsigned int mask = 0;
-    if (!XQueryPointer(state->display, state->window, &root, &child, &rootX, &rootY, &winX, &winY, &mask)) {
-        return;
-    }
-
-    const uint32_t width = std::max(1u, state->lastWidth);
-    const uint32_t height = std::max(1u, state->lastHeight);
-    if (outX) *outX = clamp01f((float)winX / (float)width);
-    if (outY) *outY = clamp01f((float)winY / (float)height);
-    if (outDown) *outDown = (mask & Button1Mask) ? 1.0f : 0.0f;
-}
-
-static void buildInterleavedVertices(
-    float angle,
-    float mouseX,
-    float mouseY,
-    float mouseDown,
-    float timeValue,
-    float* out
-) {
-    float positions[kCubeFloatCount];
-    buildRotatedVertices(angle, positions, kCubeFloatCount);
-    for (size_t vertexIndex = 0; vertexIndex < kCubeVertexCount; vertexIndex++) {
-        const size_t positionIndex = vertexIndex * 3;
-        const size_t outputIndex = vertexIndex * kGpuTestStrideFloats;
-        out[outputIndex] = positions[positionIndex];
-        out[outputIndex + 1] = positions[positionIndex + 1];
-        out[outputIndex + 2] = positions[positionIndex + 2];
-        out[outputIndex + 3] = mouseX;
-        out[outputIndex + 4] = mouseY;
-        out[outputIndex + 5] = mouseDown;
-        out[outputIndex + 6] = timeValue;
-    }
-}
-
-static bool gpuTestGetWindowSize(Display* display, Window window, uint32_t* outWidth, uint32_t* outHeight) {
-    XWindowAttributes attrs;
-    if (!x11GetWindowAttributesSafe(display, window, &attrs)) {
-        return false;
-    }
-    if (outWidth) *outWidth = (uint32_t)std::max(1, attrs.width);
-    if (outHeight) *outHeight = (uint32_t)std::max(1, attrs.height);
-    return true;
-}
-
-void stopWgpuTestForWindow(Window window) {
-    if (window && g_gpuTest.window != window) return;
-    if (g_gpuTest.timerId) {
-        g_source_remove(g_gpuTest.timerId);
-        g_gpuTest.timerId = 0;
-    }
-    g_gpuTest.running = false;
-    if (!window || g_gpuTest.window == window) {
-        g_gpuTest.window = 0;
-        g_gpuTest.display = nullptr;
-        g_gpuTest.view = nullptr;
-    }
-}
-
-static void gpuTestConfigureSurface(GPUTestState* state) {
-    if (!state || !state->surface || !state->device || !state->display || !state->window) return;
-    state->surfaceConfigured = false;
-
-    WGPUSurfaceCapabilities caps = {};
-    p_wgpuSurfaceGetCapabilities(state->surface, state->adapter, &caps);
-    if (caps.formatCount > 0 && caps.formats) {
-        state->surfaceFormat = caps.formats[0];
-    }
-    if (caps.alphaModeCount > 0 && caps.alphaModes) {
-        state->alphaMode = caps.alphaModes[0];
-        for (size_t i = 0; i < caps.alphaModeCount; i++) {
-            if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) {
-                state->alphaMode = WGPUCompositeAlphaMode_Opaque;
-                break;
-            }
-        }
-    }
-    p_wgpuSurfaceCapabilitiesFreeMembers(caps);
-
-    uint32_t width = 1;
-    uint32_t height = 1;
-    if (!gpuTestGetWindowSize(state->display, state->window, &width, &height)) {
-        stopWgpuTestForWindow(state->window);
-        return;
-    }
-    state->lastWidth = width;
-    state->lastHeight = height;
-
-    WGPUSurfaceConfiguration config = {};
-    config.device = state->device;
-    config.format = state->surfaceFormat;
-    config.usage = WGPUTextureUsage_RenderAttachment;
-    config.width = width;
-    config.height = height;
-    config.presentMode = WGPUPresentMode_Fifo;
-    config.alphaMode = state->alphaMode;
-    p_wgpuSurfaceConfigure(state->surface, &config);
-    state->surfaceConfigured = true;
-}
-
-static WGPURenderPipeline gpuTestCreatePipeline(GPUTestState* state, const char* shaderSrc) {
-    if (!state || !state->device) return nullptr;
-    WGPUShaderSourceWGSL wgsl = {};
-    wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
-    wgsl.code.data = shaderSrc;
-    wgsl.code.length = WGPU_STRLEN;
-
-    WGPUShaderModuleDescriptor shaderDesc = {};
-    shaderDesc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&wgsl);
-    WGPUShaderModule shader = p_wgpuDeviceCreateShaderModule(state->device, &shaderDesc);
-    if (!shader) {
-        wgpu_log("failed to create shader module");
-        return nullptr;
-    }
-
-    WGPUStringView vsEntry = {"vs_main", WGPU_STRLEN};
-    WGPUStringView fsEntry = {"fs_main", WGPU_STRLEN};
-
-    WGPUVertexAttribute attrs[2] = {};
-    attrs[0].format = WGPUVertexFormat_Float32x3;
-    attrs[0].offset = 0;
-    attrs[0].shaderLocation = 0;
-    attrs[1].format = WGPUVertexFormat_Float32x4;
-    attrs[1].offset = sizeof(float) * 3;
-    attrs[1].shaderLocation = 1;
-
-    WGPUVertexBufferLayout vbuf = {};
-    vbuf.arrayStride = sizeof(float) * kGpuTestStrideFloats;
-    vbuf.attributeCount = 2;
-    vbuf.attributes = attrs;
-    vbuf.stepMode = WGPUVertexStepMode_Vertex;
-
-    WGPUVertexState vstate = {};
-    vstate.module = shader;
-    vstate.entryPoint = vsEntry;
-    vstate.bufferCount = 1;
-    vstate.buffers = &vbuf;
-
-    WGPUColorTargetState colorTarget = {};
-    colorTarget.format = state->surfaceFormat;
-    colorTarget.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState fstate = {};
-    fstate.module = shader;
-    fstate.entryPoint = fsEntry;
-    fstate.targetCount = 1;
-    fstate.targets = &colorTarget;
-
-    WGPUPrimitiveState prim = {};
-    prim.topology = WGPUPrimitiveTopology_TriangleList;
-    prim.stripIndexFormat = WGPUIndexFormat_Undefined;
-    prim.frontFace = WGPUFrontFace_CCW;
-    prim.cullMode = WGPUCullMode_None;
-
-    WGPUMultisampleState ms = {};
-    ms.count = 1;
-    ms.mask = 0xFFFFFFFF;
-    ms.alphaToCoverageEnabled = false;
-
-    WGPURenderPipelineDescriptor rpDesc = {};
-    rpDesc.vertex = vstate;
-    rpDesc.primitive = prim;
-    rpDesc.multisample = ms;
-    rpDesc.fragment = &fstate;
-
-    WGPURenderPipeline pipeline = p_wgpuDeviceCreateRenderPipeline(state->device, &rpDesc);
-    if (!pipeline) {
-        wgpu_log("failed to create render pipeline");
-        return nullptr;
-    }
-    return pipeline;
-}
-
-static void gpuTestSetupPipeline(GPUTestState* state) {
-    if (!state || !state->device) return;
-
-    const char* shaderSrcA = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-};
-
-@vertex
-fn vs_main(@location(0) position: vec3<f32>) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  return out;
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.1, 0.9, 0.4, 1.0);
-}
-)WGSL";
-
-    const char* shaderSrcB = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-  @location(0) local_pos : vec3<f32>,
-  @location(1) mouse_state : vec4<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) position: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  out.local_pos = position;
-  out.mouse_state = mouse_state;
-  return out;
-}
-
-@fragment
-fn fs_main(
-  @location(0) local_pos: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> @location(0) vec4<f32> {
-  let cursor = vec2<f32>(mouse_state.x * 2.0 - 1.0, (1.0 - mouse_state.y) * 2.0 - 1.0);
-  let dist = distance(local_pos.xy, cursor);
-  let wave = 0.5 + 0.5 * sin(mouse_state.w * 3.0 - dist * 14.0);
-  let pulse = select(wave, 1.0 - wave, mouse_state.z > 0.5);
-  let base = vec3<f32>(0.25 + cursor.x * 0.35, 0.35 + cursor.y * 0.25, 0.75);
-  let highlight = vec3<f32>(1.0, 0.45, 0.15);
-  let color = max(mix(base, highlight, pulse), vec3<f32>(0.05));
-  let alpha = 0.7 + 0.3 * pulse;
-  return vec4<f32>(color, alpha);
-}
-)WGSL";
-
-    state->pipelineA = gpuTestCreatePipeline(state, shaderSrcA);
-    state->pipelineB = gpuTestCreatePipeline(state, shaderSrcB);
-
-    WGPUBufferDescriptor bufDesc = {};
-    bufDesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    bufDesc.size = kCubeVertexCount * kGpuTestStrideFloats * sizeof(float);
-    bufDesc.mappedAtCreation = false;
-    state->vertexBuffer = p_wgpuDeviceCreateBuffer(state->device, &bufDesc);
-    if (!state->vertexBuffer) {
-        wgpu_log("failed to create vertex buffer");
-        return;
-    }
-
-    float initialVerts[kCubeVertexCount * kGpuTestStrideFloats];
-    buildInterleavedVertices(0.0f, 0.5f, 0.5f, 0.0f, 0.0f, initialVerts);
-    p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, initialVerts, sizeof(initialVerts));
-}
-
-static void gpuTestRenderFrame(GPUTestState* state) {
-    if (!state || !state->device || !state->surface || !state->queue) return;
-    WGPURenderPipeline pipeline = state->useAlt && state->pipelineB ? state->pipelineB : state->pipelineA;
-    if (!pipeline) return;
-
-    uint32_t width = 1;
-    uint32_t height = 1;
-    if (!gpuTestGetWindowSize(state->display, state->window, &width, &height)) {
-        stopWgpuTestForWindow(state->window);
-        return;
-    }
-    if (width != state->lastWidth || height != state->lastHeight) {
-        gpuTestConfigureSurface(state);
-    }
-    if (!state->surfaceConfigured) {
-        gpuTestConfigureSurface(state);
-        if (!state->surfaceConfigured) return;
-    }
-
-    state->angle += 0.02f;
-    float mouseX = 0.5f;
-    float mouseY = 0.5f;
-    float mouseDown = 0.0f;
-    gpuTestGetMouseState(state, &mouseX, &mouseY, &mouseDown);
-    float verts[kCubeVertexCount * kGpuTestStrideFloats];
-    buildInterleavedVertices(state->angle, mouseX, mouseY, mouseDown, state->angle * 1.5f, verts);
-    p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, verts, sizeof(verts));
-
-    WGPUSurfaceTexture surfaceTexture = {};
-    p_wgpuSurfaceGetCurrentTexture(state->surface, &surfaceTexture);
-    if (surfaceTexture.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
-        surfaceTexture.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
-        state->surfaceConfigured = false;
-        gpuTestConfigureSurface(state);
-        return;
-    }
-    if (!surfaceTexture.texture) return;
-
-    WGPUTextureView view = p_wgpuTextureCreateView(surfaceTexture.texture, nullptr);
-
-    WGPURenderPassColorAttachment colorAtt = {};
-    colorAtt.view = view;
-    colorAtt.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-    colorAtt.loadOp = WGPULoadOp_Clear;
-    colorAtt.storeOp = WGPUStoreOp_Store;
-    colorAtt.clearValue = {0.05, 0.05, 0.1, 1.0};
-
-    WGPURenderPassDescriptor passDesc = {};
-    passDesc.colorAttachmentCount = 1;
-    passDesc.colorAttachments = &colorAtt;
-
-    WGPUCommandEncoder encoder = p_wgpuDeviceCreateCommandEncoder(state->device, nullptr);
-    WGPURenderPassEncoder pass = p_wgpuCommandEncoderBeginRenderPass(encoder, &passDesc);
-    p_wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-    p_wgpuRenderPassEncoderSetVertexBuffer(
-        pass,
-        0,
-        state->vertexBuffer,
-        0,
-        kCubeVertexCount * kGpuTestStrideFloats * sizeof(float)
-    );
-    p_wgpuRenderPassEncoderDraw(pass, (uint32_t)kCubeVertexCount, 1, 0, 0);
-    p_wgpuRenderPassEncoderEnd(pass);
-
-    WGPUCommandBuffer cmd = p_wgpuCommandEncoderFinish(encoder, nullptr);
-    p_wgpuQueueSubmit(state->queue, 1, &cmd);
-    p_wgpuSurfacePresent(state->surface);
-
-    p_wgpuTextureViewRelease(view);
-    p_wgpuTextureRelease(surfaceTexture.texture);
-    p_wgpuCommandBufferRelease(cmd);
-    p_wgpuCommandEncoderRelease(encoder);
 }
 
 static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
@@ -9960,70 +9576,10 @@ static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
     wgpu_log("%s %s", prefix, msg.c_str());
 }
 
-static void gpuTestUncapturedErrorCallback(WGPUDevice const* /*device*/, WGPUErrorType type, WGPUStringView message, void* /*userdata1*/, void* /*userdata2*/) {
+static void wgpuUncapturedError(WGPUDevice const* /*device*/, WGPUErrorType type, WGPUStringView message, void* /*userdata1*/, void* /*userdata2*/) {
     char prefix[64];
     snprintf(prefix, sizeof(prefix), "uncaptured error type=%d:", (int)type);
     logWgpuStringView(prefix, message);
-}
-
-static gboolean gpuTestTimerProc(gpointer data) {
-    GPUTestState* state = static_cast<GPUTestState*>(data);
-    if (!state || !state->running) return G_SOURCE_REMOVE;
-    gpuTestRenderFrame(state);
-    return state->running ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
-}
-
-static void gpuTestRequestDeviceCallback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* userdata2);
-
-static void gpuTestRequestAdapterCallback(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata1, void* userdata2) {
-    (void)userdata2;
-    GPUTestState* state = (GPUTestState*)userdata1;
-    if (status != WGPURequestAdapterStatus_Success) {
-        logWgpuStringView("adapter error:", message);
-    }
-    if (!state || status != WGPURequestAdapterStatus_Success || !adapter) {
-        return;
-    }
-    state->adapter = adapter;
-
-    WGPURequestDeviceCallbackInfo cbInfo = {};
-    cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    cbInfo.callback = gpuTestRequestDeviceCallback;
-    cbInfo.userdata1 = state;
-    WGPUDeviceDescriptor deviceDesc = {};
-    deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-    deviceDesc.uncapturedErrorCallbackInfo.userdata1 = state;
-    p_wgpuAdapterRequestDevice(adapter, &deviceDesc, cbInfo);
-}
-
-static void gpuTestRequestDeviceCallback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* userdata2) {
-    (void)userdata2;
-    GPUTestState* state = (GPUTestState*)userdata1;
-    if (status != WGPURequestDeviceStatus_Success) {
-        logWgpuStringView("device error:", message);
-    }
-    if (!state || status != WGPURequestDeviceStatus_Success || !device) {
-        return;
-    }
-    // Match the public WGPU bridge path: surface lifecycle calls must stay on the GTK/X11 main thread.
-    dispatch_sync_main_void([state, device]() {
-        state->device = device;
-        if (p_wgpuDeviceSetLabel) {
-            WGPUStringView label = {"Electrobun WGPU Device", WGPU_STRLEN};
-            p_wgpuDeviceSetLabel(device, label);
-        }
-        state->queue = p_wgpuDeviceGetQueue(device);
-
-        gpuTestConfigureSurface(state);
-        gpuTestSetupPipeline(state);
-        if (state->timerId) {
-            g_source_remove(state->timerId);
-            state->timerId = 0;
-        }
-        state->running = true;
-        state->timerId = g_timeout_add(16, gpuTestTimerProc, state);
-        gpuTestRenderFrame(state);
-    });
 }
 
 static void* runOnMainThreadSyncPtr(std::function<void*()> fn) {
@@ -10046,31 +9602,19 @@ ELECTROBUN_EXPORT void* wgpuInstanceCreateSurfaceMainThread(void* instance, void
 }
 
 ELECTROBUN_EXPORT void* wgpuCreateSurfaceForView(void* wgpuInstance, AbstractView* abstractView) {
-    if (!wgpuInstance || !abstractView) return nullptr;
-    if (!ensureWgpuSymbols()) return nullptr;
+    auto owner = lookupWGPUView(abstractView);
+    if (!wgpuInstance || owner.expired() || g_eventLoopStopping.load() || !ensureWgpuSymbols()) return nullptr;
 
-    return runOnMainThreadSyncPtr([&]() -> void* {
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
-        if (!view) return nullptr;
-
+    return runOnMainThreadSyncPtr([owner, wgpuInstance]() -> void* {
+        auto view = liveWGPUView(owner);
         Display* display = nullptr;
         Window window = 0;
-
-        if (view->xDisplay && view->xWindow) {
-            display = view->xDisplay;
-            window = view->xWindow;
-        } else if (view->viewWidget) {
-            GdkWindow* gdkWindow = gtk_widget_get_window(view->viewWidget);
-            if (!gdkWindow) return nullptr;
-            display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
-            window = GDK_WINDOW_XID(gdkWindow);
-        }
-
-        if (!display || !window) return nullptr;
+        if (!view || !view->resolveX11DrawingSurface(display, window)) return nullptr;
 
         WGPUSurfaceSourceXlibWindow xlibSource = {};
         xlibSource.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
-        xlibSource.display = display;
+        xlibSource.display = view->presentationDisplay(display);
+        if (!xlibSource.display) return nullptr;
         xlibSource.window = static_cast<uint64_t>(window);
 
         WGPUSurfaceDescriptor surfaceDesc = {};
@@ -10123,6 +9667,14 @@ ELECTROBUN_EXPORT int32_t wgpuInstanceWaitAnyShim(void* instance, uint64_t futur
     return 0;
 }
 
+static const electrobun::wgpu::ReadbackApi& readbackApi() {
+    // Retry after a missing library, but resolve a loaded library only once.
+    static const electrobun::wgpu::ReadbackApi unavailable{};
+    if (!loadWgpuLibrary()) return unavailable;
+    static const auto api = electrobun::wgpu::ReadbackApi::resolve(lookupWgpuSymbol);
+    return api;
+}
+
 ELECTROBUN_EXPORT uint8_t* wgpuBufferReadSyncShim(
     void* instance,
     void* buffer,
@@ -10131,53 +9683,7 @@ ELECTROBUN_EXPORT uint8_t* wgpuBufferReadSyncShim(
     uint64_t timeoutNS,
     uint64_t* outSize
 ) {
-    if (!ensureWgpuSymbols()) return nullptr;
-    if (!instance || !buffer || size == 0) return nullptr;
-
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture = p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status = p_wgpuInstanceWaitAny(
-        (WGPUInstance)instance,
-        1,
-        &waitInfo,
-        timeoutNS
-    );
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-        return nullptr;
-    }
-
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) return nullptr;
-
-    uint8_t* out = (uint8_t*)malloc((size_t)size);
-    if (!out) return nullptr;
-    memcpy(out, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-
-    if (outSize) *outSize = size;
-    return out;
+    return electrobun::wgpu::readSync(readbackApi(), instance, buffer, offset, size, timeoutNS, outSize);
 }
 
 ELECTROBUN_EXPORT int32_t wgpuBufferReadSyncIntoShim(
@@ -10188,91 +9694,7 @@ ELECTROBUN_EXPORT int32_t wgpuBufferReadSyncIntoShim(
     uint64_t timeoutNS,
     void* dst
 ) {
-    if (!ensureWgpuSymbols()) return 0;
-    if (!instance || !buffer || !dst || size == 0) return 0;
-
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture = p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status = p_wgpuInstanceWaitAny(
-        (WGPUInstance)instance,
-        1,
-        &waitInfo,
-        timeoutNS
-    );
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-        return 0;
-    }
-
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) return 0;
-    memcpy(dst, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-    return 1;
-}
-
-struct WGPUReadbackJob {
-    std::atomic<int> done;
-    std::atomic<int> ok;
-    std::atomic<int> status;
-    uint8_t* dst;
-    size_t size;
-    WGPUBuffer buffer;
-    size_t offset;
-};
-
-static void wgpuReadbackCallback(
-    WGPUMapAsyncStatus status,
-    WGPUStringView /*message*/,
-    void* userdata1,
-    void* /*userdata2*/
-) {
-    WGPUReadbackJob* job = (WGPUReadbackJob*)userdata1;
-    if (!job) return;
-    if (status != WGPUMapAsyncStatus_Success) {
-        job->ok.store(0);
-        job->status.store(2);
-        job->done.store(1);
-        return;
-    }
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange(job->buffer, job->offset, job->size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange(job->buffer, job->offset, job->size);
-    }
-    if (mapped && job->dst) {
-        memcpy(job->dst, mapped, job->size);
-        job->ok.store(1);
-        job->status.store(1);
-    } else {
-        job->ok.store(0);
-        job->status.store(3);
-    }
-    p_wgpuBufferUnmap(job->buffer);
-    job->done.store(1);
+    return electrobun::wgpu::readSyncInto(readbackApi(), instance, buffer, offset, size, timeoutNS, dst);
 }
 
 ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginShim(
@@ -10281,223 +9703,172 @@ ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginShim(
     uint64_t size,
     void* dst
 ) {
-    if (!ensureWgpuSymbols()) return nullptr;
-    if (!buffer || !dst || size == 0) return nullptr;
+    return electrobun::wgpu::beginReadback(readbackApi(), buffer, offset, size, dst);
+}
 
-    WGPUReadbackJob* job = (WGPUReadbackJob*)malloc(sizeof(WGPUReadbackJob));
-    if (!job) return nullptr;
-    job->done.store(0);
-    job->ok.store(0);
-    job->status.store(0);
-    job->dst = (uint8_t*)dst;
-    job->size = (size_t)size;
-    job->buffer = (WGPUBuffer)buffer;
-    job->offset = (size_t)offset;
+ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginCopyShim(void* buffer, uint64_t offset, uint64_t size) {
+    return electrobun::wgpu::beginReadbackCopy(readbackApi(), buffer, offset, size);
+}
 
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = wgpuReadbackCallback;
-    mapInfo.userdata1 = job;
-    mapInfo.userdata2 = nullptr;
-
-    p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    return job;
+ELECTROBUN_EXPORT int32_t wgpuBufferReadbackCopyShim(void* jobPtr, void* dst, uint64_t capacity) {
+    return electrobun::wgpu::copyReadback(jobPtr, dst, capacity);
 }
 
 ELECTROBUN_EXPORT int32_t wgpuBufferReadbackStatusShim(void* jobPtr) {
-    if (!jobPtr) return 2;
-    WGPUReadbackJob* job = (WGPUReadbackJob*)jobPtr;
-    if (job->done.load() == 0) return 0;
-    return job->status.load();
+    return electrobun::wgpu::readbackStatus(jobPtr);
 }
 
 ELECTROBUN_EXPORT void wgpuBufferReadbackFreeShim(void* jobPtr) {
-    if (!jobPtr) return;
-    WGPUReadbackJob* job = (WGPUReadbackJob*)jobPtr;
-    free(job);
+    electrobun::wgpu::freeReadback(jobPtr);
+}
+
+// The event loop keeps the view and XID through SurfaceRelease. Dawn can
+// still use the presentation connection after this session is gone.
+struct LinuxCube {
+    std::shared_ptr<WGPUViewImpl> view;
+    Display* display = nullptr;
+    Window window = 0;
+    std::unique_ptr<cube::Session, decltype(&cube::stop)> session{nullptr, cube::stop};
+    GSource* timer = nullptr;
+
+    explicit LinuxCube(const std::shared_ptr<WGPUViewImpl>& owner) : view(owner) {
+        ++view->cubeSessions;
+        if (auto host = view->container.lock()) ++host->cubeSessions;
+    }
+
+    ~LinuxCube() {
+        session.reset();
+        if (--view->cubeSessions == 0 && view->pendingSurfaceDestroy) view->destroyDrawingSurface();
+        if (auto host = view->container.lock()) {
+            if (--host->cubeSessions == 0 && host->pendingWindowDestroy) {
+                host->pendingWindowDestroy = false;
+                gtk_widget_destroy(host->window);
+                g_object_unref(host->window);
+            }
+        }
+    }
+};
+static std::shared_ptr<LinuxCube> activeCube;
+
+void stopWgpuTestForWindow(Window window) {
+    if (!activeCube || (window && activeCube->window != window)) return;
+    // Unpublish before teardown. A reentrant tick retains its own session
+    // until it returns, and can never cancel a replacement's timer.
+    auto retired = std::move(activeCube);
+    if (retired->timer) {
+        g_source_destroy(retired->timer);
+        g_source_unref(retired->timer);
+        retired->timer = nullptr;
+    }
+}
+
+static void stopWgpuTestForView(WGPUViewImpl* view) {
+    if (activeCube && activeCube->view.get() == view) stopWgpuTestForWindow(0);
+}
+
+static void onGpuTestSurfaceUnrealize(GtkWidget* widget, gpointer) {
+    if (activeCube && activeCube->view->viewWidget == widget) stopWgpuTestForWindow(0);
+}
+
+static bool cubeViewIsCurrent(const std::shared_ptr<WGPUViewImpl>& view) {
+    return view && !g_eventLoopStopping.load() && !g_shutdownComplete.load() &&
+           !view->isRemoved && uiViewById(view->webviewId) == view.get();
+}
+
+static bool tickLinuxCube(LinuxCube& test) {
+    XWindowAttributes attrs = {};
+    if (!x11GetWindowAttributesSafe(test.display, test.window, &attrs)) {
+        // A foreign X11 client can destroy the drawable independently.
+        retireWGPUView(test.view);
+        return false;
+    }
+    if (attrs.map_state != IsViewable) return cube::tick(test.session.get(), {});
+
+    cube::Frame frame{static_cast<uint32_t>(std::max(1, attrs.width)),
+                      static_cast<uint32_t>(std::max(1, attrs.height)), 0.5f, 0.5f, 0.0f};
+    Window root, child;
+    int rootX, rootY, winX, winY;
+    unsigned int mask;
+    if (XQueryPointer(test.display, test.window, &root, &child, &rootX, &rootY, &winX, &winY, &mask)) {
+        frame.mouseX = std::clamp(static_cast<float>(winX) / frame.width, 0.0f, 1.0f);
+        frame.mouseY = std::clamp(static_cast<float>(winY) / frame.height, 0.0f, 1.0f);
+        frame.mouseDown = (mask & Button1Mask) ? 1.0f : 0.0f;
+    }
+    return cube::tick(test.session.get(), frame);
+}
+
+static gboolean gpuTestTimerProc(gpointer) {
+    auto test = activeCube;
+    if (!test || test->timer != g_main_current_source()) return G_SOURCE_REMOVE;
+    bool keep = cubeViewIsCurrent(test->view) && tickLinuxCube(*test);
+    if (test != activeCube) return G_SOURCE_REMOVE;
+    if (keep) return G_SOURCE_CONTINUE;
+    stopWgpuTestForWindow(0);
+    return G_SOURCE_REMOVE;
 }
 
 ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
-    if (!abstractView) return;
-    if (!ensureWgpuTestSymbols()) return;
-
-    runOnMainThreadSyncVoid([&]() {
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>((AbstractView*)abstractView);
-        if (!view) {
-            wgpu_log("run test called with non-WGPU view");
-            return;
-        }
-
-        Display* display = nullptr;
-        Window window = 0;
-        if (view->xDisplay && view->xWindow) {
-            display = view->xDisplay;
-            window = view->xWindow;
-        } else if (view->viewWidget) {
-            GdkWindow* gdkWindow = gtk_widget_get_window(view->viewWidget);
-            if (gdkWindow) {
-                display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
-                window = GDK_WINDOW_XID(gdkWindow);
-            }
-        }
-
-        if (!display || !window) {
+    if (g_eventLoopStopping.load() || g_shutdownComplete.load()) return;
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired()) return;
+    runOnMainThreadSyncVoid([owner]() {
+        auto view = owner.lock();
+        if (!cubeViewIsCurrent(view)) return;
+        auto test = std::make_shared<LinuxCube>(view);
+        XWindowAttributes attrs = {};
+        if (!view->resolveX11DrawingSurface(test->display, test->window) ||
+            !x11GetWindowAttributesSafe(test->display, test->window, &attrs)) {
             wgpu_log("failed to resolve native window for test");
-            return;
-        }
-
-        stopWgpuTestForWindow(0);
-        g_gpuTest = GPUTestState{};
-        g_gpuTest.display = display;
-        g_gpuTest.window = window;
-        g_gpuTest.view = view;
-        g_gpuTest.useAlt = false;
-
-        if (!g_gpuTest.instance) {
-            g_gpuTest.instance = p_wgpuCreateInstance(nullptr);
-        }
-        if (!g_gpuTest.instance) {
-            wgpu_log("failed to create WGPU instance");
             return;
         }
 
         WGPUSurfaceSourceXlibWindow xlibSource = {};
         xlibSource.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
-        xlibSource.display = display;
-        xlibSource.window = static_cast<uint64_t>(window);
-
+        xlibSource.display = view->presentationDisplay(test->display);
+        if (!xlibSource.display) return;
+        xlibSource.window = static_cast<uint64_t>(test->window);
         WGPUSurfaceDescriptor surfaceDesc = {};
-        surfaceDesc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&xlibSource);
-        g_gpuTest.surface = (WGPUSurface)p_wgpuInstanceCreateSurface(g_gpuTest.instance, &surfaceDesc);
-        if (!g_gpuTest.surface) {
-            wgpu_log("failed to create surface");
+        surfaceDesc.nextInChain = &xlibSource.chain;
+
+        stopWgpuTestForWindow(0);
+        if (activeCube || !cubeViewIsCurrent(view)) return;
+        activeCube = test;
+        test->session.reset(cube::start(lookupWgpuSymbol, surfaceDesc, /*preferOpaque=*/true));
+        if (activeCube != test) return;
+        if (!test->session || !cubeViewIsCurrent(view)) {
+            stopWgpuTestForWindow(0);
             return;
         }
 
-        WGPURequestAdapterOptions opts = {};
-        opts.compatibleSurface = g_gpuTest.surface;
-        WGPURequestAdapterCallbackInfo cbInfo = {};
-        cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        cbInfo.callback = gpuTestRequestAdapterCallback;
-        cbInfo.userdata1 = &g_gpuTest;
-        p_wgpuInstanceRequestAdapter(g_gpuTest.instance, &opts, cbInfo);
+        test->timer = g_timeout_source_new(16);
+        g_source_set_ready_time(test->timer, 0); // consume ready requests on the next dispatch
+        g_source_set_callback(test->timer, gpuTestTimerProc, nullptr, nullptr);
+        if (!g_source_attach(test->timer, nullptr)) stopWgpuTestForWindow(0);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuToggleGPUTestShader(void* abstractView) {
-    if (!abstractView) return;
-    if (!ensureWgpuTestSymbols()) return;
-
-    runOnMainThreadSyncVoid([abstractView]() {
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>((AbstractView*)abstractView);
-        if (!view || !g_gpuTest.view) return;
-        if (g_gpuTest.view == view) {
-            g_gpuTest.useAlt = !g_gpuTest.useAlt;
+    if (g_eventLoopStopping.load() || g_shutdownComplete.load()) return;
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired()) return;
+    runOnMainThreadSyncVoid([owner]() {
+        auto view = owner.lock();
+        auto test = activeCube;
+        if (test && test->view == view && test->session && cubeViewIsCurrent(view)) {
+            cube::toggle(test->session.get());
         }
     });
 }
 
 ELECTROBUN_EXPORT void wgpuCreateAdapterDeviceMainThread(void* instancePtr, void* surfacePtr, void* outAdapterDevice) {
-    if (!ensureWgpuTestSymbols()) return;
-    runOnMainThreadSyncVoid([&]() {
-        WGPUInstance instance = (WGPUInstance)instancePtr;
-        WGPUSurface surface = (WGPUSurface)surfacePtr;
-        if (!instance) return;
-
-        struct AdapterRequestCtx {
-            std::mutex* mutex;
-            std::condition_variable* cv;
-            bool* done;
-            WGPUAdapter* adapter;
-        };
-        struct DeviceRequestCtx {
-            std::mutex* mutex;
-            std::condition_variable* cv;
-            bool* done;
-            WGPUDevice* device;
-        };
-
-        WGPUAdapter adapter = nullptr;
-        WGPUDevice device = nullptr;
-
-        std::mutex adapterMutex;
-        std::condition_variable adapterCv;
-        bool adapterDone = false;
-
-        WGPURequestAdapterOptions opts = {};
-        // Only set compatibleSurface if we have a valid surface (for rendering)
-        // For compute-only operations, surface can be null
-        if (surface) {
-            opts.compatibleSurface = surface;
-        }
-        WGPURequestAdapterCallbackInfo adapterInfo = {};
-        adapterInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        adapterInfo.callback = [](WGPURequestAdapterStatus status, WGPUAdapter cbAdapter, WGPUStringView /*message*/, void* userdata1, void* /*userdata2*/) {
-            AdapterRequestCtx* ctx = (AdapterRequestCtx*)userdata1;
-            {
-                std::lock_guard<std::mutex> lock(*ctx->mutex);
-                if (status == WGPURequestAdapterStatus_Success) {
-                    *ctx->adapter = cbAdapter;
-                }
-                *ctx->done = true;
-            }
-            ctx->cv->notify_one();
-        };
-        AdapterRequestCtx adapterCtx = {&adapterMutex, &adapterCv, &adapterDone, &adapter};
-        adapterInfo.userdata1 = &adapterCtx;
-        p_wgpuInstanceRequestAdapter(instance, &opts, adapterInfo);
-
-        {
-            std::unique_lock<std::mutex> lock(adapterMutex);
-            adapterCv.wait(lock, [&]() { return adapterDone; });
-        }
-        if (!adapter) {
-            return;
-        }
-
-        std::mutex deviceMutex;
-        std::condition_variable deviceCv;
-        bool deviceDone = false;
-
-        WGPURequestDeviceCallbackInfo deviceInfo = {};
-        deviceInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        deviceInfo.callback = [](WGPURequestDeviceStatus status, WGPUDevice cbDevice, WGPUStringView /*message*/, void* userdata1, void* /*userdata2*/) {
-            DeviceRequestCtx* ctx = (DeviceRequestCtx*)userdata1;
-            {
-                std::lock_guard<std::mutex> lock(*ctx->mutex);
-                if (status == WGPURequestDeviceStatus_Success) {
-                    *ctx->device = cbDevice;
-                }
-                *ctx->done = true;
-            }
-            ctx->cv->notify_one();
-        };
-        DeviceRequestCtx deviceCtx = {&deviceMutex, &deviceCv, &deviceDone, &device};
-        deviceInfo.userdata1 = &deviceCtx;
-
-        WGPUDeviceDescriptor deviceDesc = {};
-        deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-        deviceDesc.uncapturedErrorCallbackInfo.userdata1 = &deviceCtx;
-        p_wgpuAdapterRequestDevice(adapter, &deviceDesc, deviceInfo);
-
-        {
-            std::unique_lock<std::mutex> lock(deviceMutex);
-            deviceCv.wait(lock, [&]() { return deviceDone; });
-        }
-
-        if (outAdapterDevice) {
-            uint64_t* out = (uint64_t*)outAdapterDevice;
-            out[0] = (uint64_t)adapter;
-            out[1] = (uint64_t)device;
-        }
-    });
+    auto dispatch = [](electrobun::wgpu::Task task, void* context) {
+        if (g_eventLoopStopping.load()) return;
+        dispatch_sync_main_void([task, context]() {
+            if (!g_eventLoopStopping.load()) task(context);
+        });
+    };
+    electrobun::wgpu::createAdapterDevice(lookupWgpuSymbol, dispatch, instancePtr, surfacePtr,
+                                          outAdapterDevice, wgpuUncapturedError);
 }
 
 ELECTROBUN_EXPORT void loadHTMLInWebView(AbstractView* abstractView, const char* htmlString) {
@@ -10539,31 +9910,26 @@ ELECTROBUN_EXPORT void webviewReload(AbstractView* abstractView) {
 
 ELECTROBUN_EXPORT void webviewRemove(AbstractView* abstractView) {
     if (abstractView) {
-        // Get the webview ID before scheduling async removal
-        uint32_t webviewId = abstractView->webviewId;
-        {
-            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
-            g_allowedProtocols.erase(webviewId);
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-            g_webviewViewsRoot.erase(webviewId);
-        }
-        
-        // Find the shared_ptr for this view to keep it alive during async removal
+        // A parent close can retire this handle before the FFI reaches us.
+        // Compare addresses only. The raw pointer carries no generation ID.
         std::shared_ptr<AbstractView> viewPtr;
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            auto it = g_webviewMap.find(webviewId);
-            if (it != g_webviewMap.end() && it->second.get() == abstractView) {
-                viewPtr = it->second;
-            } else {
-                return;
-            }
+            auto it = std::find_if(g_webviewMap.begin(), g_webviewMap.end(),
+                [abstractView](const auto& item) { return item.second.get() == abstractView; });
+            if (it == g_webviewMap.end() || it->second->removalRequested) return;
+            viewPtr = it->second;
+            viewPtr->removalRequested = true;
+            retireBrowserMetadataLocked(viewPtr.get());
         }
 
         // Retire focus delivery now, before the asynchronous GTK removal.
-        if (auto* page = dynamic_cast<WebKitWebViewImpl*>(viewPtr.get())) page->focusRetired.store(true);
+        if (auto* page = dynamic_cast<WebKitWebViewImpl*>(viewPtr.get())) {
+            page->focusRetired.store(true);
+            page->output.retire();
+        } else if (auto* cef = dynamic_cast<CEFWebViewImpl*>(viewPtr.get())) {
+            if (cef->client) cef->client->output.retire();
+        }
         g_pendingResizeQueue.remove(viewPtr.get());
 
         // Use g_idle_add to remove the webview asynchronously on the main thread
@@ -10662,18 +10028,9 @@ void updateActiveWebviewForMousePosition(uint32_t windowId, int mouseX, int mous
 }
 
 ELECTROBUN_EXPORT void resizeWebview(AbstractView* abstractView, double x, double y, double width, double height, const char* masksJson) {
-    if (!abstractView) {
-        return;
-    }
-    
-    if (abstractView->isRemoved) {
-        return;
-    }
-
-    LogicalRect frame = {x, y, width, height};
-    abstractView->storePendingResize(frame, masksJson);
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    if (!abstractView) return;
+    const LogicalRect frame = {x, y, width, height};
+    queueResize(abstractView, frame, masksJson);
 }
 
 ELECTROBUN_EXPORT void evaluateJavaScriptWithNoCompletion(AbstractView* abstractView, const char* js) {
@@ -10722,6 +10079,191 @@ ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool ena
     (void)enabled;
     // This option intentionally targets macOS WKWebView, not WebKitGTK or CEF.
     return false;
+}
+
+// Neither GTK's permission/script messages nor the CEF browser-side bridge
+// bind the sender to a particular committed document across same-URL reloads.
+// Never infer that identity from the active URL or retain partial callbacks.
+using PolicyCurrentDocument = uint64_t (*)(uint32_t, const char*, bool);
+using PolicyGrant = uint32_t (*)(uint32_t, uint64_t, const char*, bool, const char*);
+using PolicyRequest = uint32_t (*)(uint32_t, uint64_t, const char*, bool, uint64_t, const char*, const char*);
+
+ELECTROBUN_EXPORT uint32_t installWebviewPolicy(
+    uint32_t, const char*, uint32_t, PolicyCurrentDocument, PolicyGrant, PolicyRequest) {
+    return 1; // unavailable
+}
+
+ELECTROBUN_EXPORT uint32_t replyWebviewRequest(
+    uint32_t, uint64_t, uint64_t, bool, const char*) {
+    return 1;
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeInstallWebviewResources(
+    uint32_t id, const char* origin, EBResourceOpen open, EBResourceRead read, EBResourceClose close) {
+    if (!origin || !open || !read || !close) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=, source = std::string(origin)]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it != g_webviewMap.end()) owner = it->second;
+        }
+        if (!owner || owner->isRemoved) return 6;
+        // WebKitURISchemeRequest identifies only the page, not the initiating
+        // frame/document or whether this is a top-level navigation.
+        auto* view = dynamic_cast<CEFWebViewImpl*>(owner.get());
+        if (!view) return 1;
+        if (!view->client) return 6;
+        if (!view->isSandboxed || !view->resourceBootstrap ||
+            !view->electrobunPreloadScript.empty() || !view->customPreloadScript.empty()) return 2;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
+            auto root = g_webviewViewsRoot.find(id);
+            if (root != g_webviewViewsRoot.end() && !root->second.empty()) return 2;
+        }
+        return view->client->resources.install(id, source.c_str(), open, read, close);
+    });
+}
+
+static uint32_t withDownloadView(uint32_t id, const std::function<uint32_t(WebKitWebView*)>& perform) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it != g_webviewMap.end()) owner = it->second;
+        }
+        if (!owner || owner->isRemoved) return 6;
+        auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get());
+        if (!view) return 1; // CEF
+        if (!view->webview || view->focusRetired.load()) return 6;
+        return perform(WEBKIT_WEB_VIEW(view->webview));
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewDownloads(uint32_t view, DownloadObserver observer) {
+    return withDownloadView(view, [observer](WebKitWebView* page) {
+        return WebKitDownloads::install(page, observer);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t controlWebviewDownload(
+    uint32_t view, uint32_t id, uint32_t action, const char* destination) {
+    std::string path = destination ? destination : "";
+    const bool hasPath = destination != nullptr;
+    return withDownloadView(view, [=](WebKitWebView* page) {
+        return WebKitDownloads::control(page, id, action, hasPath ? path.c_str() : nullptr);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
+    AbstractView* raw, const char* rules, DecideNavigationCallback guard) {
+    if (!raw) return 6;
+    if (!guard || !rules) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            for (const auto& entry : g_webviewMap) {
+                if (entry.second.get() == raw) { owner = entry.second; break; }
+            }
+        }
+        if (!owner || owner->isRemoved) return 6;
+        // CEF's resource redirect notification cannot veto every hop.
+        auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get());
+        if (!view) return 1;
+        if (!view->webview || view->focusRetired.load()) return 6;
+        const auto status = view->navigationGuard.install(
+            WEBKIT_WEB_VIEW(view->webview), view->isSandboxed, guard);
+        if (status == 0) view->setNavigationRulesFromJSON(rules);
+        return status;
+    });
+}
+
+static uint32_t withOutputView(uint32_t id,
+    const std::function<uint32_t(WebKitWebViewImpl*, CEFWebViewImpl*, int, int)>& perform) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it == g_webviewMap.end() || !it->second || it->second->isRemoved ||
+                it->second->removalRequested) return 6;
+            owner = it->second;
+        }
+        if (auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get())) {
+            if (!view->webview || view->focusRetired.load()) return 6;
+            return perform(view, nullptr, 0, 0);
+        }
+        auto* cef = dynamic_cast<CEFWebViewImpl*>(owner.get());
+        if (!cef || cef->parentTransparent || !cef->client) return 1;
+        if (auto status = cef->client->output.available(cef->browser)) return status;
+        // A hidden child cannot be captured. Check before the host offers
+        // output, when obtaining its document and again after any prompt.
+        auto* display = cef->parentXDisplay;
+        const auto host = cef->browser->GetHost();
+        if (!display || !host) return 1;
+        const auto window = host->GetWindowHandle();
+        if (!window) return 1;
+        WakeBufferedX11Input wake{display};
+        XWindowAttributes bounds{};
+        if (!XGetWindowAttributes(display, window, &bounds) || bounds.map_state != IsViewable) return 1;
+        return perform(nullptr, cef, bounds.width, bounds.height);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id, uint32_t* flags) {
+    if (!flags) return 5;
+    *flags = 0;
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl*, int, int) -> uint32_t {
+        if (view) return view->output.queryCapabilities(WEBKIT_WEB_VIEW(view->webview), flags);
+        *flags = CefWebviewOutput::capabilities;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t id, uint64_t* document) {
+    if (!document) return 5;
+    *document = 0;
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef, int, int) {
+        return view ? view->output.document(WEBKIT_WEB_VIEW(view->webview), document)
+                    : cef->client->output.document(cef->browser, document);
+    });
+}
+
+static uint32_t startViewOutput(uint32_t id, uint64_t document, uint32_t kind,
+    const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef, int width, int height) -> uint32_t {
+        if (view) return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done, document);
+        return cef->client->output.start(cef->browser, kind, settings, token, done, document,
+                                         width, height);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
+    uint32_t id, uint32_t kind, const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    return startViewOutput(id, 0, kind, settings, token, done);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutputForDocument(
+    uint32_t id, uint64_t document, uint32_t kind, const EBPageSettings* settings,
+    uint64_t token, EBWebviewOutputDone done) {
+    if (!document) return 5;
+    return startViewOutput(id, document, kind, settings, token, done);
+}
+
+ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
+    WebKitOutput::cancel(token);
+    CefWebviewOutput::cancel(token);
 }
 
 ELECTROBUN_EXPORT void setWebviewNavigationRules(AbstractView* abstractView, const char* rulesJson) {
@@ -10866,7 +10408,7 @@ static gboolean onWindowDragButtonRelease(GtkWidget* widget, GdkEventButton* eve
 
 ELECTROBUN_EXPORT void startWindowMove(void *window) {
   dispatch_sync_main_void([&]() {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
       // CEF is always forced to X11 mode (--ozone-platform=x11 / --use-x11),
       // so _NET_WM_MOVERESIZE works even on Wayland via XWayland.
       X11Window *x11win = static_cast<X11Window *>(window);
@@ -11181,6 +10723,28 @@ void showNotification(const char* title, const char* body, const char* subtitle,
     }
 }
 
+static LinuxSaveAs saveAsDialogs([](void* raw, uint32_t id, GtkWindow** owner) -> uint32_t {
+    if (g_eventLoopStopping.load()) return LinuxSaveAs::closed;
+    const auto window = ManagedLinuxWindow::lookup(raw, id);
+    // CEF uses a raw X11 owner. GtkFileChooserNative requires a GtkWindow
+    // transient parent, so never open an unowned modal on that backend.
+    if (window.x11) return LinuxSaveAs::unavailable;
+    if (!window.gtk) return LinuxSaveAs::invalidHandle;
+    *owner = window.gtk;
+    return LinuxSaveAs::ok;
+});
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSaveAs(
+    void* window, uint32_t windowId, const char* folder, const char* filename,
+    const char* extensions, uint64_t token, LinuxSaveAs::Done done) {
+    if (g_eventLoopStopping.load()) return LinuxSaveAs::closed;
+    return saveAsDialogs.start(window, windowId, folder, filename, extensions, token, done);
+}
+
+ELECTROBUN_EXPORT void electrobunNativeCancelSaveAs(uint64_t token) {
+    saveAsDialogs.cancel(token);
+}
+
 ELECTROBUN_EXPORT const char* openFileDialog(const char* startingFolder, const char* allowedFileTypes, int canChooseFiles, int canChooseDirectories, int allowsMultipleSelection) {
     // This function needs to run on the main thread
     return dispatch_sync_main([&]() -> const char* {
@@ -11359,6 +10923,25 @@ ELECTROBUN_EXPORT int showMessageBox(const char *type,
 // Clipboard API
 // ============================================================================
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeWriteClipboard(
+    const char* text, const char* html, const uint8_t* png, uint32_t length,
+    const char* const* paths, uint32_t count) {
+    if (g_eventLoopStopping.load() || g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 1;
+        return clipboard_formats::write(text, html, png, length, paths, count);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeReadClipboard(
+    uint32_t format, void* context, clipboard_formats::Emit emit) {
+    if (g_eventLoopStopping.load() || g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 1;
+        return clipboard_formats::read(format, context, emit);
+    });
+}
+
 // clipboardReadText - Read text from the system clipboard
 // Returns: UTF-8 string (caller must free) or NULL if no text available
 ELECTROBUN_EXPORT const char* clipboardReadText() {
@@ -11476,34 +11059,43 @@ ELECTROBUN_EXPORT void clipboardClear() {
 // clipboardAvailableFormats - Get available formats in clipboard
 // Returns: comma-separated list of formats (caller must free)
 ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {
-    return dispatch_sync_main([&]() -> const char* {
-        GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-        std::vector<std::string> formats;
-
-        // Check for text
-        if (gtk_clipboard_wait_is_text_available(clipboard)) {
-            formats.push_back("text");
-        }
-
-        // Check for image
-        if (gtk_clipboard_wait_is_image_available(clipboard)) {
-            formats.push_back("image");
-        }
-
-        // Check for URIs (files)
-        if (gtk_clipboard_wait_is_uris_available(clipboard)) {
-            formats.push_back("files");
-        }
-
-        // Join formats with comma
-        std::string result;
-        for (size_t i = 0; i < formats.size(); i++) {
-            if (i > 0) result += ",";
-            result += formats[i];
-        }
-
-        return strdup(result.c_str());
+    return dispatch_sync_main([]() -> const char* {
+        return strdup(clipboard_formats::availableFormats().c_str());
     });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageDecode(
+    const uint8_t* encoded, uint32_t length, uint32_t maxEdge, void* context, images::Emit emit) {
+    return images::decode(encoded, length, maxEdge, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageEncode(
+    const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t format, uint32_t quality,
+    void* context, images::Emit emit) {
+    return images::encode(rgba, width, height, format, quality, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetTrayImage(
+    void* raw, const uint8_t* rgba, uint32_t width, uint32_t height,
+    uint32_t scale, uint32_t isTemplate) {
+#ifdef NO_APPINDICATOR
+    return 1;
+#else
+    if (!raw) return 6;
+    if (!scale || scale > 16000 || isTemplate > 1) return 5;
+    if (g_eventLoopStopping.load() || g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    images::TrayImage staged;
+    if (auto status = staged.stage(rgba, width, height)) return status;
+    return dispatch_sync_main([&]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 1;
+        for (const auto& [id, tray] : g_trays) {
+            if (tray.get() != raw) continue;
+            if (!tray->indicator) return 1;
+            return tray->nativeImage.replace(tray->indicator, staged) ? 0 : 4;
+        }
+        return 6;
+    });
+#endif
 }
 
 // NOTE: Removed deferred tray creation code - now creating TrayItem synchronously
@@ -11561,6 +11153,26 @@ ELECTROBUN_EXPORT void setTrayImage(void* statusItem, const char* image) {
                 break;
             }
         }
+    });
+}
+
+// AppIndicator exposes a mutable menu, but the desktop panel owns the
+// activation gesture, tooltip, popup placement and icon geometry. Omit
+// those optional exports rather than reporting unobservable state.
+ELECTROBUN_EXPORT uint32_t electrobunUpdateTrayMenu(void* statusItem, const char* json) {
+    if (!statusItem) return 6;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        for (auto& entry : g_trays) {
+            if (entry.second.get() != statusItem) continue;
+            auto owner = entry.second;
+            return tray::replaceMenu(owner->indicator, owner->menu, json, [&](const auto& items) {
+                return createMenuFromParsedItems(items, owner->clickHandler, owner->trayId);
+            });
+        }
+        return 6;
     });
 }
 
@@ -11689,33 +11301,12 @@ void setJSUtils(void* getMimeType, void* getHTMLForWebviewSync) {
     fflush(stdout);
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" void setWebviewHTMLContent(uint32_t webviewId, const char* htmlContent) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    if (htmlContent) {
-        webviewHTMLContent[webviewId] = std::string(htmlContent);
-        printf("setWebviewHTMLContent: Set HTML for webview %u\n", webviewId);
-    } else {
-        webviewHTMLContent.erase(webviewId);
-        printf("setWebviewHTMLContent: Cleared HTML for webview %u\n", webviewId);
-    }
-    fflush(stdout);
+    webviewHTML.set(webviewId, htmlContent);
 }
 
-const char* getWebviewHTMLContent(uint32_t webviewId) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    auto it = webviewHTMLContent.find(webviewId);
-    if (it != webviewHTMLContent.end()) {
-        char* result = strdup(it->second.c_str());
-        printf("getWebviewHTMLContent: Retrieved HTML for webview %u\n", webviewId);
-        fflush(stdout);
-        return result;
-    } else {
-        printf("getWebviewHTMLContent: No HTML found for webview %u\n", webviewId);
-        fflush(stdout);
-        return nullptr;
-    }
+extern "C" const char* getWebviewHTMLContent(uint32_t webviewId) {
+    return webviewHTML.copyForFFI(webviewId);
 }
 
 // Forward declaration - stopEventLoop is defined after startEventLoop
@@ -11745,13 +11336,26 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         return;
     }
     g_shuttingDown.store(true);
+#ifndef NO_APPINDICATOR
+    images::TrayImage::shutdown();
+#endif
+    shortcutController.stop();
     notificationController.listen(nullptr);
     printf("[stopEventLoop] Initiating clean event loop exit\n");
 
     runOnMainThreadAsyncVoid([]() {
+        retireWGPUViews();
+        displayWake = nullptr;
+        displayObserver.stop();
+        appearanceObserver.stop();
+        WebKitOutput::stop();
+        CefWebviewOutput::stop();
+        powerObserver.stop();
+        saveAsDialogs.stop();
         notificationController.stop();
         wayland_screen_capture::shutdown();
         if (g_cefInitialized.load()) {
+            stopX11EventSources();
             beginCEFShutdownOnMainThread();
         } else {
             gtk_main_quit();
@@ -11773,6 +11377,9 @@ ELECTROBUN_EXPORT void waitForShutdownComplete(int timeoutMs) {
 }
 
 ELECTROBUN_EXPORT void forceExit(int code) {
+#ifndef NO_APPINDICATOR
+    images::TrayImage::shutdown();
+#endif
     _exit(code);
 }
 
@@ -11811,6 +11418,16 @@ static gboolean linux_signal_pipe_read(GIOChannel* source, GIOCondition conditio
     }
 
     return G_SOURCE_CONTINUE;
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
+    uint32_t operation, const char* service, const char* account,
+    uint8_t* data, uint32_t length, uint32_t* used) {
+    return secrets::run(isEventLoopThread(), operation, service, account, data, length, used);
+}
+
+ELECTROBUN_EXPORT void setWebviewLifecycleHandler(lifecycle::Handler handler) {
+    lifecycle::setHandler(handler);
 }
 
 ELECTROBUN_EXPORT void setQuitRequestedHandler(QuitRequestedHandler handler) {
@@ -11885,44 +11502,27 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
     }
     
     if (container) {
-        // Clean up all webviews in this container
-        for (auto& webview : container->abstractViews) {
-            if (webview) {
-                if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) page->focusRetired.store(true);
+        dispatch_sync_main_void([container]() {
+            removeWGPUViewsForContainer(container.get());
+            const auto browsers = container->abstractViews;
+            for (const auto& webview : browsers) {
+                if (!webview) continue;
+                if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
+                    page->focusRetired.store(true);
+                    page->output.retire();
+                    page->releasePartitionContextIfNeeded();
+                } else if (auto* cef = dynamic_cast<CEFWebViewImpl*>(webview.get())) {
+                    if (cef->client) cef->client->output.retire();
+                }
                 g_pendingResizeQueue.remove(webview.get());
             }
-        }
-
-        dispatch_sync_main_void([container]() {
-            for (auto& webview : container->abstractViews) {
-                if (auto* webKitView = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
-                    webKitView->releasePartitionContextIfNeeded();
-                }
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            for (const auto& webview : browsers) {
+                if (webview) unregisterBrowserViewLocked(webview.get());
             }
         });
-
-        {
-            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            for (auto& webview : container->abstractViews) {
-                if (webview && !dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    g_webviewMap.erase(webview->webviewId);
-                }
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-            for (auto& webview : container->abstractViews) {
-                if (webview && dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    auto it = g_wgpuViewMap.find(webview->webviewId);
-                    if (it != g_wgpuViewMap.end() &&
-                        it->second.get() == webview.get()) {
-                        g_wgpuViewMap.erase(it);
-                    }
-                }
-            }
-        }
     }
-    
+
     // Mark cleanup as complete
     {
         std::lock_guard<std::mutex> cleanup_lock(s_cleanupMutex);
@@ -11952,7 +11552,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
     
     dispatch_sync_main_void([&]() {
         // Check if it's a GTK window first
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             
             // Find the container for this window to get the windowId and callback.
@@ -11973,37 +11573,47 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 }
             }
             
+            if (containerRef && containerRef->pendingWindowDestroy) return;
+            windows::closing(GTK_WINDOW(gtkWindow));
             // Call the close callback before destroying the widget.
             if (closeCallback && windowId > 0) {
                 closeCallback(windowId);
             }
             
-            // gtk_widget_destroy fires the "destroy" signal synchronously.
-            // containerRef keeps the ContainerView alive so the signal handler's
-            // raw ContainerView* user_data is valid for the duration of the call.
+            if (containerRef) {
+                removeWGPUViewsForContainer(containerRef.get());
+                // Keep the toplevel's child XIDs valid through a reentrant
+                // close from Dawn. The final session finishes this close.
+                if (containerRef->cubeSessions) {
+                    g_object_ref(gtkWindow);
+                    containerRef->pendingWindowDestroy = true;
+                    return;
+                }
+            }
             gtk_widget_destroy(gtkWindow);
         } else {
             // It's an X11 window
             X11Window* x11win = static_cast<X11Window*>(window);
             
             // Validate the X11 window pointer and check if it's still in our maps
-            bool window_valid = false;
+            std::shared_ptr<X11Window> retained;
             uint32_t windowId = 0;
             {
                 std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
                 for (auto& [id, win] : g_x11_windows) {
                     if (win.get() == x11win && x11win->display && x11win->window) {
-                        window_valid = true;
+                        retained = win;
                         windowId = id;
                         break;
                     }
                 }
             }
             
-            if (window_valid) {
+            if (retained) {
+                retained->events.stop();
+                closingX11Window(*x11win);
                 // Store callback and window info before any cleanup
                 auto callback = x11win->closeCallback;
-                auto display = x11win->display;
                 auto x11_window = x11win->window;
                 
                 // Call the close callback BEFORE removing from maps.
@@ -12015,26 +11625,27 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 // close callback. Also cover native adapters and abnormal window
                 // teardown before destroying the X11 parent.
                 removeCEFViewsForParentWindow(x11_window);
-                removeWGPUViewsForParentWindow(x11_window);
+                retireWGPUViews(x11win->display, x11_window);
                 
                 // Remove the X11 window from global maps.
                 {
                     std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-                    for (auto it = g_x11_child_window_to_parent_id.begin(); it != g_x11_child_window_to_parent_id.end();) {
-                        if (it->second == windowId) {
-                            it = g_x11_child_window_to_parent_id.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
                     g_x11_window_to_id.erase(x11_window);
-                    g_x11_windows.erase(windowId);
+                    // The callback may already have reused the SDK id.
+                    auto current = g_x11_windows.find(windowId);
+                    if (current != g_x11_windows.end() && current->second == retained) {
+                        for (auto it = g_x11_child_window_to_parent_id.begin(); it != g_x11_child_window_to_parent_id.end();) {
+                            if (it->second == windowId) {
+                                it = g_x11_child_window_to_parent_id.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        g_x11_windows.erase(current);
+                    }
                 }
                 
-                XDestroyWindow(display, x11_window);
-                XFlush(display);
-
-                // Note: Don't close display here as it might be shared
+                retained->connection->retireParent(x11_window);
             }
         }
     });
@@ -12050,7 +11661,7 @@ ELECTROBUN_EXPORT void requestWindowClose(void* window) {
     if (!window || g_shuttingDown.load()) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             gtk_window_close(GTK_WINDOW(window));
             return;
         }
@@ -12076,7 +11687,7 @@ ELECTROBUN_EXPORT void minimizeWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_iconify(GTK_WINDOW(gtkWindow));
@@ -12095,7 +11706,7 @@ ELECTROBUN_EXPORT void restoreWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_deiconify(GTK_WINDOW(gtkWindow));
@@ -12165,7 +11776,7 @@ ELECTROBUN_EXPORT bool isWindowMinimized(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GdkWindow* gdkWindow = gtk_widget_get_window(gtkWindow);
@@ -12230,7 +11841,7 @@ ELECTROBUN_EXPORT void maximizeWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_maximize(GTK_WINDOW(gtkWindow));
@@ -12264,7 +11875,7 @@ ELECTROBUN_EXPORT void unmaximizeWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_unmaximize(GTK_WINDOW(gtkWindow));
@@ -12299,7 +11910,7 @@ ELECTROBUN_EXPORT bool isWindowMaximized(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 result = gtk_window_is_maximized(GTK_WINDOW(gtkWindow));
@@ -12338,7 +11949,7 @@ ELECTROBUN_EXPORT void setWindowFullScreen(void* window, bool fullScreen) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 if (fullScreen) {
@@ -12376,7 +11987,7 @@ ELECTROBUN_EXPORT bool isWindowFullScreen(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GdkWindow* gdkWindow = gtk_widget_get_window(gtkWindow);
@@ -12418,12 +12029,12 @@ ELECTROBUN_EXPORT void setWindowAlwaysOnTop(void* window, bool alwaysOnTop) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_set_keep_above(GTK_WINDOW(gtkWindow), alwaysOnTop ? TRUE : FALSE);
                 // Focus the window when setting always on top to ensure visibility
-                if (alwaysOnTop) {
+                if (alwaysOnTop && gtk_window_get_accept_focus(GTK_WINDOW(gtkWindow))) {
                     gtk_window_present(GTK_WINDOW(gtkWindow));
                 }
             }
@@ -12456,7 +12067,7 @@ ELECTROBUN_EXPORT bool isWindowAlwaysOnTop(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GdkWindow* gdkWindow = gtk_widget_get_window(gtkWindow);
@@ -12507,7 +12118,7 @@ ELECTROBUN_EXPORT void setWindowPosition(void* window, double x, double y) {
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_move(GTK_WINDOW(gtkWindow), (int)x, (int)y);
@@ -12549,7 +12160,7 @@ ELECTROBUN_EXPORT void centerWindow(void* window) {
         GdkRectangle workarea{};
         gdk_monitor_get_workarea(monitor, &workarea);
 
-        if (isCEFAvailable()) {
+        if (!usesGtkWindow(window)) {
             X11Window* x11win = static_cast<X11Window*>(window);
             if (!x11win || !x11win->display || !x11win->window) return;
             XWindowAttributes attributes{};
@@ -12586,11 +12197,78 @@ ELECTROBUN_EXPORT void getWindowButtonPosition(void* window, double* x, double* 
     if (y) *y = 0;
 }
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowContentLimits(
+        void* raw, uint32_t id, double minW, double minH, double maxW, double maxH) {
+    for (double n : {minW, minH, maxW, maxH})
+        if (!std::isfinite(n) || n < 0 || n > 1000000) return 5;
+    if ((maxW && minW > maxW) || (maxH && minH > maxH)) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    using windows::Limits;
+    const Limits limits{Limits::pixels(minW), Limits::pixels(minH),
+                        Limits::pixels(maxW), Limits::pixels(maxH)};
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            limits.apply(window.gtk);
+            return 0;
+        }
+        auto& x = window.x11;
+        if (!x) return 6;
+        if (limits.minWidth > 65535 || limits.minHeight > 65535) return 1;
+        auto policy = x->policy;
+        policy.limits = limits;
+        if (!policy.apply(x->display, x->window)) return 4;
+        x->policy = policy;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowResizable(void* raw, uint32_t id, bool enabled) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            gtk_window_set_resizable(window.gtk, enabled);
+            return 0;
+        }
+        auto& x = window.x11;
+        if (!x) return 6;
+        auto policy = x->policy;
+        policy.resizable = enabled;
+        if (!policy.apply(x->display, x->window)) return 4;
+        x->policy = policy;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowParent(
+        void* childPtr, uint32_t childId, void* parentPtr, uint32_t parentId, bool modal) {
+    if ((!parentPtr && (parentId || modal)) || (parentPtr && (!parentId || parentId == childId)))
+        return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto child = ManagedLinuxWindow::lookup(childPtr, childId);
+        auto parent = ManagedLinuxWindow::lookup(parentPtr, parentId);
+        if (child.gtk && (!parentPtr || parent.gtk)) {
+            windows::setParent(child.gtk, parent.gtk, modal);
+            return 0;
+        }
+        if (child.x11 && (!parentPtr || parent.x11)) {
+            return child.x11->policy.setParent(child.x11->display, child.x11->window,
+                                                parent.x11 ? parent.x11->window : None, modal);
+        }
+        return 6;
+    });
+}
+
 ELECTROBUN_EXPORT void setWindowSize(void* window, double width, double height) {
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_resize(GTK_WINDOW(gtkWindow), (int)width, (int)height);
@@ -12598,8 +12276,10 @@ ELECTROBUN_EXPORT void setWindowSize(void* window, double width, double height) 
         } else {
             X11Window* x11win = static_cast<X11Window*>(window);
             if (x11win && x11win->display && x11win->window) {
-                XResizeWindow(x11win->display, x11win->window, (unsigned int)width, (unsigned int)height);
-                x11win->requestSize(width, height);
+                int w = static_cast<int>(width), h = static_cast<int>(height);
+                x11win->policy.constrain(x11win->display, x11win->window, w, h);
+                XResizeWindow(x11win->display, x11win->window, w, h);
+                x11win->requestSize(w, h);
                 XFlush(x11win->display);
             }
         }
@@ -12610,7 +12290,7 @@ ELECTROBUN_EXPORT void setWindowFrame(void* window, double x, double y, double w
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_move(GTK_WINDOW(gtkWindow), (int)x, (int)y);
@@ -12619,9 +12299,11 @@ ELECTROBUN_EXPORT void setWindowFrame(void* window, double x, double y, double w
         } else {
             X11Window* x11win = static_cast<X11Window*>(window);
             if (x11win && x11win->display && x11win->window) {
-                XMoveResizeWindow(x11win->display, x11win->window, (int)x, (int)y, (unsigned int)width, (unsigned int)height);
+                int w = static_cast<int>(width), h = static_cast<int>(height);
+                x11win->policy.constrain(x11win->display, x11win->window, w, h);
+                XMoveResizeWindow(x11win->display, x11win->window, (int)x, (int)y, w, h);
                 x11win->requestPosition(x, y);
-                x11win->requestSize(width, height);
+                x11win->requestSize(w, h);
                 XFlush(x11win->display);
             }
         }
@@ -12638,7 +12320,7 @@ ELECTROBUN_EXPORT void getWindowFrame(void* window, double* outX, double* outY, 
     }
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gint wx, wy, ww, wh;
@@ -12716,7 +12398,7 @@ ELECTROBUN_EXPORT void getWindowContentSize(void* window, double* outWidth, doub
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             auto* widget = static_cast<GtkWidget*>(window);
             if (!GTK_IS_WINDOW(widget)) return;
             gint w = 0, h = 0;
@@ -12745,7 +12427,7 @@ ELECTROBUN_EXPORT void getWindowContentOrigin(void* window, double* outX, double
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (!GTK_IS_WINDOW(gtkWindow)) return;
 
@@ -12811,14 +12493,14 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
             std::string viewPath = normalizeViewsRelativePath(actualPath);
             
             // Try to load from ASAR archive first if available
-            if (g_asarArchive) {
+            if (auto* archive = g_asarArchive.load()) {
                 size_t fileSize = 0;
                 const uint8_t* fileData = nullptr;
                 
                 // Protect ASAR read operations with mutex
                 {
                     std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                    fileData = asar_read_file(g_asarArchive, 
+                    fileData = asar_read_file(archive,
                         ("views/" + viewPath).c_str(), &fileSize);
                 }
                 
@@ -12834,7 +12516,7 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
                         if (pixbuf) {
                             g_object_ref(pixbuf); // Keep a reference
                             
-                            if (GTK_IS_WIDGET(window)) {
+                            if (usesGtkWindow(window)) {
                                 gtk_window_set_icon(GTK_WINDOW(window), pixbuf);
                             } else {
                                 // Handle X11 window icon setting (moved to separate function)
@@ -12862,7 +12544,7 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
             actualPath = "Resources/app/views/" + viewPath;
         }
         
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GError* error = nullptr;
@@ -12904,300 +12586,26 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
  * =============================================================================
  */
 
-// Callback type for global shortcut triggers
-typedef void (*GlobalShortcutCallback)(const char* accelerator);
-static GlobalShortcutCallback g_globalShortcutCallback = nullptr;
+using GlobalShortcutCallback = electrobun::shortcuts::Controller::Callback;
 
-// Storage for registered shortcuts
-struct ShortcutInfo {
-    KeyCode keycode;
-    unsigned int modifiers;
-};
-static std::map<std::string, ShortcutInfo> g_globalShortcuts;
-static Display* g_shortcutDisplay = nullptr;
-static std::thread g_shortcutThread;
-static bool g_shortcutThreadRunning = false;
-
-// Helper to get X11 keysym from key string
-static KeySym getKeySym(const std::string& key) {
-    std::string lowerKey = key;
-    std::transform(lowerKey.begin(), lowerKey.end(), lowerKey.begin(), ::tolower);
-
-    // Letters
-    if (lowerKey.length() == 1 && lowerKey[0] >= 'a' && lowerKey[0] <= 'z') {
-        return XK_a + (lowerKey[0] - 'a');
-    }
-    // Numbers
-    if (lowerKey.length() == 1 && lowerKey[0] >= '0' && lowerKey[0] <= '9') {
-        return XK_0 + (lowerKey[0] - '0');
-    }
-    // Function keys (F1-F24)
-    if (lowerKey[0] == 'f' && lowerKey.length() >= 2) {
-        int fNum = std::stoi(lowerKey.substr(1));
-        if (fNum >= 1 && fNum <= 24) {
-            if (fNum <= 12) return XK_F1 + (fNum - 1);
-            else return XK_F13 + (fNum - 13);  // F13-F24
-        }
-    }
-    // Special keys
-    if (lowerKey == "space" || lowerKey == " ") return XK_space;
-    if (lowerKey == "return" || lowerKey == "enter") return XK_Return;
-    if (lowerKey == "tab") return XK_Tab;
-    if (lowerKey == "escape" || lowerKey == "esc") return XK_Escape;
-    if (lowerKey == "backspace") return XK_BackSpace;
-    if (lowerKey == "delete") return XK_Delete;
-    if (lowerKey == "insert") return XK_Insert;
-    if (lowerKey == "up") return XK_Up;
-    if (lowerKey == "down") return XK_Down;
-    if (lowerKey == "left") return XK_Left;
-    if (lowerKey == "right") return XK_Right;
-    if (lowerKey == "home") return XK_Home;
-    if (lowerKey == "end") return XK_End;
-    if (lowerKey == "pageup") return XK_Page_Up;
-    if (lowerKey == "pagedown") return XK_Page_Down;
-    if (lowerKey == "print") return XK_Print;
-    // Additional special keys
-    if (lowerKey == "scrolllock") return XK_Scroll_Lock;
-    if (lowerKey == "pause") return XK_Pause;
-    if (lowerKey == "break") return XK_Break;
-    if (lowerKey == "sysreq") return XK_Sys_Req;
-    if (lowerKey == "numlock") return XK_Num_Lock;
-    if (lowerKey == "capslock") return XK_Caps_Lock;
-    if (lowerKey == "menu") return XK_Menu;
-    if (lowerKey == "apps") return XK_Menu;  // Same as Menu
-    if (lowerKey == "printscreen") return XK_Print;
-    if (lowerKey == "cancel") return XK_Cancel;
-    // Media keys (may not be available on all systems)
-    if (lowerKey == "mediaselect") return XK_Select;  // Closest equivalent
-    if (lowerKey == "calculator") return 0x1008ff1d;  // XF86Calculator
-    if (lowerKey == "sleep") return 0x1008ff2f;  // XF86Sleep
-    // Symbols
-    if (lowerKey == "-") return XK_minus;
-    if (lowerKey == "=") return XK_equal;
-    if (lowerKey == "[") return XK_bracketleft;
-    if (lowerKey == "]") return XK_bracketright;
-    if (lowerKey == "\\") return XK_backslash;
-    if (lowerKey == ";") return XK_semicolon;
-    if (lowerKey == "'") return XK_apostrophe;
-    if (lowerKey == ",") return XK_comma;
-    if (lowerKey == ".") return XK_period;
-    if (lowerKey == "/") return XK_slash;
-    if (lowerKey == "`") return XK_grave;
-
-    return NoSymbol;
-}
-
-// Parse modifiers from accelerator string for X11 shortcuts using the
-// shared cross-platform parser. Returns X11 modifier mask.
-static unsigned int parseX11Modifiers(const std::string& accelerator, std::string& outKey) {
-    auto parts = electrobun::parseAccelerator(accelerator);
-    outKey = parts.key;
-
-    unsigned int modifiers = 0;
-    if (parts.commandOrControl || parts.command || parts.control) modifiers |= ControlMask;
-    if (parts.alt)                                                modifiers |= Mod1Mask;
-    if (parts.shift)                                              modifiers |= ShiftMask;
-    if (parts.super)                                              modifiers |= Mod4Mask;
-    return modifiers;
-}
-
-// X11 event loop for global shortcuts
-static void shortcutEventLoop() {
-    ensureXlibThreadSupport();
-    g_shortcutDisplay = XOpenDisplay(nullptr);
-    if (!g_shortcutDisplay) {
-        fprintf(stderr, "ERROR: Failed to open X11 display for shortcuts\n");
-        g_shortcutThreadRunning = false;
-        return;
-    }
-    
-    printf("GlobalShortcut: X11 display opened successfully for shortcuts\n");
-
-    Window root = DefaultRootWindow(g_shortcutDisplay);
-
-    while (g_shortcutThreadRunning) {
-        while (XPending(g_shortcutDisplay)) {
-            XEvent event;
-            XNextEvent(g_shortcutDisplay, &event);
-
-            if (event.type == KeyPress) {
-                KeyCode keycode = event.xkey.keycode;
-                unsigned int state = event.xkey.state & (ControlMask | ShiftMask | Mod1Mask | Mod4Mask);
-
-                // Find matching shortcut
-                for (const auto& pair : g_globalShortcuts) {
-                    if (pair.second.keycode == keycode && pair.second.modifiers == state) {
-                        if (g_globalShortcutCallback) {
-                            g_globalShortcutCallback(pair.first.c_str());
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        usleep(10000); // 10ms sleep
-    }
-
-    XCloseDisplay(g_shortcutDisplay);
-    g_shortcutDisplay = nullptr;
-}
-
-// Set the callback for global shortcut events
 ELECTROBUN_EXPORT void setGlobalShortcutCallback(GlobalShortcutCallback callback) {
-    printf("GlobalShortcut: Setting callback (callback=%p)\n", callback);
-    g_globalShortcutCallback = callback;
-
-    // Start the event loop thread if not running
-    if (!g_shortcutThreadRunning && callback) {
-        printf("GlobalShortcut: Starting event loop thread\n");
-        g_shortcutThreadRunning = true;
-        g_shortcutThread = std::thread(shortcutEventLoop);
-        // Wait for display to be opened
-        int attempts = 0;
-        while (!g_shortcutDisplay && g_shortcutThreadRunning && attempts < 100) {
-            usleep(10000);
-            attempts++;
-        }
-        if (g_shortcutDisplay) {
-            printf("GlobalShortcut: Event loop ready\n");
-        } else {
-            fprintf(stderr, "ERROR: GlobalShortcut event loop failed to initialize\n");
-        }
-    }
+    shortcutController.listen(callback);
 }
 
-// Register a global keyboard shortcut
 ELECTROBUN_EXPORT bool registerGlobalShortcut(const char* accelerator) {
-    printf("GlobalShortcut: registerGlobalShortcut called for '%s'\n", accelerator ? accelerator : "(null)");
-    
-    if (!accelerator) {
-        fprintf(stderr, "ERROR: Cannot register shortcut - accelerator is null\n");
-        return false;
-    }
-    
-    if (!g_shortcutDisplay) {
-        fprintf(stderr, "ERROR: Cannot register shortcut '%s' - display not ready (g_shortcutDisplay=%p)\n", 
-                accelerator, g_shortcutDisplay);
-        return false;
-    }
-
-    std::string accelStr(accelerator);
-
-    // Check if already registered
-    if (g_globalShortcuts.find(accelStr) != g_globalShortcuts.end()) {
-        fprintf(stderr, "GlobalShortcut already registered: %s\n", accelerator);
-        return false;
-    }
-
-    // Parse the accelerator
-    std::string key;
-    unsigned int modifiers = parseX11Modifiers(accelStr, key);
-    KeySym keysym = getKeySym(key);
-
-    if (keysym == NoSymbol) {
-        fprintf(stderr, "ERROR: Unknown key: %s\n", key.c_str());
-        return false;
-    }
-
-    KeyCode keycode = XKeysymToKeycode(g_shortcutDisplay, keysym);
-    if (keycode == 0) {
-        fprintf(stderr, "ERROR: Failed to get keycode for key: %s\n", key.c_str());
-        return false;
-    }
-
-    Window root = DefaultRootWindow(g_shortcutDisplay);
-
-    // Grab key with various modifier combinations (to handle NumLock, CapsLock, etc.)
-    unsigned int modifierVariants[] = {
-        modifiers,
-        modifiers | Mod2Mask,  // NumLock
-        modifiers | LockMask,  // CapsLock
-        modifiers | Mod2Mask | LockMask
-    };
-
-    // Just try to grab the key - if it fails, XGrabKey will generate an X11 error
-    // but won't crash the program. We'll optimistically assume success.
-    for (unsigned int mods : modifierVariants) {
-        XGrabKey(g_shortcutDisplay, keycode, mods, root, True, GrabModeAsync, GrabModeAsync);
-    }
-    XFlush(g_shortcutDisplay);
-
-    // Since we can't easily detect if XGrabKey failed without complex error handling,
-    // we'll assume success and let the user know if the shortcut doesn't work
-
-    ShortcutInfo info;
-    info.keycode = keycode;
-    info.modifiers = modifiers;
-    g_globalShortcuts[accelStr] = info;
-
-    printf("GlobalShortcut registered: %s (keycode: %d, modifiers: 0x%X)\n",
-           accelerator, keycode, modifiers);
-    return true;
+    return shortcutController.add(accelerator);
 }
 
-// Unregister a global keyboard shortcut
 ELECTROBUN_EXPORT bool unregisterGlobalShortcut(const char* accelerator) {
-    if (!accelerator || !g_shortcutDisplay) return false;
-
-    std::string accelStr(accelerator);
-    auto it = g_globalShortcuts.find(accelStr);
-    if (it != g_globalShortcuts.end()) {
-        Window root = DefaultRootWindow(g_shortcutDisplay);
-        KeyCode keycode = it->second.keycode;
-        unsigned int modifiers = it->second.modifiers;
-
-        // Ungrab with same modifier variants
-        unsigned int modifierVariants[] = {
-            modifiers,
-            modifiers | Mod2Mask,
-            modifiers | LockMask,
-            modifiers | Mod2Mask | LockMask
-        };
-
-        for (unsigned int mods : modifierVariants) {
-            XUngrabKey(g_shortcutDisplay, keycode, mods, root);
-        }
-        XFlush(g_shortcutDisplay);
-
-        g_globalShortcuts.erase(it);
-        printf("GlobalShortcut unregistered: %s\n", accelerator);
-        return true;
-    }
-
-    return false;
+    return shortcutController.remove(accelerator);
 }
 
-// Unregister all global keyboard shortcuts
 ELECTROBUN_EXPORT void unregisterAllGlobalShortcuts() {
-    if (!g_shortcutDisplay) return;
-
-    Window root = DefaultRootWindow(g_shortcutDisplay);
-
-    for (const auto& pair : g_globalShortcuts) {
-        KeyCode keycode = pair.second.keycode;
-        unsigned int modifiers = pair.second.modifiers;
-
-        unsigned int modifierVariants[] = {
-            modifiers,
-            modifiers | Mod2Mask,
-            modifiers | LockMask,
-            modifiers | Mod2Mask | LockMask
-        };
-
-        for (unsigned int mods : modifierVariants) {
-            XUngrabKey(g_shortcutDisplay, keycode, mods, root);
-        }
-    }
-    XFlush(g_shortcutDisplay);
-
-    g_globalShortcuts.clear();
-    printf("GlobalShortcut: Unregistered all shortcuts\n");
+    shortcutController.clear();
 }
 
-// Check if a shortcut is registered
 ELECTROBUN_EXPORT bool isGlobalShortcutRegistered(const char* accelerator) {
-    if (!accelerator) return false;
-    return g_globalShortcuts.find(std::string(accelerator)) != g_globalShortcuts.end();
+    return shortcutController.contains(accelerator);
 }
 
 /*
@@ -13206,117 +12614,78 @@ ELECTROBUN_EXPORT bool isGlobalShortcutRegistered(const char* accelerator) {
  * =============================================================================
  */
 
-// Get all displays as JSON array
 ELECTROBUN_EXPORT const char* getAllDisplays() {
     waitForGTKInit();
     return dispatch_sync_main([]() -> const char* {
-        GdkDisplay* display = gdk_display_get_default();
-        if (!display) {
-            return strdup("[]");
-        }
-
-        int numMonitors = gdk_display_get_n_monitors(display);
-        GdkMonitor* primaryMonitor = gdk_display_get_primary_monitor(display);
-
-        std::ostringstream result;
-        result << "[";
-
-        for (int i = 0; i < numMonitors; i++) {
-            GdkMonitor* monitor = gdk_display_get_monitor(display, i);
-            if (!monitor) continue;
-
-            if (i > 0) result << ",";
-
-            // Get geometry (full bounds)
-            GdkRectangle geometry;
-            gdk_monitor_get_geometry(monitor, &geometry);
-
-            // Get work area (excludes panels/taskbars)
-            GdkRectangle workarea;
-            gdk_monitor_get_workarea(monitor, &workarea);
-
-            // Get scale factor
-            int scaleFactor = gdk_monitor_get_scale_factor(monitor);
-
-            // Check if primary
-            bool isPrimary = (monitor == primaryMonitor);
-
-            // Use monitor index as ID (GdkMonitor doesn't have a persistent ID)
-            result << "{";
-            result << "\"id\":" << i << ",";
-            result << "\"bounds\":{";
-            result << "\"x\":" << geometry.x << ",";
-            result << "\"y\":" << geometry.y << ",";
-            result << "\"width\":" << geometry.width << ",";
-            result << "\"height\":" << geometry.height;
-            result << "},";
-            result << "\"workArea\":{";
-            result << "\"x\":" << workarea.x << ",";
-            result << "\"y\":" << workarea.y << ",";
-            result << "\"width\":" << workarea.width << ",";
-            result << "\"height\":" << workarea.height;
-            result << "},";
-            result << "\"scaleFactor\":" << scaleFactor << ",";
-            result << "\"isPrimary\":" << (isPrimary ? "true" : "false");
-            result << "}";
-        }
-
-        result << "]";
-        return strdup(result.str().c_str());
+        return strdup(screens::json(gdk_display_get_default()).c_str());
     });
 }
 
-// Get primary display as JSON
 ELECTROBUN_EXPORT const char* getPrimaryDisplay() {
     waitForGTKInit();
     return dispatch_sync_main([]() -> const char* {
-        GdkDisplay* display = gdk_display_get_default();
-        if (!display) {
-            return strdup("{}");
-        }
+        return strdup(screens::json(gdk_display_get_default(), true).c_str());
+    });
+}
 
-        GdkMonitor* monitor = gdk_display_get_primary_monitor(display);
-        if (!monitor) {
-            // Fallback to first monitor if no primary is set
-            if (gdk_display_get_n_monitors(display) > 0) {
-                monitor = gdk_display_get_monitor(display, 0);
-            }
-            if (!monitor) {
-                return strdup("{}");
-            }
-        }
+ELECTROBUN_EXPORT void freeDisplayJSON(const char* json) {
+    free(const_cast<char*>(json));
+}
 
-        // Get geometry (full bounds)
-        GdkRectangle geometry;
-        gdk_monitor_get_geometry(monitor, &geometry);
+ELECTROBUN_EXPORT uint32_t getPowerState(uint32_t* available, uint32_t* flags, uint32_t* percent) {
+    if (!available || !flags || !percent) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        return g_eventLoopStopping.load() ? 9 : powerObserver.get(available, flags, percent);
+    });
+}
 
-        // Get work area (excludes panels/taskbars)
-        GdkRectangle workarea;
-        gdk_monitor_get_workarea(monitor, &workarea);
+ELECTROBUN_EXPORT uint32_t setPowerEventHandler(power::Handler handler) {
+    if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return handler ? 1 : 0;
+    return dispatch_sync_main([handler]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+        return powerObserver.set(handler);
+    });
+}
 
-        // Get scale factor
-        int scaleFactor = gdk_monitor_get_scale_factor(monitor);
+ELECTROBUN_EXPORT uint32_t acquireSleepInhibitor(uint32_t kind, const char* reason, uint64_t* handle) {
+    if (g_eventLoopStopping.load()) return 9;
+    return power::acquire(kind, reason, handle);
+}
 
-        std::ostringstream result;
-        result << "{";
-        result << "\"id\":0,";
-        result << "\"bounds\":{";
-        result << "\"x\":" << geometry.x << ",";
-        result << "\"y\":" << geometry.y << ",";
-        result << "\"width\":" << geometry.width << ",";
-        result << "\"height\":" << geometry.height;
-        result << "},";
-        result << "\"workArea\":{";
-        result << "\"x\":" << workarea.x << ",";
-        result << "\"y\":" << workarea.y << ",";
-        result << "\"width\":" << workarea.width << ",";
-        result << "\"height\":" << workarea.height;
-        result << "},";
-        result << "\"scaleFactor\":" << scaleFactor << ",";
-        result << "\"isPrimary\":true";
-        result << "}";
+ELECTROBUN_EXPORT uint32_t releaseSleepInhibitor(uint64_t handle) {
+    return power::release(handle);
+}
 
-        return strdup(result.str().c_str());
+ELECTROBUN_EXPORT uint32_t getSystemAppearance(uint32_t* available, uint32_t* flags, uint32_t* accentRGBA) {
+    if (!available || !flags || !accentRGBA) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        return appearanceObserver.get(available, flags, accentRGBA);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t setSystemAppearanceChangeHandler(appearance::Handler handler) {
+    if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return handler ? 1 : 0;
+    return dispatch_sync_main([handler]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+        return appearanceObserver.set(handler);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(screens::Observer::Wake wake) {
+    if (g_eventLoopStopping.load()) return wake ? 9 : 0;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return wake ? 1 : 0;
+    return dispatch_sync_main([wake]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return wake ? 9 : 0;
+        const auto status = displayObserver.set(wake ? deliverDisplayChange : nullptr);
+        if (!status) displayWake = wake;
+        return status;
     });
 }
 
@@ -13571,6 +12940,12 @@ ELECTROBUN_EXPORT uint64_t getMouseButtons() {
 // Store for partition-specific data managers (for cookie access)
 static std::map<std::string, WebKitWebsiteDataManager*> g_partitionDataManagers;
 
+ELECTROBUN_EXPORT uint32_t installSessionNetwork(
+    const char* partition, const char* proxy, const ElectrobunNetworkRule* rules,
+    uint32_t count, uint32_t, ElectrobunNetworkHit) {
+    return sessionNetwork.install(partition, proxy, rules, count);
+}
+
 // Get or create a data manager for a partition
 static WebKitWebsiteDataManager* getDataManagerForPartition(const char* partitionIdentifier) {
     std::string partition = partitionIdentifier ? partitionIdentifier : "";
@@ -13621,6 +12996,7 @@ static WebKitWebsiteDataManager* getDataManagerForPartition(const char* partitio
             dataManager = webkit_website_data_manager_new_ephemeral();
         }
 
+        sessionNetwork.use(partition, dataManager);
         g_partitionDataManagers[partition] = dataManager;
     }
 

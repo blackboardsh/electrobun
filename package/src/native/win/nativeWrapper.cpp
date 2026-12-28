@@ -15,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <utility>
 #include <thread>
 #include <cmath>
 #include <limits>
@@ -24,9 +25,13 @@
 #include "../shared/pending_resize_queue.h"
 #include "../shared/retained_view_callback.h"
 #include "dawn/webgpu.h"
+#include "../shared/wgpu_cube.h"
+#include "../shared/wgpu_request.h"
+#include "../shared/wgpu_readback.h"
 #include "dawn/native/D3D12Backend.h"
 #include <wrl.h>
 #include <WebView2.h>
+#include "webview2_navigation.h"
 #include <WebView2EnvironmentOptions.h>
 #include <map>
 #include <algorithm>
@@ -66,7 +71,9 @@
 #include "../shared/mime_types.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
+#include "../shared/cef_asset_access.h"
+#include "../shared/webview_init.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -79,12 +86,29 @@
 #include "../shared/windows_dialog_options.h"
 #include "../shared/windows_profile_paths.h"
 #include "../shared/windows_resource_paths.h"
+#include "../shared/windows_asar.h"
+#include "../shared/windows_asset_stream.h"
 #include "../shared/windows_dpi.h"
+#include "display_observer.h"
+#include "power.h"
+#include "tray.h"
+#include "appearance_observer.h"
+#include "windows_secret.h"
+#include "window_controls.h"
+#include "save_as.h"
+#include "clipboard.h"
+#include "native_image.h"
+#include "file_drag.h"
+#include "../shared/windows_hotkeys.h"
+#include "../shared/windows_osr_bitmap.h"
+#include "../shared/windows_cef_pump.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
+#include "../shared/webview2_download.h"
+#include "../shared/webview2_network.h"
 #include "../shared/webview2_window.h"
 #include "../shared/webview2_clip.h"
 #include "../shared/webview2_session.h"
@@ -107,279 +131,40 @@ static std::mutex g_dcompBridgeMapMutex;
 
 using namespace electrobun;
 
-// Simple ASAR reader implementation for Windows (no external dependency)
-#include <fstream>
-#include <map>
-#include <variant>
-#include <string>
-#include <sstream>
-#include <algorithm>
-
-// Minimal JSON parser for ASAR headers
-struct AsarFileEntry {
-    size_t offset;
-    size_t size;
-};
-
-struct AsarDirEntry {
-    std::map<std::string, std::variant<AsarFileEntry, AsarDirEntry>> files;
-};
-
-class AsarArchive {
-public:
-    std::ifstream file;
-    AsarDirEntry root;
-    size_t dataOffset;
-
-    static AsarArchive* open(const std::filesystem::path& path) {
-        auto archive = new AsarArchive();
-        archive->file.open(
-            electrobun::windowsExtendedLengthPath(path), std::ios::binary);
-        if (!archive->file.is_open()) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Read header size (8 bytes, little-endian)
-        uint64_t headerSize;
-        archive->file.read(reinterpret_cast<char*>(&headerSize), 8);
-        if (!archive->file || headerSize == 0 || headerSize > 100 * 1024 * 1024) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Read JSON header
-        std::string headerJson(headerSize, '\0');
-        archive->file.read(&headerJson[0], headerSize);
-        if (!archive->file) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Parse JSON header (simple parser for ASAR format)
-        if (!archive->parseHeader(headerJson)) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Calculate data offset with 4-byte alignment padding
-        size_t headerEnd = 8 + headerSize;
-        size_t padding = (headerEnd % 4 == 0) ? 0 : (4 - headerEnd % 4);
-        archive->dataOffset = headerEnd + padding;
-
-        return archive;
-    }
-
-    std::vector<uint8_t> readFile(const std::string& path) {
-        // Split path by '/'
-        std::vector<std::string> segments;
-        std::string segment;
-        std::istringstream pathStream(path);
-        while (std::getline(pathStream, segment, '/')) {
-            if (!segment.empty()) segments.push_back(segment);
-        }
-
-        // Traverse directory structure
-        std::map<std::string, std::variant<AsarFileEntry, AsarDirEntry>>* current = &root.files;
-        for (size_t i = 0; i < segments.size(); i++) {
-            auto it = current->find(segments[i]);
-            if (it == current->end()) return {};
-
-            if (i == segments.size() - 1) {
-                // Last segment should be a file
-                if (std::holds_alternative<AsarFileEntry>(it->second)) {
-                    const auto& entry = std::get<AsarFileEntry>(it->second);
-
-                    // Clear any error flags and seek to file data
-                    file.clear();
-                    file.seekg(dataOffset + entry.offset, std::ios::beg);
-
-                    if (!file.good()) return {};
-
-                    std::vector<uint8_t> buffer(entry.size);
-                    file.read(reinterpret_cast<char*>(buffer.data()), entry.size);
-
-                    if (!file.good()) return {};
-
-                    return buffer;
-                }
-                return {};
-            } else {
-                // Intermediate segment should be a directory
-                if (std::holds_alternative<AsarDirEntry>(it->second)) {
-                    current = &std::get<AsarDirEntry>(it->second).files;
-                } else {
-                    return {};
-                }
-            }
-        }
-
-        return {};
-    }
-
-private:
-    // Simple JSON parser specifically for ASAR header format
-    bool parseHeader(const std::string& json) {
-        size_t pos = json.find("\"files\"");
-        if (pos == std::string::npos) return false;
-
-        pos = json.find('{', pos);
-        if (pos == std::string::npos) return false;
-
-        return parseObject(json, pos, root.files);
-    }
-
-    bool parseObject(const std::string& json, size_t& pos, std::map<std::string, std::variant<AsarFileEntry, AsarDirEntry>>& map) {
-        pos++; // skip opening {
-
-        while (pos < json.size()) {
-            // Skip whitespace
-            while (pos < json.size() && std::isspace(json[pos])) pos++;
-
-            if (pos >= json.size()) return false;
-            if (json[pos] == '}') {
-                pos++;
-                return true;
-            }
-            if (json[pos] == ',') {
-                pos++;
-                continue;
-            }
-
-            // Parse key
-            if (json[pos] != '"') return false;
-            std::string key = parseString(json, pos);
-
-            // Skip whitespace and colon
-            while (pos < json.size() && (std::isspace(json[pos]) || json[pos] == ':')) pos++;
-
-            // Parse value object
-            if (json[pos] != '{') return false;
-            size_t valueStart = pos;
-
-            // Check if it's a file or directory by looking for "size" or "files"
-            size_t checkPos = pos;
-            int braceCount = 0;
-            bool hasSize = false;
-            bool hasFiles = false;
-
-            while (checkPos < json.size()) {
-                if (json[checkPos] == '{') braceCount++;
-                if (json[checkPos] == '}') {
-                    braceCount--;
-                    if (braceCount == 0) break;
-                }
-                if (json.substr(checkPos, 6) == "\"size\"") hasSize = true;
-                if (json.substr(checkPos, 7) == "\"files\"") hasFiles = true;
-                checkPos++;
-            }
-
-            if (hasFiles) {
-                // Directory
-                AsarDirEntry dir;
-                size_t filesPos = json.find("\"files\"", pos);
-                filesPos = json.find('{', filesPos);
-                if (!parseObject(json, filesPos, dir.files)) return false;
-                map[key] = dir;
-
-                // Skip to end of this object
-                braceCount = 1;
-                pos++;
-                while (pos < json.size() && braceCount > 0) {
-                    if (json[pos] == '{') braceCount++;
-                    if (json[pos] == '}') braceCount--;
-                    pos++;
-                }
-            } else if (hasSize) {
-                // File
-                AsarFileEntry entry;
-
-                // Parse size
-                size_t sizePos = json.find("\"size\"", pos);
-                sizePos = json.find(':', sizePos) + 1;
-                while (std::isspace(json[sizePos])) sizePos++;
-                entry.size = std::stoul(json.substr(sizePos));
-
-                // Parse offset
-                size_t offsetPos = json.find("\"offset\"", pos);
-                offsetPos = json.find('\"', offsetPos + 8) + 1;
-                entry.offset = std::stoul(json.substr(offsetPos));
-
-                map[key] = entry;
-
-                // Skip to end of this object
-                braceCount = 1;
-                pos++;
-                while (pos < json.size() && braceCount > 0) {
-                    if (json[pos] == '{') braceCount++;
-                    if (json[pos] == '}') braceCount--;
-                    pos++;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    std::string parseString(const std::string& json, size_t& pos) {
-        pos++; // skip opening quote
-        std::string result;
-        while (pos < json.size() && json[pos] != '"') {
-            if (json[pos] == '\\') {
-                pos++;
-                if (pos < json.size()) result += json[pos++];
-            } else {
-                result += json[pos++];
-            }
-        }
-        pos++; // skip closing quote
-        return result;
-    }
-};
-
-// Global ASAR archive handle (lazy-loaded) with thread-safe initialization
-static AsarArchive* g_asarArchive = nullptr;
-static std::once_flag g_asarArchiveInitFlag;
-static std::mutex g_asarReadMutex; // Mutex to protect ASAR read operations
-
-// Export ASAR functions for launcher to use (compatible with libasar.dll API)
+// Keep the launcher ABI compatible with libasar.dll. The destination is
+// allocated exactly once and owned by the caller until asar_free_buffer.
 extern "C" __declspec(dllexport) void* asar_open(const char* path) {
     if (!path) return nullptr;
-    std::wstring widePath;
-    if (!electrobun::utf8ToWide(path, widePath)) return nullptr;
-    AsarArchive* archive = AsarArchive::open(
-        std::filesystem::path(widePath));
-    return static_cast<void*>(archive);
+    try {
+        std::wstring widePath;
+        if (!electrobun::utf8ToWide(path, widePath)) return nullptr;
+        return electrobun::WindowsAsarArchive::open(
+            electrobun::windowsExtendedLengthPath(widePath)).release();
+    } catch (...) { return nullptr; }
 }
 
 extern "C" __declspec(dllexport) uint8_t* asar_read_file(void* archive, const char* path, uint64_t* size) {
-    if (!archive) return nullptr;
-
-    AsarArchive* asar = static_cast<AsarArchive*>(archive);
-    std::vector<uint8_t> data = asar->readFile(std::string(path));
-
-    if (data.empty()) {
-        *size = 0;
-        return nullptr;
-    }
-
-    *size = data.size();
-    uint8_t* buffer = new uint8_t[data.size()];
-    std::memcpy(buffer, data.data(), data.size());
-    return buffer;
+    if (!size) return nullptr;
+    *size = 0;
+    if (!archive || !path) return nullptr;
+    auto* asar = static_cast<electrobun::WindowsAsarArchive*>(archive);
+    std::unique_ptr<uint8_t[]> buffer;
+    size_t length = 0;
+    if (!asar->readFile(path, [&](size_t bytes) {
+        buffer.reset(new uint8_t[bytes]);
+        length = bytes;
+        return reinterpret_cast<char*>(buffer.get());
+    })) return nullptr;
+    *size = length;
+    return buffer.release();
 }
 
-extern "C" __declspec(dllexport) void asar_free_buffer(uint8_t* buffer, uint64_t size) {
-    if (buffer) {
-        delete[] buffer;
-    }
+extern "C" __declspec(dllexport) void asar_free_buffer(uint8_t* buffer, uint64_t) {
+    delete[] buffer;
 }
 
 extern "C" __declspec(dllexport) void asar_close(void* archive) {
-    if (archive) {
-        AsarArchive* asar = static_cast<AsarArchive*>(archive);
-        delete asar;
-    }
+    delete static_cast<electrobun::WindowsAsarArchive*>(archive);
 }
 
 // Push macro definitions to avoid conflicts with Windows headers
@@ -398,10 +183,13 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #include "include/cef_permission_handler.h"
 #include "include/cef_dialog_handler.h"
 #include "../shared/permissions_cef.h"
+#include "../shared/cef_capture_consent.h"
 #include "../shared/partition_context.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_task.h"
 #include "include/views/cef_display.h"
+#include "../shared/webview_resources_cef.h"
+#include "../shared/webview_output_cef.h"
 #include "include/wrapper/cef_helpers.h"
 
 // Restore macro definitions
@@ -409,6 +197,7 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #pragma pop_macro("GetNextSibling")
 
 // Link required Windows libraries
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -433,6 +222,29 @@ using namespace Microsoft::WRL;
 
 // Ensure the exported functions have appropriate visibility
 #define ELECTROBUN_EXPORT __declspec(dllexport)
+
+extern "C" ELECTROBUN_EXPORT void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handler) {
+    electrobun::lifecycle::setHandler(handler);
+}
+
+// A navigation ID on ContentLoading cannot authenticate a queued message
+// or permission request. WebMessageReceivedEventArgs(2) and
+// PermissionRequestedEventArgs(3) lack a document identity, and a same-URL
+// reload is indistinguishable. Host objects and the CEF bridge do not
+// provide one either. Never install partial capabilities or retain callbacks.
+using PolicyCurrentDocument = uint64_t (*)(uint32_t, const char*, bool);
+using PolicyGrant = uint32_t (*)(uint32_t, uint64_t, const char*, bool, const char*);
+using PolicyRequest = uint32_t (*)(uint32_t, uint64_t, const char*, bool, uint64_t, const char*, const char*);
+
+extern "C" ELECTROBUN_EXPORT uint32_t installWebviewPolicy(
+    uint32_t, const char*, uint32_t, PolicyCurrentDocument, PolicyGrant, PolicyRequest) {
+    return 1; // unavailable
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t replyWebviewRequest(
+    uint32_t, uint64_t, uint64_t, bool, const char*) {
+    return 1; // No trusted delivery channel on Windows.
+}
 
 extern "C" ELECTROBUN_EXPORT void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dispatcher) {
     electrobun::configureMenuCallbackDispatcher(dispatcher);
@@ -478,7 +290,19 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
+static electrobun::WebviewHTML webviewHTML;
+
+// Both Windows engines use the placeholder for empty as well as missing HTML.
+static electrobun::WebviewHTML::Snapshot inlineHTMLForWebview(uint32_t id) {
+    const auto html = webviewHTML.snapshot(id);
+    if (html && !html->empty()) return html;
+    static const auto placeholder = std::make_shared<const std::string>(
+        "<html><body><h1>No content set</h1></body></html>");
+    return placeholder;
+}
+
 // Global map to store container views by window handle
+static PendingResizeQueue<AbstractView> g_pendingResizeQueue;
 static std::map<HWND, std::unique_ptr<ContainerView>> g_containerViews;
 static GetMimeType g_getMimeType = nullptr;
 static GetHTMLForWebviewSync g_getHTMLForWebviewSync = nullptr;
@@ -488,17 +312,9 @@ static std::string g_electrobunChannel = "";
 static std::string g_electrobunIdentifier = "";
 static std::string g_electrobunName = "";
 
-// Webview content storage (replaces JSCallback approach)
-static std::map<uint32_t, std::string> webviewHTMLContent;
-static std::mutex webviewHTMLMutex;
-
 // Forward declaration for AbstractView
 class AbstractView;
 
-// Browser views and WGPU views use independent ID allocators. This registry is
-// browser-only so an equal WGPU ID cannot replace navigation state.
-static std::map<uint32_t, AbstractView*> g_abstractViews;
-static std::mutex g_abstractViewsMutex;
 struct AllowedProtocols { bool views = true; bool appData = false; };
 static std::map<uint32_t, AllowedProtocols> g_allowedProtocols;
 static std::mutex g_allowedProtocolsMutex;
@@ -522,9 +338,7 @@ static std::mutex g_webviewCreationMutex;
 // Global map to store preload scripts by browser ID (needs to be early for load handler)
 static std::map<int, std::string> g_preloadScripts;
 
-// Global map to track browser ID to webview ID mapping (for CEF scheme handler)
-static std::map<int, uint32_t> browserToWebviewMap;
-static std::mutex browserMapMutex;
+static electrobun::CefAssetRegistry browserAssets;
 
 // Global map to store CEFViews by container window handle (using void* to avoid forward declaration issues)
 static std::map<HWND, void*> g_cefViews;
@@ -560,6 +374,7 @@ struct NativeMenuResources {
     HMENU menu = nullptr;
     std::vector<HMENU> handles;
     electrobun::MenuCommands commands;
+    bool valid = true;
     ZigStatusItemHandler handler = nullptr;
     uint32_t ownerId = 0;
     ~NativeMenuResources() {
@@ -739,12 +554,25 @@ static bool shouldAutoGrantWebView2Permission(
 // Quit/shutdown coordination
 static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
+static electrobun::WindowsHotkeys g_hotkeys;
 static std::atomic<bool> g_eventLoopStopping{false};
 static std::atomic<bool> g_cefShutdownTimedOut{false};
 static std::atomic<int> g_pendingCefBrowserCreations{0};
 static bool g_cefShutdownStartedOnUI = false;
-static DWORD g_mainThreadId = 0;
-static std::atomic<HWND> g_cefPumpWindow{nullptr};
+static std::atomic<DWORD> g_mainThreadId{0};
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
+    uint32_t op, const char* service, const char* account, uint8_t* data,
+    uint32_t length, uint32_t* used) {
+    const windowsSecret::Provider api{CredReadW, CredWriteW, CredDeleteW, CredFree};
+    return windowsSecret::perform(api, g_mainThreadId.load(), op, service, account, data, length, used);
+}
+
+static electrobun::WindowsCefPump g_cefPump;
+static void runCEFMessagePump() {
+    g_cefPump.run(CefDoMessageLoopWork);
+}
+
 static constexpr UINT_PTR CEF_SHUTDOWN_TIMER_ID = 3;
 static constexpr UINT CEF_SHUTDOWN_TIMEOUT_MS = 3000;
 static constexpr int CEF_GRACEFUL_SHUTDOWN_WAIT_MS = 15000;
@@ -774,7 +602,7 @@ static void quitCEFMessageLoopWhenDrained() {
     if (g_eventLoopStopping.load() &&
         g_cefBrowsers.empty() &&
         g_pendingCefBrowserCreations.load() == 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
         }
@@ -801,10 +629,6 @@ static void untrackCEFBrowser(CefRefPtr<CefBrowser> browser) {
     }
 }
 
-// Simple CEF App class for minimal implementation
-// Hidden window message for CEF external message pump scheduling
-#define WM_CEF_SCHEDULE_WORK (WM_USER + 100)
-
 class ElectrobunCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
@@ -812,20 +636,7 @@ public:
     }
 
     void OnScheduleMessagePumpWork(int64_t delay_ms) override {
-        // Called by CEF when it needs CefDoMessageLoopWork to be called.
-        // With external_message_pump=true, CEF does NOT internally pump Windows messages,
-        // preventing it from stealing WebView2 messages.
-        if (!g_eventLoopStopping.load()) {
-            const HWND pumpWindow = g_cefPumpWindow.load();
-            if (!pumpWindow) return;
-            if (delay_ms <= 0) {
-                // Immediate work needed
-                ::PostMessage(pumpWindow, WM_CEF_SCHEDULE_WORK, 0, 0);
-            } else {
-                // Schedule work after delay
-                SetTimer(pumpWindow, 1, (UINT)delay_ms, nullptr);
-            }
-        }
+        if (!g_eventLoopStopping.load()) g_cefPump.schedule(delay_ms);
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
@@ -865,9 +676,25 @@ private:
 // Forward declaration for CEF client (needed for load handler)
 class ElectrobunCefClient;
 
+static lifecycle::CefNavigation* cefNavigation(ElectrobunCefClient* client, CefBrowser* browser);
+
+// Only the owning CEF browser can advance or revoke this one document.
+// Keep its routing state independent of the client reference cleared by UI
+// teardown: IO must still deny reserved routes after detach.
+struct CefResourceOwner {
+    CefWebviewResources routes;
+    int browserId = 0; // UI thread only
+    bool fresh = true;
+    void revoke(CefRefPtr<CefBrowser> browser) {
+        if (browser && browser->GetIdentifier() == browserId) routes.revoke();
+    }
+};
+
 // CEF Load Handler for debugging navigation
 class ElectrobunLoadHandler : public CefLoadHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     uint32_t webview_id_ = 0;
     WebviewEventHandler webview_event_handler_ = nullptr;
     CefRefPtr<ElectrobunCefClient> client_ = nullptr;
@@ -878,9 +705,19 @@ public:
     void SetWebviewEventHandler(WebviewEventHandler handler) { webview_event_handler_ = handler; }
     void SetClient(CefRefPtr<ElectrobunCefClient> client) { client_ = client; }
 
+    void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) override {
+        if (!loading && output) output->settled(browser);
+    }
     void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType transition_type) override;
     void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) override;
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override {
+        if (frame && frame->IsMain()) {
+            if (output) output->failed(browser);
+            if (resources) resources->revoke(browser);
+            if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+                navigation->fail(webview_id_, failedUrl.ToString(), errorCode, errorCode == ERR_ABORTED);
+            }
+        }
         std::cout << "[CEF] LoadError: " << static_cast<int>(errorCode)
                   << " - " << errorText.ToString()
                   << " for URL: " << failedUrl.ToString() << std::endl;
@@ -901,6 +738,8 @@ void SetWebViewOnWebView2View(HWND containerWindow, void* webview);
 // CEF Life Span Handler for async browser creation
 class ElectrobunLifeSpanHandler : public CefLifeSpanHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     void MarkInitialBrowserCreationPending() {
         bool expected = false;
         if (initial_browser_creation_pending_.compare_exchange_strong(
@@ -986,12 +825,10 @@ public:
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
         std::cout << "[CEF] OnBeforeClose: Browser ID " << browser->GetIdentifier() << " closing" << std::endl;
 
-        // Remove browser from global tracking
+        if (output) output->close(browser);
+        browserAssets.close(browser->GetIdentifier());
+        if (resources) resources->revoke(browser);
         untrackCEFBrowser(browser);
-        {
-            std::lock_guard<std::mutex> lock(browserMapMutex);
-            browserToWebviewMap.erase(browser->GetIdentifier());
-        }
 
         std::cout << "[CEF] Remaining browsers: " << g_browser_count << std::endl;
 
@@ -1139,9 +976,9 @@ static void EnsureDevToolsWindowClassRegistered() {
     });
 }
 
-// Forward declarations for functions defined later in the file
-std::string loadViewsFile(const std::string& path);
-std::string getMimeTypeForFile(const std::string& path);
+// WebView2 can receive an archive entry directly in its response stream.
+// Loose files, CEF and custom scripts retain the string interface.
+std::string loadViewsFile(const std::string& path, IStream** archiveStream = nullptr);
 
 static std::string loadAppDataFile(const std::string& url) {
     const std::string relative = normalizeViewsRelativePath(url);
@@ -1164,85 +1001,54 @@ static std::string loadAppDataFile(const std::string& url) {
     }
     if (!std::filesystem::is_regular_file(target, ec) || ec) return "";
     std::ifstream stream(electrobun::windowsExtendedLengthPath(target), std::ios::binary);
-    return stream
-        ? std::string(
-            std::istreambuf_iterator<char>(stream),
-            std::istreambuf_iterator<char>())
-        : "";
+    return stream ? electrobun::readAssetBytes(*stream.rdbuf()) : "";
 }
 
 // CEF Resource Handler for views:// scheme (based on Mac implementation)
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
-    ElectrobunSchemeHandler(uint32_t webviewId)
-        : webviewId_(webviewId), offset_(0), hasResponse_(false) {}
+    explicit ElectrobunSchemeHandler(electrobun::CefAssetRegistry::Grant grant)
+        : response_(std::move(grant)) {}
 
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
-        handle_request = true;
-
-        std::string url = request->GetURL();
-        const bool appData = url.rfind("appdata://", 0) == 0;
-        if (!protocolAllowed(webviewId_, appData)) return false;
-        std::string path = normalizeViewsRelativePath(url);
-
-        std::string content;
-        // Check for internal/index.html (inline HTML content)
-        if (appData) {
-            content = loadAppDataFile(url);
-        } else if (path == "internal/index.html") {
-            const char* htmlContent = getWebviewHTMLContent(webviewId_);
-            if (htmlContent && strlen(htmlContent) > 0) {
-                content = std::string(htmlContent);
-                free((void*)htmlContent);
+        handle_request = true; // false on failure would invoke legacy ProcessRequest
+        const std::string url = request->GetURL();
+        return response_.open(url, [&](uint32_t id, bool appData, electrobun::WebviewResponseBody& body) {
+            const auto path = normalizeViewsRelativePath(url);
+            if (!appData && path == "internal/index.html") {
+                body.startHTML(inlineHTMLForWebview(id));
             } else {
-                content = "<html><body><h1>No content set</h1></body></html>";
+                body.startFile() = appData ? loadAppDataFile(url) : loadViewsFile(path);
             }
-        } else {
-            content = loadViewsFile(path);
-        }
-        mimeType_ = getMimeTypeForFile(path);
-
-        if (!content.empty()) {
-            responseData_.assign(content.begin(), content.end());
-            hasResponse_ = true;
-        } else {
-            hasResponse_ = false;
-        }
-
-        return hasResponse_;
+            mimeType_ = electrobun::mimeTypeForPath(path);
+            return body.size() != 0;
+        });
     }
 
     void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& response_length, CefString& redirectUrl) override {
+        if (!response_.ready()) {
+            response->SetStatus(404);
+            response_length = 0;
+            return;
+        }
         response->SetStatus(200);
         response->SetMimeType(mimeType_);
         CefResponse::HeaderMap headers;
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = static_cast<int64_t>(responseData_.size());
+        response_length = static_cast<int64_t>(response_.size());
     }
 
     bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        bytes_read = 0;
-        if (!hasResponse_ || offset_ >= responseData_.size()) {
-            return false;
-        }
-        size_t remaining = responseData_.size() - offset_;
-        bytes_read = (bytes_to_read < static_cast<int>(remaining)) ? 
-                     bytes_to_read : static_cast<int>(remaining);
-        memcpy(data_out, responseData_.data() + offset_, bytes_read);
-        offset_ += bytes_read;
-        return true;
+        return response_.read(data_out, bytes_to_read, bytes_read);
     }
 
-    void Cancel() override {}
+    void Cancel() override { response_.cancel(); }
 
 private:
-    uint32_t webviewId_;
+    electrobun::CefAssetResponse response_;
     std::string mimeType_;
-    std::vector<char> responseData_;
-    bool hasResponse_;
-    size_t offset_;
     IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
 };
 
@@ -1253,17 +1059,8 @@ public:
                                        CefRefPtr<CefFrame> frame,
                                        const CefString& scheme_name,
                                        CefRefPtr<CefRequest> request) override {
-        // Get webview ID from browser ID
-        uint32_t webviewId = 0;
-        if (browser) {
-            std::lock_guard<std::mutex> lock(browserMapMutex);
-            int browserId = browser->GetIdentifier();
-            auto it = browserToWebviewMap.find(browserId);
-            if (it != browserToWebviewMap.end()) {
-                webviewId = it->second;
-            }
-        }
-        return new ElectrobunSchemeHandler(webviewId);
+        // A null handler falls back to default handling. Deny unowned requests explicitly.
+        return new ElectrobunSchemeHandler(browser ? browserAssets.find(browser->GetIdentifier()) : nullptr);
     }
 
 private:
@@ -1297,6 +1094,8 @@ public:
 // CEF Request Handler for views:// scheme support
 class ElectrobunRequestHandler : public CefRequestHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     uint32_t webview_id_ = 0;
     WebviewEventHandler webview_event_handler_ = nullptr;
     AbstractView* abstract_view_ = nullptr;
@@ -1321,11 +1120,24 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
-
+        if (resources) {
+            if (auto handler = resources->routes.intercept(browser, frame, request, is_navigation,
+                    is_download, request_initiator, disable_default_handling)) return handler;
+        }
         if (client_) {
             return new ElectrobunResourceRequestHandler(client_);
         }
         return nullptr;
+    }
+
+    void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
+                                   int errorCode, const CefString&) override {
+        if (output) output->invalidate(browser);
+        if (resources) resources->revoke(browser);
+        if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+            navigation->rendererGone(webview_id_, errorCode ? errorCode : static_cast<int32_t>(status),
+                status == TS_PROCESS_CRASHED ? "crashed" : "terminated");
+        }
     }
 
     // Handle navigation requests with Ctrl+click detection
@@ -1336,6 +1148,8 @@ public:
                        bool is_redirect) override {
         std::string url = request->GetURL().ToString();
 
+        if (resources && frame && frame->IsMain()) resources->routes.begin(browser, url);
+        if (output && frame && frame->IsMain()) output->beginNavigation(browser);
         // Check if Ctrl key is held
         SHORT ctrlState = GetKeyState(VK_CONTROL);
         bool isCtrlHeld = (ctrlState & 0x8000) != 0;
@@ -1366,6 +1180,11 @@ public:
 
                 std::string eventData = "{\"url\":\"" + escapedUrl +
                                        "\",\"isCmdClick\":true,\"modifierFlags\":0}";
+                if (frame && frame->IsMain()) {
+                    if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+                        navigation->before(webview_id_, url, false, false);
+                    }
+                }
                 printf("[CEF OnBeforeBrowse] Firing new-window-open: %s\n", eventData.c_str());
                 // Use strdup to create persistent copies for the FFI callback
                 webview_event_handler_(webview_id_, _strdup("new-window-open"), _strdup(eventData.c_str()));
@@ -1380,6 +1199,12 @@ public:
         bool shouldAllow = true;
         if (abstract_view_) {
             shouldAllow = checkNavigationRules(abstract_view_, url);
+        }
+
+        if (frame && frame->IsMain()) {
+            if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+                navigation->before(webview_id_, url, shouldAllow, is_redirect);
+            }
         }
 
         // Fire will-navigate event with allowed status
@@ -1442,6 +1267,7 @@ public:
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefMediaAccessCallback> callback) override {
+        if (electrobun::rejectNonDeviceMedia(requested_permissions, callback)) return true;
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Media access permission requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -1499,6 +1325,7 @@ public:
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefPermissionPromptCallback> callback) override {
+        if (electrobun::rejectCapturedSurfaceControl(requested_permissions, callback)) return true;
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Permission prompt requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -1854,102 +1681,49 @@ private:
 class OSRWindow {
 public:
     OSRWindow(HWND parent, int x, int y, int width, int height)
-        : parent_(parent), pixel_buffer_(nullptr),
-          buffer_width_(0), buffer_height_(0), buffer_size_(0),
-          browser_(nullptr) {
-    }
-
-    ~OSRWindow() {
-        if (pixel_buffer_) {
-            free(pixel_buffer_);
-            pixel_buffer_ = nullptr;
-        }
-    }
+        : parent_(parent), browser_(nullptr) {}
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
     }
 
     void UpdateBuffer(const void* buffer, int width, int height) {
-        if (!buffer || width <= 0 || height <= 0 || !parent_) {
-            return;
-        }
+        if (!parent_ || !buffer || width <= 0 || height <= 0) return;
 
-        size_t required_size = (size_t)width * (size_t)height * 4; // BGRA
-
-        // Reallocate buffer if needed
-        if (buffer_size_ < required_size) {
-            if (pixel_buffer_) {
-                free(pixel_buffer_);
+        HDC hdc = GetDC(nullptr);
+        if (!hdc) return;
+        HDC memDC = CreateCompatibleDC(hdc);
+        if (memDC) {
+            HBITMAP bitmap = electrobun::createOSRBitmap(memDC, buffer, width, height);
+            if (bitmap) {
+                HGDIOBJ previous = SelectObject(memDC, bitmap);
+                if (previous) {
+                    UpdateLayeredWindow(hdc, memDC, width, height);
+                    SelectObject(memDC, previous);
+                }
+                DeleteObject(bitmap);
             }
-            pixel_buffer_ = (unsigned char*)malloc(required_size);
-            if (!pixel_buffer_) {
-                buffer_size_ = 0;
-                return;
-            }
-            buffer_size_ = required_size;
+            DeleteDC(memDC);
         }
-
-        memcpy(pixel_buffer_, buffer, required_size);
-        buffer_width_ = width;
-        buffer_height_ = height;
-
-        UpdateLayeredWindow();
+        ReleaseDC(nullptr, hdc);
     }
 
-    void UpdateLayeredWindow() {
-        if (!parent_ || !pixel_buffer_ || buffer_width_ == 0 || buffer_height_ == 0) {
-            return;
+    void UpdateLayeredWindow(HDC hdc, HDC memDC, int width, int height) {
+        RECT rect{};
+        if (!GetWindowRect(parent_, &rect)) return;
+        POINT ptSrc = {0, 0};
+        POINT ptDest = {rect.left, rect.top};
+        SIZE size = {width, height};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+
+        // Transparent windows are created for composition
+        // (WS_EX_NOREDIRECTIONBITMAP); this CPU path needs a layered one.
+        const LONG exStyle = GetWindowLong(parent_, GWL_EXSTYLE);
+        if (!(exStyle & WS_EX_LAYERED)) {
+            SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
         }
 
-        HDC hdc = GetDC(NULL);
-        HDC memDC = CreateCompatibleDC(hdc);
-
-        BITMAPINFO bmi = {};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = buffer_width_;
-        bmi.bmiHeader.biHeight = -buffer_height_; // Top-down DIB
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-
-        if (hBitmap && bits) {
-            // Copy pixel buffer to DIB section
-            memcpy(bits, pixel_buffer_, buffer_size_);
-
-            HBITMAP oldBitmap = (HBITMAP)SelectObject(memDC, hBitmap);
-
-            POINT ptSrc = {0, 0};
-            SIZE size = {buffer_width_, buffer_height_};
-            BLENDFUNCTION blend = {};
-            blend.BlendOp = AC_SRC_OVER;
-            blend.SourceConstantAlpha = 255;
-            blend.AlphaFormat = AC_SRC_ALPHA;
-
-            // Get the window's current position for UpdateLayeredWindow
-            RECT rect;
-            GetWindowRect(parent_, &rect);
-            POINT ptDest = {rect.left, rect.top};
-
-            // Transparent windows are created for composition
-            // (WS_EX_NOREDIRECTIONBITMAP); this CPU path needs a layered one.
-            const LONG exStyle = GetWindowLong(parent_, GWL_EXSTYLE);
-            if (!(exStyle & WS_EX_LAYERED)) {
-                SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-            }
-
-            // Update the parent window's layer with the CEF-rendered content
-            ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
-
-            SelectObject(memDC, oldBitmap);
-            DeleteObject(hBitmap);
-        }
-
-        DeleteDC(memDC);
-        ReleaseDC(NULL, hdc);
+        ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
     }
 
     HWND GetHWND() const { return parent_; }
@@ -2064,10 +1838,6 @@ public:
 
 private:
     HWND parent_;
-    unsigned char* pixel_buffer_;
-    int buffer_width_;
-    int buffer_height_;
-    size_t buffer_size_;
     CefRefPtr<CefBrowser> browser_;
 };
 
@@ -2196,14 +1966,17 @@ private:
 // CEF Client class with load and life span handlers
 class ElectrobunCefClient : public CefClient, public CefDisplayHandler {
 public:
+    std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     WebviewEventHandler webview_event_handler_ = nullptr;
 
     ElectrobunCefClient(uint32_t webviewId,
                        HandlePostMessage eventBridgeHandler,
                        HandlePostMessage bunBridgeHandler,
                        HandlePostMessage internalBridgeHandler,
-                       bool sandbox)
-        : webview_id_(webviewId),
+                       bool sandbox, const std::shared_ptr<CefWebviewOutput>& viewOutput)
+        : output(viewOutput),
+          webview_id_(webviewId),
           event_bridge_handler_(eventBridgeHandler),
           bun_bridge_handler_(bunBridgeHandler),
           webview_tag_handler_(internalBridgeHandler),
@@ -2213,6 +1986,15 @@ public:
         m_loadHandler->SetClient(this); // Set client reference for load handler
         m_lifeSpanHandler = new ElectrobunLifeSpanHandler();
         m_requestHandler = new ElectrobunRequestHandler();
+        m_loadHandler->output = output;
+        m_lifeSpanHandler->output = output;
+        m_requestHandler->output = output;
+        if (sandbox) {
+            resources = std::make_shared<CefResourceOwner>();
+            m_loadHandler->resources = resources;
+            m_lifeSpanHandler->resources = resources;
+            m_requestHandler->resources = resources;
+        }
         m_requestHandler->SetWebviewId(webviewId);
         m_requestHandler->SetClient(this); // Set client reference for response filter
         m_contextMenuHandler = new ElectrobunContextMenuHandler();
@@ -2269,10 +2051,12 @@ public:
     }
 
     void AddPreloadScript(const std::string& script) {
+        if (resources && !script.empty()) resources->routes.revoke();
         electrobun_script_ = script;
     }
 
     void UpdateCustomPreloadScript(const std::string& script) {
+        if (resources && !script.empty()) resources->routes.revoke();
         custom_script_ = script;
     }
     
@@ -2361,7 +2145,18 @@ public:
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
+        if (output) output->attach(browser);
+        if (resources && browser) {
+            resources->browserId = browser->GetIdentifier();
+            resources->routes.attach(browser);
+        }
         // Don't execute scripts here - they should execute on each navigation
+    }
+
+    // CEF popups can reuse the same client. Only the app-owned browser
+    // should report events for this view, and only while attached.
+    lifecycle::CefNavigation* navigationFor(CefBrowser* browser) {
+        return browser_ && browser && browser_->IsSame(browser) ? &navigation_ : nullptr;
     }
 
     void MarkInitialBrowserCreationPending() {
@@ -2669,6 +2464,8 @@ public:
     }
 
     void PrepareForBrowserClose() {
+        if (output) output->retire();
+        if (resources) resources->routes.revoke();
         devtools_stopping_.store(true);
         if (m_lifeSpanHandler) {
             m_lifeSpanHandler->DetachOwnerCallback();
@@ -2721,6 +2518,7 @@ public:
     }
 
 private:
+    lifecycle::CefNavigation navigation_;
     uint32_t webview_id_;
     HandlePostMessage event_bridge_handler_;
     HandlePostMessage bun_bridge_handler_;
@@ -2856,21 +2654,41 @@ void SetBrowserOnClient(CefRefPtr<ElectrobunCefClient> client, CefRefPtr<CefBrow
     }
 }
 
+static lifecycle::CefNavigation* cefNavigation(ElectrobunCefClient* client, CefBrowser* browser) {
+    return client && lifecycle::hasHandler() ? client->navigationFor(browser) : nullptr;
+}
+
 // ElectrobunLoadHandler method implementations (defined after ElectrobunCefClient class)
 void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType transition_type) {
     // NOTE: OnLoadStart is now a fallback - primary injection happens via GetResourceResponseFilter
     // This ensures preload scripts are in the HTML before parsing, guaranteeing execution order
-    if (frame->IsMain() && webview_event_handler_) {
-        std::string url = frame->GetURL().ToString();
-        webview_event_handler_(webview_id_, _strdup("did-commit-navigation"), _strdup(url.c_str()));
+    if (frame->IsMain()) {
+        if (output) output->commit(browser, frame);
+        if (resources) resources->routes.commit(browser, frame);
+        auto* navigation = cefNavigation(client_.get(), browser.get());
+        if (navigation || webview_event_handler_) {
+            std::string url = frame->GetURL().ToString();
+            if (navigation && (!resources || !resources->routes.ignoreBootstrap(url)))
+                navigation->commit(webview_id_, url);
+            if (webview_event_handler_) {
+                webview_event_handler_(webview_id_, _strdup("did-commit-navigation"), _strdup(url.c_str()));
+            }
+        }
     }
 }
 
 void ElectrobunLoadHandler::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) {
     // Fire did-navigate event
-    if (frame->IsMain() && webview_event_handler_) {
-        std::string url = frame->GetURL().ToString();
-        webview_event_handler_(webview_id_, _strdup("did-navigate"), _strdup(url.c_str()));
+    if (frame->IsMain()) {
+        if (output) output->loaded(browser, frame, httpStatusCode);
+        auto* navigation = cefNavigation(client_.get(), browser.get());
+        if (navigation || webview_event_handler_) {
+            std::string url = frame->GetURL().ToString();
+            if (navigation) navigation->finish(webview_id_, url, httpStatusCode);
+            if (webview_event_handler_) {
+                webview_event_handler_(webview_id_, _strdup("did-navigate"), _strdup(url.c_str()));
+            }
+        }
     }
 
     // Call load end callback for deferred operations (like transparency)
@@ -2940,8 +2758,6 @@ void setupViewsSchemeHandler(ICoreWebView2* webview, uint32_t webviewId);
 void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args, 
                              const std::wstring& uri, 
                              uint32_t webviewId);
-std::string loadViewsFile(const std::string& path);
-std::string getMimeTypeForFile(const std::string& path);
 void updateActiveWebviewForMousePosition(ContainerView* container, POINT mousePos);
 
 void log(const std::string& message) {
@@ -3351,10 +3167,10 @@ public:
     }
     
     template<typename Func>
-    static void dispatch_async(Func&& func) {
+    static bool dispatch_async(Func&& func) {
         if (!g_messageWindow) {
             func();
-            return;
+            return true;
         }
         auto task = new std::function<void()>(std::forward<Func>(func));
         if (!PostMessage(
@@ -3363,7 +3179,9 @@ public:
                 0,
                 reinterpret_cast<LPARAM>(task))) {
             delete task;
+            return false;
         }
+        return true;
     }
 };
 
@@ -3407,6 +3225,8 @@ public:
     std::string maskJSON;
     RECT visualBounds = {};
     bool creationFailed = false;
+    std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
+    std::shared_ptr<CefWebviewOutput> cefOutput;
     bool isViewHidden = false;
 
     // Public view frames are DIPs. Keep the canonical logical rectangle so
@@ -3477,58 +3297,12 @@ public:
 
     virtual bool isHidden() const { return isViewHidden; }
 
-    // Set navigation rules from JSON array string
     void setNavigationRulesFromJSON(const char* rulesJson) {
-        navigationRules.clear();
-        if (!rulesJson || strlen(rulesJson) == 0) {
-            return;
-        }
-
-        // Simple JSON array parser for string arrays: ["rule1", "rule2", ...]
-        std::string json(rulesJson);
-        size_t pos = json.find('[');
-        if (pos == std::string::npos) return;
-
-        pos++;
-        while (pos < json.length()) {
-            // Find start of string
-            size_t strStart = json.find('"', pos);
-            if (strStart == std::string::npos) break;
-
-            // Find end of string (handle escaped quotes)
-            size_t strEnd = strStart + 1;
-            while (strEnd < json.length()) {
-                if (json[strEnd] == '"' && json[strEnd - 1] != '\\') break;
-                strEnd++;
-            }
-            if (strEnd >= json.length()) break;
-
-            // Extract string value
-            std::string rule = json.substr(strStart + 1, strEnd - strStart - 1);
-            navigationRules.push_back(rule);
-
-            pos = strEnd + 1;
-        }
+        electrobun::setSerializedNavigationRules(navigationRules, rulesJson);
     }
 
-    // Check if URL should be allowed based on navigation rules
     bool shouldAllowNavigationToURL(const std::string& url) {
-        if (navigationRules.empty()) {
-            return true; // Default allow if no rules
-        }
-
-        bool allowed = true; // Default allow if no rules match
-
-        for (const std::string& rule : navigationRules) {
-            bool isBlockRule = !rule.empty() && rule[0] == '^';
-            std::string pattern = isBlockRule ? rule.substr(1) : rule;
-
-            if (electrobun::globMatch(pattern, url)) {
-                allowed = !isBlockRule; // Last match wins
-            }
-        }
-
-        return allowed;
+        return electrobun::checkNavigationRulesForUrl(navigationRules, url);
     }
 
     virtual void setCreationFailed(bool failed) {
@@ -3676,28 +3450,36 @@ static std::mutex g_retainedAbstractViewsMutex;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_retainedWGPUViews;
 static std::mutex g_retainedWGPUViewsMutex;
 
-static void trackAbstractView(AbstractView* view) {
-    if (!view) return;
-
-    std::lock_guard<std::mutex> lock(g_abstractViewsMutex);
-    g_abstractViews[view->webviewId] = view;
-}
-
-static void untrackAbstractView(AbstractView* view) {
-    if (!view) return;
-
-    std::lock_guard<std::mutex> lock(g_abstractViewsMutex);
-    auto it = g_abstractViews.find(view->webviewId);
-    if (it != g_abstractViews.end() && it->second == view) {
-        g_abstractViews.erase(it);
-    }
-}
-
 static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
+    // Release a displaced owner after unlocking. Destruction can call CEF.
+    std::shared_ptr<AbstractView> previous;
+    std::unique_lock<std::mutex> lock(g_retainedAbstractViewsMutex);
+    auto& slot = g_retainedAbstractViews[view->webviewId];
+    previous = std::move(slot);
+    if (previous && previous->assetOwner) previous->assetOwner->retire();
+    if (view->assetOwner || view->hasCreationFailed()) {
+        std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
+        if (view->assetOwner) {
+            g_allowedProtocols[view->webviewId] = {view->assetOwner->views, view->assetOwner->appData};
+        } else {
+            g_allowedProtocols.erase(view->webviewId);
+        }
+    }
+    webviewHTML.attach(view->webviewId, view.get());
+    g_pendingResizeQueue.track(view, previous);
+    slot = view;
+    if (view->assetOwner) view->assetOwner->activate();
+    lock.unlock();
+    // Completion can reenter the registry. Only retire the displaced owner.
+    if (previous && previous != view && previous->cefOutput) previous->cefOutput->retire();
+}
+
+static std::shared_ptr<AbstractView> retainedWebviewById(uint32_t id) {
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
-    g_retainedAbstractViews[view->webviewId] = view;
+    const auto it = g_retainedAbstractViews.find(id);
+    return it == g_retainedAbstractViews.end() ? nullptr : it->second;
 }
 
 static std::shared_ptr<AbstractView> findRetainedAbstractView(AbstractView* handle) {
@@ -3737,61 +3519,67 @@ static void releaseRetainedAbstractView(AbstractView* view) {
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
     auto it = g_retainedAbstractViews.find(view->webviewId);
     if (it != g_retainedAbstractViews.end() && it->second.get() == view) {
+        if (view->assetOwner) view->assetOwner->retire();
+        {
+            std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
+            g_allowedProtocols.erase(view->webviewId);
+        }
+        webviewHTML.retire(view->webviewId, view);
         g_retainedAbstractViews.erase(it);
     }
 }
 
-static void retainWGPUView(std::shared_ptr<AbstractView> view) {
-    if (!view) return;
-
-    std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
-    g_retainedWGPUViews[view->webviewId] = view;
+extern "C" {
+static void stopWgpuCube(const AbstractView* view = nullptr, HWND parent = nullptr);
 }
 
-static std::shared_ptr<AbstractView> takeRetainedWGPUView(AbstractView* view) {
-    if (!view) return nullptr;
-
-    std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
-    auto it = std::find_if(
-        g_retainedWGPUViews.begin(),
-        g_retainedWGPUViews.end(),
-        [view](const auto& entry) {
-            return entry.second.get() == view;
-        });
-    if (it == g_retainedWGPUViews.end()) {
-        return nullptr;
+static std::shared_ptr<AbstractView> retainWGPUView(const std::shared_ptr<AbstractView>& view) {
+    std::shared_ptr<AbstractView> previous;
+    {
+        std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
+        auto& slot = g_retainedWGPUViews[view->webviewId];
+        g_pendingResizeQueue.track(view, slot);
+        previous = std::move(slot);
+        slot = view;
     }
-    std::shared_ptr<AbstractView> retainedView = std::move(it->second);
-    g_retainedWGPUViews.erase(it);
-    return retainedView;
+    return previous;
 }
 
-static void releaseRetainedWGPUView(AbstractView* view) {
-    if (!view) return;
+static std::shared_ptr<AbstractView> findRetainedWGPUView(const void* handle, HWND* window = nullptr) {
+    // Pin the view before dispatch without dereferencing a retired FFI handle.
+    if (!handle) return nullptr;
+    std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
+    for (const auto& entry : g_retainedWGPUViews) {
+        if (entry.second.get() == handle) {
+            if (window) *window = entry.second->hwnd;
+            return entry.second;
+        }
+    }
+    return nullptr;
+}
 
+// The caller holds the owner. A stale request must not retire a replacement
+// registered with the same public ID.
+static bool releaseRetainedWGPUView(AbstractView* view) {
     std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
     auto it = g_retainedWGPUViews.find(view->webviewId);
-    if (it != g_retainedWGPUViews.end() && it->second.get() == view) {
-        g_retainedWGPUViews.erase(it);
-    }
+    if (it == g_retainedWGPUViews.end() || it->second.get() != view) return false;
+    g_retainedWGPUViews.erase(it);
+    return true;
 }
 
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 
 static void drainPendingResizes() {
     g_pendingResizeScheduled.store(false);
-    auto items = g_pendingResizeQueue.drain();
-    for (void* item : items) {
-        AbstractView* view = static_cast<AbstractView*>(item);
-        if (!view) continue;
+    g_pendingResizeQueue.drain([](AbstractView& view) {
         RECT frame = {};
         std::string masks;
-        if (view->consumePendingResize(frame, masks)) {
-            view->resize(frame, masks.c_str());
+        if (view.consumePendingResize(frame, masks)) {
+            view.resize(frame, masks.c_str());
         }
-    }
+    });
 }
 
 static void schedulePendingResizeDrain() {
@@ -3808,6 +3596,105 @@ bool checkNavigationRules(AbstractView* view, const std::string& url) {
         return true; // Allow navigation if no view
     }
     return view->shouldAllowNavigationToURL(url);
+}
+
+// Existing automatic destination selection for unguarded views with preloads.
+static HRESULT saveWebView2Download(ICoreWebView2DownloadStartingEventArgs* args) {
+    printf("WebView2: Download starting\n");
+
+    // Get the download operation
+    Microsoft::WRL::ComPtr<ICoreWebView2DownloadOperation> downloadOp;
+    args->get_DownloadOperation(&downloadOp);
+
+    if (downloadOp) {
+        // Get suggested filename from URI
+        wchar_t* uriWStr = nullptr;
+        downloadOp->get_Uri(&uriWStr);
+
+        // Get the content disposition filename if available
+        wchar_t* contentDisp = nullptr;
+        downloadOp->get_ContentDisposition(&contentDisp);
+
+        // Get Downloads folder path
+        wchar_t* downloadsPath = nullptr;
+        HRESULT hr = SHGetKnownFolderPath(FOLDERID_Downloads, 0, NULL, &downloadsPath);
+
+        if (SUCCEEDED(hr) && downloadsPath) {
+            // Get the suggested filename from the args
+            wchar_t* resultFilePath = nullptr;
+            args->get_ResultFilePath(&resultFilePath);
+
+            std::wstring suggestedName;
+            if (resultFilePath) {
+                // Extract just the filename from the full path
+                std::wstring fullPath(resultFilePath);
+                size_t lastSlash = fullPath.find_last_of(L"\\/");
+                if (lastSlash != std::wstring::npos) {
+                    suggestedName = fullPath.substr(lastSlash + 1);
+                } else {
+                    suggestedName = fullPath;
+                }
+                CoTaskMemFree(resultFilePath);
+            } else if (uriWStr) {
+                // Extract filename from URI
+                std::wstring uri(uriWStr);
+                size_t lastSlash = uri.find_last_of(L'/');
+                size_t queryStart = uri.find(L'?');
+                if (lastSlash != std::wstring::npos) {
+                    if (queryStart != std::wstring::npos && queryStart > lastSlash) {
+                        suggestedName = uri.substr(lastSlash + 1, queryStart - lastSlash - 1);
+                    } else {
+                        suggestedName = uri.substr(lastSlash + 1);
+                    }
+                } else {
+                    suggestedName = L"download";
+                }
+            } else {
+                suggestedName = L"download";
+            }
+
+            // Build full destination path
+            std::wstring destPath = downloadsPath;
+            destPath += L"\\";
+            destPath += suggestedName;
+
+            // Handle duplicate filenames
+            std::wstring basePath = destPath;
+            std::wstring extension;
+            size_t dotPos = destPath.find_last_of(L'.');
+            size_t slashPos = destPath.find_last_of(L"\\/");
+            if (dotPos != std::wstring::npos && (slashPos == std::wstring::npos || dotPos > slashPos)) {
+                basePath = destPath.substr(0, dotPos);
+                extension = destPath.substr(dotPos);
+            }
+
+            int counter = 1;
+            while (GetFileAttributesW(destPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                destPath = basePath + L" (" + std::to_wstring(counter) + L")" + extension;
+                counter++;
+            }
+
+            // Set the download destination
+            args->put_ResultFilePath(destPath.c_str());
+
+            // Hide the default download dialog
+            args->put_Handled(TRUE);
+
+            std::string utf8Path;
+            if (electrobun::wideToUtf8(destPath, utf8Path)) {
+                printf("WebView2: Downloading to %s\n", utf8Path.c_str());
+            }
+
+            CoTaskMemFree(downloadsPath);
+        } else {
+            printf("WebView2: Could not get Downloads folder, using default behavior\n");
+        }
+
+        if (uriWStr) CoTaskMemFree(uriWStr);
+        if (contentDisp) CoTaskMemFree(contentDisp);
+    }
+
+    return S_OK;
 }
 
 // WebView2View class - implements AbstractView for WebView2
@@ -3833,9 +3720,46 @@ private:
     electrobun::WebView2Clip clip;
     double pageZoomFactor = 1.0;
     bool removed = false;
+    bool canInstallGuard = true;
+    DecideNavigationCallback guard = nullptr;
 
 public:
+    uint32_t installGuard(const char* rules, DecideNavigationCallback callback) {
+        if (removed || creationFailed) return 6;
+        if (!isSandboxed || guard || !canInstallGuard || !pendingUrl.empty() || !pendingHtml.empty()) return 2;
+        setNavigationRulesFromJSON(rules);
+        guard = callback;
+        if (downloads) downloads->shutdown();
+        return 0;
+    }
+
+    bool guarded() const { return guard != nullptr; }
+
+    bool allowNavigation(const std::string& url) {
+        canInstallGuard = false;
+        return (!guard || (!url.empty() && guard(webviewId, url.c_str()) != 0)) &&
+            shouldAllowNavigationToURL(url);
+    }
+
+    bool guardHooksReady(bool success) {
+        if (success) return true;
+        canInstallGuard = false;
+        if (!guard) return true;
+        // Configuration can precede asynchronous controller creation. Never
+        // replay a pending URL when a required handler couldn't be attached.
+        setCreationFailed(true);
+        remove();
+        return false;
+    }
+
+    std::shared_ptr<WebView2Downloads> downloads;
+    EventRegistrationToken downloadToken{};
+    bool hasDownloadHook = false;
+
+    std::shared_ptr<WebView2Navigation> navigation;
     std::string partitionIdentifier;
+    const WebView2Network* network = nullptr;
+    std::wstring networkFolder;
     std::string pendingUrl;
     std::string pendingHtml;  // Stored inline HTML for loading after async creation
     std::string electrobunScript;
@@ -4004,6 +3928,7 @@ public:
     
     void loadURL(const char* urlString) override {
         if (!urlString) return;
+        canInstallGuard = false;
         std::string urlStr(urlString);
 
         // Navigate must happen on the UI thread — WebView2 APIs are single-threaded
@@ -4026,6 +3951,7 @@ public:
     
     void loadHTML(const char* htmlString) override {
         if (!htmlString) return;
+        canInstallGuard = false;
         std::string htmlCopy(htmlString);
         // Dispatch to main thread to avoid race with async WebView2 creation callback.
         // Both this and the creation callback run on the main thread, so they can't interleave.
@@ -4065,7 +3991,17 @@ public:
     }
     
     void remove() override {
+        // Creation failure and event-loop shutdown can bypass container removal.
+        webviewHTML.retire(webviewId, this);
         removed = true;
+        if (navigation) navigation->output.invalidate();
+        if (downloads) downloads->shutdown();
+        if (webview && hasDownloadHook) {
+            ComPtr<ICoreWebView2_4> engine;
+            if (SUCCEEDED(webview.As(&engine))) engine->remove_DownloadStarting(downloadToken);
+            hasDownloadHook = false;
+        }
+        navigation.reset();
         isCreationComplete = false;
         nativeWindow.reset();
         g_pendingResizeQueue.remove(this);
@@ -4378,6 +4314,7 @@ public:
     }
 
     ~CEFView() {
+        if (assetOwner) assetOwner->retire();
         // If remove() wasn't called (e.g. window destroyed directly via WM_DESTROY
         // without explicit webview removal), clean up the browser properly.
         if (browser) {
@@ -4409,7 +4346,6 @@ public:
                 break;
             }
         }
-        untrackAbstractView(this);
 
         if (osr_window) {
             delete osr_window;
@@ -4427,6 +4363,7 @@ public:
     }
 
     void ReleaseCEFReferencesForShutdown() {
+        if (assetOwner) assetOwner->retire();
         g_cefTestHeldCreations.erase(webviewId);
         findSession.reset();
         if (client) {
@@ -4440,6 +4377,7 @@ public:
     }
     
     void loadURL(const char* urlString) override {
+        if (client && client->resources) client->resources->fresh = false;
         const std::string url = urlString ? urlString : "";
         if (!browser) {
             pending_html.clear();
@@ -4452,6 +4390,7 @@ public:
     }
     
     void loadHTML(const char* htmlString) override {
+        if (client && client->resources) client->resources->fresh = false;
         if (!htmlString) return;
         if (!browser) {
             pending_url.clear();
@@ -4486,6 +4425,8 @@ public:
     }
     
     void remove() override {
+        if (cefOutput) cefOutput->retire();
+        if (assetOwner) assetOwner->retire();
         g_cefTestHeldCreations.erase(webviewId);
         if (browser) {
             std::cout << "[CEF] CEFView::remove() called for browser ID " << browser->GetIdentifier() << std::endl;
@@ -4591,6 +4532,7 @@ public:
     
     void addPreloadScriptToWebView(const char* jsString) override {
         if (!jsString) return;
+        if (client && client->resources) client->resources->routes.revoke();
         
         // For CEF, preload scripts are typically handled via CefClient::OnContextCreated
         // For now, store the script to be injected when the context is created
@@ -4991,7 +4933,10 @@ typedef void (*UIViewA11yRequestCallback)(void* ctx);
 typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId, uint32_t action,
                                          const char* value);
 
+using UIFileDropCallback = bool (*)(void*, double, double, const char*);
 struct UIViewHandlers {
+    uint64_t attachment = 0;
+    UIFileDropCallback fileDrop = nullptr;
     void* ctx = nullptr;
     UIViewPointerCallback pointer = nullptr;
     UIViewKeyCallback key = nullptr;
@@ -5006,18 +4951,23 @@ struct UIHostState {
     // handlers are set from the app thread; everything else is main-thread only
     std::mutex mutex;
     UIViewHandlers handlers;
+    UIMotionSubscription motion;
     void* destroyCtx = nullptr;
     UIViewDestroyCallback destroy = nullptr;
     bool installed = false;
     WNDPROC originalProc = nullptr;
+    uint64_t inputAttachment = 0;
     bool pointerInside = false;
     bool inFrame = false;
+    uint64_t frameAttachment = 0;
+    electrobun::UIDelayedFrame delayedFrame;
     bool exposed = false;
     // the view takes keyboard focus with its window, as on macOS, until the
     // user focuses another view of the same window
     bool wantsFocus = true;
     // the WM_CHARs of a key the UI consumed (shortcuts) are not text
     bool suppressChar = false;
+    bool sceneShiftDown = false;
     wchar_t highSurrogate = 0;
     bool composing = false;
     electrobun::ime::ResultEcho imeEcho;
@@ -5028,6 +4978,7 @@ struct UIHostState {
 class WGPUView;
 // defined in the "Native UI core host" section (inside extern "C")
 extern "C" {
+static void uiBeginViewRemoval(WGPUView* view);
 static void uiHostViewRemoved(WGPUView* view);
 // Give keyboard focus to a UI view of this top-level window that wants it.
 static bool uiHostRedirectFocus(HWND topLevel);
@@ -5037,6 +4988,27 @@ static bool uiHostRedirectFocus(HWND topLevel);
 class WGPUView : public AbstractView {
 public:
     UIHostState ui;
+    // A frame or input callback can replace its own view, including from a
+    // nested Win32 message loop. Unpublish immediately, but keep the HWND
+    // and the native callback context until the outermost call returns.
+    std::weak_ptr<WGPUView> self;
+    std::atomic<bool> retired{false};
+    unsigned callbackDepth = 0;
+    bool finalized = false;
+    struct Activity {
+        std::shared_ptr<WGPUView> owner;
+        explicit Activity(WGPUView* view) : owner(view->self.lock()) { ++owner->callbackDepth; }
+        Activity(const Activity&) = delete;
+        Activity& operator=(const Activity&) = delete;
+        ~Activity() {
+            if (--owner->callbackDepth || !owner->retired || owner->finalized) return;
+            owner->finalized = true;
+            uiHostViewRemoved(owner.get());
+            const HWND child = std::exchange(owner->hwnd, nullptr);
+            if (child && IsChild(owner->parentWindow, child)) DestroyWindow(child);
+        }
+    };
+    ComPtr<file_drag::Target> dropTarget; // main thread, separate from legacy UI handlers
 
     WGPUView(uint32_t webviewId) {
         this->webviewId = webviewId;
@@ -5189,13 +5161,16 @@ public:
     void toggleDevTools() override {}
 
     void remove() override {
-        uiHostViewRemoved(this);
-        if (hwnd) {
-            DestroyWindow(hwnd);
-            hwnd = NULL;
-        }
+        if (retired.exchange(true)) return;
+        Activity active(this);
+        uiBeginViewRemoval(this);
+        stopWgpuCube(this);
     }
 };
+
+static std::shared_ptr<WGPUView> liveWGPUView(const void* handle) {
+    return std::static_pointer_cast<WGPUView>(findRetainedWGPUView(handle));
+}
 
 // Helper function to set browser on CEFView (defined after CEFView class)
 void SetBrowserOnCEFView(HWND parentWindow, CefRefPtr<CefBrowser> browser) {
@@ -5268,6 +5243,7 @@ private:
     }
     
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+        const HWND window = m_hwnd;
         switch (msg) {
             case WM_SIZE: {
                 // // Resize all full-size webviews when container resizes
@@ -5306,7 +5282,7 @@ private:
             }
         }
         
-        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+        return DefWindowProcW(window, msg, wParam, lParam);
     }
     
     void UpdateActiveWebviewForMousePosition(POINT mousePos) {
@@ -5509,38 +5485,43 @@ public:
         }
     }
 
+    // Resizing can run a frame synchronously. A frame can remove itself,
+    // replace a sibling or close the whole container. Pin the current batch
+    // without allocating in the common single-view case.
+    template<class Visit> void VisitLayoutViews(Visit visit) {
+        if (m_abstractViews.size() == 1) {
+            auto view = m_abstractViews.front();
+            visit(view);
+            return;
+        }
+        const auto batch = m_abstractViews;
+        for (const auto& view : batch) visit(view);
+    }
+
     void ResizeAutoSizingViews(int width, int height) {
-        for (auto& view : m_abstractViews) {
+        VisitLayoutViews([=](const auto& view) {
             if (view->fullSize) {
-                // Resize the webview to match container
                 RECT bounds = {0, 0, width, height};
                 view->resize(bounds, nullptr);
-                
-                // char logMsg[256];
-                // sprintf_s(logMsg, "Resized auto-sizing WebView %u to %dx%d", 
-                //         view->webviewId, width, height);
-                // ::log(logMsg);
             }
-        }
+        });
     }
 
     void ResizeFixedViewsForDpi(UINT dpi) {
-        for (auto& view : m_abstractViews) {
-            if (view->fullSize) continue;
+        VisitLayoutViews([=](const auto& view) {
+            if (view->fullSize) return;
             RECT bounds = {};
-            if (!view->physicalFrameForDpi(dpi, bounds)) continue;
+            if (!view->physicalFrameForDpi(dpi, bounds)) return;
             view->resize(bounds, view->maskJSON.c_str());
             // A DPI transition changes the pixel edges of an unchanged DIP
             // mask, so force region reconstruction even when the JSON itself
             // did not change.
             view->applyVisualMask();
-        }
+        });
     }
 
     void NotifyParentWindowPositionChanged() {
-        for (auto& view : m_abstractViews) {
-            view->notifyParentWindowPositionChanged();
-        }
+        VisitLayoutViews([](const auto& view) { view->notifyParentWindowPositionChanged(); });
     }
 
     void ReleaseCEFReferencesForShutdown() {
@@ -5646,14 +5627,16 @@ public:
         // This lets CEFView::remove() defer CloseBrowser via dispatch_async
         // instead of ~CEFView() calling CloseBrowser(true) synchronously
         // on an already-destroyed HWND (which would crash).
-        for (auto& view : m_abstractViews) {
+        // A destroy callback can synchronously remove another child.
+        auto closing = std::move(m_abstractViews);
+        m_activeWebView = m_focusedWebView = nullptr;
+        for (auto& view : closing) {
             g_pendingResizeQueue.remove(view.get());
             // Retire handles before Close() can pump another queued operation.
             // The container keeps each object alive throughout teardown.
             if (dynamic_cast<WGPUView*>(view.get())) {
                 releaseRetainedWGPUView(view.get());
             } else {
-                untrackAbstractView(view.get());
                 releaseRetainedAbstractView(view.get());
             }
             if (g_eventLoopStopping.load()) {
@@ -5703,6 +5686,15 @@ public:
             m_abstractViews.end());
     }
 };
+
+// UI thread only. Unlink before calling the host, whose destroy hook can
+// close the parent or create another view with this same ID.
+static void retireWGPUView(const std::shared_ptr<AbstractView>& owner) {
+    g_pendingResizeQueue.remove(owner.get());
+    auto container = g_containerViews.find(owner->parentWindow);
+    if (container != g_containerViews.end()) container->second->RemoveAbstractView(owner.get());
+    owner->remove();
+}
 
 // Helper function to get or create container for a window
 ContainerView* GetOrCreateContainer(HWND parentWindow) {
@@ -5777,7 +5769,99 @@ typedef struct {
     ChromeStyle chromeStyle;
     bool bypassShouldClose;
     wchar_t pendingHighSurrogate;
+    WindowControls controls;
+    bool closing;
 } WindowData;
+
+static DisplayObserver displayObserver;
+static PowerObserver powerObserver;
+static WindowsPowerRequests powerRequests({PowerCreateRequest, PowerSetRequest, PowerClearRequest, CloseHandle});
+static AppearanceObserver appearanceObserver;
+LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
+
+// HWNDs can be reused while a worker is waiting for the UI dispatcher.
+// Check the owning thread and class before touching GWLP_USERDATA.
+static WindowData* appWindowData(HWND hwnd) {
+    if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() ||
+        GetClassLongPtrW(hwnd, GCLP_WNDPROC) != reinterpret_cast<ULONG_PTR>(WindowProc)) return nullptr;
+    return reinterpret_cast<WindowData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
+static electrobun::WindowsSaveAs g_saveAs;
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSaveAs(
+    void* window, uint32_t windowId, const char* folder, const char* filename,
+    const char* extensions, uint64_t token, electrobun::WindowsSaveAs::Done done) {
+    if (g_eventLoopStopping.load()) return 9;
+    return g_saveAs.start(static_cast<HWND>(window), windowId, folder, filename,
+                          extensions, token, done);
+}
+
+extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelSaveAs(uint64_t token) {
+    g_saveAs.cancel(token);
+}
+
+static WindowData* checkedWindow(HWND hwnd, uint32_t id) {
+    auto* data = appWindowData(hwnd);
+    return data && !data->closing && data->windowId == id ? data : nullptr;
+}
+
+// Native callbacks can reenter the wrapper during EnableWindow. Record
+// ownership first and never re-enable a window disabled by another dialog.
+static void updateModalOwner(WindowControls& controls, bool visible) {
+    if (!controls.modal || !checkedWindow(controls.owner, controls.ownerId)) return;
+    if (visible && !controls.disabledOwner && IsWindowEnabled(controls.owner)) {
+        controls.disabledOwner = true;
+        EnableWindow(controls.owner, FALSE);
+    } else if (!visible && controls.disabledOwner) {
+        controls.disabledOwner = false;
+        EnableWindow(controls.owner, TRUE);
+    }
+}
+
+static BOOL CALLBACK detachOwnedWindow(HWND child, LPARAM context) {
+    HWND owner = reinterpret_cast<HWND>(context);
+    if (GetWindow(child, GW_OWNER) != owner) return TRUE;
+    auto* data = appWindowData(child);
+    if (data && data->controls.owner == owner) {
+        data->controls.owner = nullptr;
+        data->controls.ownerId = 0;
+        data->controls.modal = data->controls.disabledOwner = false;
+        SetWindowLongPtrW(child, GWLP_HWNDPARENT, 0);
+    }
+    return TRUE;
+}
+
+static void prepareWindowClose(HWND hwnd, WindowData* data) {
+    data->closing = true;
+    const auto closingId = data->windowId;
+    // DestroyWindow would otherwise recursively destroy owned top-level
+    // windows without routing their close notifications through Core.
+    EnumThreadWindows(GetCurrentThreadId(), detachOwnedWindow, reinterpret_cast<LPARAM>(hwnd));
+    const auto controls = data->controls;
+    const bool restore = controls.owner && GetForegroundWindow() == hwnd;
+    updateModalOwner(data->controls, false);
+    if (restore && checkedWindow(controls.owner, controls.ownerId) &&
+        IsWindowVisible(controls.owner) && IsWindowEnabled(controls.owner)) {
+        SetActiveWindow(controls.owner);
+        SetFocus(controls.owner);
+    }
+    g_saveAs.closeOwner(hwnd, closingId);
+    stopWgpuCube(nullptr, hwnd);
+}
+
+// A failed PostMessage otherwise returns a zero-initialized value from
+// dispatch_sync, which would be indistinguishable from a successful status.
+template<class Action>
+static uint32_t dispatchWindowOperation(Action action) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (!MainThreadDispatcher::message_window()) return 1;
+    uint32_t status = 4;
+    MainThreadDispatcher::dispatch_sync([&] {
+        status = g_eventLoopStopping.load() ? 9 : action();
+    });
+    return status;
+}
 
 // Text produced by TranslateMessage/WM_CHAR, after Windows has applied the
 // active keyboard layout, dead keys, and IME composition. The value is one
@@ -5819,23 +5903,6 @@ static void dispatchWindowText(WindowData* data, wchar_t codeUnit) {
     }
 
     handler(data->windowId, codePoint);
-}
-
-static bool readAppsUseDarkTheme(BOOL* useDarkTheme) {
-    DWORD appsUseLightTheme = 1;
-    DWORD valueSize = sizeof(appsUseLightTheme);
-    LONG status = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &appsUseLightTheme,
-        &valueSize);
-    if (status != ERROR_SUCCESS) return false;
-
-    *useDarkTheme = appsUseLightTheme == 0 ? TRUE : FALSE;
-    return true;
 }
 
 static void updateWindowTheme(HWND hwnd) {
@@ -5988,6 +6055,21 @@ void handleApplicationMenuSelection(UINT menuId, std::shared_ptr<NativeMenuResou
 }
 
 
+static void uiPublishMotion(WGPUView* view, std::optional<bool> reduced) {
+    UIMotionSubscription::Callback callback;
+    void* ctx;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (view->retired) return;
+        callback = view->ui.motion.update(reduced);
+        ctx = view->ui.handlers.ctx;
+    }
+    if (callback) {
+        WGPUView::Activity active(view);
+        callback(ctx, *reduced);
+    }
+}
+
 // Window procedure that will handle events and call your handlers
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Get our custom data
@@ -5995,6 +6077,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     
     switch (msg) {
         case WM_GETMINMAXINFO: {
+            if (data && data->controls.fullscreen) break;
+            auto* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
+            bool adjusted = false;
             // WS_POPUP is used for hidden/custom chrome and otherwise maximizes
             // to rcMonitor, covering the taskbar. Clamp it to this monitor's
             // work area, including monitors with negative desktop coordinates.
@@ -6003,7 +6088,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 MONITORINFO monitorInfo = { sizeof(MONITORINFO) };
                 if (GetMonitorInfoW(monitor, &monitorInfo)) {
-                    MINMAXINFO* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
                     minMaxInfo->ptMaxPosition.x =
                         monitorInfo.rcWork.left - monitorInfo.rcMonitor.left;
                     minMaxInfo->ptMaxPosition.y =
@@ -6012,13 +6096,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         monitorInfo.rcWork.right - monitorInfo.rcWork.left;
                     minMaxInfo->ptMaxSize.y =
                         monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
-                    return 0;
+                    adjusted = true;
                 }
             }
+            if (data && data->controls.limits.active())
+                adjusted |= data->controls.limits.applyToWindow(hwnd, *minMaxInfo);
+            if (adjusted) return 0;
+            break;
+        }
+
+        case WM_WINDOWPOSCHANGED: {
+            const auto flags = reinterpret_cast<WINDOWPOS*>(lParam)->flags;
+            if (data && (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+                updateModalOwner(data->controls, (flags & SWP_SHOWWINDOW) != 0);
             break;
         }
 
         case WM_DPICHANGED: {
+            displayObserver.schedule();
             // Windows supplies a physical-pixel rectangle that preserves the
             // window's logical size on the destination monitor.
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
@@ -6036,17 +6131,35 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (containerIt != g_containerViews.end()) {
                 containerIt->second->ResizeFixedViewsForDpi(
                     HIWORD(wParam));
-                containerIt->second->NotifyParentWindowPositionChanged();
+                containerIt = g_containerViews.find(hwnd);
+                if (containerIt != g_containerViews.end())
+                    containerIt->second->NotifyParentWindowPositionChanged();
             }
             return 0;
         }
 
-        case WM_SETTINGCHANGE:
+        case WM_SETTINGCHANGE: {
             // Windows broadcasts ImmersiveColorSet when the app color mode
             // changes. Re-reading for every settings broadcast is cheap and
             // also covers shell versions that use a different lParam string.
             updateWindowTheme(hwnd);
+            auto container = g_containerViews.find(hwnd);
+            if (container == g_containerViews.end()) break;
+            // WM_SETTINGCHANGE goes to top-level windows. Pin each child
+            // before notifying it, even if a sibling closes the window.
+            bool sampled = false;
+            std::optional<bool> reduced;
+            container->second->VisitLayoutViews([&](const auto& child) {
+                auto* view = dynamic_cast<WGPUView*>(child.get());
+                if (!view || view->retired) return;
+                if (!sampled) {
+                    reduced = readReducedMotion();
+                    sampled = true;
+                }
+                uiPublishMotion(view, reduced);
+            });
             break;
+        }
 
         case WM_NCCALCSIZE:
             if (wParam == TRUE && data && data->chromeStyle == ChromeStyle::HiddenInset) {
@@ -6224,6 +6337,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 data->shouldCloseHandler(data->windowId);
                 return 0;
             }
+            if (data) {
+                if (data->closing) return 0;
+                prepareWindowClose(hwnd, data);
+                if (appWindowData(hwnd) != data) return 0;
+            }
             if (data && data->closeHandler) {
                 data->bypassShouldClose = false;
                 data->closeHandler(data->windowId);
@@ -6270,8 +6388,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         0, 0, width, height,
                         SWP_NOZORDER | SWP_NOACTIVATE);
                     
-                    // Resize all auto-resizing webviews in this container
-                    containerIt->second->ResizeAutoSizingViews(width, height);
+                    // SetWindowPos and the frame callbacks can destroy the parent.
+                    containerIt = g_containerViews.find(hwnd);
+                    if (containerIt != g_containerViews.end())
+                        containerIt->second->ResizeAutoSizingViews(width, height);
+                    if (appWindowData(hwnd) != data) return 0;
                 }
                 
                 if (data && data->resizeHandler) {
@@ -6349,6 +6470,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
             
         case WM_DESTROY:
+            if (data && !data->closing) prepareWindowClose(hwnd, data);
             // The application menu is shared by other windows and owns its
             // handle. Detach it so window destruction cannot destroy it twice.
             if (g_menuResourcesByHandle.count(GetMenu(hwnd))) SetMenu(hwnd, NULL);
@@ -6358,8 +6480,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_visibleOnAllWorkspaces.erase(hwnd);
             }
             
-            // Clean up container view
-            g_containerViews.erase(hwnd);
+            // Detach from the registry before child destroy hooks reenter.
+            if (auto it = g_containerViews.find(hwnd); it != g_containerViews.end()) {
+                auto closing = std::move(it->second);
+                g_containerViews.erase(hwnd);
+            }
             
             // Clean up window data
             if (data) {
@@ -6401,6 +6526,11 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         case WM_EXECUTE_SYNC_BLOCK:
             MainThreadDispatcher::handleSyncTask(lParam);
             return 0;
+        case electrobun::WindowsSaveAs::message:
+            g_saveAs.dispatch(wParam, [](HWND owner, uint32_t id) {
+                return !g_eventLoopStopping.load() && checkedWindow(owner, id) != nullptr;
+            });
+            return 0;
         case WM_EXECUTE_ASYNC_BLOCK:
             MainThreadDispatcher::handleSyncTask(lParam);
             return 0;
@@ -6429,42 +6559,42 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
 class NSStatusItem {
 public:
-    NOTIFYICONDATAW nid;
-    HWND hwnd;
-    uint32_t trayId;
-    ZigStatusItemHandler handler;
-    HMENU contextMenu;
+    NOTIFYICONDATAW nid{};
+    HWND hwnd = nullptr;
+    uint32_t trayId = 0;
+    ZigStatusItemHandler handler = nullptr;
+    uint32_t iconWidth = 0, iconHeight = 0;
+    WindowsTray controls;
     std::shared_ptr<NativeMenuResources> menuResources;
     std::string title;
     std::string imagePath;
-    
-    NSStatusItem() {
-        memset(&nid, 0, sizeof(NOTIFYICONDATAW));
-        hwnd = NULL;
-        trayId = 0;
-        handler = nullptr;
-        contextMenu = NULL;
-    }
-    
+
     ~NSStatusItem() {
-        menuResources.reset();
-        // Remove from system tray
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (nid.hWnd) Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (nid.hIcon && nid.hIcon != LoadIcon(NULL, IDI_APPLICATION)) DestroyIcon(nid.hIcon);
+        if (hwnd) DestroyWindow(hwnd);
     }
 };
 
-// Global map to store tray items by their window handle
-static std::map<HWND, NSStatusItem*> g_trayItems;
-static UINT g_trayMessageId = WM_USER + 100;
+// UI thread only. Retain across callbacks and nested popup message loops.
+static std::map<HWND, std::shared_ptr<NSStatusItem>> g_trayItems;
+static constexpr UINT g_trayMessageId = WM_USER + 100;
+static WindowsTrayParser trayParser;
+static constexpr UINT trayPopupMessage = WM_APP + 100;
+static constexpr UINT trayLegacyClickMessage = WM_APP + 101;
 
-struct SimpleJsonValue {
-    enum Type { STRING, BOOL, ARRAY, OBJECT, UNKNOWN };
-    Type type = UNKNOWN;
-    std::string stringValue;
-    bool boolValue = false;
-    std::vector<SimpleJsonValue> arrayValue;
-    std::map<std::string, SimpleJsonValue> objectValue;
-};
+template<class Action>
+static uint32_t dispatchTray(void* handle, Action action) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        for (const auto& [hwnd, item] : g_trayItems) {
+            if (item.get() == handle) {
+                auto retained = item;
+                return action(*retained);
+            }
+        }
+        return 6;
+    });
+}
 
 // Simple JSON parsing functions
 std::string trimWhitespace(const std::string& str) {
@@ -6728,6 +6858,7 @@ static std::string buildAcceleratorDisplayString(const std::string& accelerator)
 HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_ptr<NativeMenuResources>& resources) {
     HMENU menu = CreatePopupMenu();
     if (!menu) {
+        resources->valid = false;
         ::log("ERROR: Failed to create popup menu");
         return NULL;
     }
@@ -6775,13 +6906,13 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_
         if (hidden) {
             continue;
         } else if (type == "divider") {
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            if (!AppendMenuW(menu, MF_SEPARATOR, 0, NULL)) resources->valid = false;
         } else {
             UINT flags = MF_STRING;
             if (!enabled) flags |= MF_GRAYED;
 
             UINT menuId = resources->commands.allocate();
-            if (!menuId) { ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
+            if (!menuId) { resources->valid = false; ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
 
             // Store the action for this menu ID
             if (!action.empty()) {
@@ -6836,10 +6967,10 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_
             }
 
             // Append the menu item
-            electrobun::appendMenuUtf8(menu, flags, menuId, displayLabel);
+            if (!electrobun::appendMenuUtf8(menu, flags, menuId, displayLabel)) resources->valid = false;
 
             if (checked) {
-                CheckMenuItem(menu, menuId, MF_BYCOMMAND | MF_CHECKED);
+                if (CheckMenuItem(menu, menuId, MF_BYCOMMAND | MF_CHECKED) == DWORD(-1)) resources->valid = false;
             }
 
             // Handle submenus
@@ -6847,12 +6978,15 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_
             if (submenuIt != itemData.end() && submenuIt->second.type == SimpleJsonValue::ARRAY) {
                 HMENU submenu = createMenuFromConfig(submenuIt->second, resources);
                 if (submenu) {
-                    electrobun::modifyMenuUtf8(
+                    if (!electrobun::modifyMenuUtf8(
                         menu,
                         menuId,
                         MF_BYCOMMAND | MF_POPUP,
                         (UINT_PTR)submenu,
-                        displayLabel);
+                        displayLabel)) {
+                        resources->valid = false;
+                        DestroyMenu(submenu); // not attached to the root
+                    }
                 }
             }
         }
@@ -7494,6 +7628,89 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestReleaseController(uint32_t webview
     });
 }
 
+template<class Native, class Cef>
+static uint32_t withOutputDocument(uint32_t viewId, Native native, Cef cef, uint32_t unstable = 1) {
+    // Retain before queuing so ID reuse cannot retarget an approved output.
+    auto owner = retainedWebviewById(viewId);
+    if (!owner) return 6;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        if (retainedWebviewById(viewId) != owner) return 6;
+        if (auto* view = dynamic_cast<WebView2View*>(owner.get())) {
+            if (view->isRemoved()) return 6;
+            auto navigation = view->navigation;
+            const auto browser = view->getWebView();
+            if (!navigation || navigation->gone || !browser) return unstable;
+            if (!navigation->output.observing) return 1;
+            return native(navigation->output, browser.Get());
+        }
+        auto* view = dynamic_cast<CEFView*>(owner.get());
+        if (!view || !view->cefOutput || view->isOSRMode() || view->isHidden()) return 1;
+        if (view->hasCreationFailed()) return 6;
+        const auto browser = view->getBrowser();
+        if (auto status = view->cefOutput->available(browser)) return status;
+        const auto host = browser->GetHost();
+        const HWND window = host ? host->GetWindowHandle() : nullptr;
+        RECT bounds{};
+        // A covered child still owns a compositor surface. Never inspect the
+        // desktop or use a parent HWND as a substitute for a hidden/OSR view.
+        if (!window || !IsChild(view->parentWindow, window) || !IsWindowVisible(window) ||
+            IsIconic(GetAncestor(window, GA_ROOT)) || !GetClientRect(window, &bounds) ||
+            bounds.right <= 0 || bounds.bottom <= 0) return 1;
+        return cef(*view->cefOutput, browser, bounds);
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(
+    uint32_t viewId, uint32_t* flags) {
+    if (!flags) return 5;
+    *flags = 0;
+    return withOutputDocument(viewId, [=](wvoutput::Document&, ICoreWebView2* browser) -> uint32_t {
+        *flags = wvoutput::capabilities(browser);
+        return 0;
+    }, [=](CefWebviewOutput&, CefRefPtr<CefBrowser>, const RECT&) -> uint32_t {
+        *flags = CefWebviewOutput::capabilities;
+        return 0;
+    });
+}
+
+static uint32_t startWebviewOutput(uint32_t viewId, uint64_t expected, uint32_t kind,
+    const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
+        return document.start(browser, kind, settings, token, done, expected);
+    }, [=](CefWebviewOutput& output, CefRefPtr<CefBrowser> browser, const RECT& bounds) {
+        return output.start(browser, kind, settings, token, done, expected, bounds.right, bounds.bottom);
+    }, expected ? 3 : 1);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
+    uint32_t viewId, uint32_t kind, const EBPageSettings* settings, uint64_t token,
+    EBWebviewOutputDone done) {
+    return startWebviewOutput(viewId, 0, kind, settings, token, done);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(
+    uint32_t viewId, uint64_t* ticket) {
+    if (!ticket) return 5;
+    *ticket = 0;
+    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2*) {
+        return document.capture(ticket);
+    }, [=](CefWebviewOutput& output, CefRefPtr<CefBrowser> browser, const RECT&) {
+        return output.document(browser, ticket);
+    }, 8);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutputForDocument(
+    uint32_t viewId, uint64_t expected, uint32_t kind, const EBPageSettings* settings,
+    uint64_t token, EBWebviewOutputDone done) {
+    if (!expected) return 5;
+    return startWebviewOutput(viewId, expected, kind, settings, token, done);
+}
+
+extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
+    wvoutput::Operation::cancel(token);
+    CefWebviewOutput::cancel(token);
+}
+
 extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char* output, uint32_t capacity) {
     if (!output || capacity == 0) return false;
     output[0] = '\0';
@@ -7618,9 +7835,16 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
     });
 }
 
-static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions() {
+static WebView2NetworkProfiles networkProfiles;
+
+static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions(const WebView2Network* network) {
             auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+            if (network) {
+                if (WebView2NetworkProfiles::overridden() ||
+                    FAILED(options->put_AdditionalBrowserArguments(network->arguments.c_str()))) return {};
+            } else {
+                options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+            }
 
             // Get the interface that supports custom scheme registration
             Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
@@ -7705,6 +7929,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
     auto view = std::make_shared<WebView2View>(webviewId, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler, sandbox);
     view->partitionIdentifier = partitionStr;
+    view->network = networkProfiles.begin(partitionStr);
     view->hwnd = hwnd;
     view->parentWindow = hwnd;
     view->fullSize = autoResize;
@@ -7804,7 +8029,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
                 auto controllerCompletedHandler =
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [view, container, x, y, width, height, env, transparent](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        [view, container, x, y, width, height, env = ComPtr<ICoreWebView2Environment>(env), transparent](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
                             if (!isCurrentWebView2Container(view.get(), container)) {
                                 if (controller) controller->Close();
                                 return S_OK;
@@ -7824,7 +8049,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // bounds, input state, and visibility are reconciled.
                             ctrl->put_IsVisible(FALSE);
                             ComPtr<ICoreWebView2> webview;
-                            ctrl->get_CoreWebView2(&webview);
+                            if (FAILED(ctrl->get_CoreWebView2(&webview)) || !webview ||
+                                (view->network && !view->network->attach(webview.Get(), env.Get(), view->networkFolder))) {
+                                ctrl->Close();
+                                view->setCreationFailed(true);
+                                return E_FAIL;
+                            }
                             
                             view->setController(ctrl);
                             view->setWebView(webview);
@@ -7911,7 +8141,9 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Capture webviewId and handler for event handlers
                             uint32_t capturedWebviewId = view->webviewId;
                             WebviewEventHandler capturedHandler = view->webviewEventHandler;
-                            auto latestNavigationId = std::make_shared<UINT64>(0);
+                            view->navigation = std::make_shared<WebView2Navigation>(capturedWebviewId);
+                            std::weak_ptr<WebView2Navigation> navigation = view->navigation;
+                            std::weak_ptr<WebView2View> owner = view;
 
                             // Add views:// scheme support - TEST ADDITION
                             webview->AddWebResourceRequestedFilter(L"views://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -7920,13 +8152,19 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Set up WebResourceRequested event handler for views:// scheme
                             webview->add_WebResourceRequested(
                                 Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-                                    [env, capturedWebviewId, capturedHandler](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                                    [env, capturedWebviewId, capturedHandler, owner](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                                         // ::log("[WebView2] WebResourceRequested event triggered");
                                         ComPtr<ICoreWebView2WebResourceRequest> request;
-                                        args->get_Request(&request);
-                                        
-                                        LPWSTR uri;
-                                        request->get_Uri(&uri);
+                                        if (FAILED(args->get_Request(&request)) || !request) return E_FAIL;
+                                        LPWSTR uri = nullptr;
+                                        if (FAILED(request->get_Uri(&uri)) || !uri) return E_FAIL;
+                                        // An opted-in network rule has its own handler. Do not copy
+                                        // HTTP requests through the bundled file path.
+                                        if (std::wstring_view(uri).starts_with(L"http:") ||
+                                            std::wstring_view(uri).starts_with(L"https:")) {
+                                            CoTaskMemFree(uri);
+                                            return S_OK;
+                                        }
                                         
                                         std::string uriStr;
                                         if (uri && !electrobun::wideToUtf8(uri, uriStr)) {
@@ -7935,34 +8173,29 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             return E_INVALIDARG;
                                         }
                                         
-                                        // ::log("[WebView2] Request URI converted successfully");
+                                        CoTaskMemFree(uri);
                                         
                                         const bool isAppData = uriStr.rfind("appdata://", 0) == 0;
                                         const bool isViews = uriStr.rfind("views://", 0) == 0;
                                         if ((isViews || isAppData) && protocolAllowed(capturedWebviewId, isAppData)) {
                                             std::string filePath = normalizeViewsRelativePath(uriStr);
                                             std::string content;
+                                            ComPtr<IStream> contentStream;
 
                                             // Check for internal/index.html (inline HTML content)
                                             if (isAppData) {
                                                 content = loadAppDataFile(uriStr);
                                             } else if (filePath == "internal/index.html") {
-                                                const char* htmlContent = getWebviewHTMLContent(capturedWebviewId);
-                                                if (htmlContent && strlen(htmlContent) > 0) {
-                                                    content = std::string(htmlContent);
-                                                    free((void*)htmlContent);
-                                                } else {
-                                                    content = "<html><body><h1>No content set</h1></body></html>";
-                                                }
+                                                content = *inlineHTMLForWebview(capturedWebviewId);
                                             } else {
-                                                content = loadViewsFile(filePath);
+                                                content = loadViewsFile(filePath, contentStream.GetAddressOf());
                                             }
 
-                                            if (!content.empty()) {
+                                            if (contentStream || !content.empty()) {
                                                 // ::log("[WebView2] Loaded views file content, creating response");
 
                                                 // Create response (simplified)
-                                                const std::string mimeType = getMimeTypeForFile(filePath);
+                                                const std::string mimeType = electrobun::mimeTypeForPath(filePath);
                                                 const bool isDocument =
                                                     mimeType == "text/html";
 
@@ -7980,32 +8213,29 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                     wMimeType = L"application/octet-stream";
                                                 }
 
-                                                // Create memory stream
-                                                ComPtr<IStream> contentStream;
-                                                HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, content.size());
-                                                if (hGlobal) {
-                                                    void* pData = GlobalLock(hGlobal);
-                                                    memcpy(pData, content.c_str(), content.size());
-                                                    GlobalUnlock(hGlobal);
-                                                    CreateStreamOnHGlobal(hGlobal, TRUE, &contentStream);
+                                                if (!contentStream) {
+                                                    contentStream.Attach(electrobun::WindowsAssetStream::copy(content));
+                                                    if (!contentStream) return E_OUTOFMEMORY;
                                                 }
 
                                                 std::wstring headers = L"Content-Type: " + wMimeType + L"\r\nAccess-Control-Allow-Origin: *";
+                                                if (auto active = owner.lock(); active && active->guarded()) {
+                                                    headers += L"\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()";
+                                                }
 
                                                 ComPtr<ICoreWebView2WebResourceResponse> response;
-                                                env->CreateWebResourceResponse(
+                                                const HRESULT result = env->CreateWebResourceResponse(
                                                     contentStream.Get(),
                                                     200,
                                                     L"OK",
                                                     headers.c_str(),
                                                     &response);
 
-                                                args->put_Response(response.Get());
-                                                // ::log("[WebView2] Successfully served views:// file");
+                                                if (FAILED(result) || !response) return FAILED(result) ? result : E_FAIL;
+                                                return args->put_Response(response.Get());
                                             }
                                         }
                                         
-                                        CoTaskMemFree(uri);
                                         return S_OK;
                                     }).Get(),
                                 nullptr);
@@ -8036,11 +8266,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Only a real browser popup request may open another view.
                             // A host navigation can occur while Ctrl is still held and
                             // must never be mistaken for the original link click.
-                            webview->add_NewWindowRequested(
+                            const HRESULT popupHook = webview->add_NewWindowRequested(
                                 Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-                                    [capturedWebviewId, capturedHandler](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
-                                        args->put_Handled(TRUE);
-                                        if (!capturedHandler) return S_OK;
+                                    [capturedWebviewId, capturedHandler, owner](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                                        const HRESULT handled = args->put_Handled(TRUE);
+                                        auto active = owner.lock();
+                                        if (!active || active->isRemoved() || active->guarded() || !capturedHandler) return handled;
                                         LPWSTR uri = nullptr;
                                         if (FAILED(args->get_Uri(&uri))) return S_OK;
                                         BOOL userInitiated = FALSE;
@@ -8059,14 +8290,14 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }).Get(), nullptr);
 
                             // Ordinary navigation only applies navigation policy.
-                            webview->add_NavigationStarting(
+                            const HRESULT navigationHook = webview->add_NavigationStarting(
                                 Callback<ICoreWebView2NavigationStartingEventHandler>(
-                                    [capturedWebviewId, capturedHandler, latestNavigationId](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                                    [capturedWebviewId, capturedHandler, navigation, owner](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                                         printf("[WebView2] NavigationStarting fired for webview %u\n", capturedWebviewId);
-                                        UINT64 navigationId = 0;
-                                        if (SUCCEEDED(args->get_NavigationId(&navigationId))) {
-                                            *latestNavigationId = navigationId;
-                                        }
+                                        auto current = navigation.lock();
+                                        auto active = owner.lock();
+                                        if (!current || !active || active->isRemoved()) return args->put_Cancel(TRUE);
+                                        current->output.ticket = 0;
                                         // Read the target URL for navigation rules
                                         wchar_t* uriWStr = nullptr;
                                         args->get_Uri(&uriWStr);
@@ -8078,15 +8309,11 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             CoTaskMemFree(uriWStr);
                                         }
 
-                                        // Check navigation rules synchronously from native-stored rules
-                                        bool shouldAllow = true;
-                                        {
-                                            std::lock_guard<std::mutex> lock(g_abstractViewsMutex);
-                                            auto it = g_abstractViews.find(capturedWebviewId);
-                                            if (it != g_abstractViews.end() && it->second != nullptr) {
-                                                shouldAllow = it->second->shouldAllowNavigationToURL(uri);
-                                            }
-                                        }
+                                        // NavigationStarting covers redirects too. The guard
+                                        // cannot be replaced by updating ordinary URL rules.
+                                        const bool shouldAllow = active->allowNavigation(uri);
+                                        if (!shouldAllow) args->put_Cancel(TRUE);
+                                        current->begin(args, uri, shouldAllow);
 
                                         // Fire will-navigate event with allowed status
                                         if (capturedHandler) {
@@ -8104,14 +8331,30 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             capturedHandler(capturedWebviewId, _strdup("will-navigate"), _strdup(eventData.c_str()));
                                         }
 
-                                        // Cancel navigation if not allowed
-                                        if (!shouldAllow) {
-                                            args->put_Cancel(TRUE);
-                                        }
-
                                         return S_OK;
                                     }).Get(),
                                 nullptr);
+
+                            // ContentLoading identifies the navigation and distinguishes
+                            // browser error pages. Keep SourceChanged for legacy events.
+                            const HRESULT outputContentLoading = webview->add_ContentLoading(
+                                Callback<ICoreWebView2ContentLoadingEventHandler>(
+                                    [navigation](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) -> HRESULT {
+                                        if (auto current = navigation.lock()) current->commit(args);
+                                        return S_OK;
+                                    }).Get(), nullptr);
+                            const HRESULT outputProcessFailed = webview->add_ProcessFailed(
+                                Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                    [navigation, owner](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                                        if (auto active = owner.lock(); active && active->downloads) {
+                                            COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+                                            if (SUCCEEDED(args->get_ProcessFailedKind(&kind)) &&
+                                                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                                                active->downloads->shutdown();
+                                        }
+                                        if (auto current = navigation.lock()) current->processFailed(args);
+                                        return S_OK;
+                                    }).Get(), nullptr);
 
                             // SourceChanged with IsNewDocument is WebView2's commit point:
                             // the main-frame URL has changed, but loading has not completed.
@@ -8142,20 +8385,26 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }).Get(),
                                 nullptr);
 
-                            // Add NavigationCompleted handler for successful navigations only.
-                            webview->add_NavigationCompleted(
+                            // Legacy did-navigate still fires only on successful navigations.
+                            const HRESULT outputNavigationCompleted = webview->add_NavigationCompleted(
                                 Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                                    [capturedWebviewId, capturedHandler, latestNavigationId](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                                    [capturedWebviewId, capturedHandler, navigation](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
                                         printf("[WebView2] NavigationCompleted fired for webview %u\n", capturedWebviewId);
                                         UINT64 navigationId = 0;
-                                        if (FAILED(args->get_NavigationId(&navigationId)) ||
-                                            navigationId != *latestNavigationId) {
+                                        auto current = navigation.lock();
+                                        if (!current) return S_OK;
+                                        if (FAILED(args->get_NavigationId(&navigationId))) {
+                                            current->output.invalidate();
                                             return S_OK;
                                         }
+                                        if (navigationId != current->latestId) return S_OK;
                                         BOOL isSuccess = FALSE;
-                                        if (FAILED(args->get_IsSuccess(&isSuccess)) || !isSuccess) {
+                                        if (FAILED(args->get_IsSuccess(&isSuccess))) {
+                                            current->output.invalidate();
                                             return S_OK;
                                         }
+                                        current->complete(args, isSuccess != FALSE);
+                                        if (!isSuccess) return S_OK;
 
                                         // Get current URL
                                         wchar_t* uriWStr = nullptr;
@@ -8178,6 +8427,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }).Get(),
                                 nullptr);
 
+                            if (auto current = navigation.lock()) {
+                                current->output.observing = SUCCEEDED(navigationHook) &&
+                                    SUCCEEDED(outputContentLoading) && SUCCEEDED(outputNavigationCompleted) &&
+                                    SUCCEEDED(outputProcessFailed);
+                            }
+
                             if (!combinedScript.empty()) {
                                 std::wstring wScript;
                                 if (electrobun::utf8ToWide(combinedScript, wScript)) {
@@ -8192,12 +8447,30 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 // fires) would replace handlers and reset pendingRequests, breaking
                                 // any in-flight internal bridge requests.
 
-                                // Add permission request handler
-                                webview->add_PermissionRequested(
+                            }
+
+                            // A guarded view can have no preload. Intercept requests
+                            // before the legacy cache, configured grants or UI. Saved
+                            // profile grants can bypass this event entirely, so this
+                            // is not a replacement for a fresh profile or V2 policy.
+                            const HRESULT permissionHook = webview->add_PermissionRequested(
                                     Callback<ICoreWebView2PermissionRequestedEventHandler>(
-                                        [](ICoreWebView2* sender, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                                        [owner, legacy = !combinedScript.empty()](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                                            auto active = owner.lock();
                                             COREWEBVIEW2_PERMISSION_KIND kind;
-                                            args->get_PermissionKind(&kind);
+                                            if (!active || active->isRemoved() || FAILED(args->get_PermissionKind(&kind))) {
+                                                return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                                            }
+                                            if (active->guarded() && (kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA ||
+                                                kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE ||
+                                                kind == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION)) {
+                                                ComPtr<ICoreWebView2PermissionRequestedEventArgs3> extended;
+                                                if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&extended)))) {
+                                                    extended->put_SavesInProfile(FALSE);
+                                                }
+                                                return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                                            }
+                                            if (!legacy) return S_OK;
                                             
                                             wchar_t* uriWStr = nullptr;
                                             args->get_Uri(&uriWStr);
@@ -8305,120 +8578,26 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         }).Get(),
                                     nullptr);
                                 
-                                // Add file dialog handler only if custom behavior is needed;
-                                // WebView2 handles standard <input type="file"> dialogs automatically.
-
-                                // Add download handler - requires ICoreWebView2_4
-                                Microsoft::WRL::ComPtr<ICoreWebView2_4> webview4;
-                                if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&webview4)))) {
-                                    webview4->add_DownloadStarting(
-                                        Callback<ICoreWebView2DownloadStartingEventHandler>(
-                                            [](ICoreWebView2* sender, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
-                                                printf("WebView2: Download starting\n");
-
-                                                // Get the download operation
-                                                Microsoft::WRL::ComPtr<ICoreWebView2DownloadOperation> downloadOp;
-                                                args->get_DownloadOperation(&downloadOp);
-
-                                                if (downloadOp) {
-                                                    // Get suggested filename from URI
-                                                    wchar_t* uriWStr = nullptr;
-                                                    downloadOp->get_Uri(&uriWStr);
-
-                                                    // Get the content disposition filename if available
-                                                    wchar_t* contentDisp = nullptr;
-                                                    downloadOp->get_ContentDisposition(&contentDisp);
-
-                                                    // Get Downloads folder path
-                                                    wchar_t* downloadsPath = nullptr;
-                                                    HRESULT hr = SHGetKnownFolderPath(FOLDERID_Downloads, 0, NULL, &downloadsPath);
-
-                                                    if (SUCCEEDED(hr) && downloadsPath) {
-                                                        // Get the suggested filename from the args
-                                                        wchar_t* resultFilePath = nullptr;
-                                                        args->get_ResultFilePath(&resultFilePath);
-
-                                                        std::wstring suggestedName;
-                                                        if (resultFilePath) {
-                                                            // Extract just the filename from the full path
-                                                            std::wstring fullPath(resultFilePath);
-                                                            size_t lastSlash = fullPath.find_last_of(L"\\/");
-                                                            if (lastSlash != std::wstring::npos) {
-                                                                suggestedName = fullPath.substr(lastSlash + 1);
-                                                            } else {
-                                                                suggestedName = fullPath;
-                                                            }
-                                                            CoTaskMemFree(resultFilePath);
-                                                        } else if (uriWStr) {
-                                                            // Extract filename from URI
-                                                            std::wstring uri(uriWStr);
-                                                            size_t lastSlash = uri.find_last_of(L'/');
-                                                            size_t queryStart = uri.find(L'?');
-                                                            if (lastSlash != std::wstring::npos) {
-                                                                if (queryStart != std::wstring::npos && queryStart > lastSlash) {
-                                                                    suggestedName = uri.substr(lastSlash + 1, queryStart - lastSlash - 1);
-                                                                } else {
-                                                                    suggestedName = uri.substr(lastSlash + 1);
-                                                                }
-                                                            } else {
-                                                                suggestedName = L"download";
-                                                            }
-                                                        } else {
-                                                            suggestedName = L"download";
-                                                        }
-
-                                                        // Build full destination path
-                                                        std::wstring destPath = downloadsPath;
-                                                        destPath += L"\\";
-                                                        destPath += suggestedName;
-
-                                                        // Handle duplicate filenames
-                                                        std::wstring basePath = destPath;
-                                                        std::wstring extension;
-                                                        size_t dotPos = destPath.find_last_of(L'.');
-                                                        size_t slashPos = destPath.find_last_of(L"\\/");
-                                                        if (dotPos != std::wstring::npos && (slashPos == std::wstring::npos || dotPos > slashPos)) {
-                                                            basePath = destPath.substr(0, dotPos);
-                                                            extension = destPath.substr(dotPos);
-                                                        }
-
-                                                        int counter = 1;
-                                                        while (GetFileAttributesW(destPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                                                            destPath = basePath + L" (" + std::to_wstring(counter) + L")" + extension;
-                                                            counter++;
-                                                        }
-
-                                                        // Set the download destination
-                                                        args->put_ResultFilePath(destPath.c_str());
-
-                                                        // Hide the default download dialog
-                                                        args->put_Handled(TRUE);
-
-                                                        std::string utf8Path;
-                                                        if (electrobun::wideToUtf8(destPath, utf8Path)) {
-                                                            printf("WebView2: Downloading to %s\n", utf8Path.c_str());
-                                                        }
-
-                                                        CoTaskMemFree(downloadsPath);
-                                                    } else {
-                                                        printf("WebView2: Could not get Downloads folder, using default behavior\n");
-                                                    }
-
-                                                    if (uriWStr) CoTaskMemFree(uriWStr);
-                                                    if (contentDisp) CoTaskMemFree(contentDisp);
-                                                }
-
-                                                return S_OK;
-                                            }).Get(),
-                                        nullptr);
-                                    printf("WebView2: Download handler registered successfully\n");
-                                } else {
-                                    printf("WebView2: Warning - Could not get ICoreWebView2_4 interface for download handling\n");
-                                }
-
-                            } else {
+                            // Add file dialog handlers only for custom behavior. Standard
+                            // <input type="file"> dialogs remain WebView2's responsibility.
+                            const HRESULT downloadHook = electrobun::installWebView2DownloadHook(
+                                webview.Get(), owner, combinedScript.empty() ? nullptr : saveWebView2Download, &view->downloadToken);
+                            view->hasDownloadHook = SUCCEEDED(downloadHook);
+                            if (view->downloads && !view->hasDownloadHook) {
+                                // Opt-in can precede asynchronous controller creation.
+                                // Never replay a queued URL without its preflight.
+                                view->setCreationFailed(true);
+                                view->remove();
+                                return E_FAIL;
                             }
-                            
+                            if (view->network && FAILED(popupHook)) {
+                                view->setCreationFailed(true);
+                                view->remove();
+                                return E_FAIL;
+                            }
+                            if (!view->guardHooksReady(SUCCEEDED(popupHook) && SUCCEEDED(navigationHook) &&
+                                    SUCCEEDED(permissionHook) && SUCCEEDED(downloadHook))) return E_FAIL;
+
                             // Navigate to URL or load pending HTML
                             if (!view->pendingHtml.empty()) {
                                 std::wstring html;
@@ -8457,9 +8636,6 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 if (!isCurrentWebView2Container(view.get(), container)) return S_OK;
                             }
 
-                            // Register in global AbstractView map for navigation rules
-                            trackAbstractView(view.get());
-
                             // Store WebView2View in global map for JavaScript execution
                             HWND containerHwnd = container->GetHwnd();
                             g_webview2Views[containerHwnd] = view.get();
@@ -8491,7 +8667,11 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
         
         // Create WebView2 environment with custom scheme support
         try {
-            auto options = createWebView2EnvironmentOptions();
+            auto options = createWebView2EnvironmentOptions(view->network);
+            if (!options) {
+                view->setCreationFailed(true);
+                return;
+            }
 
             // Create user data folder path based on partition
             // Build path with identifier/channel structure (consistent with CLI and updater)
@@ -8511,6 +8691,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                         channel,
                         partition,
                         view->webviewId);
+                    // Legacy ephemeral directories use a numeric view ID alone.
+                    // Never share one with a configured profile of another name.
+                    if (view->network && !partition.starts_with(L"persist:"))
+                        userDataFolder += L"-network-" + partition;
                     if (!electrobun::canPersistWebView2UserDataPath(userDataFolder)) {
                         ::log("ERROR: WebView2 profile path leaves insufficient room for Chromium's atomic preference writes");
                         view->setCreationFailed(true);
@@ -8523,6 +8707,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                 }
             }
 
+            if (view->network) {
+                if (userDataFolder.empty()) {
+                    view->setCreationFailed(true);
+                    return;
+                }
+                view->networkFolder = userDataFolder;
+            }
             // Use partition-specific user data folder (nullptr if empty for default behavior)
             LPCWSTR userDataFolderPtr = userDataFolder.empty() ? nullptr : userDataFolder.c_str();
 
@@ -8640,7 +8831,7 @@ static void beginCEFShutdownOnMainThread() {
     }
 
     if (!browsers.empty() || g_pendingCefBrowserCreations.load() != 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             SetTimer(
                 pumpWindow,
@@ -8675,7 +8866,7 @@ static bool drainCEFForShutdownOnMainThread(int timeoutMs) {
     while ((!g_cefBrowsers.empty() ||
             g_pendingCefBrowserCreations.load() != 0) &&
            std::chrono::steady_clock::now() < deadline) {
-        CefDoMessageLoopWork();
+        runCEFMessagePump();
 
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -8748,7 +8939,8 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                                        bool startTransparent,
                                        bool startPassthrough,
                                        bool transparent,
-                                       bool sandbox) {
+                                       bool sandbox,
+                                       AllowedProtocols policy) {
     
     auto view = std::make_shared<CEFView>(webviewId);
     if (g_eventLoopStopping.load()) {
@@ -8811,7 +9003,9 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
         }
 
         // Create CEF client with bridge handlers
-        auto client = new ElectrobunCefClient(webviewId, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler, sandbox);
+        if (!transparent) view->cefOutput = std::make_shared<CefWebviewOutput>();
+        auto client = new ElectrobunCefClient(webviewId, eventBridgeHandler, bunBridgeHandler,
+                                              internalBridgeHandler, sandbox, view->cefOutput);
 
         // Configure OSR mode for transparent windows
         if (transparent) {
@@ -8909,7 +9103,6 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
         view->visualBounds = initialBounds;
         container->AddAbstractView(view);
 
-        trackAbstractView(view.get());
         g_cefClients[mapKey] = client;
         g_cefViews[mapKey] = view.get();
 
@@ -8919,7 +9112,7 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
 
         ElectrobunCefClient* clientPtr = client;
         client->SetBrowserCreatedCallback(
-            [weakView, clientPtr, webviewId, mapKey, transparent, container](
+            [weakView, clientPtr, mapKey, transparent, container](
                 CefRefPtr<CefBrowser> browser) {
                 auto readyView = weakView.lock();
                 if (!readyView ||
@@ -8935,11 +9128,11 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                     return;
                 }
 
-                SetBrowserOnClient(clientPtr, browser);
-                {
-                    std::lock_guard<std::mutex> lock(browserMapMutex);
-                    browserToWebviewMap[browser->GetIdentifier()] = webviewId;
+                if (!browserAssets.publish(browser->GetIdentifier(), readyView->assetOwner)) {
+                    closeCreatedCEFBrowser(browser);
+                    return;
                 }
+                SetBrowserOnClient(clientPtr, browser);
                 readyView->setBrowser(browser);
 
                 printf(
@@ -8986,6 +9179,7 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                 client->ResolveInitialBrowserCreationPending();
                 client->PrepareForBrowserClose();
                 owner->setClient(nullptr);
+                owner->assetOwner->retire();
                 owner->setCreationFailed(true);
                 if (auto it = g_cefViews.find(mapKey);
                     it != g_cefViews.end() && it->second == owner.get()) {
@@ -8999,6 +9193,11 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                 quitCEFMessageLoopWhenDrained();
             }
         };
+        // Publish the owner before scheduling creation. CEF can complete
+        // on this thread before the FFI caller resumes.
+        view->assetOwner = std::make_shared<electrobun::CefAssetOwner>(
+            webviewId, policy.views, policy.appData);
+        retainAbstractView(view);
         if (g_cefTestHoldNextCreation) {
             g_cefTestHoldNextCreation = false;
             g_cefTestHeldCreations.emplace(webviewId, startCreation);
@@ -9084,6 +9283,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     
     // Initialize the dispatcher
     MainThreadDispatcher::initialize(messageWindow);
+    g_saveAs.initialize(messageWindow);
     
     // Initialize CEF if available
     if (isCEFAvailable()) {
@@ -9092,9 +9292,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             // internally pump Windows messages. This prevents CEF from stealing
             // WebView2 messages while still processing CEF work on a timer.
             //
-            // OnScheduleMessagePumpWork posts WM_CEF_SCHEDULE_WORK for immediate
-            // work and uses SetTimer for delayed work. We also keep a baseline
-            // timer to ensure CEF always gets serviced.
+            // Immediate work is posted. Explicit delays are one-shot and
+            // separate from the baseline, which also services browser teardown.
             WNDCLASSW cefPumpWc = {0};
             cefPumpWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
                 if (msg == WM_TIMER && wParam == CEF_SHUTDOWN_TIMER_ID) {
@@ -9110,8 +9309,10 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                     }
                     return 0;
                 }
-                if (msg == WM_CEF_SCHEDULE_WORK || msg == WM_TIMER) {
-                    CefDoMessageLoopWork();
+                if (msg == WM_NCDESTROY) g_cefPump.detach(hwnd);
+                if (msg == electrobun::WindowsCefPump::message || msg == WM_TIMER) {
+                    if ((msg == WM_TIMER && wParam == 2) || g_cefPump.take(hwnd, msg, wParam))
+                        runCEFMessagePump();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -9122,14 +9323,15 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const HWND cefPumpWindow = CreateWindowW(
                 L"CefPumpWindowClass", L"", 0, 0, 0, 0, 0,
                 HWND_MESSAGE, NULL, g_hInstanceDll, NULL);
-            g_cefPumpWindow.store(cefPumpWindow);
+            g_cefPump.attach(cefPumpWindow);
 
             // Baseline timer ensures CEF always gets serviced even if
-            // OnScheduleMessagePumpWork misses a beat
-            SetTimer(cefPumpWindow, 2, 16, nullptr);
+            // OnScheduleMessagePumpWork misses a beat. A null HWND would
+            // create a thread timer with no pump window to dispatch it.
+            if (cefPumpWindow) SetTimer(cefPumpWindow, 2, 16, nullptr);
 
             // Kick off initial CEF work
-            CefDoMessageLoopWork();
+            runCEFMessagePump();
 
             // Standard Windows message loop
             MSG msg;
@@ -9146,9 +9348,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const bool browsersDrained =
                 drainCEFForShutdownOnMainThread(CEF_SHUTDOWN_TIMEOUT_MS);
 
-            const HWND pumpWindow = g_cefPumpWindow.exchange(nullptr);
-            if (pumpWindow) {
-                KillTimer(pumpWindow, 1);
+            if (const HWND pumpWindow = g_cefPump.window()) {
+                g_cefPump.detach(pumpWindow);
                 KillTimer(pumpWindow, 2);
                 KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
                 DestroyWindow(pumpWindow);
@@ -9165,7 +9366,6 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                              "skipping CefShutdown before forced process exit"
                           << std::endl;
             }
-            g_shutdownComplete.store(true);
         } else {
             // Fall back to Windows message loop if CEF init fails
             MSG msg;
@@ -9178,7 +9378,6 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            g_shutdownComplete.store(true);
         }
     } else {
         // Use Windows message loop if CEF is not available
@@ -9192,8 +9391,15 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        g_shutdownComplete.store(true);
     }
+    stopWgpuCube();
+    g_saveAs.shutdown();
+    appearanceObserver.set(g_hInstanceDll, nullptr);
+    powerObserver.set(g_hInstanceDll, nullptr);
+    displayObserver.set(g_hInstanceDll, nullptr);
+    trayParser.shutdown();
+    g_hotkeys.join();
+    g_shutdownComplete.store(true);
 }
 
 
@@ -9223,16 +9429,22 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         return;
     }
 
+    CefWebviewOutput::stop();
+    g_hotkeys.stop();
     std::cout << "[stopEventLoop] Initiating clean event loop exit" << std::endl;
 
     if (isCEFAvailable() && g_cef_initialized.load()) {
         MainThreadDispatcher::dispatch_async([]() {
             // An app can contain WebView2 views even when CEF is available.
+            stopWgpuCube();
+            g_saveAs.shutdown();
             closeWebView2ViewsOnMainThread();
             beginCEFShutdownOnMainThread();
         });
     } else {
         MainThreadDispatcher::dispatch_async([]() {
+            stopWgpuCube();
+            g_saveAs.shutdown();
             closeWebView2ViewsOnMainThread();
             if (g_mainThreadId != 0) {
                 PostThreadMessage(g_mainThreadId, WM_QUIT, 0, 0);
@@ -9270,20 +9482,14 @@ ELECTROBUN_EXPORT void shutdownApplication() {
     stopEventLoop();
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-    bool startTransparent;
-    bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-static AllowedProtocols g_nextAllowedProtocols = {true, false};
-
 ELECTROBUN_EXPORT void setNextWebviewFlags(bool startTransparent, bool startPassthrough) {
-    g_nextWebviewFlags.startTransparent = startTransparent;
-    g_nextWebviewFlags.startPassthrough = startPassthrough;
+    electrobun::nextWebviewInit.startTransparent = startTransparent;
+    electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 ELECTROBUN_EXPORT void setNextWebviewAllowedProtocols(bool allowViews, bool allowAppData) {
-    g_nextAllowedProtocols = {allowViews, allowAppData};
+    electrobun::nextWebviewInit.views = allowViews;
+    electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 // Clean, elegant initWebview function - Windows version matching Mac pattern
@@ -9306,16 +9512,12 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                          bool transparent,
                          bool sandbox) {
 
-    // Read and clear pre-set flags
-    bool startTransparent = g_nextWebviewFlags.startTransparent;
-    bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-    g_nextWebviewFlags = {false, false};
-    const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
-    g_nextAllowedProtocols = {true, false};
-    {
-        std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
-        g_allowedProtocols[webviewId] = allowedProtocols;
-    }
+    const auto options = electrobun::takeWebviewInit();
+    const bool startTransparent = options.startTransparent;
+    const bool startPassthrough = options.startPassthrough;
+    const AllowedProtocols allowedProtocols{options.views, options.appData};
+    if (renderer && strcmp(renderer, "cef") == 0 && partitionIdentifier &&
+        networkProfiles.begin(partitionIdentifier)) return nullptr;
 
     // Serialize webview creation to avoid CEF/WebView2 conflicts
     std::lock_guard<std::mutex> lock(g_webviewCreationMutex);
@@ -9332,10 +9534,16 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                                     eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
                                     electrobunPreloadScript, customPreloadScript,
                                     startTransparent, startPassthrough,
-                                    transparent, sandbox);
-        retainAbstractView(cefView);
+                                    transparent, sandbox, allowedProtocols);
+        // Keep the existing failed-view handle contract for failures before
+        // registration, but never grant it access to assets.
+        if (!cefView->assetOwner) retainAbstractView(cefView);
         view = cefView.get();
     } else {
+        {
+            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
+            g_allowedProtocols[webviewId] = allowedProtocols;
+        }
         auto webview2View = createWebView2View(webviewId, hwnd, url, x, y, width, height, autoResize,
                                               partitionIdentifier, navigationCallback, webviewEventHandler,
                                               eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
@@ -9348,6 +9556,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     // Note: Object lifetime is managed by the ContainerView which holds shared_ptr references
     // The factories add the views to containers, so they remain alive after this function returns
 
+    if (!view) {
+        std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
+        g_allowedProtocols.erase(webviewId);
+    }
     return view;
 
 }
@@ -9367,6 +9579,7 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
     }
 
     auto view = std::make_shared<WGPUView>(webviewId);
+    view->self = view;
     view->parentWindow = hwnd;
     view->fullSize = autoResize;
     view->setLogicalFrame(x, y, width, height);
@@ -9378,6 +9591,8 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
     ContainerView* container = nullptr;
     bool initialized = false;
     MainThreadDispatcher::dispatch_sync([&container, &initialized, view, hwnd, x, y, width, height, startTransparent, startPassthrough]() {
+        const auto* parent = appWindowData(hwnd);
+        if (g_eventLoopStopping.load() || (parent && parent->closing)) return;
         // Get or create container on main thread
         container = GetOrCreateContainer(hwnd);
         if (!container) {
@@ -9435,9 +9650,11 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         // Register the view here as part of the same operation that creates
         // its HWND so message handling and z-order updates cannot race the
         // Cottontail/FFI thread.
-        retainWGPUView(view);
+        const auto previous = retainWGPUView(view);
         container->AddAbstractView(view);
-        initialized = true;
+        if (previous && previous != view) retireWGPUView(previous);
+        // Teardown can reenter creation or close the parent.
+        initialized = !view->retired && view->hwnd && IsWindow(view->hwnd);
     });
 
     if (!initialized) {
@@ -9470,52 +9687,49 @@ ELECTROBUN_EXPORT void loadURLInWebView(AbstractView *abstractView, const char *
     });
 }
 
+static void queueResize(AbstractView*, double, double, double, double, const char*);
+
 ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView *abstractView, double x, double y, double width, double height) {
     if (!abstractView) return;
-    abstractView->setLogicalFrame(x, y, width, height);
-    const RECT bounds = electrobun::logicalToPhysicalRect(
-        x, y, width, height, abstractView->parentDpi());
-    abstractView->storePendingResize(bounds, "");
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, x, y, width, height, "");
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView *abstractView, BOOL transparent) {
-    if (!abstractView) return;
-    MainThreadDispatcher::dispatch_sync([abstractView, transparent]() {
-        abstractView->setTransparent(transparent);
+    auto owner = liveWGPUView(abstractView);
+    if (!owner) return;
+    MainThreadDispatcher::dispatch_sync([owner, transparent]() {
+        if (!owner->retired) owner->setTransparent(transparent);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetPassthrough(AbstractView *abstractView, BOOL enablePassthrough) {
-    if (!abstractView) return;
-    MainThreadDispatcher::dispatch_sync([abstractView, enablePassthrough]() {
-        abstractView->setPassthrough(enablePassthrough);
+    auto owner = liveWGPUView(abstractView);
+    if (!owner) return;
+    MainThreadDispatcher::dispatch_sync([owner, enablePassthrough]() {
+        if (!owner->retired) owner->setPassthrough(enablePassthrough);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetHidden(AbstractView *abstractView, BOOL hidden) {
-    if (!abstractView) return;
-    MainThreadDispatcher::dispatch_sync([abstractView, hidden]() {
-        abstractView->setHidden(hidden);
+    auto owner = liveWGPUView(abstractView);
+    if (!owner) return;
+    MainThreadDispatcher::dispatch_sync([owner, hidden]() {
+        if (!owner->retired) owner->setHidden(hidden);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewRemove(AbstractView *abstractView) {
-    if (!abstractView) return;
-    MainThreadDispatcher::dispatch_sync([abstractView]() {
-        std::shared_ptr<AbstractView> retainedView =
-            takeRetainedWGPUView(abstractView);
-        if (!retainedView) return;
-
-        g_pendingResizeQueue.remove(retainedView.get());
-        retainedView->remove();
+    const auto owner = findRetainedWGPUView(abstractView);
+    if (!owner) return;
+    MainThreadDispatcher::dispatch_sync([owner]() {
+        if (releaseRetainedWGPUView(owner.get())) retireWGPUView(owner);
     });
 }
 
 ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView *abstractView) {
-    if (!abstractView) return nullptr;
-    return abstractView->hwnd;
+    HWND hwnd = nullptr;
+    findRetainedWGPUView(abstractView, &hwnd);
+    return hwnd;
 }
 
 // ----------------------- Native UI core host -----------------------
@@ -9530,16 +9744,24 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView *abstractView) {
 static const wchar_t* kUIViewProp = L"ElectrobunUIView";
 
 // The retained WGPU view for an id; main thread (views are removed there).
-static WGPUView* uiViewById(uint32_t webviewId) {
+static WGPUView* uiViewById(uint32_t webviewId, std::shared_ptr<AbstractView>* owner = nullptr) {
     std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
     auto it = g_retainedWGPUViews.find(webviewId);
     if (it == g_retainedWGPUViews.end()) return nullptr;
+    if (owner) *owner = it->second;
     return dynamic_cast<WGPUView*>(it->second.get());
 }
 
 static UIViewHandlers uiHandlersOf(WGPUView* view) {
     std::lock_guard<std::mutex> lock(view->ui.mutex);
-    return view->ui.handlers;
+    return view->retired ? UIViewHandlers{} : view->ui.handlers;
+}
+
+// Publication can precede the UI thread's input reset. A resize may already
+// draw the new UI, but messages from the old input session must not reach it.
+static UIViewHandlers uiInputHandlersOf(WGPUView* view) {
+    const auto h = uiHandlersOf(view);
+    return h.attachment && h.attachment == view->ui.inputAttachment ? h : UIViewHandlers{};
 }
 
 static double uiScaleOf(WGPUView* view) {
@@ -9573,15 +9795,27 @@ static std::string uiUtf8(const std::wstring& s) {
 static std::mutex g_uiFrameMutex;
 static std::condition_variable g_uiFrameCv;
 static std::map<uint32_t, electrobun::UIFrameSchedule> g_uiFrames;
-static uint64_t g_uiNextFrameFlight = 1;
+// Protected by g_uiFrameMutex. A child HWND uses this sequence for both
+// the immediate watchdog and delayed frame, never for a callback pointer.
+static UINT_PTR uiNextFrameTicket() {
+    static UINT_PTR next = 1;
+    const UINT_PTR ticket = next++;
+    if (!next) ++next;
+    return ticket;
+}
 
 // Main thread. KillTimer does not remove an already-generated WM_TIMER;
 // unique flight IDs also prevent that stale message from rendering a new UI.
-static void uiRetireFrameSchedule(uint32_t id, HWND window) {
+static void uiRetireFrameSchedule(WGPUView* view, HWND window,
+                                  const electrobun::UIHandlerChange* change = nullptr,
+                                  bool removing = false) {
+    // A deferred uninstall must not erase a new schedule for a reused ID.
+    if (view->retired && !removing) return;
     uint64_t flight = 0;
     {
-        std::lock_guard<std::mutex> lock(g_uiFrameMutex);
-        auto it = g_uiFrames.find(id);
+        std::scoped_lock lock(view->ui.mutex, g_uiFrameMutex);
+        if (change && !change->current(view->ui.handlers.attachment)) return;
+        auto it = g_uiFrames.find(view->webviewId);
         if (it != g_uiFrames.end()) {
             flight = it->second.activeFlight();
             g_uiFrames.erase(it);
@@ -9614,8 +9848,11 @@ static double uiRefreshInterval() {
 
 static void uiRunFrame(WGPUView* view) {
     if (view->ui.inFrame || !view->ui.installed) return;
+    // Any intervening paint or resize recomputes the next deadline.
+    view->ui.delayedFrame.cancel(view->hwnd);
     UIViewHandlers h = uiHandlersOf(view);
     if (!h.frame) return;
+    view->ui.frameAttachment = h.attachment;
     view->ui.inFrame = true;
     const double start = uiMonotonicSeconds();
     h.frame(h.ctx, start);
@@ -9649,8 +9886,7 @@ static void uiFrameThread() {
             std::lock_guard<std::mutex> lock(g_uiFrameMutex);
             for (auto& [id, state] : g_uiFrames) {
                 if (!state.ready()) continue;
-                const uint64_t flight = g_uiNextFrameFlight++;
-                if (g_uiNextFrameFlight == 0) ++g_uiNextFrameFlight;
+                const uint64_t flight = uiNextFrameTicket();
                 if (state.queue(flight)) frames.emplace_back(id, flight);
             }
         }
@@ -9681,12 +9917,13 @@ static void uiFrameThread() {
 }
 
 // Any thread.
-static void uiScheduleFrame(uint32_t webviewId) {
+static void uiScheduleFrame(WGPUView* view) {
     static std::once_flag started;
     std::call_once(started, [] { std::thread(uiFrameThread).detach(); });
     {
         std::lock_guard<std::mutex> lock(g_uiFrameMutex);
-        g_uiFrames[webviewId].request();
+        if (view->retired) return;
+        g_uiFrames[view->webviewId].request();
     }
     g_uiFrameCv.notify_one();
 }
@@ -9772,7 +10009,7 @@ static std::wstring uiImeString(HIMC imc, DWORD kind) {
 }
 
 static void uiSetMarkedText(WGPUView* view, const std::wstring& text, size_t caret) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.text) return;
     const std::string utf8 = uiUtf8(text);
     const std::string prefix = uiUtf8(text.substr(0, electrobun::ime::cursor(text, caret)));
@@ -9803,7 +10040,7 @@ static void uiImeComposition(WGPUView* view, LPARAM flags) {
         if (!result.empty()) {
             const auto token = view->ui.imeEcho.begin(result);
             if (!PostMessageW(hwnd, kUIImeEndResult, token, 0)) view->ui.imeEcho.reset();
-            UIViewHandlers h = uiHandlersOf(view);
+            UIViewHandlers h = uiInputHandlersOf(view);
             // The optional hint in selLoc distinguishes an IME result from
             // ordinary typing. Older engines ignore it on insertion.
             if (h.text) h.text(h.ctx, 0, uiUtf8(result).c_str(), 1);
@@ -9892,9 +10129,32 @@ static std::string uiKeyText(UINT vk, UINT scanCode, BYTE* state) {
     return uiUtf8(text);
 }
 
+static void uiReleaseSceneShift(WGPUView* view) {
+    if (!view->ui.sceneShiftDown) return;
+    view->ui.sceneShiftDown = false;
+    const auto h = uiInputHandlersOf(view);
+    if (h.key) h.key(h.ctx, 0, uiModifiers() & ~1u, 0, 0, "", "Shift");
+}
+
 static void uiHandleKey(WGPUView* view, UINT msg, WPARAM wParam, LPARAM lParam) {
     const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     UINT vk = (UINT)wParam;
+    // A scene can hold Shift independently of a text-producing key. Keep
+    // its edges out of WM_CHAR suppression and IME commit bookkeeping.
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
+        const uint32_t mods = uiModifiers();
+        if (!down) {
+            if (!(mods & 1)) uiReleaseSceneShift(view); // Both sides are up.
+        } else if (!view->ui.sceneShiftDown && !(mods & 14) && !(lParam & (1 << 30)) &&
+                   !view->ui.composing) {
+            const auto h = uiInputHandlersOf(view);
+            if (h.key) {
+                view->ui.sceneShiftDown = true;
+                h.key(h.ctx, 0, mods, 1, 0, "", "Shift");
+            }
+        }
+        return;
+    }
     // TranslateMessage posts a key's WM_CHARs before the next key-down is
     // read, so every key-down ends the previous key's suppression
     if (down) {
@@ -9905,7 +10165,7 @@ static void uiHandleKey(WGPUView* view, UINT msg, WPARAM wParam, LPARAM lParam) 
     // VK_PACKET: text injected without a key (SendInput, on-screen keyboards,
     // some IMEs); it arrives as WM_CHAR, like an input method's insertText.
     if (vk == VK_PROCESSKEY || vk == VK_PACKET || uiIsModifierKey(vk)) return;
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.key) return;
     const UINT scanCode = (lParam >> 16) & 0xff;
     uint32_t mods = uiModifiers();
@@ -9956,14 +10216,14 @@ static void uiHandleChar(WGPUView* view, wchar_t c) {
     }
     view->ui.highSurrogate = 0;
     if (c < 0x20 || c == 0x7f) return;
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (h.text) h.text(h.ctx, 0, uiUtf8(text).c_str(), 0);
 }
 
 // An edit command routed to the focused window (application menu roles):
 // deliver it as its keyboard shortcut.
 static void uiShortcut(WGPUView* view, const char* key, uint32_t mods) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.key) return;
     h.key(h.ctx, 0, mods, 1, 0, "", key);
     h.key(h.ctx, 0, mods, 0, 0, "", key);
@@ -9975,7 +10235,7 @@ static void uiShortcut(WGPUView* view, const char* key, uint32_t mods) {
 static const double kUIWheelStep = 48.0;
 
 static void uiPointer(WGPUView* view, uint32_t kind, LONG x, LONG y, double a, double b) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.pointer) return;
     const double s = uiScaleOf(view);
     h.pointer(h.ctx, kind, x / s, y / s, a, b, uiModifiers());
@@ -10018,19 +10278,19 @@ static bool uiTakeFocus(WGPUView* view) {
 }
 
 static bool uiHostRedirectFocus(HWND topLevel) {
-    std::vector<WGPUView*> candidates;
+    std::vector<std::shared_ptr<WGPUView>> candidates;
     {
         std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
         for (auto& [id, abstractView] : g_retainedWGPUViews) {
             auto* view = dynamic_cast<WGPUView*>(abstractView.get());
             if (view && view->ui.installed && view->ui.wantsFocus && view->hwnd &&
                 GetAncestor(view->hwnd, GA_ROOT) == topLevel) {
-                candidates.push_back(view);
+                candidates.push_back(std::static_pointer_cast<WGPUView>(abstractView));
             }
         }
     }
-    for (WGPUView* view : candidates) {
-        if (uiTakeFocus(view)) return true;
+    for (const auto& view : candidates) {
+        if (!view->retired && uiTakeFocus(view.get())) return true;
     }
     return false;
 }
@@ -10115,6 +10375,7 @@ static void uiA11yAction(uint32_t viewId, uint32_t nodeId, uint32_t action, cons
     WGPUView* view = uiViewById(viewId);
     if (!view) return;
     UIViewHandlers h = uiHandlersOf(view);
+    WGPUView::Activity active(view);
     if (h.a11yAction) h.a11yAction(h.a11yCtx, nodeId, action, value.c_str());
 }
 
@@ -10639,18 +10900,19 @@ static UIARoot* uiA11yRootFor(WGPUView* view) {
         st.root = new UIARoot(view->webviewId, view->hwnd);
         // builds the tree synchronously (wgpuViewSetAccessibilityTree)
         h.a11yRequest(h.a11yCtx);
+        if (view->retired) return nullptr;
     }
     return st.root;
 }
 
 static void uiA11yDisconnect(uint32_t viewId) {
-    auto it = g_uiA11y.find(viewId);
-    if (it == g_uiA11y.end()) return;
-    if (UIARoot* root = it->second.root) {
+    // Disconnect can pump messages, including installation of a new root.
+    auto retired = g_uiA11y.extract(viewId);
+    if (retired.empty()) return;
+    if (UIARoot* root = retired.mapped().root) {
         UiaDisconnectProvider(root);
         root->Release();
     }
-    g_uiA11y.erase(it);
 }
 
 static void uiA11yParseTree(const uint8_t* buf, size_t len, UIA11yState& st) {
@@ -10718,7 +10980,8 @@ static void uiA11yParseTree(const uint8_t* buf, size_t len, UIA11yState& st) {
 ELECTROBUN_EXPORT void wgpuViewSetAccessibilityHandlers(AbstractView* abstractView, void* ctx,
                                                         UIViewA11yRequestCallback request,
                                                         UIViewA11yActionCallback action) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
@@ -10727,16 +10990,20 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityHandlers(AbstractView* abstractVi
         view->ui.handlers.a11yAction = action;
     }
     if (!request) {
-        const uint32_t id = view->webviewId;
-        MainThreadDispatcher::dispatch_async([id]() { uiA11yDisconnect(id); });
+        MainThreadDispatcher::dispatch_async([owner]() {
+            if (!owner->retired && !uiHandlersOf(owner.get()).a11yRequest)
+                uiA11yDisconnect(owner->webviewId);
+        });
     }
 }
 
 // Replace the accessibility tree (format: ui-core a11y.serialize). Main thread.
 ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, const uint8_t* buf,
                                                     size_t len) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view || !buf || len < 4) return;
+    WGPUView::Activity active(view);
     UIA11yState& st = g_uiA11y[view->webviewId];
     // what changed, for UIA events
     std::map<uint32_t, std::pair<uint16_t, std::wstring>> before;
@@ -10748,6 +11015,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
     uiA11yParseTree(buf, len, st);
     if (!st.root || !UiaClientsAreListening()) return;
     UiaRaiseStructureChangedEvent(st.root, StructureChangeType_ChildrenInvalidated, nullptr, 0);
+    if (view->retired) return;
     uint32_t focused = 0;
     for (const UIA11yNode& n : st.nodes) {
         if (n.state & kA11yFocused) focused = n.id;
@@ -10765,6 +11033,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
             VariantClear(&oldV);
             VariantClear(&newV);
             p->Release();
+            if (view->retired) return;
         }
         const uint16_t toggleBits = kA11yChecked | kA11yMixed;
         if ((it->second.first & toggleBits) != (n.state & toggleBits) && uiA11ySupports(n.role, UIA_TogglePatternId, n.state)) {
@@ -10781,6 +11050,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
             newV.lVal = toggle(n.state);
             UiaRaiseAutomationPropertyChangedEvent(p, UIA_ToggleToggleStatePropertyId, oldV, newV);
             p->Release();
+            if (view->retired) return;
         }
     }
     if (focused && focused != focusedBefore && GetFocus() == view->hwnd) {
@@ -10797,8 +11067,33 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         fprintf(stderr, "[ebui host] msg=0x%04x wp=0x%llx lp=0x%llx\n", msg, (unsigned long long)wParam, (unsigned long long)lParam);
     }
     if (!view) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    WGPUView::Activity active(view);
     const WNDPROC original = view->ui.originalProc;
+    if (view->retired && msg != WM_DESTROY && msg != WM_NCDESTROY)
+        return CallWindowProcW(original, hwnd, msg, wParam, lParam);
     switch (msg) {
+    case WM_DROPFILES: {
+        HDROP files = reinterpret_cast<HDROP>(wParam);
+        POINT pt{};
+        const UIViewHandlers h = uiInputHandlersOf(view);
+        const double scale = uiScaleOf(view);
+        if (!view->dropTarget && h.fileDrop && DragQueryPoint(files, &pt) &&
+            h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, nullptr)) {
+            UINT count = DragQueryFileW(files, 0xffffffff, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                UINT len = DragQueryFileW(files, i, nullptr, 0);
+                if (!len || len > 32767) continue;
+                std::wstring path(len + 1, L'\0');
+                if (DragQueryFileW(files, i, path.data(), len + 1) != len) continue;
+                path.resize(len);
+                std::string utf8;
+                if (electrobun::wideToUtf8(path, utf8))
+                    h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, utf8.c_str());
+            }
+        }
+        DragFinish(files);
+        return 0;
+    }
     case WM_NCHITTEST:
         // STATIC windows are transparent to the mouse
         return view->isMousePassthroughEnabled ? HTTRANSPARENT : HTCLIENT;
@@ -10818,7 +11113,21 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         uiPaintFrame(view);
         return 0;
     }
+    case WM_SHOWWINDOW:
+        // SW_PARENTCLOSING and SW_PARENTOPENING describe the ancestor.
+        if (!lParam && view->ui.delayedFrame.setHidden(hwnd, !wParam) && uiHandlersOf(view).frame)
+            uiScheduleFrame(view);
+        break;
     case WM_TIMER:
+        if (view->ui.delayedFrame.take(hwnd, wParam)) {
+            // Handler changes can be published before their event-thread
+            // uninstall runs. Never forward this wake to another attachment.
+            std::lock_guard<std::mutex> lock(view->ui.mutex);
+            const auto& h = view->ui.handlers;
+            if (h.frame && h.attachment == view->ui.frameAttachment)
+                uiScheduleFrame(view);
+            return 0;
+        }
         if (wParam != 0 && uiPaintFrame(view, static_cast<uint64_t>(wParam))) return 0;
         break;
     case WM_SIZE:
@@ -10884,6 +11193,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         view->ui.imeEcho.expire(wParam);
         return 0;
     case WM_IME_CHAR:
+        if (!uiInputHandlersOf(view).attachment) return 0;
         if (view->ui.imeEcho.consume((wchar_t)wParam)) return 0;
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_CHAR:
@@ -10902,9 +11212,10 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         view->ui.highSurrogate = 0;
         uiUpdateImeWindow(view);
-        uiScheduleFrame(view->webviewId);
+        uiScheduleFrame(view);
         return 0;
     case WM_KILLFOCUS: {
+        uiReleaseSceneShift(view);
         uiCompleteComposition(view);
         view->ui.imeEcho.reset();
         view->ui.highSurrogate = 0;
@@ -10949,26 +11260,68 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case EM_SETSEL:
         uiShortcut(view, "a", 2);
         return 0;
+    case WM_DESTROY:
+        file_drag::detach(hwnd, view->dropTarget);
+        break;
     case WM_NCDESTROY: {
-        uiRetireFrameSchedule(view->webviewId, hwnd);
+        view->ui.delayedFrame.cancel(hwnd);
+        uiRetireFrameSchedule(view, hwnd);
         RemovePropW(hwnd, kUIViewProp);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)original);
         view->ui.installed = false;
+        view->ui.inputAttachment = 0;
         view->ui.originalProc = nullptr;
         return CallWindowProcW(original, hwnd, msg, wParam, lParam);
     }
     default:
         break;
     }
+    // A nested parent close can already have delivered WM_NCDESTROY.
+    if (!view->ui.installed) return 0;
     return CallWindowProcW(original, hwnd, msg, wParam, lParam);
 }
 
-static void uiInstallInput(WGPUView* view) {
-    if (view->ui.installed || !view->hwnd) return;
+// The subclass can outlive an attachment when a queued detach is superseded.
+// Cancel retired input without uninstalling the replacement's frame machinery.
+static void uiResetAttachmentInput(WGPUView* view) {
+    const HWND hwnd = view->hwnd;
+    view->ui.inputAttachment = 0;
+    view->ui.sceneShiftDown = false;
+    if (hwnd && view->ui.composing) {
+        view->ui.composing = false;
+        if (HIMC imc = ImmGetContext(hwnd)) {
+            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, imc);
+        }
+    }
+    // Both IMM and capture changes can dispatch messages synchronously.
+    if (view->ui.inputAttachment || !view->ui.installed) return;
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    if (view->ui.inputAttachment || !view->ui.installed) return;
+    view->ui.pointerInside = false;
+    view->ui.suppressChar = false;
+    view->ui.highSurrogate = 0;
+    view->ui.composing = false;
+    view->ui.imeEcho.reset();
+}
+
+static void uiInstallInput(WGPUView* view, const electrobun::UIHandlerChange& change) {
+    if (!view->hwnd) return;
+    if (view->ui.installed) {
+        if (view->ui.inputAttachment == change.attachment) return;
+        uiResetAttachmentInput(view);
+        const auto h = uiHandlersOf(view);
+        if (!change.current(h.attachment) || !view->ui.installed || !view->hwnd) return;
+        view->ui.inputAttachment = change.attachment;
+        DragAcceptFiles(view->hwnd, !view->dropTarget && h.fileDrop != nullptr);
+        return;
+    }
     SetPropW(view->hwnd, kUIViewProp, view);
     view->ui.originalProc =
         (WNDPROC)SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)uiViewWndProc);
     view->ui.installed = true;
+    view->ui.inputAttachment = change.attachment;
+    view->ui.delayedFrame.setHidden(view->hwnd, !(GetWindowLongPtrW(view->hwnd, GWL_STYLE) & WS_VISIBLE));
     view->ui.wantsFocus = true;
     if (!g_uiCursor.load()) g_uiCursor.store(LoadCursor(nullptr, IDC_ARROW));
     // the window may already be active
@@ -10979,30 +11332,38 @@ static void uiInstallInput(WGPUView* view) {
     }
 }
 
-static void uiUninstallInput(WGPUView* view) {
+static void uiUninstallInput(WGPUView* view, const electrobun::UIHandlerChange* change = nullptr) {
+    view->ui.delayedFrame.cancel(view->hwnd);
     if (!view->ui.installed) {
-        uiRetireFrameSchedule(view->webviewId, view->hwnd);
+        uiRetireFrameSchedule(view, view->hwnd, change);
         return;
     }
-    uiCompleteComposition(view);
+    uiResetAttachmentInput(view);
+    if (!view->ui.installed || (change && !change->current(uiHandlersOf(view).attachment))) return;
     if (view->hwnd) {
-        if (GetCapture() == view->hwnd) ReleaseCapture();
+        DragAcceptFiles(view->hwnd, FALSE);
         SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)view->ui.originalProc);
         RemovePropW(view->hwnd, kUIViewProp);
     }
     view->ui.installed = false;
     view->ui.originalProc = nullptr;
-    view->ui.pointerInside = false;
     view->ui.exposed = false;
-    view->ui.highSurrogate = 0;
     // Retire after composition teardown, whose callbacks can request a frame.
     // The WGPU view may stay alive and accept a fresh UI attachment later.
-    uiRetireFrameSchedule(view->webviewId, view->hwnd);
+    view->ui.delayedFrame.cancel(view->hwnd);
+    uiRetireFrameSchedule(view, view->hwnd, change);
 }
 
 ELECTROBUN_EXPORT void wgpuViewCompositionRelease(AbstractView* abstractView);
 
+static void uiBeginViewRemoval(WGPUView* view) {
+    view->ui.delayedFrame.cancel(view->hwnd);
+    uiRetireFrameSchedule(view, view->hwnd, nullptr, true);
+    uiA11yDisconnect(view->webviewId);
+}
+
 static void uiHostViewRemoved(WGPUView* view) {
+    file_drag::detach(view->hwnd, view->dropTarget);
     // Retire the UI attachment while its native surface is still valid. Both
     // registration and removal run on the event thread. Clear the hook before
     // invoking it, and hold no mutex: detach reenters the handler setters.
@@ -11014,9 +11375,9 @@ static void uiHostViewRemoved(WGPUView* view) {
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
         view->ui.handlers = {};
+        view->ui.motion = {};
     }
     wgpuViewCompositionRelease(view);
-    uiA11yDisconnect(view->webviewId);
     uiUninstallInput(view);
 }
 
@@ -11030,7 +11391,8 @@ ELECTROBUN_EXPORT void uiRunOnMainThread(void (*callback)(void*), void* ctx) {
 // Called on the native event thread by the UI host, outside the UI core lock.
 ELECTROBUN_EXPORT void wgpuViewSetUIDestroyHandler(AbstractView* abstractView, void* ctx,
                                                    UIViewDestroyCallback destroy) {
-    auto* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view) return;
     view->ui.destroyCtx = ctx;
     view->ui.destroy = destroy;
@@ -11042,40 +11404,163 @@ ELECTROBUN_EXPORT void wgpuViewSetUIDestroyHandler(AbstractView* abstractView, v
 ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* ctx,
                                              UIViewPointerCallback pointer, UIViewKeyCallback key,
                                              UIViewTextCallback text, UIViewFrameCallback frame) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view) return;
+    const uint32_t id = view->webviewId;
+    const electrobun::UIHandlerChange change(pointer || key || text || frame);
+    uint64_t retired = 0;
     {
-        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        std::scoped_lock lock(view->ui.mutex, g_uiFrameMutex);
+        if (view->retired) return;
+        auto it = g_uiFrames.find(id);
+        if (it != g_uiFrames.end()) retired = it->second.retire();
+        view->ui.motion = {};
+        view->ui.handlers.attachment = change.attachment;
+        view->ui.handlers.fileDrop = nullptr;
         view->ui.handlers.ctx = ctx;
         view->ui.handlers.pointer = pointer;
         view->ui.handlers.key = key;
         view->ui.handlers.text = text;
         view->ui.handlers.frame = frame;
     }
-    const uint32_t id = view->webviewId;
-    const bool enable = pointer || key || text || frame;
-    MainThreadDispatcher::dispatch_async([id, enable]() {
-        WGPUView* view = uiViewById(id);
-        if (!view) return;
-        if (enable) {
-            uiInstallInput(view);
+    MainThreadDispatcher::dispatch_async([owner, change, retired]() {
+        auto* view = owner.get();
+        if (view->retired) return;
+        WGPUView::Activity active(view);
+        // A later registration may already own a new flight. Its ticket
+        // cannot match this one, so retire only the old watchdog here.
+        if (retired && view->hwnd) KillTimer(view->hwnd, static_cast<UINT_PTR>(retired));
+        if (!change.current(uiHandlersOf(view).attachment)) return;
+        if (change.enable) {
+            // A newer frame may already have armed this attachment.
+            if (view->ui.frameAttachment != change.attachment)
+                view->ui.delayedFrame.cancel(view->hwnd);
+            uiInstallInput(view, change);
         } else {
-            uiUninstallInput(view);
+            uiUninstallInput(view, &change);
         }
     });
 }
 
+// Called on the UI thread after the main handlers have been published.
+// Their asynchronous input installation does not gate the initial sample.
+ELECTROBUN_EXPORT void wgpuViewSetUIMotionHandler(AbstractView* abstractView, void* ctx,
+                                                   UIMotionSubscription::Callback callback) {
+    auto view = liveWGPUView(abstractView);
+    if (!view || !view->hwnd || GetWindowThreadProcessId(view->hwnd, nullptr) != GetCurrentThreadId()) return;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        const auto& h = view->ui.handlers;
+        if (view->retired || ctx != h.ctx || !(h.pointer || h.key || h.text || h.frame)) return;
+        if (view->ui.motion.callback != callback) view->ui.motion = {callback};
+    }
+    if (callback) uiPublishMotion(view.get(), readReducedMotion());
+}
+
+ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
+                                                     UIFileDropCallback callback) {
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
+    if (!view) return;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (ctx != view->ui.handlers.ctx || !view->ui.handlers.pointer) return;
+        view->ui.handlers.fileDrop = callback;
+    }
+    MainThreadDispatcher::dispatch_async([owner, ctx]() {
+        auto* current = owner.get();
+        if (current->retired || !current->hwnd) return;
+        const auto h = uiHandlersOf(current);
+        if (h.ctx == ctx) DragAcceptFiles(current->hwnd, !current->dropTarget && h.fileDrop != nullptr);
+    });
+}
+
+// Only retained WGPU surfaces opt into OLE. Never dereference a caller's
+// pointer before matching the live registry entry on the event thread.
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetFileDrop(
+    void* ptr, uint32_t id, uint64_t generation, file_drag::Deliver deliver) {
+    const auto owner = liveWGPUView(ptr);
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* view = uiViewById(id);
+        if (!view || view != owner.get() || !IsWindow(view->hwnd)) return 6;
+        WGPUView::Activity active(view);
+        const auto hwnd = view->hwnd;
+        const auto result = file_drag::attach(hwnd, view->dropTarget, id, generation, deliver);
+        if (uiViewById(id) == view && view->hwnd == hwnd) {
+            const auto h = uiHandlersOf(view);
+            DragAcceptFiles(hwnd, !view->dropTarget && h.fileDrop != nullptr);
+        }
+        return result;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
+    void* ptr, uint32_t id, const char* const* files, uint32_t count,
+    uint32_t actions, uint64_t token, file_drag::Done done) {
+    if (!files || !count || count > file_drag::maxFiles || !done || !actions || (actions & ~3u)) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (!MainThreadDispatcher::message_window()) return 1;
+    try {
+        std::vector<std::wstring> paths(count);
+        size_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!files[i]) return 5;
+            const size_t len = strnlen(files[i], file_drag::maxPath + 1);
+            if (len > file_drag::maxPath || (total += len) > file_drag::maxTotal ||
+                !utf8ToWide({files[i], len}, paths[i]) || !std::filesystem::path(paths[i]).is_absolute())
+                return 5;
+        }
+        const auto owner = liveWGPUView(ptr);
+        // Shell drag runs a nested message loop. Start after the pointer
+        // callback has returned and released the UI lock.
+        return dispatchWindowOperation([&]() -> uint32_t {
+            auto* source = uiViewById(id);
+            if (!source || source != owner.get() || !IsWindow(source->hwnd)) return 6;
+            if (!file_drag::ownsGesture(source->hwnd)) return 2;
+            const bool posted = MainThreadDispatcher::dispatch_async([=, paths = std::move(paths)] {
+                uint32_t action = 0, status = 6;
+                auto* view = uiViewById(id);
+                if (g_eventLoopStopping.load()) status = 9;
+                else if (view && view == owner.get() && IsWindow(view->hwnd)) {
+                    try { status = file_drag::start(view->hwnd, paths, actions, action); }
+                    catch (...) { status = 4; }
+                }
+                done(token, status, action);
+            });
+            return posted ? 0 : 4;
+        });
+    } catch (...) { return 4; }
+}
+
 // Request one frame callback at the next display refresh (any thread).
 ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view) return;
-    uiScheduleFrame(view->webviewId);
+    uiScheduleFrame(view);
+}
+
+// Event thread, from the current frame handler. A delayed timer requests
+// the regular paced frame instead of entering the renderer from WM_TIMER.
+ELECTROBUN_EXPORT bool wgpuViewRequestFrameAfter(AbstractView* abstractView, uint32_t delayMs) {
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
+    if (!view || !view->hwnd || GetWindowThreadProcessId(view->hwnd, nullptr) != GetCurrentThreadId() ||
+        !view->ui.installed || !view->ui.inFrame) return false;
+    UINT_PTR ticket;
+    {
+        std::lock_guard<std::mutex> lock(g_uiFrameMutex);
+        ticket = uiNextFrameTicket();
+    }
+    return view->ui.delayedFrame.arm(view->hwnd, ticket, delayMs);
 }
 
 // Main-thread only. Kept until the next frame even when a nested paint
 // was deferred while the presenter was submitting a frame.
 ELECTROBUN_EXPORT bool wgpuViewTakeUIExposure(AbstractView* abstractView) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view || !view->ui.exposed) return false;
     view->ui.exposed = false;
     return true;
@@ -11087,7 +11572,8 @@ ELECTROBUN_EXPORT void wgpuViewGetMetrics(AbstractView* abstractView, double* wi
     *width = 0;
     *height = 0;
     *scale = 1;
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view || !view->hwnd) return;
     RECT rc = {};
     GetClientRect(view->hwnd, &rc);
@@ -11099,12 +11585,11 @@ ELECTROBUN_EXPORT void wgpuViewGetMetrics(AbstractView* abstractView, double* wi
 // Caret rectangle (view coordinates, logical px) for the IME windows.
 ELECTROBUN_EXPORT void wgpuViewSetImeRect(AbstractView* abstractView, double x, double y, double w,
                                           double h) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
-    if (!view) return;
-    const uint32_t id = view->webviewId;
-    auto apply = [id, x, y, w, h]() {
-        WGPUView* view = uiViewById(id);
-        if (!view) return;
+    const auto owner = liveWGPUView(abstractView);
+    if (!owner) return;
+    auto apply = [owner, x, y, w, h]() {
+        auto* view = owner.get();
+        if (view->retired) return;
         view->ui.imeX = x;
         view->ui.imeY = y;
         view->ui.imeW = w;
@@ -11123,7 +11608,8 @@ ELECTROBUN_EXPORT void wgpuViewSetImeRect(AbstractView* abstractView, double x, 
 // loop runs until the button is released; returns true if the window moved,
 // so a press that didn't move it still counts as a click.
 ELECTROBUN_EXPORT bool wgpuViewBeginWindowDrag(AbstractView* abstractView) {
-    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    const auto owner = liveWGPUView(abstractView);
+    auto* view = owner.get();
     if (!view || !view->hwnd || !(GetKeyState(VK_LBUTTON) & 0x8000)) return false;
     HWND root = GetAncestor(view->hwnd, GA_ROOT);
     if (!root) return false;
@@ -11179,9 +11665,6 @@ typedef int32_t (*PFN_wgpuSurfacePresent)(void* surface);
 typedef WGPUFuture (*PFN_wgpuQueueOnSubmittedWorkDone)(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo callbackInfo);
 typedef WGPUFuture (*PFN_wgpuBufferMapAsync)(WGPUBuffer buffer, WGPUMapMode mode, size_t offset, size_t size, WGPUBufferMapCallbackInfo callbackInfo);
 typedef WGPUWaitStatus (*PFN_wgpuInstanceWaitAny)(WGPUInstance instance, size_t futureCount, WGPUFutureWaitInfo* futures, uint64_t timeoutNS);
-typedef void* (*PFN_wgpuBufferGetMappedRange)(WGPUBuffer buffer, size_t offset, size_t size);
-typedef void* (*PFN_wgpuBufferGetConstMappedRange)(WGPUBuffer buffer, size_t offset, size_t size);
-typedef void (*PFN_wgpuBufferUnmap)(WGPUBuffer buffer);
 
 static HMODULE wgpuLibHandle = nullptr;
 static PFN_wgpuInstanceCreateSurface p_wgpuInstanceCreateSurface = nullptr;
@@ -11191,13 +11674,11 @@ static PFN_wgpuSurfacePresent p_wgpuSurfacePresent = nullptr;
 static PFN_wgpuQueueOnSubmittedWorkDone p_wgpuQueueOnSubmittedWorkDone = nullptr;
 static PFN_wgpuBufferMapAsync p_wgpuBufferMapAsync = nullptr;
 static PFN_wgpuInstanceWaitAny p_wgpuInstanceWaitAny = nullptr;
-static PFN_wgpuBufferGetMappedRange p_wgpuBufferGetMappedRange = nullptr;
-static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange = nullptr;
-static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
 
-// ----------------------- WGPU GPU Test (native cube) -----------------------
 
-// Helper for formatted WGPU test logging
+// ----------------------- WGPU adapter and surface helpers -----------------------
+
+// Helper for formatted WGPU logging
 // Uses fprintf(stderr) + fflush for immediate visibility, plus the normal log() for file output
 static void wgpu_log(const char* fmt, ...) {
     char buf[512];
@@ -11210,59 +11691,6 @@ static void wgpu_log(const char* fmt, ...) {
     std::cout << "[WGPU] " << buf << std::endl;
     std::cout.flush();
 }
-
-// Additional typedefs for the GPU test (matches macOS reference)
-typedef WGPUInstance (*PFN_wgpuCreateInstance)(WGPUInstanceDescriptor const* descriptor);
-typedef WGPUFuture (*PFN_wgpuInstanceRequestAdapter)(WGPUInstance instance, WGPURequestAdapterOptions const* options, WGPURequestAdapterCallbackInfo callbackInfo);
-typedef WGPUFuture (*PFN_wgpuAdapterRequestDevice)(WGPUAdapter adapter, WGPUDeviceDescriptor const* descriptor, WGPURequestDeviceCallbackInfo callbackInfo);
-typedef WGPUBool (*PFN_wgpuAdapterHasFeature)(WGPUAdapter adapter, WGPUFeatureName feature);
-typedef WGPUQueue (*PFN_wgpuDeviceGetQueue)(WGPUDevice device);
-typedef void (*PFN_wgpuSurfaceGetCapabilities2)(WGPUSurface surface, WGPUAdapter adapter, WGPUSurfaceCapabilities* capabilities);
-typedef void (*PFN_wgpuSurfaceCapabilitiesFreeMembers2)(WGPUSurfaceCapabilities capabilities);
-typedef WGPUShaderModule (*PFN_wgpuDeviceCreateShaderModule)(WGPUDevice device, WGPUShaderModuleDescriptor const* descriptor);
-typedef WGPURenderPipeline (*PFN_wgpuDeviceCreateRenderPipeline)(WGPUDevice device, WGPURenderPipelineDescriptor const* descriptor);
-typedef void (*PFN_wgpuDeviceSetLabel)(WGPUDevice device, WGPUStringView label);
-typedef WGPUBuffer (*PFN_wgpuDeviceCreateBuffer)(WGPUDevice device, WGPUBufferDescriptor const* descriptor);
-typedef void (*PFN_wgpuQueueWriteBuffer)(WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset, void const* data, size_t size);
-typedef WGPUCommandEncoder (*PFN_wgpuDeviceCreateCommandEncoder)(WGPUDevice device, WGPUCommandEncoderDescriptor const* descriptor);
-typedef WGPURenderPassEncoder (*PFN_wgpuCommandEncoderBeginRenderPass)(WGPUCommandEncoder encoder, WGPURenderPassDescriptor const* descriptor);
-typedef void (*PFN_wgpuRenderPassEncoderSetPipeline)(WGPURenderPassEncoder pass, WGPURenderPipeline pipeline);
-typedef void (*PFN_wgpuRenderPassEncoderSetVertexBuffer)(WGPURenderPassEncoder pass, uint32_t slot, WGPUBuffer buffer, uint64_t offset, uint64_t size);
-typedef void (*PFN_wgpuRenderPassEncoderDraw)(WGPURenderPassEncoder pass, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
-typedef void (*PFN_wgpuRenderPassEncoderEnd)(WGPURenderPassEncoder pass);
-typedef WGPUCommandBuffer (*PFN_wgpuCommandEncoderFinish)(WGPUCommandEncoder encoder, WGPUCommandBufferDescriptor const* descriptor);
-typedef void (*PFN_wgpuQueueSubmit)(WGPUQueue queue, size_t commandCount, WGPUCommandBuffer const* commands);
-typedef WGPUTextureView (*PFN_wgpuTextureCreateView)(WGPUTexture texture, WGPUTextureViewDescriptor const* descriptor);
-typedef void (*PFN_wgpuTextureViewRelease)(WGPUTextureView view);
-typedef void (*PFN_wgpuTextureRelease)(WGPUTexture texture);
-typedef void (*PFN_wgpuCommandBufferRelease)(WGPUCommandBuffer buffer);
-typedef void (*PFN_wgpuCommandEncoderRelease)(WGPUCommandEncoder encoder);
-
-static PFN_wgpuCreateInstance p_wgpuCreateInstance = nullptr;
-static PFN_wgpuInstanceRequestAdapter p_wgpuInstanceRequestAdapter = nullptr;
-static PFN_wgpuAdapterRequestDevice p_wgpuAdapterRequestDevice = nullptr;
-static PFN_wgpuAdapterHasFeature p_wgpuAdapterHasFeature = nullptr;
-static PFN_wgpuDeviceGetQueue p_wgpuDeviceGetQueue = nullptr;
-static PFN_wgpuSurfaceGetCapabilities2 p_wgpuSurfaceGetCapabilities = nullptr;
-static PFN_wgpuSurfaceCapabilitiesFreeMembers2 p_wgpuSurfaceCapabilitiesFreeMembers = nullptr;
-static PFN_wgpuDeviceCreateShaderModule p_wgpuDeviceCreateShaderModule = nullptr;
-static PFN_wgpuDeviceCreateRenderPipeline p_wgpuDeviceCreateRenderPipeline = nullptr;
-static PFN_wgpuDeviceSetLabel p_wgpuDeviceSetLabel = nullptr;
-static PFN_wgpuDeviceCreateBuffer p_wgpuDeviceCreateBuffer = nullptr;
-static PFN_wgpuQueueWriteBuffer p_wgpuQueueWriteBuffer = nullptr;
-static PFN_wgpuDeviceCreateCommandEncoder p_wgpuDeviceCreateCommandEncoder = nullptr;
-static PFN_wgpuCommandEncoderBeginRenderPass p_wgpuCommandEncoderBeginRenderPass = nullptr;
-static PFN_wgpuRenderPassEncoderSetPipeline p_wgpuRenderPassEncoderSetPipeline = nullptr;
-static PFN_wgpuRenderPassEncoderSetVertexBuffer p_wgpuRenderPassEncoderSetVertexBuffer = nullptr;
-static PFN_wgpuRenderPassEncoderDraw p_wgpuRenderPassEncoderDraw = nullptr;
-static PFN_wgpuRenderPassEncoderEnd p_wgpuRenderPassEncoderEnd = nullptr;
-static PFN_wgpuCommandEncoderFinish p_wgpuCommandEncoderFinish = nullptr;
-static PFN_wgpuQueueSubmit p_wgpuQueueSubmit = nullptr;
-static PFN_wgpuTextureCreateView p_wgpuTextureCreateView = nullptr;
-static PFN_wgpuTextureViewRelease p_wgpuTextureViewRelease = nullptr;
-static PFN_wgpuTextureRelease p_wgpuTextureRelease = nullptr;
-static PFN_wgpuCommandBufferRelease p_wgpuCommandBufferRelease = nullptr;
-static PFN_wgpuCommandEncoderRelease p_wgpuCommandEncoderRelease = nullptr;
 
 // DComp zero-copy bridge function pointers (SharedTextureMemory API)
 static WGPUProcDeviceHasFeature p_wgpuDeviceHasFeature = nullptr;
@@ -11279,12 +11707,16 @@ static WGPUProcSharedFenceRelease p_wgpuSharedFenceRelease = nullptr;
 static WGPUProcTextureDestroy p_wgpuTextureDestroy = nullptr;
 static WGPUProcTextureGetUsage p_wgpuTextureGetUsage = nullptr;
 static WGPUProcTextureAddRef p_wgpuTextureAddRef = nullptr;
-static WGPUProcSurfaceRelease p_wgpuSurfaceRelease = nullptr;
-static bool g_dcompSymbolsLoaded = false;
+static WGPUProcTextureRelease p_wgpuTextureRelease = nullptr;
 static HMODULE loadWgpuLibrary();  // forward declaration
 
 static bool ensureDCompSymbols() {
-    if (g_dcompSymbolsLoaded) return true;
+    // Publish the entire table together. Failed loads remain retryable.
+    static std::atomic<bool> ready{false};
+    if (ready.load(std::memory_order_acquire)) return true;
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (ready.load(std::memory_order_relaxed)) return true;
     HMODULE handle = loadWgpuLibrary();
     if (!handle) return false;
 #define LOAD_DCOMP_SYM(name) \
@@ -11305,10 +11737,8 @@ static bool ensureDCompSymbols() {
     LOAD_DCOMP_SYM(wgpuTextureGetUsage);
     LOAD_DCOMP_SYM(wgpuTextureAddRef);
     LOAD_DCOMP_SYM(wgpuTextureRelease);
-    LOAD_DCOMP_SYM(wgpuSurfaceRelease);
 #undef LOAD_DCOMP_SYM
-    g_dcompSymbolsLoaded = true;
-    // All symbols loaded
+    ready.store(true, std::memory_order_release);
     return true;
 }
 
@@ -11439,6 +11869,9 @@ static std::wstring getExecutableDirW() {
 }
 
 static HMODULE loadWgpuLibrary() {
+    // A worker requesting a device can race UI initialization.
+    static std::mutex loadMutex;
+    std::lock_guard<std::mutex> lock(loadMutex);
     if (wgpuLibHandle) return wgpuLibHandle;
     std::wstring execDir = getExecutableDirW();
     std::vector<std::wstring> candidates = {
@@ -11462,11 +11895,12 @@ static HMODULE loadWgpuLibrary() {
 }
 
 static bool ensureWgpuSymbols() {
-    if (p_wgpuInstanceCreateSurface && p_wgpuSurfaceConfigure && p_wgpuSurfaceGetCurrentTexture && p_wgpuSurfacePresent
-        && p_wgpuQueueOnSubmittedWorkDone && p_wgpuBufferMapAsync && p_wgpuInstanceWaitAny
-        && p_wgpuBufferGetMappedRange && p_wgpuBufferUnmap) {
-        return true;
-    }
+    // Publish the entire table together. Failed loads remain retryable.
+    static std::atomic<bool> ready{false};
+    if (ready.load(std::memory_order_acquire)) return true;
+    static std::mutex initMutex;
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (ready.load(std::memory_order_relaxed)) return true;
     HMODULE handle = loadWgpuLibrary();
     if (!handle) return false;
     p_wgpuInstanceCreateSurface = (PFN_wgpuInstanceCreateSurface)GetProcAddress(handle, "wgpuInstanceCreateSurface");
@@ -11476,451 +11910,114 @@ static bool ensureWgpuSymbols() {
     p_wgpuQueueOnSubmittedWorkDone = (PFN_wgpuQueueOnSubmittedWorkDone)GetProcAddress(handle, "wgpuQueueOnSubmittedWorkDone");
     p_wgpuBufferMapAsync = (PFN_wgpuBufferMapAsync)GetProcAddress(handle, "wgpuBufferMapAsync");
     p_wgpuInstanceWaitAny = (PFN_wgpuInstanceWaitAny)GetProcAddress(handle, "wgpuInstanceWaitAny");
-    p_wgpuBufferGetMappedRange = (PFN_wgpuBufferGetMappedRange)GetProcAddress(handle, "wgpuBufferGetMappedRange");
-    p_wgpuBufferGetConstMappedRange = (PFN_wgpuBufferGetConstMappedRange)GetProcAddress(handle, "wgpuBufferGetConstMappedRange");
-    p_wgpuBufferUnmap = (PFN_wgpuBufferUnmap)GetProcAddress(handle, "wgpuBufferUnmap");
     if (!p_wgpuInstanceCreateSurface || !p_wgpuSurfaceConfigure || !p_wgpuSurfaceGetCurrentTexture || !p_wgpuSurfacePresent
-        || !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync || !p_wgpuInstanceWaitAny
-        || !p_wgpuBufferGetMappedRange || !p_wgpuBufferUnmap) {
+        || !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync || !p_wgpuInstanceWaitAny) {
         ::log("WGPU: missing symbols");
         return false;
     }
+    ready.store(true, std::memory_order_release);
     return true;
 }
 
-static bool ensureWgpuTestSymbols() {
-    if (!ensureWgpuSymbols()) return false;
+static WGPUProc lookupWgpuSymbol(const char* name) {
     HMODULE handle = loadWgpuLibrary();
-    if (!handle) return false;
-#define LOAD_TEST_SYM(name) \
-    p_##name = (decltype(p_##name))GetProcAddress(handle, #name); \
-    if (!p_##name) { \
-        wgpu_log("WGPU test: missing symbol " #name); \
-        return false; \
-    }
-    LOAD_TEST_SYM(wgpuCreateInstance);
-    LOAD_TEST_SYM(wgpuInstanceRequestAdapter);
-    LOAD_TEST_SYM(wgpuAdapterRequestDevice);
-    LOAD_TEST_SYM(wgpuAdapterHasFeature);
-    LOAD_TEST_SYM(wgpuDeviceGetQueue);
-    LOAD_TEST_SYM(wgpuSurfaceGetCapabilities);
-    LOAD_TEST_SYM(wgpuSurfaceCapabilitiesFreeMembers);
-    LOAD_TEST_SYM(wgpuDeviceCreateShaderModule);
-    LOAD_TEST_SYM(wgpuDeviceCreateRenderPipeline);
-    LOAD_TEST_SYM(wgpuDeviceSetLabel);
-    LOAD_TEST_SYM(wgpuDeviceCreateBuffer);
-    LOAD_TEST_SYM(wgpuQueueWriteBuffer);
-    LOAD_TEST_SYM(wgpuDeviceCreateCommandEncoder);
-    LOAD_TEST_SYM(wgpuCommandEncoderBeginRenderPass);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderSetPipeline);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderSetVertexBuffer);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderDraw);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderEnd);
-    LOAD_TEST_SYM(wgpuCommandEncoderFinish);
-    LOAD_TEST_SYM(wgpuQueueSubmit);
-    LOAD_TEST_SYM(wgpuTextureCreateView);
-    LOAD_TEST_SYM(wgpuTextureViewRelease);
-    LOAD_TEST_SYM(wgpuTextureRelease);
-    LOAD_TEST_SYM(wgpuCommandBufferRelease);
-    LOAD_TEST_SYM(wgpuCommandEncoderRelease);
-#undef LOAD_TEST_SYM
-    wgpu_log("WGPU test: all 24 test symbols loaded successfully");
-    return true;
+    if (!handle) return nullptr;
+    auto proc = reinterpret_cast<WGPUProc>(GetProcAddress(handle, name));
+    if (!proc) wgpu_log("missing symbol: %s", name);
+    return proc;
 }
 
 ELECTROBUN_EXPORT void wgpuSurfaceCapabilitiesFreeMembersShim(void* capabilitiesPtr) {
-    if (!capabilitiesPtr || !ensureWgpuTestSymbols()) return;
-    WGPUSurfaceCapabilities* capabilities = (WGPUSurfaceCapabilities*)capabilitiesPtr;
-    p_wgpuSurfaceCapabilitiesFreeMembers(*capabilities);
+    if (!capabilitiesPtr) return;
+    auto freeMembers = reinterpret_cast<WGPUProcSurfaceCapabilitiesFreeMembers>(
+        lookupWgpuSymbol("wgpuSurfaceCapabilitiesFreeMembers"));
+    if (!freeMembers) return;
+    auto* capabilities = static_cast<WGPUSurfaceCapabilities*>(capabilitiesPtr);
+    freeMembers(*capabilities);
     *capabilities = {};
 }
 
-// ---- GPU Test State and Rendering ----
+// The demo has a single active surface. Each queued operation pins the actual
+// registered view. The native session and its timer only run on the UI thread.
+struct WindowsCube {
+    std::shared_ptr<AbstractView> owner;
+    HWND window = nullptr;
+    HWND container = nullptr;
+    UINT_PTR ticket = 0;
+    electrobun::cube::Session* session = nullptr;
+    bool drawing = false;
 
-struct GPUTestState {
-    WGPUInstance instance = nullptr;
-    WGPUSurface surface = nullptr;
-    WGPUAdapter adapter = nullptr;
-    WGPUDevice device = nullptr;
-    WGPUQueue queue = nullptr;
-    WGPURenderPipeline pipelineA = nullptr;
-    WGPURenderPipeline pipelineB = nullptr;
-    WGPUBuffer vertexBuffer = nullptr;
-    WGPUTextureFormat surfaceFormat = WGPUTextureFormat_BGRA8UnormSrgb;
-    WGPUCompositeAlphaMode alphaMode = WGPUCompositeAlphaMode_Opaque;
-    HWND hwnd = NULL;
-    UINT_PTR timerId = 0;
-    float angle = 0.0f;
-    uint32_t lastWidth = 0;
-    uint32_t lastHeight = 0;
-    bool useAlt = false;
-    bool running = false;
+    ~WindowsCube() {
+        if (session) electrobun::cube::stop(session);
+    }
 };
+static std::shared_ptr<WindowsCube> g_cube;
 
-static GPUTestState g_gpuTest;
+static bool cubeViewCurrent(const std::shared_ptr<AbstractView>& view, HWND window) {
+    if (g_eventLoopStopping.load() || !window || view->hwnd != window ||
+        uiViewById(view->webviewId) != view.get() ||
+        GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId() ||
+        !IsChild(view->parentWindow, window)) return false;
+    const auto* parent = appWindowData(view->parentWindow);
+    return !parent || !parent->closing;
+}
 
-static const float kCubeVertices[] = {
-    // front
-    -0.5f,-0.5f, 0.5f,  0.5f,-0.5f, 0.5f,  0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f, 0.5f,  0.5f, 0.5f, 0.5f, -0.5f, 0.5f, 0.5f,
-    // back
-    -0.5f,-0.5f,-0.5f, -0.5f, 0.5f,-0.5f,  0.5f, 0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f, 0.5f,-0.5f,  0.5f,-0.5f,-0.5f,
-    // left
-    -0.5f,-0.5f,-0.5f, -0.5f,-0.5f, 0.5f, -0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f, 0.5f, 0.5f, -0.5f, 0.5f,-0.5f,
-    // right
-     0.5f,-0.5f,-0.5f,  0.5f, 0.5f,-0.5f,  0.5f, 0.5f, 0.5f,
-     0.5f,-0.5f,-0.5f,  0.5f, 0.5f, 0.5f,  0.5f,-0.5f, 0.5f,
-    // top
-    -0.5f, 0.5f,-0.5f, -0.5f, 0.5f, 0.5f,  0.5f, 0.5f, 0.5f,
-    -0.5f, 0.5f,-0.5f,  0.5f, 0.5f, 0.5f,  0.5f, 0.5f,-0.5f,
-    // bottom
-    -0.5f,-0.5f,-0.5f,  0.5f,-0.5f,-0.5f,  0.5f,-0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f,-0.5f, 0.5f, -0.5f,-0.5f, 0.5f,
-};
-
-static constexpr size_t kCubeFloatCount = sizeof(kCubeVertices) / sizeof(float);
-static constexpr size_t kCubeVertexCount = kCubeFloatCount / 3;
-static constexpr size_t kGpuTestStrideFloats = 7;
-
-static void buildRotatedVertices(float angle, float* out, size_t count) {
-    const float sinY = sinf(angle);
-    const float cosY = cosf(angle);
-    const float sinX = sinf(angle * 0.7f);
-    const float cosX = cosf(angle * 0.7f);
-    for (size_t i = 0; i < count; i += 3) {
-        float x = kCubeVertices[i];
-        float y = kCubeVertices[i + 1];
-        float z = kCubeVertices[i + 2];
-        float x1 = x * cosY + z * sinY;
-        float z1 = -x * sinY + z * cosY;
-        float y1 = y * cosX - z1 * sinX;
-        float z2 = y * sinX + z1 * cosX;
-        float depth = z2 + 2.5f;
-        float proj = 1.2f / depth;
-        out[i] = x1 * proj;
-        out[i + 1] = y1 * proj;
-        out[i + 2] = 0.0f;
+static LRESULT CALLBACK cubeContainerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                          UINT_PTR ticket, DWORD_PTR) {
+    // Also handle external DestroyWindow on the native child, without
+    // interfering with the child WNDPROC installed by the UI input host.
+    if (g_cube && g_cube->container == hwnd && g_cube->ticket == ticket &&
+        (msg == WM_DESTROY || (msg == WM_PARENTNOTIFY && LOWORD(wParam) == WM_DESTROY &&
+                               reinterpret_cast<HWND>(lParam) == g_cube->window))) {
+        stopWgpuCube();
     }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
-static float clamp01f(float value) {
-    if (value < 0.0f) return 0.0f;
-    if (value > 1.0f) return 1.0f;
-    return value;
+static void stopWgpuCube(const AbstractView* view, HWND parent) {
+    if (!g_cube || (view && g_cube->owner.get() != view) ||
+        (parent && g_cube->owner->parentWindow != parent)) return;
+    // Remove the active identity before any driver call can reenter. A tick
+    // already inside Dawn pins this session only until it returns.
+    WGPUView::Activity active(static_cast<WGPUView*>(g_cube->owner.get()));
+    auto retired = std::move(g_cube);
+    KillTimer(retired->window, retired->ticket);
+    RemoveWindowSubclass(retired->container, cubeContainerProc, retired->ticket);
 }
 
-static void gpuTestGetMouseState(GPUTestState* state, float* outX, float* outY, float* outDown) {
-    if (outX) *outX = 0.5f;
-    if (outY) *outY = 0.5f;
-    if (outDown) *outDown = 0.0f;
-    if (!state || !state->hwnd || !IsWindow(state->hwnd)) return;
-
-    RECT rc;
-    if (!GetClientRect(state->hwnd, &rc)) return;
-    const int width = std::max(1L, rc.right - rc.left);
-    const int height = std::max(1L, rc.bottom - rc.top);
-
-    POINT point;
-    if (GetCursorPos(&point) && ScreenToClient(state->hwnd, &point)) {
-        if (outX) *outX = clamp01f((float)point.x / (float)width);
-        if (outY) *outY = clamp01f((float)point.y / (float)height);
-    }
-    if (outDown) *outDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1.0f : 0.0f;
-}
-
-static void buildInterleavedVertices(
-    float angle,
-    float mouseX,
-    float mouseY,
-    float mouseDown,
-    float timeValue,
-    float* out
-) {
-    float positions[kCubeFloatCount];
-    buildRotatedVertices(angle, positions, kCubeFloatCount);
-    for (size_t vertexIndex = 0; vertexIndex < kCubeVertexCount; vertexIndex++) {
-        const size_t positionIndex = vertexIndex * 3;
-        const size_t outputIndex = vertexIndex * kGpuTestStrideFloats;
-        out[outputIndex] = positions[positionIndex];
-        out[outputIndex + 1] = positions[positionIndex + 1];
-        out[outputIndex + 2] = positions[positionIndex + 2];
-        out[outputIndex + 3] = mouseX;
-        out[outputIndex + 4] = mouseY;
-        out[outputIndex + 5] = mouseDown;
-        out[outputIndex + 6] = timeValue;
-    }
-}
-
-static void gpuTestConfigureSurface(GPUTestState* state) {
-    if (!state->surface || !state->device || !state->hwnd) return;
-
-    WGPUSurfaceCapabilities caps = {};
-    p_wgpuSurfaceGetCapabilities(state->surface, state->adapter, &caps);
-    if (caps.formatCount > 0 && caps.formats) {
-        state->surfaceFormat = caps.formats[0];
-        wgpu_log("WGPU test: surface format = %d (from %zu available)", (int)state->surfaceFormat, caps.formatCount);
-    }
-    if (caps.alphaModeCount > 0 && caps.alphaModes) {
-        state->alphaMode = caps.alphaModes[0];
-    }
-    p_wgpuSurfaceCapabilitiesFreeMembers(caps);
-
-    RECT rc;
-    GetClientRect(state->hwnd, &rc);
-    uint32_t w = (uint32_t)(rc.right - rc.left);
-    uint32_t h = (uint32_t)(rc.bottom - rc.top);
-    if (w == 0) w = 1;
-    if (h == 0) h = 1;
-    state->lastWidth = w;
-    state->lastHeight = h;
-
-    WGPUSurfaceConfiguration config = {};
-    config.device = state->device;
-    config.format = state->surfaceFormat;
-    config.usage = WGPUTextureUsage_RenderAttachment;
-    config.width = w;
-    config.height = h;
-    config.presentMode = WGPUPresentMode_Fifo;
-    config.alphaMode = state->alphaMode;
-    p_wgpuSurfaceConfigure(state->surface, &config);
-    wgpu_log("WGPU test: surface configured %ux%u", w, h);
-}
-
-static WGPURenderPipeline gpuTestCreatePipeline(GPUTestState* state, const char* shaderSrc) {
-    if (!state->device) return nullptr;
-    WGPUShaderSourceWGSL wgsl = {};
-    wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
-    wgsl.code.data = shaderSrc;
-    wgsl.code.length = WGPU_STRLEN;
-
-    WGPUShaderModuleDescriptor shaderDesc = {};
-    shaderDesc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&wgsl);
-
-    WGPUShaderModule shader = p_wgpuDeviceCreateShaderModule(state->device, &shaderDesc);
-    if (!shader) {
-        wgpu_log("WGPU test: FAILED to create shader module");
-        return nullptr;
-    }
-    wgpu_log("WGPU test: shader module created");
-
-    WGPUStringView vsEntry = { "vs_main", WGPU_STRLEN };
-    WGPUStringView fsEntry = { "fs_main", WGPU_STRLEN };
-
-    WGPUVertexAttribute attrs[2] = {};
-    attrs[0].format = WGPUVertexFormat_Float32x3;
-    attrs[0].offset = 0;
-    attrs[0].shaderLocation = 0;
-    attrs[1].format = WGPUVertexFormat_Float32x4;
-    attrs[1].offset = sizeof(float) * 3;
-    attrs[1].shaderLocation = 1;
-
-    WGPUVertexBufferLayout vbuf = {};
-    vbuf.arrayStride = sizeof(float) * kGpuTestStrideFloats;
-    vbuf.attributeCount = 2;
-    vbuf.attributes = attrs;
-    vbuf.stepMode = WGPUVertexStepMode_Vertex;
-
-    WGPUVertexState vstate = {};
-    vstate.module = shader;
-    vstate.entryPoint = vsEntry;
-    vstate.bufferCount = 1;
-    vstate.buffers = &vbuf;
-
-    WGPUColorTargetState colorTarget = {};
-    colorTarget.format = state->surfaceFormat;
-    colorTarget.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState fstate = {};
-    fstate.module = shader;
-    fstate.entryPoint = fsEntry;
-    fstate.targetCount = 1;
-    fstate.targets = &colorTarget;
-
-    WGPUPrimitiveState prim = {};
-    prim.topology = WGPUPrimitiveTopology_TriangleList;
-    prim.stripIndexFormat = WGPUIndexFormat_Undefined;
-    prim.frontFace = WGPUFrontFace_CCW;
-    prim.cullMode = WGPUCullMode_None;
-    prim.unclippedDepth = false;
-
-    WGPUMultisampleState ms = {};
-    ms.count = 1;
-    ms.mask = 0xFFFFFFFF;
-    ms.alphaToCoverageEnabled = false;
-
-    WGPURenderPipelineDescriptor rpDesc = {};
-    rpDesc.vertex = vstate;
-    rpDesc.primitive = prim;
-    rpDesc.multisample = ms;
-    rpDesc.fragment = &fstate;
-
-    WGPURenderPipeline pipeline = p_wgpuDeviceCreateRenderPipeline(state->device, &rpDesc);
-    if (!pipeline) {
-        wgpu_log("WGPU test: FAILED to create render pipeline");
-        return nullptr;
-    }
-    wgpu_log("WGPU test: render pipeline created");
-    return pipeline;
-}
-
-static void gpuTestSetupPipeline(GPUTestState* state) {
-    if (!state->device) return;
-    const char* shaderSrcA = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-};
-
-@vertex
-fn vs_main(@location(0) position: vec3<f32>) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  return out;
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.1, 0.9, 0.4, 1.0);
-}
-)WGSL";
-
-    const char* shaderSrcB = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-  @location(0) local_pos : vec3<f32>,
-  @location(1) mouse_state : vec4<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) position: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  out.local_pos = position;
-  out.mouse_state = mouse_state;
-  return out;
-}
-
-@fragment
-fn fs_main(
-  @location(0) local_pos: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> @location(0) vec4<f32> {
-  let cursor = vec2<f32>(mouse_state.x * 2.0 - 1.0, (1.0 - mouse_state.y) * 2.0 - 1.0);
-  let dist = distance(local_pos.xy, cursor);
-  let wave = 0.5 + 0.5 * sin(mouse_state.w * 3.0 - dist * 14.0);
-  let pulse = select(wave, 1.0 - wave, mouse_state.z > 0.5);
-  let base = vec3<f32>(0.25 + cursor.x * 0.35, 0.35 + cursor.y * 0.25, 0.75);
-  let highlight = vec3<f32>(1.0, 0.45, 0.15);
-  let color = max(mix(base, highlight, pulse), vec3<f32>(0.05));
-  let alpha = 0.7 + 0.3 * pulse;
-  return vec4<f32>(color, alpha);
-}
-)WGSL";
-
-    state->pipelineA = gpuTestCreatePipeline(state, shaderSrcA);
-    state->pipelineB = gpuTestCreatePipeline(state, shaderSrcB);
-
-    WGPUBufferDescriptor bufDesc = {};
-    bufDesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    bufDesc.size = kCubeVertexCount * kGpuTestStrideFloats * sizeof(float);
-    bufDesc.mappedAtCreation = false;
-    state->vertexBuffer = p_wgpuDeviceCreateBuffer(state->device, &bufDesc);
-    if (!state->vertexBuffer) {
-        wgpu_log("WGPU test: FAILED to create vertex buffer");
+static void CALLBACK cubeTimerProc(HWND hwnd, UINT, UINT_PTR ticket, DWORD) {
+    // KillTimer cannot retract an already retrieved WM_TIMER. The child may
+    // even have been replaced and its HWND recycled.
+    if (!g_cube || !g_cube->session || g_cube->drawing ||
+        g_cube->window != hwnd || g_cube->ticket != ticket) return;
+    // Destroy the local cube reference before detaching a retired HWND.
+    auto* view = static_cast<WGPUView*>(g_cube->owner.get());
+    if (view->retired) return;
+    WGPUView::Activity activeView(view);
+    const auto cube = g_cube;
+    RECT bounds{};
+    if (g_eventLoopStopping.load() || !GetClientRect(hwnd, &bounds)) {
+        stopWgpuCube();
         return;
     }
-    wgpu_log(
-        "WGPU test: vertex buffer created (%zu bytes)",
-        (size_t)(kCubeVertexCount * kGpuTestStrideFloats * sizeof(float))
-    );
-
-    float initialVerts[kCubeVertexCount * kGpuTestStrideFloats];
-    buildInterleavedVertices(0.0f, 0.5f, 0.5f, 0.0f, 0.0f, initialVerts);
-    p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, initialVerts, sizeof(initialVerts));
-    wgpu_log("WGPU test: pipeline setup complete");
-}
-
-static void gpuTestRenderFrame(GPUTestState* state) {
-    if (!state->device || !state->surface || !state->queue) return;
-    if (!state->hwnd || !IsWindow(state->hwnd)) return;
-    WGPURenderPipeline pipeline = state->useAlt && state->pipelineB ? state->pipelineB : state->pipelineA;
-    if (!pipeline) return;
-
-    RECT rc;
-    GetClientRect(state->hwnd, &rc);
-    uint32_t w = (uint32_t)(rc.right - rc.left);
-    uint32_t h = (uint32_t)(rc.bottom - rc.top);
-    if (w <= 1 || h <= 1) return;
-    if (w != state->lastWidth || h != state->lastHeight) {
-        wgpu_log("WGPU test: resize detected %ux%u -> %ux%u", state->lastWidth, state->lastHeight, w, h);
-        gpuTestConfigureSurface(state);
-    }
-
-    state->angle += 0.02f;
-    float mouseX = 0.5f;
-    float mouseY = 0.5f;
-    float mouseDown = 0.0f;
-    gpuTestGetMouseState(state, &mouseX, &mouseY, &mouseDown);
-    float verts[kCubeVertexCount * kGpuTestStrideFloats];
-    buildInterleavedVertices(state->angle, mouseX, mouseY, mouseDown, state->angle * 1.5f, verts);
-    p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, verts, sizeof(verts));
-
-    WGPUSurfaceTexture surfaceTexture = {};
-    p_wgpuSurfaceGetCurrentTexture(state->surface, &surfaceTexture);
-    if (surfaceTexture.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
-        surfaceTexture.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
-        static int errorCount = 0;
-        if (errorCount++ < 5) {
-            wgpu_log("WGPU test: surface texture status = %d (not optimal/suboptimal)", (int)surfaceTexture.status);
+    const LONG width = bounds.right - bounds.left;
+    const LONG height = bounds.bottom - bounds.top;
+    // Let pending requests progress even when there is no drawable area.
+    electrobun::cube::Frame frame{0, 0, 0.5f, 0.5f, 0.0f};
+    if (width > 1 && height > 1) {
+        frame.width = static_cast<uint32_t>(width);
+        frame.height = static_cast<uint32_t>(height);
+        POINT point;
+        if (GetCursorPos(&point) && ScreenToClient(hwnd, &point)) {
+            frame.mouseX = std::clamp(static_cast<float>(point.x) / width, 0.0f, 1.0f);
+            frame.mouseY = std::clamp(static_cast<float>(point.y) / height, 0.0f, 1.0f);
         }
-        return;
+        frame.mouseDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1.0f : 0.0f;
     }
-    if (!surfaceTexture.texture) return;
-
-    WGPUTextureView view = p_wgpuTextureCreateView(surfaceTexture.texture, nullptr);
-
-    WGPURenderPassColorAttachment colorAtt = {};
-    colorAtt.view = view;
-    colorAtt.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-    colorAtt.loadOp = WGPULoadOp_Clear;
-    colorAtt.storeOp = WGPUStoreOp_Store;
-    colorAtt.clearValue = {0.05, 0.05, 0.1, 1.0};
-
-    WGPURenderPassDescriptor passDesc = {};
-    passDesc.colorAttachmentCount = 1;
-    passDesc.colorAttachments = &colorAtt;
-
-    WGPUCommandEncoder encoder = p_wgpuDeviceCreateCommandEncoder(state->device, nullptr);
-    WGPURenderPassEncoder pass = p_wgpuCommandEncoderBeginRenderPass(encoder, &passDesc);
-    p_wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-    p_wgpuRenderPassEncoderSetVertexBuffer(
-        pass,
-        0,
-        state->vertexBuffer,
-        0,
-        kCubeVertexCount * kGpuTestStrideFloats * sizeof(float)
-    );
-    p_wgpuRenderPassEncoderDraw(pass, (uint32_t)kCubeVertexCount, 1, 0, 0);
-    p_wgpuRenderPassEncoderEnd(pass);
-
-    WGPUCommandBuffer cmd = p_wgpuCommandEncoderFinish(encoder, nullptr);
-    p_wgpuQueueSubmit(state->queue, 1, &cmd);
-    p_wgpuSurfacePresent(state->surface);
-
-    p_wgpuTextureViewRelease(view);
-    p_wgpuTextureRelease(surfaceTexture.texture);
-    p_wgpuCommandBufferRelease(cmd);
-    p_wgpuCommandEncoderRelease(encoder);
-
-    static bool loggedFirstFrame = false;
-    if (!loggedFirstFrame) {
-        wgpu_log("WGPU test: first frame rendered successfully!");
-        loggedFirstFrame = true;
-    }
+    cube->drawing = true;
+    const bool active = electrobun::cube::tick(cube->session, frame);
+    cube->drawing = false;
+    if (!active && g_cube == cube) stopWgpuCube();
 }
 
 static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
@@ -11933,80 +12030,13 @@ static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
     wgpu_log("%s %s", prefix, msg.c_str());
 }
 
-static void gpuTestUncapturedErrorCallback(WGPUDevice const* device, WGPUErrorType type, WGPUStringView message, void* userdata1, void* userdata2) {
+static void wgpuUncapturedError(WGPUDevice const* device, WGPUErrorType type, WGPUStringView message, void* userdata1, void* userdata2) {
     (void)device;
     (void)userdata1;
     (void)userdata2;
     char buf[128];
     snprintf(buf, sizeof(buf), "WGPU uncaptured error type=%d:", (int)type);
     logWgpuStringView(buf, message);
-}
-
-static void CALLBACK gpuTestTimerProc(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
-    (void)hwnd; (void)msg; (void)id; (void)time;
-    gpuTestRenderFrame(&g_gpuTest);
-}
-
-static void gpuTestRequestDeviceCallback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* userdata2);
-
-static void gpuTestRequestAdapterCallback(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata1, void* userdata2) {
-    if (status != WGPURequestAdapterStatus_Success) {
-        logWgpuStringView("WGPU test: adapter error:", message);
-    }
-    (void)userdata2;
-    GPUTestState* state = (GPUTestState*)userdata1;
-    if (!state || status != WGPURequestAdapterStatus_Success || !adapter) {
-        wgpu_log("WGPU test: adapter request FAILED (status=%d)", (int)status);
-        return;
-    }
-    wgpu_log("WGPU test: adapter acquired");
-    state->adapter = adapter;
-
-    WGPURequestDeviceCallbackInfo cbInfo = {};
-    cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    cbInfo.callback = gpuTestRequestDeviceCallback;
-    cbInfo.userdata1 = state;
-    WGPUDeviceDescriptor deviceDesc = {};
-    deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-    deviceDesc.uncapturedErrorCallbackInfo.userdata1 = state;
-    p_wgpuAdapterRequestDevice(adapter, &deviceDesc, cbInfo);
-}
-
-static void gpuTestRequestDeviceCallback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* userdata2) {
-    if (status != WGPURequestDeviceStatus_Success) {
-        logWgpuStringView("WGPU test: device error:", message);
-    }
-    (void)userdata2;
-    GPUTestState* state = (GPUTestState*)userdata1;
-    if (!state || status != WGPURequestDeviceStatus_Success || !device) {
-        wgpu_log("WGPU test: device request FAILED (status=%d)", (int)status);
-        return;
-    }
-    wgpu_log("WGPU test: device acquired");
-    state->device = device;
-
-    if (p_wgpuDeviceSetLabel) {
-        WGPUStringView label = { "Electrobun WGPU Device", WGPU_STRLEN };
-        p_wgpuDeviceSetLabel(device, label);
-    }
-    state->queue = p_wgpuDeviceGetQueue(device);
-    wgpu_log("WGPU test: queue acquired, configuring surface...");
-
-    gpuTestConfigureSurface(state);
-    gpuTestSetupPipeline(state);
-
-    // Start render loop using Windows timer (16ms ~ 60fps)
-    if (state->timerId) {
-        KillTimer(NULL, state->timerId);
-        state->timerId = 0;
-    }
-    state->timerId = SetTimer(NULL, 0, 16, gpuTestTimerProc);
-    if (state->timerId) {
-        state->running = true;
-        wgpu_log("WGPU test: render timer started (id=%llu, 16ms interval)", (unsigned long long)state->timerId);
-    } else {
-        wgpu_log("WGPU test: FAILED to create render timer, error=%lu", GetLastError());
-    }
 }
 
 static void* runOnMainThreadSyncPtr(std::function<void*()> fn) {
@@ -12029,16 +12059,14 @@ static std::map<void*, HWND> g_surfaceToHwnd;
 static std::mutex g_surfaceToHwndMutex;
 
 ELECTROBUN_EXPORT void* wgpuCreateSurfaceForView(void* wgpuInstance, AbstractView* abstractView) {
-    if (!wgpuInstance || !abstractView || !abstractView->hwnd) {
-        printf("[WGPU] createSurfaceForView: null check failed (inst=%p view=%p hwnd=%p)\n",
-               wgpuInstance, abstractView, abstractView ? abstractView->hwnd : nullptr);
-        return nullptr;
-    }
-    if (!ensureWgpuSymbols()) return nullptr;
+    const auto owner = liveWGPUView(abstractView);
+    if (!wgpuInstance || !owner || !ensureWgpuSymbols()) return nullptr;
 
-    HWND hwnd = abstractView->hwnd;
-    printf("[WGPU] createSurfaceForView: creating surface for HWND=%p\n", hwnd);
+    HWND hwnd = nullptr;
     void* result = runOnMainThreadSyncPtr([&]() -> void* {
+        if (owner->retired || !IsWindow(owner->hwnd)) return nullptr;
+        WGPUView::Activity active(owner.get());
+        hwnd = owner->hwnd;
         WGPUSurfaceSourceWindowsHWND hwndSource = {};
         hwndSource.chain.sType = WGPUSType_SurfaceSourceWindowsHWND;
         hwndSource.hinstance = (void*)GetModuleHandle(NULL);
@@ -12374,9 +12402,10 @@ ELECTROBUN_EXPORT void wgpuReleaseSurfaceForView(void* surface) {
     }
 
     destroyDCompBridgeOnMainThread(std::move(bridge));
-    if (ensureDCompSymbols() && p_wgpuSurfaceRelease) {
-        p_wgpuSurfaceRelease((WGPUSurface)surface);
-    }
+    // Normal HWND surfaces still need release when optional DComp exports
+    // are unavailable. Core delegates ownership as soon as it finds this shim.
+    auto release = reinterpret_cast<WGPUProcSurfaceRelease>(lookupWgpuSymbol("wgpuSurfaceRelease"));
+    if (release) release(static_cast<WGPUSurface>(surface));
 }
 
 // The DComp bridge's texture for the next frame, as a WGPUSurfaceTexture.
@@ -12610,7 +12639,9 @@ ELECTROBUN_EXPORT int32_t wgpuSurfacePresentMainThread(void* surface) {
 // unavailable (the caller then falls back to an opaque HWND surface).
 ELECTROBUN_EXPORT bool wgpuViewCompositionConfigure(AbstractView* abstractView, void* device,
                                                     uint32_t width, uint32_t height) {
-    if (!abstractView || !abstractView->hwnd || !device || !width || !height) return false;
+    const auto owner = liveWGPUView(abstractView);
+    if (!owner || !owner->hwnd || !device || !width || !height) return false;
+    WGPUView::Activity active(owner.get());
     if (!ensureWgpuSymbols() || !ensureDCompSymbols()) return false;
     void* key = abstractView;
     std::shared_ptr<DCompBridgeState> stale;
@@ -12709,6 +12740,14 @@ ELECTROBUN_EXPORT int32_t wgpuInstanceWaitAnyShim(void* instance, uint64_t futur
     return 0;
 }
 
+static const electrobun::wgpu::ReadbackApi& readbackApi() {
+    // Retry after a missing library, but resolve a loaded library only once.
+    static const electrobun::wgpu::ReadbackApi unavailable{};
+    if (!loadWgpuLibrary()) return unavailable;
+    static const auto api = electrobun::wgpu::ReadbackApi::resolve(lookupWgpuSymbol);
+    return api;
+}
+
 ELECTROBUN_EXPORT uint8_t* wgpuBufferReadSyncShim(
     void* instance,
     void* buffer,
@@ -12717,53 +12756,7 @@ ELECTROBUN_EXPORT uint8_t* wgpuBufferReadSyncShim(
     uint64_t timeoutNS,
     uint64_t* outSize
 ) {
-    if (!ensureWgpuSymbols()) return nullptr;
-    if (!instance || !buffer || size == 0) return nullptr;
-
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture = p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status = p_wgpuInstanceWaitAny(
-        (WGPUInstance)instance,
-        1,
-        &waitInfo,
-        timeoutNS
-    );
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-        return nullptr;
-    }
-
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) return nullptr;
-
-    uint8_t* out = (uint8_t*)malloc((size_t)size);
-    if (!out) return nullptr;
-    memcpy(out, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-
-    if (outSize) *outSize = size;
-    return out;
+    return electrobun::wgpu::readSync(readbackApi(), instance, buffer, offset, size, timeoutNS, outSize);
 }
 
 ELECTROBUN_EXPORT int32_t wgpuBufferReadSyncIntoShim(
@@ -12774,91 +12767,7 @@ ELECTROBUN_EXPORT int32_t wgpuBufferReadSyncIntoShim(
     uint64_t timeoutNS,
     void* dst
 ) {
-    if (!ensureWgpuSymbols()) return 0;
-    if (!instance || !buffer || !dst || size == 0) return 0;
-
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture = p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status = p_wgpuInstanceWaitAny(
-        (WGPUInstance)instance,
-        1,
-        &waitInfo,
-        timeoutNS
-    );
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-        return 0;
-    }
-
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) return 0;
-    memcpy(dst, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-    return 1;
-}
-
-struct WGPUReadbackJob {
-    std::atomic<int> done;
-    std::atomic<int> ok;
-    std::atomic<int> status;
-    uint8_t* dst;
-    size_t size;
-    WGPUBuffer buffer;
-    size_t offset;
-};
-
-static void wgpuReadbackCallback(
-    WGPUMapAsyncStatus status,
-    WGPUStringView /*message*/,
-    void* userdata1,
-    void* /*userdata2*/
-) {
-    WGPUReadbackJob* job = (WGPUReadbackJob*)userdata1;
-    if (!job) return;
-    if (status != WGPUMapAsyncStatus_Success) {
-        job->ok.store(0);
-        job->status.store(2);
-        job->done.store(1);
-        return;
-    }
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange(job->buffer, job->offset, job->size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange(job->buffer, job->offset, job->size);
-    }
-    if (mapped && job->dst) {
-        memcpy(job->dst, mapped, job->size);
-        job->ok.store(1);
-        job->status.store(1);
-    } else {
-        job->ok.store(0);
-        job->status.store(3);
-    }
-    p_wgpuBufferUnmap(job->buffer);
-    job->done.store(1);
+    return electrobun::wgpu::readSyncInto(readbackApi(), instance, buffer, offset, size, timeoutNS, dst);
 }
 
 ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginShim(
@@ -12867,230 +12776,83 @@ ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginShim(
     uint64_t size,
     void* dst
 ) {
-    if (!ensureWgpuSymbols()) return nullptr;
-    if (!buffer || !dst || size == 0) return nullptr;
+    return electrobun::wgpu::beginReadback(readbackApi(), buffer, offset, size, dst);
+}
 
-    WGPUReadbackJob* job = (WGPUReadbackJob*)malloc(sizeof(WGPUReadbackJob));
-    if (!job) return nullptr;
-    job->done.store(0);
-    job->ok.store(0);
-    job->status.store(0);
-    job->dst = (uint8_t*)dst;
-    job->size = (size_t)size;
-    job->buffer = (WGPUBuffer)buffer;
-    job->offset = (size_t)offset;
+ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginCopyShim(void* buffer, uint64_t offset, uint64_t size) {
+    return electrobun::wgpu::beginReadbackCopy(readbackApi(), buffer, offset, size);
+}
 
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = wgpuReadbackCallback;
-    mapInfo.userdata1 = job;
-    mapInfo.userdata2 = nullptr;
-
-    p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    return job;
+ELECTROBUN_EXPORT int32_t wgpuBufferReadbackCopyShim(void* jobPtr, void* dst, uint64_t capacity) {
+    return electrobun::wgpu::copyReadback(jobPtr, dst, capacity);
 }
 
 ELECTROBUN_EXPORT int32_t wgpuBufferReadbackStatusShim(void* jobPtr) {
-    if (!jobPtr) return 2;
-    WGPUReadbackJob* job = (WGPUReadbackJob*)jobPtr;
-    if (job->done.load() == 0) return 0;
-    return job->status.load();
+    return electrobun::wgpu::readbackStatus(jobPtr);
 }
 
 ELECTROBUN_EXPORT void wgpuBufferReadbackFreeShim(void* jobPtr) {
-    if (!jobPtr) return;
-    WGPUReadbackJob* job = (WGPUReadbackJob*)jobPtr;
-    free(job);
+    electrobun::wgpu::freeReadback(jobPtr);
 }
 
 ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
-    wgpu_log("WGPU test: wgpuRunGPUTest called, abstractView=%p", abstractView);
-    if (!abstractView) {
-        wgpu_log("WGPU test: abstractView is null, aborting");
-        return;
-    }
-    if (!ensureWgpuTestSymbols()) {
-        wgpu_log("WGPU test: failed to load test symbols, aborting");
-        return;
-    }
+    const auto owner = findRetainedWGPUView(abstractView);
+    if (!owner || g_eventLoopStopping.load()) return;
+    MainThreadDispatcher::dispatch_async([owner]() {
+        const HWND window = owner->hwnd;
+        if (!cubeViewCurrent(owner, window) || !loadWgpuLibrary()) return;
+        stopWgpuCube();
+        if (g_cube || !cubeViewCurrent(owner, window)) return;
 
-    // Use dispatch_async like macOS - the adapter/device callbacks are async anyway
-    MainThreadDispatcher::dispatch_async([abstractView]() {
-        AbstractView* view = (AbstractView*)abstractView;
-        HWND hwnd = view->hwnd;
-        if (!hwnd || !IsWindow(hwnd)) {
-            wgpu_log("WGPU test: no valid HWND found on view (hwnd=%p)", hwnd);
-            return;
+        WGPUView::Activity activeView(static_cast<WGPUView*>(owner.get()));
+        auto cube = std::make_shared<WindowsCube>();
+        cube->owner = owner;
+        cube->window = window;
+        cube->container = GetParent(window);
+        {
+            // Share the child HWND's timer namespace with paced and delayed UI frames.
+            std::lock_guard<std::mutex> lock(g_uiFrameMutex);
+            cube->ticket = uiNextFrameTicket();
         }
-        wgpu_log("WGPU test: got HWND=%p from WGPUView", hwnd);
-
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        wgpu_log("WGPU test: HWND client rect = %ldx%ld", rc.right - rc.left, rc.bottom - rc.top);
-
-        g_gpuTest.hwnd = hwnd;
-        g_gpuTest.useAlt = false;
-
-        // Create WGPU instance
-        if (!g_gpuTest.instance) {
-            g_gpuTest.instance = p_wgpuCreateInstance(nullptr);
+        if (!SetWindowSubclass(cube->container, cubeContainerProc, cube->ticket, 0)) return;
+        g_cube = cube;
+        WGPUSurfaceSourceWindowsHWND source{};
+        source.chain.sType = WGPUSType_SurfaceSourceWindowsHWND;
+        source.hinstance = GetModuleHandleW(nullptr);
+        source.hwnd = window;
+        WGPUSurfaceDescriptor surface{};
+        surface.nextInChain = &source.chain;
+        cube->session = electrobun::cube::start(lookupWgpuSymbol, surface, false);
+        if (g_cube != cube) return;
+        if (!cube->session || !cubeViewCurrent(owner, window) ||
+            !SetTimer(window, cube->ticket, 16, cubeTimerProc)) {
+            stopWgpuCube();
         }
-        if (!g_gpuTest.instance) {
-            wgpu_log("WGPU test: FAILED to create WGPU instance");
-            return;
-        }
-        wgpu_log("WGPU test: WGPU instance created = %p", g_gpuTest.instance);
-
-        // Create surface from Windows HWND
-        WGPUSurfaceSourceWindowsHWND hwndSource = {};
-        hwndSource.chain.sType = WGPUSType_SurfaceSourceWindowsHWND;
-        hwndSource.hinstance = (void*)GetModuleHandle(NULL);
-        hwndSource.hwnd = (void*)hwnd;
-        wgpu_log("WGPU test: creating surface with hinstance=%p hwnd=%p sType=0x%x",
-              hwndSource.hinstance, hwndSource.hwnd, (unsigned)hwndSource.chain.sType);
-
-        WGPUSurfaceDescriptor surfaceDesc = {};
-        surfaceDesc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&hwndSource);
-        g_gpuTest.surface = (WGPUSurface)p_wgpuInstanceCreateSurface(g_gpuTest.instance, &surfaceDesc);
-        if (!g_gpuTest.surface) {
-            wgpu_log("WGPU test: FAILED to create surface");
-            return;
-        }
-        wgpu_log("WGPU test: surface created = %p", g_gpuTest.surface);
-
-        // Request adapter
-        WGPURequestAdapterOptions opts = {};
-        opts.compatibleSurface = g_gpuTest.surface;
-        WGPURequestAdapterCallbackInfo cbInfo = {};
-        cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        cbInfo.callback = gpuTestRequestAdapterCallback;
-        cbInfo.userdata1 = &g_gpuTest;
-        wgpu_log("WGPU test: requesting adapter...");
-        p_wgpuInstanceRequestAdapter(g_gpuTest.instance, &opts, cbInfo);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuToggleGPUTestShader(void* abstractView) {
-    if (!abstractView) return;
-    if (!ensureWgpuTestSymbols()) return;
-
-    MainThreadDispatcher::dispatch_async([abstractView]() {
-        AbstractView* view = (AbstractView*)abstractView;
-        if (!view || !view->hwnd || !IsWindow(view->hwnd)) return;
-        if (g_gpuTest.hwnd == view->hwnd) {
-            g_gpuTest.useAlt = !g_gpuTest.useAlt;
-        }
+    const auto owner = findRetainedWGPUView(abstractView);
+    if (!owner || g_eventLoopStopping.load()) return;
+    MainThreadDispatcher::dispatch_async([owner]() {
+        const HWND window = owner->hwnd;
+        if (!cubeViewCurrent(owner, window)) return;
+        const auto cube = g_cube;
+        if (cube && cube->owner == owner && cube->window == window && cube->session)
+            electrobun::cube::toggle(cube->session);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuCreateAdapterDeviceMainThread(void* instancePtr, void* surfacePtr, void* outAdapterDevice) {
-    printf("[WGPU] createAdapterDeviceMainThread: instance=%p surface=%p\n", instancePtr, surfacePtr);
-    if (!ensureWgpuTestSymbols()) { printf("[WGPU] createAdapterDeviceMainThread: ensureWgpuTestSymbols FAILED\n"); return; }
-    MainThreadDispatcher::dispatch_sync([instancePtr, surfacePtr, outAdapterDevice]() {
-        WGPUInstance instance = (WGPUInstance)instancePtr;
-        WGPUSurface surface = (WGPUSurface)surfacePtr;
-
-        WGPUAdapter adapter = nullptr;
-        WGPUDevice device = nullptr;
-        HANDLE adapterEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-        HANDLE deviceEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-
-        // Request adapter
-        struct AdapterCtx { WGPUAdapter* adapter; HANDLE event; };
-        AdapterCtx adapterCtx = { &adapter, adapterEvent };
-
-        WGPURequestAdapterOptions opts = {};
-        // The Windows presentation path uses Dawn's D3D12 interop APIs below.
-        // Leaving this undefined can select D3D11, which then cannot supply the
-        // device expected by the D3D12 DirectComposition bridge.
-        opts.backendType = WGPUBackendType_D3D12;
-        opts.compatibleSurface = surface;
-        WGPURequestAdapterCallbackInfo adapterInfo = {};
-        adapterInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        adapterInfo.callback = [](WGPURequestAdapterStatus status, WGPUAdapter cbAdapter, WGPUStringView message, void* userdata1, void* userdata2) {
-            (void)userdata2;
-            AdapterCtx* ctx = (AdapterCtx*)userdata1;
-            if (status == WGPURequestAdapterStatus_Success) {
-                *(ctx->adapter) = cbAdapter;
-            } else {
-                logWgpuStringView("WGPU adapter request failed:", message);
-            }
-            SetEvent(ctx->event);
-        };
-        adapterInfo.userdata1 = &adapterCtx;
-        p_wgpuInstanceRequestAdapter(instance, &opts, adapterInfo);
-        WaitForSingleObject(adapterEvent, INFINITE);
-        CloseHandle(adapterEvent);
-
-        if (!adapter) {
-            wgpu_log("WGPU: adapter request failed in wgpuCreateAdapterDeviceMainThread");
-            if (outAdapterDevice) {
-                uint64_t* out = (uint64_t*)outAdapterDevice;
-                out[0] = 0;
-                out[1] = 0;
-            }
-            CloseHandle(deviceEvent);
-            return;
-        }
-
-        // Request device
-        struct DeviceCtx { WGPUDevice* device; HANDLE event; };
-        DeviceCtx deviceCtx = { &device, deviceEvent };
-
-        WGPURequestDeviceCallbackInfo deviceInfo = {};
-        deviceInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        deviceInfo.callback = [](WGPURequestDeviceStatus status, WGPUDevice cbDevice, WGPUStringView message, void* userdata1, void* userdata2) {
-            (void)userdata2;
-            DeviceCtx* ctx = (DeviceCtx*)userdata1;
-            if (status == WGPURequestDeviceStatus_Success) {
-                *(ctx->device) = cbDevice;
-            } else {
-                logWgpuStringView("WGPU device request failed:", message);
-            }
-            SetEvent(ctx->event);
-        };
-        deviceInfo.userdata1 = &deviceCtx;
-        // Request shared texture memory features for zero-copy DComp bridge
-        WGPUFeatureName zeroCopyFeatures[2];
-        size_t zeroCopyFeatureCount = 0;
-
-        if (p_wgpuAdapterHasFeature) {
-            if (p_wgpuAdapterHasFeature(adapter, WGPUFeatureName_SharedTextureMemoryDXGISharedHandle)) {
-                zeroCopyFeatures[zeroCopyFeatureCount++] = WGPUFeatureName_SharedTextureMemoryDXGISharedHandle;
-                printf("[WGPU] Adapter supports SharedTextureMemoryDXGISharedHandle\n");
-            }
-            if (p_wgpuAdapterHasFeature(adapter, WGPUFeatureName_SharedFenceDXGISharedHandle)) {
-                zeroCopyFeatures[zeroCopyFeatureCount++] = WGPUFeatureName_SharedFenceDXGISharedHandle;
-                printf("[WGPU] Adapter supports SharedFenceDXGISharedHandle\n");
-            }
-        }
-        if (zeroCopyFeatureCount == 0) {
-            printf("[WGPU] Adapter does not support any SharedTextureMemory features\n");
-        }
-
-        WGPUDeviceDescriptor deviceDesc = {};
-        deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-        deviceDesc.requiredFeatureCount = zeroCopyFeatureCount;
-        deviceDesc.requiredFeatures = zeroCopyFeatures;
-
-        p_wgpuAdapterRequestDevice(adapter, &deviceDesc, deviceInfo);
-        WaitForSingleObject(deviceEvent, INFINITE);
-        CloseHandle(deviceEvent);
-
-        printf("[WGPU] createAdapterDeviceMainThread: adapter=%p device=%p\n", adapter, device);
-        if (outAdapterDevice) {
-            uint64_t* out = (uint64_t*)outAdapterDevice;
-            out[0] = (uint64_t)adapter;
-            out[1] = (uint64_t)device;
-        }
-    });
+    auto dispatch = [](electrobun::wgpu::Task task, void* context) {
+        if (g_eventLoopStopping.load()) return;
+        MainThreadDispatcher::dispatch_sync([task, context]() {
+            if (!g_eventLoopStopping.load()) task(context);
+        });
+    };
+    electrobun::wgpu::createAdapterDevice(lookupWgpuSymbol, dispatch, instancePtr, surfacePtr,
+                                          outAdapterDevice, wgpuUncapturedError,
+                                          electrobun::wgpu::AdapterMode::D3D12Interop);
 }
 
 ELECTROBUN_EXPORT void loadHTMLInWebView(AbstractView *abstractView, const char *htmlString) {
@@ -13155,13 +12917,8 @@ ELECTROBUN_EXPORT void webviewRemove(AbstractView *abstractView) {
     // cannot attach itself to a view while the runtime is releasing it.
     dispatchWebviewOperation(abstractView, [](AbstractView* abstractView) {
         g_pendingResizeQueue.remove(abstractView);
-        {
-            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
-            g_allowedProtocols.erase(abstractView->webviewId);
-        }
         // Retire before calling COM/CEF: close can pump messages reentrantly.
         // The dispatch callback retains ownership through the entire removal.
-        untrackAbstractView(abstractView);
         releaseRetainedAbstractView(abstractView);
         abstractView->remove();
     });
@@ -13294,6 +13051,76 @@ ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool ena
     (void)enabled;
     // This option intentionally targets macOS WKWebView, not WebView2 or CEF.
     return false;
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeInstallWebviewResources(
+    uint32_t id, const char* origin, EBResourceOpen open, EBResourceRead read, EBResourceClose close) {
+    if (!id || !origin || !open || !read || !close) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto owner = retainedWebviewById(id);
+        if (!owner || owner->hasCreationFailed()) return 6;
+        // WebView2 WebResourceRequested has no initiating frame identity.
+        auto cef = std::dynamic_pointer_cast<CEFView>(owner);
+        if (!cef) return 1;
+        auto client = cef->getClient();
+        if (!client) return 6;
+        auto state = client->resources;
+        if (!state || !state->fresh || !protocolAllowed(id, false)) return 2;
+        return state->routes.install(id, origin, open, read, close);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t installSessionNetwork(const char* partition, const char* proxy,
+    const ElectrobunNetworkRule* rules, uint32_t count, uint32_t token, ElectrobunNetworkHit hit) {
+    // Older runtimes cannot include worker requests in the interception filter.
+    LPWSTR version = nullptr;
+    int comparison = 0;
+    const bool supported = SUCCEEDED(GetAvailableCoreWebView2BrowserVersionString(nullptr, &version)) &&
+        version && SUCCEEDED(CompareBrowserVersions(version, L"130.0.0.0", &comparison)) && comparison >= 0;
+    CoTaskMemFree(version);
+    if (!supported) return 1;
+    try { return networkProfiles.install(partition, proxy, rules, count, token, hit); }
+    catch (...) { return 4; }
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewDownloads(uint32_t id, DownloadObserver observer) {
+    if (!observer) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto owner = retainedWebviewById(id);
+        if (!owner) return 6;
+        auto view = std::dynamic_pointer_cast<WebView2View>(owner);
+        if (!view) return 1; // CEF does not use WebView2 deferrals.
+        if (view->isRemoved() || view->hasCreationFailed()) return 6;
+        if (view->guarded()) return 2;
+        if (view->getWebView() && !view->hasDownloadHook) return 1;
+        if (view->downloads) return 8;
+        try { view->downloads = std::make_shared<WebView2Downloads>(id, observer); }
+        catch (...) { return 4; }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t controlWebviewDownload(
+    uint32_t id, uint32_t downloadId, uint32_t action, const char* destination) {
+    if (!downloadId || action < 1 || action > 4 || (action == 1) != (destination != nullptr)) return 5;
+    // Dispatch is synchronous. The session copies the destination before
+    // approving the deferral and does not retain the caller's pointer.
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto view = std::dynamic_pointer_cast<WebView2View>(retainedWebviewById(id));
+        if (!view || view->isRemoved() || !view->downloads) return 6;
+        if (view->guarded()) return 2;
+        return view->downloads->control(downloadId, action, destination);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
+    AbstractView* view, const char* rules, DecideNavigationCallback guard) {
+    if (!view) return 6;
+    if (!guard) return 5;
+    return dispatchWebviewOperation(view, [rules, guard](AbstractView* live) -> uint32_t {
+        auto* native = dynamic_cast<WebView2View*>(live);
+        return native ? native->installGuard(rules, guard) : 1;
+    }, []() -> uint32_t { return 6; });
 }
 
 ELECTROBUN_EXPORT void setWebviewNavigationRules(AbstractView *abstractView, const char *rulesJson) {
@@ -13464,7 +13291,7 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
         }
 
         // Create window data structure to store callbacks
-        WindowData* data = (WindowData*)malloc(sizeof(WindowData));
+        WindowData* data = (WindowData*)calloc(1, sizeof(WindowData));
         if (!data) return NULL;
 
         data->windowId = windowId;
@@ -13830,6 +13657,89 @@ ELECTROBUN_EXPORT bool isWindowMaximized(NSWindow *window) {
     return IsZoomed(hwnd) != 0;
 }
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowContentLimits(
+    void* window, uint32_t id, double minWidth, double minHeight, double maxWidth, double maxHeight
+) {
+    const ContentLimits limits{minWidth, minHeight, maxWidth, maxHeight};
+    if (!limits.valid()) return 5;
+    auto hwnd = static_cast<HWND>(window);
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return 6;
+        if (!limits.active() || IsIconic(hwnd) || IsZoomed(hwnd) || data->controls.fullscreen) {
+            data->controls.limits = limits;
+            return 0;
+        }
+        RECT frame{};
+        MINMAXINFO bounds{};
+        bounds.ptMaxTrackSize = {LONG_MAX, LONG_MAX};
+        if (!GetWindowRect(hwnd, &frame) || !limits.applyToWindow(hwnd, bounds)) return 4;
+        const LONG w = frame.right - frame.left, h = frame.bottom - frame.top;
+        const LONG width = std::clamp(w, bounds.ptMinTrackSize.x, bounds.ptMaxTrackSize.x);
+        const LONG height = std::clamp(h, bounds.ptMinTrackSize.y, bounds.ptMaxTrackSize.y);
+        const auto old = data->controls.limits;
+        data->controls.limits = limits;
+        if ((width != w || height != h) && !SetWindowPos(hwnd, nullptr, 0, 0, width, height,
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER)) {
+            if (checkedWindow(hwnd, id)) data->controls.limits = old;
+            return 4;
+        }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowResizable(void* window, uint32_t id, bool enabled) {
+    auto hwnd = static_cast<HWND>(window);
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return 6;
+        const bool fullscreen = data->controls.fullscreen;
+        const LONG style = fullscreen ? data->controls.restoreStyle : GetWindowLongW(hwnd, GWL_STYLE);
+        constexpr LONG mask = WS_THICKFRAME | WS_MAXIMIZEBOX;
+        const LONG next = enabled ? style | mask : style & ~mask;
+        if (next == style) return 0;
+        if (fullscreen) {
+            data->controls.restoreStyle = next;
+            return 0;
+        }
+        SetLastError(0);
+        if (!SetWindowLongW(hwnd, GWL_STYLE, next) && GetLastError()) return 4;
+        if (!SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED)) {
+            if (checkedWindow(hwnd, id)) SetWindowLongW(hwnd, GWL_STYLE, style);
+            return 4;
+        }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowParent(
+    void* window, uint32_t id, void* parentWindow, uint32_t parentId, bool modal
+) {
+    auto hwnd = static_cast<HWND>(window);
+    auto parent = static_cast<HWND>(parentWindow);
+    if (parent == hwnd || (!parent && (modal || parentId))) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data || (parent && !checkedWindow(parent, parentId))) return 6;
+        // GWLP_HWNDPARENT sets owner on a top-level HWND. SetParent would
+        // make a child control and change its coordinates and visibility.
+        SetLastError(0);
+        if (!SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent)) && GetLastError()) return 4;
+        auto& controls = data->controls;
+        if (controls.owner != parent || controls.modal != modal) {
+            auto previous = controls;
+            controls.owner = parent;
+            controls.ownerId = parentId;
+            controls.modal = modal;
+            controls.disabledOwner = false;
+            updateModalOwner(previous, false);
+        }
+        if (checkedWindow(hwnd, id)) updateModalOwner(controls, IsWindowVisible(hwnd) != FALSE);
+        return 0;
+    });
+}
+
 ELECTROBUN_EXPORT void setWindowFullScreen(NSWindow *window, bool fullScreen) {
     HWND hwnd = reinterpret_cast<HWND>(window);
 
@@ -13839,18 +13749,19 @@ ELECTROBUN_EXPORT void setWindowFullScreen(NSWindow *window, bool fullScreen) {
     }
 
     MainThreadDispatcher::dispatch_sync([=]() {
-        static std::map<HWND, WINDOWPLACEMENT> savedPlacements;
-        static std::map<HWND, LONG> savedStyles;
-
+        auto* data = appWindowData(hwnd);
+        if (!data) return;
+        auto& controls = data->controls;
         LONG style = GetWindowLong(hwnd, GWL_STYLE);
-        bool isCurrentlyFullScreen = (style & WS_POPUP) && !(style & WS_OVERLAPPEDWINDOW);
+        const bool isCurrentlyFullScreen = controls.fullscreen;
 
         if (fullScreen && !isCurrentlyFullScreen) {
             // Save current state
             WINDOWPLACEMENT wp = { sizeof(WINDOWPLACEMENT) };
             GetWindowPlacement(hwnd, &wp);
-            savedPlacements[hwnd] = wp;
-            savedStyles[hwnd] = style;
+            controls.placement = wp;
+            controls.restoreStyle = style;
+            controls.fullscreen = true;
 
             // Get the monitor info for the window
             HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -13866,17 +13777,10 @@ ELECTROBUN_EXPORT void setWindowFullScreen(NSWindow *window, bool fullScreen) {
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         } else if (!fullScreen && isCurrentlyFullScreen) {
             // Restore saved state
-            auto styleIt = savedStyles.find(hwnd);
-            if (styleIt != savedStyles.end()) {
-                SetWindowLong(hwnd, GWL_STYLE, styleIt->second);
-                savedStyles.erase(styleIt);
-            }
-
-            auto placementIt = savedPlacements.find(hwnd);
-            if (placementIt != savedPlacements.end()) {
-                SetWindowPlacement(hwnd, &placementIt->second);
-                savedPlacements.erase(placementIt);
-            }
+            controls.fullscreen = false;
+            const WINDOWPLACEMENT placement = controls.placement;
+            SetWindowLong(hwnd, GWL_STYLE, controls.restoreStyle);
+            SetWindowPlacement(hwnd, &placement);
 
             SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
@@ -13891,8 +13795,10 @@ ELECTROBUN_EXPORT bool isWindowFullScreen(NSWindow *window) {
         return false;
     }
 
-    LONG style = GetWindowLong(hwnd, GWL_STYLE);
-    return (style & WS_POPUP) && !(style & WS_OVERLAPPEDWINDOW);
+    return MainThreadDispatcher::dispatch_sync([=]() -> bool {
+        const auto* data = appWindowData(hwnd);
+        return data && data->controls.fullscreen;
+    });
 }
 
 ELECTROBUN_EXPORT void setWindowAlwaysOnTop(NSWindow *window, bool alwaysOnTop) {
@@ -14107,18 +14013,20 @@ ELECTROBUN_EXPORT void resizeWebview(AbstractView *abstractView, double x, doubl
         ::log("ERROR: Invalid AbstractView in resizeWebview");
         return;
     }
-    if (width == -1 && height == -1 && masksJson && *masksJson) {
-        abstractView->storePendingMask(masksJson);
-        g_pendingResizeQueue.enqueue(abstractView);
-        schedulePendingResizeDrain();
-        return;
-    }
-    abstractView->setLogicalFrame(x, y, width, height);
-    const RECT bounds = electrobun::logicalToPhysicalRect(
-        x, y, width, height, abstractView->parentDpi());
-    abstractView->storePendingResize(bounds, masksJson);
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, x, y, width, height, masksJson);
+}
+
+static void queueResize(AbstractView* handle, double x, double y, double width, double height, const char* masks) {
+    const bool first = g_pendingResizeQueue.enqueue(handle, [&](AbstractView* abstractView) {
+        if (width == -1 && height == -1 && masks && *masks) {
+            abstractView->storePendingMask(masks);
+            return;
+        }
+        abstractView->setLogicalFrame(x, y, width, height);
+        const RECT bounds = electrobun::logicalToPhysicalRect(x, y, width, height, abstractView->parentDpi());
+        abstractView->storePendingResize(bounds, masks);
+    });
+    if (first) schedulePendingResizeDrain();
 }
 
 // Internal function to stop window movement (without export linkage)
@@ -14749,6 +14657,22 @@ ELECTROBUN_EXPORT int showMessageBox(const char *type,
 // Clipboard API
 // ============================================================================
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeWriteClipboard(
+    const char* text, const char* html, const uint8_t* png, uint32_t pngLength,
+    const char* const* files, uint32_t fileCount) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return electrobun::clipboard::write(MainThreadDispatcher::message_window(),
+            text, html, png, pngLength, files, fileCount);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeReadClipboard(
+    uint32_t format, void* context, electrobun::clipboard::Emit emit) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return electrobun::clipboard::read(MainThreadDispatcher::message_window(), format, context, emit);
+    });
+}
+
 static bool openClipboardWithRetry(HWND owner = nullptr) {
     for (int attempt = 0; attempt < 50; attempt++) {
         if (OpenClipboard(owner)) {
@@ -14989,86 +14913,54 @@ ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {
     });
 }
 
-// Window procedure for handling tray messages
-LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_CLOSE:
-        case WM_DESTROY:
-            // Don't allow the tray window to be closed/destroyed by default handlers
-            ::log("Preventing tray window close/destroy");
-            return 0;
-            
-        case WM_COMMAND:
-            // Popup selections are returned synchronously with their menu
-            // generation. Never reinterpret a queued ID against a replacement.
-            return 0;
-            
-        default:
-            // Check if this is our tray message
-            if (msg == g_trayMessageId) {
-                // Find the tray item
-                auto it = g_trayItems.find(hwnd);
-                if (it != g_trayItems.end()) {
-                    NSStatusItem* trayItem = it->second;
-                    
-                    switch (LOWORD(lParam)) {
-                        case WM_LBUTTONUP:
-                           
-                            
-                        case WM_RBUTTONUP:
-                            // Right click - show context menu if it exists, otherwise call handler
-                            if (trayItem->contextMenu) {
-                                const auto resources = trayItem->menuResources;
-                                
-                                POINT pt;
-                                GetCursorPos(&pt);
-                                
-                                // This is required for the menu to work properly
-                                SetForegroundWindow(hwnd);
-                                
-                                // Show the menu
-                                UINT menuResult = TrackPopupMenu(
-                                    resources->menu,
-                                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                                    pt.x, pt.y, 
-                                    0, 
-                                    hwnd, 
-                                    NULL
-                                );
-                                
-                                // This message helps ensure the menu closes properly
-                                PostMessage(hwnd, WM_NULL, 0, 0);
-                                
-                                if (menuResult) handleMenuItemSelection(menuResult, resources);
-                            } else {
-                                // No menu exists yet, call handler (this will trigger menu creation)
-                                
-                                
-                                if (trayItem->handler) {
-                                    // Use a separate thread or async call to prevent blocking
-                                    const auto handler = trayItem->handler;
-                                    const auto trayId = trayItem->trayId;
-                                    std::thread([handler, trayId]() {
-                                        try {
-                                            dispatchMenuCallback(handler, trayId, "");
-                                        } catch (...) {
-                                            ::log("Exception in tray handler");
-                                        }
-                                    }).detach();
-                                }
-                            }
-                            return 0;
-                            
-                        default:
-                            break;
-                    }
-                }
-                return 0;
-            }
-            break;
+static void trackTrayMenu(const std::shared_ptr<NSStatusItem>& item, POINT point, UINT alignment) {
+    auto& state = item->controls;
+    const auto resources = item->menuResources;
+    if (state.busy() || !resources || !resources->menu) return;
+    state.tracking = true;
+    SetForegroundWindow(item->hwnd);
+    UINT selected = 0;
+    if (g_trayItems.count(item->hwnd)) {
+        selected = TrackPopupMenu(resources->menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | alignment,
+            point.x, point.y, 0, item->hwnd, nullptr);
     }
-    
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    state.tracking = false;
+    if (!g_trayItems.count(item->hwnd)) return;
+    PostMessageW(item->hwnd, WM_NULL, 0, 0);
+    if (selected) handleMenuItemSelection(selected, resources);
+}
+
+LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_CLOSE || msg == WM_COMMAND) return 0;
+    if (msg != g_trayMessageId && msg != trayPopupMessage && msg != trayLegacyClickMessage)
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const auto it = g_trayItems.find(hwnd);
+    if (it == g_trayItems.end()) return 0;
+    const auto item = it->second;
+    auto& state = item->controls;
+    if (msg == trayPopupMessage) {
+        if (state.queued) {
+            state.queued = false;
+            trackTrayMenu(item, state.point, state.alignment);
+        }
+    } else if (msg == trayLegacyClickMessage) {
+        dispatchMenuCallback(item->handler, item->trayId, "");
+    } else {
+        const auto button = WindowsTray::button(LOWORD(lParam));
+        if (!button) return 0;
+        state.report(item->trayId, button, GetKeyState);
+        // The detailed handler may have synchronously removed its own tray.
+        if (!g_trayItems.count(hwnd)) return 0;
+        if (!item->menuResources && button != 3 && item->handler) {
+            // Keep the legacy empty-action callback asynchronous. Sending to
+            // this window also cancels delivery when the tray is destroyed.
+            PostMessageW(hwnd, trayLegacyClickMessage, 0, 0);
+        } else if (state.automatic(button)) {
+            POINT point{};
+            if (GetCursorPos(&point)) trackTrayMenu(item, point, TPM_BOTTOMALIGN);
+        }
+    }
+    return 0;
 }
 
 ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, const char *pathToImage, bool isTemplate,
@@ -15077,8 +14969,10 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
     return MainThreadDispatcher::dispatch_sync([=]() -> NSStatusItem* {
         // ::log("Creating system tray icon");
         
-        NSStatusItem* statusItem = new NSStatusItem();
+        auto statusItem = std::make_shared<NSStatusItem>();
         statusItem->trayId = trayId;
+        statusItem->iconWidth = width;
+        statusItem->iconHeight = height;
         statusItem->handler = zigTrayItemHandler;
         
         if (title) {
@@ -15105,7 +14999,6 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
                     char errorMsg[256];
                     sprintf_s(errorMsg, "Failed to register TrayWindowClass: %lu", error);
                     ::log(errorMsg);
-                    delete statusItem;
                     return nullptr;
                 }
             }
@@ -15129,11 +15022,8 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             char errorMsg[256];
             sprintf_s(errorMsg, "ERROR: Failed to create tray window: %lu", error);
             ::log(errorMsg);
-            delete statusItem;
             return nullptr;
         }
-        
-        
         
         // Store in global map before setting up the tray icon
         g_trayItems[statusItem->hwnd] = statusItem;
@@ -15153,27 +15043,8 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             }
         }
         
-        // Load icon
-        if (!statusItem->imagePath.empty()) {
-            std::wstring wImagePath;
-            if (electrobun::utf8ToWide(statusItem->imagePath, wImagePath)) {
-                statusItem->nid.hIcon = (HICON)LoadImageW(NULL, wImagePath.c_str(), IMAGE_ICON,
-                                                         width, height, LR_LOADFROMFILE);
-                
-                if (!statusItem->nid.hIcon) {
-                    char errorMsg[256];
-                    sprintf_s(errorMsg, "Failed to load icon from: %s", statusItem->imagePath.c_str());
-                    ::log(errorMsg);
-                }
-            }
-        }
-        
-        // Use default icon if loading failed
-        if (!statusItem->nid.hIcon) {
-            statusItem->nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-            ::log("Using default application icon");
-        }
-        
+        statusItem->nid.hIcon = electrobun::WindowsTray::loadIconFile(statusItem->imagePath, width, height, 0);
+
         // Add to system tray
         if (Shell_NotifyIconW(NIM_ADD, &statusItem->nid)) {
             // char successMsg[256];
@@ -15185,13 +15056,11 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             sprintf_s(errorMsg, "ERROR: Failed to add icon to system tray: %lu", error);
             ::log(errorMsg);
             
-            DestroyWindow(statusItem->hwnd);
             g_trayItems.erase(statusItem->hwnd);
-            delete statusItem;
             return nullptr;
         }
         
-        return statusItem;
+        return statusItem.get();
     });
 }
 
@@ -15200,6 +15069,7 @@ ELECTROBUN_EXPORT void setTrayTitle(NSStatusItem *statusItem, const char *title)
     
     MainThreadDispatcher::dispatch_sync([=]() {
         
+        if (statusItem->controls.explicitTip) return;
         if (title) {
             statusItem->title = std::string(title);
             if (!electrobun::copyUtf8ToWideBuffer(
@@ -15216,6 +15086,40 @@ ELECTROBUN_EXPORT void setTrayTitle(NSStatusItem *statusItem, const char *title)
     });
 }
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageDecode(
+    const uint8_t* encoded, uint32_t length, uint32_t maxEdge, void* context, native_image::Emit emit) {
+    return native_image::decode(encoded, length, maxEdge, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageEncode(
+    const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t format, uint32_t quality,
+    void* context, native_image::Emit emit) {
+    return native_image::encode(rgba, width, height, format, quality, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetTrayImage(
+    void* tray, const uint8_t* rgba, uint32_t width, uint32_t height,
+    uint32_t scale, uint32_t isTemplate) {
+    if (!tray || !rgba || !native_image::validSize(width, height) ||
+        !scale || scale > 16000 || isTemplate > 1) return 5;
+    // The Windows shell uses physical icon dimensions and has no template
+    // flag. Preserve the tray's requested size and the original colors.
+    UINT cx = 0, cy = 0;
+    const auto status = dispatchTray(tray, [&](NSStatusItem& item) -> uint32_t {
+        cx = item.iconWidth ? item.iconWidth : GetSystemMetrics(SM_CXSMICON);
+        cy = item.iconHeight ? item.iconHeight : GetSystemMetrics(SM_CYSMICON);
+        return 0;
+    });
+    if (status) return status;
+    native_image::PendingIcon icon{native_image::trayIcon(rgba, width, height, cx, cy)};
+    if (!icon.handle) return 4;
+    return dispatchTray(tray, [&](NSStatusItem& item) -> uint32_t {
+        const auto result = icon.publish(item.nid);
+        if (!result) item.imagePath.clear();
+        return result;
+    });
+}
+
 ELECTROBUN_EXPORT void setTrayImage(NSStatusItem *statusItem, const char *image) {
     if (!statusItem) return;
     
@@ -15223,140 +15127,130 @@ ELECTROBUN_EXPORT void setTrayImage(NSStatusItem *statusItem, const char *image)
         
         HICON oldIcon = statusItem->nid.hIcon;
         
-        if (image && strlen(image) > 0) {
-            statusItem->imagePath = std::string(image);
-            
-            std::wstring wImagePath;
-            if (electrobun::utf8ToWide(image, wImagePath)) {
-                statusItem->nid.hIcon = (HICON)LoadImageW(NULL, wImagePath.c_str(), IMAGE_ICON,
-                                                         0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-            }
-        }
-        
-        // Use default icon if loading failed
-        if (!statusItem->nid.hIcon) {
-            statusItem->nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-        }
-        
-        // Update the tray icon
+        std::string path = image ? image : "";
+        statusItem->nid.hIcon = electrobun::WindowsTray::loadIconFile(path, 0, 0, LR_DEFAULTSIZE);
+
         if (Shell_NotifyIconW(NIM_MODIFY, &statusItem->nid)) {
+            statusItem->imagePath = std::move(path);
             // Clean up old icon if it's not the default
             if (oldIcon && oldIcon != LoadIcon(NULL, IDI_APPLICATION)) {
                 DestroyIcon(oldIcon);
             }
         } else {
             ::log("ERROR: Failed to update tray image");
+            if (statusItem->nid.hIcon && statusItem->nid.hIcon != LoadIcon(NULL, IDI_APPLICATION))
+                DestroyIcon(statusItem->nid.hIcon);
             // Restore old icon on failure
             statusItem->nid.hIcon = oldIcon;
         }
     });
 }
 
-// Updated setTrayMenuFromJSON function
-ELECTROBUN_EXPORT void setTrayMenuFromJSON(NSStatusItem *statusItem, const char *jsonString) {
-    if (!statusItem || !jsonString) return;
-        
+static uint32_t replaceTrayMenu(NSStatusItem& item, const char* json, bool strict) {
+    if (!json) return 5;
+    if (strict && item.controls.busy()) return 8;
+    try {
+        SimpleJsonValue config;
+        if (strict) {
+            if (!trayParser.parse(json, config)) return 5;
+        } else {
+            config = parseJson(json);
+            if (config.type != SimpleJsonValue::ARRAY) return 5;
+        }
+        auto resources = std::make_shared<NativeMenuResources>();
+        resources->handler = item.handler;
+        resources->ownerId = item.trayId;
+        const auto menu = createMenuFromConfig(config, resources);
+        if (!menu || !resources->valid) return 4;
+        if (strict && GetMenuItemCount(menu) == 0) resources.reset();
+        item.menuResources = std::move(resources);
+        return 0;
+    } catch (...) { return 4; }
+}
+
+ELECTROBUN_EXPORT void setTrayMenuFromJSON(NSStatusItem* item, const char* json) {
+    if (!item || !json) return;
     MainThreadDispatcher::dispatch_sync([=]() {
-        
-        if (!statusItem->handler) {
-            ::log("ERROR: No handler found for status item");
-            return;
-        }
-        
-        try {
-            // Parse JSON using our simple parser
-            SimpleJsonValue menuConfig = parseJson(std::string(jsonString));
-            
-            if (menuConfig.type != SimpleJsonValue::ARRAY) {
-                ::log("ERROR: JSON menu configuration is not an array");
-                return;
-            }
-            
-            auto resources = std::make_shared<NativeMenuResources>();
-            resources->handler = statusItem->handler;
-            resources->ownerId = statusItem->trayId;
-            HMENU replacement = createMenuFromConfig(menuConfig, resources);
-            if (replacement) {
-                statusItem->contextMenu = replacement;
-                statusItem->menuResources = std::move(resources);
-            }
-            
-            if (statusItem->contextMenu) {
-            } else {
-                ::log("ERROR: Failed to create context menu from JSON configuration");
-            }
-            
-        } catch (const std::exception& e) {
-            char errorMsg[256];
-            sprintf_s(errorMsg, "ERROR: Exception parsing JSON: %s", e.what());
-            ::log(errorMsg);
-        } catch (...) {
-            ::log("ERROR: Unknown exception parsing JSON");
-        }
+        if (item->handler) replaceTrayMenu(*item, json, false);
     });
 }
 
-// You'll also need to update your tray click handler to process menu selections
-// This should be called from your window procedure when handling tray icon messages
-void handleTrayIconMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
-    NSStatusItem* statusItem = nullptr;
-    
-    // Find the status item from the global map
-    auto it = g_trayItems.find(hwnd);
-    if (it != g_trayItems.end()) {
-        statusItem = it->second;
-    }
-    
-    switch (lParam) {
-        case WM_RBUTTONUP:
-        case WM_CONTEXTMENU:
-            if (statusItem && statusItem->contextMenu) {
-                const auto resources = statusItem->menuResources;
-                POINT pt;
-                GetCursorPos(&pt);
-                
-                // Required for popup menus to work correctly
-                SetForegroundWindow(hwnd);
-                
-                UINT cmd = TrackPopupMenu(
-                    resources->menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                    pt.x, pt.y,
-                    0, hwnd, NULL
-                );
-                
-                if (cmd != 0) {
-                    handleMenuItemSelection(cmd, resources);
-                }
-                
-                // Required cleanup
-                PostMessage(hwnd, WM_NULL, 0, 0);
-            }
-            break;
-            
-        case WM_LBUTTONUP:
-            // Handle left click on tray icon
-            if (statusItem && statusItem->handler) {
-                dispatchMenuCallback(statusItem->handler, statusItem->trayId, "");
-            }
-            break;
-    }
+ELECTROBUN_EXPORT void setTrayMenu(NSStatusItem* item, const char* json) {
+    setTrayMenuFromJSON(item, json);
 }
 
-ELECTROBUN_EXPORT void setTrayMenu(NSStatusItem *statusItem, const char *menuConfig) {
-    // Delegate to JSON version for now
-    setTrayMenuFromJSON(statusItem, menuConfig);
+ELECTROBUN_EXPORT uint32_t electrobunUpdateTrayMenu(void* tray, const char* json) {
+    return dispatchTray(tray, [=](NSStatusItem& item) { return replaceTrayMenu(item, json, true); });
 }
 
-ELECTROBUN_EXPORT void removeTray(NSStatusItem *statusItem) {
-    if (!statusItem) return;
-    
+ELECTROBUN_EXPORT uint32_t electrobunSetTrayTooltip(void* tray, const char* text) {
+    return dispatchTray(tray, [=](NSStatusItem& item) {
+        return item.controls.tooltip(item.nid, text, Shell_NotifyIconW);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunSetTrayClickHandler(void* tray, ZigStatusItemHandler handler) {
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        item.controls.click = handler;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunSetTrayMenuTrigger(void* tray, uint32_t trigger) {
+    if (trigger > 4) return 5;
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        item.controls.trigger = trigger;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunGetTrayBounds(void* tray, double* out) {
+    if (!out) return 5;
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        RECT rect{};
+        if (!WindowsTray::bounds(item.nid, rect, Shell_NotifyIconGetRect)) return 1;
+        const auto monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        if (!monitor) return 1;
+        WindowsTray::logicalBounds(rect, windowsMonitorForHandle(monitor), out);
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunPopupTrayMenu(void* tray, uint32_t position, double x, double y) {
+    if (position > 2 || (position == 2 && (!std::isfinite(x) || !std::isfinite(y) ||
+        std::abs(x) > 10000000 || std::abs(y) > 10000000))) return 5;
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        auto& state = item.controls;
+        if (state.busy()) return 8;
+        if (!item.menuResources || GetMenuItemCount(item.menuResources->menu) <= 0) return 1;
+        RECT rect{};
+        if (!WindowsTray::bounds(item.nid, rect, Shell_NotifyIconGetRect)) return 1;
+        if (position == 0) {
+            state.point = {rect.left + (rect.right - rect.left) / 2, rect.top};
+            state.alignment = TPM_BOTTOMALIGN | TPM_CENTERALIGN;
+        } else if (position == 1) {
+            if (!GetCursorPos(&state.point)) return 1;
+            state.alignment = TPM_BOTTOMALIGN;
+        } else {
+            state.point = logicalScreenPointToPhysical(x, y, windowsMonitorForLogicalPoint(x, y));
+            state.alignment = TPM_TOPALIGN;
+        }
+        // Run the tracking loop after Core returns to its caller.
+        state.queued = PostMessageW(item.hwnd, trayPopupMessage, 0, 0) != FALSE;
+        return state.queued ? 0 : 4;
+    });
+}
+
+ELECTROBUN_EXPORT void removeTray(NSStatusItem* item) {
+    if (!item) return;
     MainThreadDispatcher::dispatch_sync([=]() {
-        // Remove from global map first
-        g_trayItems.erase(statusItem->hwnd);
-        
-        // Clean up the tray item
-        delete statusItem;
+        for (auto it = g_trayItems.begin(); it != g_trayItems.end(); ++it) {
+            if (it->second.get() != item) continue;
+            auto retained = it->second;
+            g_trayItems.erase(it);
+            if (retained->controls.tracking) EndMenu();
+            return;
+        }
     });
 }
 
@@ -15520,38 +15414,12 @@ ELECTROBUN_EXPORT void setJSUtils(GetMimeType getMimeType, GetHTMLForWebviewSync
     ::log("setJSUtils called but using map-based approach instead of callbacks");
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" ELECTROBUN_EXPORT void setWebviewHTMLContent(uint32_t webviewId, const char* htmlContent) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    if (htmlContent) {
-        webviewHTMLContent[webviewId] = std::string(htmlContent);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-        ::log(logMsg);
-    } else {
-        webviewHTMLContent.erase(webviewId);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-        ::log(logMsg);
-    }
+    webviewHTML.set(webviewId, htmlContent);
 }
 
 extern "C" ELECTROBUN_EXPORT const char* getWebviewHTMLContent(uint32_t webviewId) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    auto it = webviewHTMLContent.find(webviewId);
-    if (it != webviewHTMLContent.end()) {
-        char* result = _strdup(it->second.c_str());
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-        ::log(logMsg);
-        return result;
-    } else {
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-        ::log(logMsg);
-        return nullptr;
-    }
+    return webviewHTML.copyForFFI(webviewId);
 }
 
 // Adding a few Windows-specific functions for interop if needed
@@ -15645,28 +15513,21 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
         path = "index.html"; // Default
     }
     
+    ComPtr<IStream> stream;
     std::string responseData;
     std::string mimeType = "text/html";
     
     if (path == "internal/index.html") {
         // Handle internal HTML content using stored content
         ::log("DEBUG Windows: Handling views://internal/index.html");
-        const char* htmlContent = getWebviewHTMLContent(webviewId);
-        if (htmlContent && strlen(htmlContent) > 0) {
-            responseData = std::string(htmlContent);
-            free((void*)htmlContent); // Free the strdup'd memory
-            ::log("DEBUG Windows: Retrieved HTML content from storage");
-        } else {
-            responseData = "<html><body><h1>No content set</h1></body></html>";
-            ::log("DEBUG Windows: No HTML content found, using fallback");
-        }
+        responseData = *inlineHTMLForWebview(webviewId);
         mimeType = "text/html";
     } else {
         // Handle other file requests
-        responseData = loadViewsFile(path);
-        mimeType = getMimeTypeForFile(path);
+        responseData = loadViewsFile(path, stream.GetAddressOf());
+        mimeType = electrobun::mimeTypeForPath(path);
         
-        if (responseData.empty()) {
+        if (!stream && responseData.empty()) {
             responseData = "<html><body><h1>404 - Views file not found</h1><p>Path: " + path + "</p></body></html>";
             mimeType = "text/html";
             ::log("Views file not found, returning 404");
@@ -15683,31 +15544,14 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     }
     
     try {
-        // Create memory stream first
-        ComPtr<IStream> stream;
-        HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, responseData.length());
-        if (!hGlobal) {
-            ::log("ERROR: Failed to allocate global memory");
-            return;
+        if (!stream) {
+            stream.Attach(electrobun::WindowsAssetStream::copy(responseData));
+            if (!stream) {
+                ::log("ERROR: Failed to create views resource stream");
+                return;
+            }
         }
-        
-        void* pData = GlobalLock(hGlobal);
-        if (!pData) {
-            GlobalFree(hGlobal);
-            ::log("ERROR: Failed to lock global memory");
-            return;
-        }
-        
-        memcpy(pData, responseData.c_str(), responseData.length());
-        GlobalUnlock(hGlobal);
-        
-        HRESULT streamResult = CreateStreamOnHGlobal(hGlobal, TRUE, &stream);
-        if (FAILED(streamResult)) {
-            GlobalFree(hGlobal);
-            ::log("ERROR: Failed to create stream on global");
-            return;
-        }
-        
+
         // Create the response
         ComPtr<ICoreWebView2WebResourceResponse> response;
         std::wstring mimeTypeW;
@@ -15723,7 +15567,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
             headers.c_str(),           // headers
             &response);
         
-        if (FAILED(responseResult)) {
+        if (FAILED(responseResult) || !response) {
             ::log("ERROR: Failed to create web resource response");
             return;
         }
@@ -15742,7 +15586,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
 }
 
 // Helper functions
-std::string loadViewsFile(const std::string& path) {
+std::string loadViewsFile(const std::string& path, IStream** archiveStream) {
     const std::filesystem::path resourcesDir =
         electrobun::windowsResourcesDirectory();
     if (resourcesDir.empty()) {
@@ -15751,39 +15595,31 @@ std::string loadViewsFile(const std::string& path) {
     }
 
     const std::filesystem::path asarPath = resourcesDir / L"app.asar";
-    const std::string asarPathLog = electrobun::windowsPathForLog(asarPath);
-
-    // Check if ASAR archive exists
     if (electrobun::windowsRegularFileExists(asarPath)) {
-        // Thread-safe lazy-load ASAR archive on first use
-        std::call_once(g_asarArchiveInitFlag, [asarPath, asarPathLog]() {
-            g_asarArchive = AsarArchive::open(asarPath);
-            if (g_asarArchive) {
-                ::log("DEBUG loadViewsFile: Opened ASAR archive at " + asarPathLog);
-            } else {
-                ::log("ERROR loadViewsFile: Failed to open ASAR archive at " + asarPathLog);
+        static const auto archive = [&] {
+            auto result = electrobun::WindowsAsarArchive::open(electrobun::windowsExtendedLengthPath(asarPath));
+            if (!result) ::log("ERROR loadViewsFile: Failed to open ASAR archive at " +
+                               electrobun::windowsPathForLog(asarPath));
+            return result;
+        }();
+        if (archive) {
+            electrobun::WindowsAssetStream buffer;
+            std::string content;
+            bool found = false;
+            if (archive->readFile("views/" + path, [&](size_t bytes) {
+                found = true;
+                if (archiveStream) return buffer.allocate(bytes);
+                content.resize(bytes);
+                return content.data();
+            })) {
+                if (archiveStream) *archiveStream = buffer.detach();
+                return content;
             }
-        });
-
-        // If ASAR archive is loaded, try to read from it
-        if (g_asarArchive) {
-            // The ASAR contains the entire app directory, so prepend "views/" to the path
-            std::string asarFilePath = "views/" + path;
-
-            // Protect ASAR read operations with mutex to prevent race conditions
-            // when multiple assets are requested concurrently
-            std::vector<uint8_t> fileData;
-            {
-                std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                fileData = g_asarArchive->readFile(asarFilePath);
-            }
-
-            if (!fileData.empty()) {
-                ::log("DEBUG loadViewsFile: Read " + std::to_string(fileData.size()) + " bytes from ASAR for " + path);
-                return std::string(fileData.begin(), fileData.end());
-            } else {
-                ::log("DEBUG loadViewsFile: File not found in ASAR: " + path);
-                // Fall through to flat file reading
+            // Never substitute a loose file for an archive entry on an
+            // allocation error or short read.
+            if (found) {
+                ::log("ERROR loadViewsFile: Failed to read ASAR entry");
+                return {};
             }
         }
     }
@@ -15820,125 +15656,11 @@ std::string loadViewsFile(const std::string& path) {
     return content;
 }
 
-// Shared MIME type detection function
-// Based on Bun-compatible runtime file types and web development standards
-std::string getMimeTypeForFile(const std::string& path) {
-    // Web/Code Files (Bun native support)
-    if (path.find(".html") != std::string::npos || path.find(".htm") != std::string::npos) {
-        return "text/html";
-    } else if (path.find(".js") != std::string::npos || path.find(".mjs") != std::string::npos || path.find(".cjs") != std::string::npos) {
-        return "text/javascript";
-    } else if (path.find(".ts") != std::string::npos || path.find(".mts") != std::string::npos || path.find(".cts") != std::string::npos) {
-        return "text/typescript";
-    } else if (path.find(".jsx") != std::string::npos) {
-        return "text/jsx";
-    } else if (path.find(".tsx") != std::string::npos) {
-        return "text/tsx";
-    } else if (path.find(".css") != std::string::npos) {
-        return "text/css";
-    } else if (path.find(".json") != std::string::npos) {
-        return "application/json";
-    } else if (path.find(".xml") != std::string::npos) {
-        return "application/xml";
-    } else if (path.find(".md") != std::string::npos) {
-        return "text/markdown";
-    } else if (path.find(".txt") != std::string::npos) {
-        return "text/plain";
-    } else if (path.find(".toml") != std::string::npos) {
-        return "application/toml";
-    } else if (path.find(".yaml") != std::string::npos || path.find(".yml") != std::string::npos) {
-        return "application/x-yaml";
-    
-    // Image Files
-    } else if (path.find(".png") != std::string::npos) {
-        return "image/png";
-    } else if (path.find(".jpg") != std::string::npos || path.find(".jpeg") != std::string::npos) {
-        return "image/jpeg";
-    } else if (path.find(".gif") != std::string::npos) {
-        return "image/gif";
-    } else if (path.find(".webp") != std::string::npos) {
-        return "image/webp";
-    } else if (path.find(".svg") != std::string::npos) {
-        return "image/svg+xml";
-    } else if (path.find(".ico") != std::string::npos) {
-        return "image/x-icon";
-    } else if (path.find(".avif") != std::string::npos) {
-        return "image/avif";
-    
-    // Font Files
-    } else if (path.find(".woff") != std::string::npos) {
-        return "font/woff";
-    } else if (path.find(".woff2") != std::string::npos) {
-        return "font/woff2";
-    } else if (path.find(".ttf") != std::string::npos) {
-        return "font/ttf";
-    } else if (path.find(".otf") != std::string::npos) {
-        return "font/otf";
-    
-    // Media Files
-    } else if (path.find(".mp3") != std::string::npos) {
-        return "audio/mpeg";
-    } else if (path.find(".mp4") != std::string::npos) {
-        return "video/mp4";
-    } else if (path.find(".webm") != std::string::npos) {
-        return "video/webm";
-    } else if (path.find(".ogg") != std::string::npos) {
-        return "audio/ogg";
-    } else if (path.find(".wav") != std::string::npos) {
-        return "audio/wav";
-    
-    // Document Files
-    } else if (path.find(".pdf") != std::string::npos) {
-        return "application/pdf";
-    
-    // WebAssembly (Bun support)
-    } else if (path.find(".wasm") != std::string::npos) {
-        return "application/wasm";
-    
-    // Compressed Files
-    } else if (path.find(".zip") != std::string::npos) {
-        return "application/zip";
-    } else if (path.find(".gz") != std::string::npos) {
-        return "application/gzip";
-    }
-
-    return "application/octet-stream"; // default
-}
-
 /*
  * =============================================================================
  * GLOBAL KEYBOARD SHORTCUTS
  * =============================================================================
  */
-
-// Callback type for global shortcut triggers
-typedef void (*GlobalShortcutCallback)(const char* accelerator);
-static GlobalShortcutCallback g_globalShortcutCallback = nullptr;
-
-// Custom Windows messages for hotkey thread communication
-#define WM_REGISTER_HOTKEY (WM_USER + 100)
-#define WM_UNREGISTER_HOTKEY (WM_USER + 101)
-#define WM_UNREGISTER_ALL_HOTKEYS (WM_USER + 102)
-
-// Structure to pass hotkey registration data between threads
-struct HotkeyRegisterData {
-    int hotkeyId;
-    UINT modifiers;
-    UINT vkCode;
-    std::string accelerator;
-    BOOL* result;  // Output: success/failure
-    HANDLE completionEvent;  // Signal when operation is complete
-};
-
-// Storage for registered shortcuts: accelerator string -> hotkey ID
-static std::map<std::string, int> g_globalShortcuts;
-static std::map<int, std::string> g_hotkeyIdToAccelerator;
-static int g_nextHotkeyId = 1;
-static HWND g_hotkeyWindow = NULL;
-static std::thread g_hotkeyThread;
-static bool g_hotkeyThreadRunning = false;
-static std::mutex g_hotkeyMutex;  // Protect access to g_globalShortcuts and g_hotkeyIdToAccelerator
-static std::mutex g_hotkeyThreadMutex;
 
 // Helper to parse virtual key code from key string
 static UINT getVirtualKeyCode(const std::string& key) {
@@ -15954,8 +15676,12 @@ static UINT getVirtualKeyCode(const std::string& key) {
         return '0' + (lowerKey[0] - '0');
     }
     // Function keys
-    if (lowerKey[0] == 'f' && lowerKey.length() >= 2) {
-        int fNum = std::stoi(lowerKey.substr(1));
+    if (lowerKey.length() >= 2 && lowerKey.length() <= 3 && lowerKey[0] == 'f') {
+        int fNum = 0;
+        for (size_t i = 1; i < lowerKey.size(); ++i) {
+            if (lowerKey[i] < '0' || lowerKey[i] > '9') return 0;
+            fNum = fNum * 10 + lowerKey[i] - '0';
+        }
         if (fNum >= 1 && fNum <= 24) return VK_F1 + (fNum - 1);
     }
     // Special keys
@@ -16003,234 +15729,28 @@ static UINT parseModifiers(const std::string& accelerator, std::string& outKey) 
     return modifiers;
 }
 
-// Window procedure for hotkey window
-static LRESULT CALLBACK HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_HOTKEY) {
-        int hotkeyId = (int)wParam;
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        auto it = g_hotkeyIdToAccelerator.find(hotkeyId);
-        if (it != g_hotkeyIdToAccelerator.end() && g_globalShortcutCallback) {
-            g_globalShortcutCallback(it->second.c_str());
-        }
-        return 0;
-    }
-    else if (msg == WM_REGISTER_HOTKEY) {
-        HotkeyRegisterData* data = reinterpret_cast<HotkeyRegisterData*>(lParam);
-        BOOL success = RegisterHotKey(hwnd, data->hotkeyId, data->modifiers, data->vkCode);
-        if (success) {
-            std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-            g_globalShortcuts[data->accelerator] = data->hotkeyId;
-            g_hotkeyIdToAccelerator[data->hotkeyId] = data->accelerator;
-            ::log("GlobalShortcut registered successfully: '" + data->accelerator + "' (id=" + std::to_string(data->hotkeyId) + ", total=" + std::to_string(g_globalShortcuts.size()) + ")");
-        } else {
-            DWORD error = GetLastError();
-            ::log("ERROR: Failed to register hotkey '" + data->accelerator + "' - Win32 error: " + std::to_string(error));
-        }
-        *data->result = success;
-        SetEvent(data->completionEvent);
-        return 0;
-    }
-    else if (msg == WM_UNREGISTER_HOTKEY) {
-        int hotkeyId = (int)wParam;
-        UnregisterHotKey(hwnd, hotkeyId);
-        return 0;
-    }
-    else if (msg == WM_UNREGISTER_ALL_HOTKEYS) {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        for (const auto& pair : g_globalShortcuts) {
-            UnregisterHotKey(hwnd, pair.second);
-        }
-        g_globalShortcuts.clear();
-        g_hotkeyIdToAccelerator.clear();
-        ::log("GlobalShortcut: Unregistered all shortcuts");
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+extern "C" ELECTROBUN_EXPORT void setGlobalShortcutCallback(electrobun::WindowsHotkeys::Callback callback) {
+    g_hotkeys.setCallback(callback);
 }
 
-// Message loop thread for hotkey window
-static void hotkeyMessageLoop() {
-    // Create a message-only window
-    WNDCLASSEXW wc = {};
-    wc.cbSize = sizeof(WNDCLASSEXW);
-    wc.lpfnWndProc = HotkeyWndProc;
-    wc.hInstance = GetModuleHandle(NULL);
-    wc.lpszClassName = L"ElectrobunHotkeyWindow";
-
-    RegisterClassExW(&wc);
-
-    g_hotkeyWindow = CreateWindowExW(0, L"ElectrobunHotkeyWindow", L"",
-        0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandle(NULL), NULL);
-
-    if (!g_hotkeyWindow) {
-        ::log("ERROR: Failed to create hotkey window");
-        return;
-    }
-
-    MSG msg;
-    while (g_hotkeyThreadRunning && GetMessageW(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    DestroyWindow(g_hotkeyWindow);
-    g_hotkeyWindow = NULL;
-}
-
-static void ensureHotkeyThreadRunning() {
-    std::lock_guard<std::mutex> lock(g_hotkeyThreadMutex);
-    if (g_hotkeyThreadRunning) {
-        return;
-    }
-
-    g_hotkeyThreadRunning = true;
-    g_hotkeyThread = std::thread(hotkeyMessageLoop);
-    g_hotkeyThread.detach();
-}
-
-// Set the callback for global shortcut events
-extern "C" ELECTROBUN_EXPORT void setGlobalShortcutCallback(GlobalShortcutCallback callback) {
-    g_globalShortcutCallback = callback;
-
-    // Start the hotkey message loop thread if not running
-    if (callback) {
-        ensureHotkeyThreadRunning();
-        // Wait for window to be created
-        while (!g_hotkeyWindow && g_hotkeyThreadRunning) {
-            Sleep(10);
-        }
-    }
-}
-
-// Register a global keyboard shortcut
 extern "C" ELECTROBUN_EXPORT BOOL registerGlobalShortcut(const char* accelerator) {
-    if (!accelerator) {
-        ::log("ERROR: Cannot register shortcut - invalid accelerator");
-        return FALSE;
-    }
-
-    ensureHotkeyThreadRunning();
-
-    // Wait for hotkey window to be ready (with timeout)
-    int waitCount = 0;
-    const int maxWaitMs = 5000; // 5 second timeout
-
-    while (!g_hotkeyWindow && waitCount < maxWaitMs) {
-        Sleep(10);
-        waitCount += 10;
-    }
-
-    if (!g_hotkeyWindow) {
-        ::log("ERROR: Cannot register shortcut - hotkey window not ready after " + std::to_string(waitCount) + "ms");
-        return FALSE;
-    }
-
-    std::string accelStr(accelerator);
-
-    // Check if already registered (with mutex protection)
-    {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        if (g_globalShortcuts.find(accelStr) != g_globalShortcuts.end()) {
-            ::log("GlobalShortcut already registered: " + accelStr);
-            return FALSE;
-        }
-    }
-
-    // Parse the accelerator
+    if (!accelerator) return FALSE;
     std::string key;
-    UINT modifiers = parseModifiers(accelStr, key);
-    UINT vkCode = getVirtualKeyCode(key);
-
-    if (vkCode == 0) {
-        ::log("ERROR: Unknown key: " + key);
-        return FALSE;
-    }
-
-    // Prepare registration data
-    int hotkeyId = g_nextHotkeyId++;
-    BOOL result = FALSE;
-    HANDLE completionEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
-
-    HotkeyRegisterData data;
-    data.hotkeyId = hotkeyId;
-    data.modifiers = modifiers | MOD_NOREPEAT;
-    data.vkCode = vkCode;
-    data.accelerator = accelStr;
-    data.result = &result;
-    data.completionEvent = completionEvent;
-
-    ::log("GlobalShortcut: Posting registration request for '" + accelStr + "' with modifiers=" + std::to_string(modifiers) + " vkCode=" + std::to_string(vkCode));
-
-    // Post message to hotkey thread to register the hotkey
-    PostMessage(g_hotkeyWindow, WM_REGISTER_HOTKEY, 0, reinterpret_cast<LPARAM>(&data));
-
-    // Wait for registration to complete (with timeout)
-    DWORD waitResult = WaitForSingleObject(completionEvent, 5000);
-    CloseHandle(completionEvent);
-
-    if (waitResult != WAIT_OBJECT_0) {
-        ::log("ERROR: Registration timeout for '" + accelStr + "'");
-        return FALSE;
-    }
-
-    return result;
+    const UINT modifiers = parseModifiers(accelerator, key);
+    const UINT vkCode = getVirtualKeyCode(key);
+    return vkCode != 0 && g_hotkeys.add(accelerator, modifiers, vkCode);
 }
 
-// Unregister a global keyboard shortcut
 extern "C" ELECTROBUN_EXPORT BOOL unregisterGlobalShortcut(const char* accelerator) {
-    if (!accelerator) return FALSE;
-
-    std::string accelStr(accelerator);
-    int hotkeyId = -1;
-
-    {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        auto it = g_globalShortcuts.find(accelStr);
-        if (it != g_globalShortcuts.end()) {
-            hotkeyId = it->second;
-            g_hotkeyIdToAccelerator.erase(hotkeyId);
-            g_globalShortcuts.erase(it);
-        }
-    }
-
-    if (hotkeyId != -1 && g_hotkeyWindow) {
-        PostMessage(g_hotkeyWindow, WM_UNREGISTER_HOTKEY, hotkeyId, 0);
-        ::log("GlobalShortcut unregistered: " + accelStr);
-        return TRUE;
-    }
-
-    return FALSE;
+    return accelerator && g_hotkeys.remove(accelerator);
 }
 
-// Unregister all global keyboard shortcuts
 extern "C" ELECTROBUN_EXPORT void unregisterAllGlobalShortcuts() {
-    std::vector<int> hotkeyIds;
-    {
-        std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-        for (const auto& pair : g_globalShortcuts) {
-            hotkeyIds.push_back(pair.second);
-        }
-        g_globalShortcuts.clear();
-        g_hotkeyIdToAccelerator.clear();
-    }
-
-    if (g_hotkeyWindow) {
-        for (int hotkeyId : hotkeyIds) {
-            PostMessage(g_hotkeyWindow, WM_UNREGISTER_HOTKEY, hotkeyId, 0);
-        }
-    }
-    ::log("GlobalShortcut: Unregistered all shortcuts");
+    g_hotkeys.clear();
 }
 
-// Check if a shortcut is registered
 extern "C" ELECTROBUN_EXPORT BOOL isGlobalShortcutRegistered(const char* accelerator) {
-    if (!accelerator) return FALSE;
-
-    std::string accelStr(accelerator);
-    std::lock_guard<std::mutex> lock(g_hotkeyMutex);
-    bool found = g_globalShortcuts.find(accelStr) != g_globalShortcuts.end();
-    ::log("GlobalShortcut.isRegistered: Checking '" + accelStr + "' - " + (found ? "FOUND" : "NOT FOUND") + " (total shortcuts=" + std::to_string(g_globalShortcuts.size()) + ")");
-    return found;
+    return accelerator && g_hotkeys.contains(accelerator);
 }
 
 /*
@@ -16265,6 +15785,65 @@ static std::string serializeWindowsDisplay(
     json << "\"isPrimary\":" << (monitor.primary ? "true" : "false");
     json << "}";
     return json.str();
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t getPowerState(
+    uint32_t* available, uint32_t* flags, uint32_t* batteryPercent) {
+    if (!available || !flags || !batteryPercent) return 5;
+    const auto sample = WindowsPower::read();
+    *available = sample.available;
+    *flags = sample.flags;
+    *batteryPercent = sample.percent;
+    return sample.available ? 0 : 1;
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t setPowerEventHandler(PowerObserver::Handler handler) {
+    if (!handler && !MainThreadDispatcher::message_window()) return 0;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return powerObserver.set(g_hInstanceDll, handler);
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t acquireSleepInhibitor(
+    uint32_t kind, const char* reason, uint64_t* outToken) {
+    return powerRequests.acquire(kind, reason, outToken);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t releaseSleepInhibitor(uint64_t token) {
+    return powerRequests.release(token);
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t getSystemAppearance(
+    uint32_t* available, uint32_t* flags, uint32_t* accentRGBA) {
+    if (!available || !flags || !accentRGBA) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        const auto sample = WindowsAppearance::read();
+        if (!sample.available) return 1;
+        *available = sample.available;
+        *flags = sample.flags;
+        *accentRGBA = sample.rgba;
+        return 0;
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t setSystemAppearanceChangeHandler(
+    AppearanceObserver::Handler handler) {
+    if (!handler && !MainThreadDispatcher::message_window()) return 0;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return appearanceObserver.set(g_hInstanceDll, handler);
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(DisplayObserver::Handler handler) {
+    if (!handler && !MainThreadDispatcher::message_window()) return 0;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return displayObserver.set(g_hInstanceDll, handler) ? 0 : 4;
+    });
+}
+
+// The legacy display getters use _strdup in this DLL's CRT.
+extern "C" ELECTROBUN_EXPORT void freeDisplayJSON(const char* json) {
+    free(const_cast<char*>(json));
 }
 
 // Get all displays as JSON array
@@ -16437,6 +16016,7 @@ static void startWebView2SessionOperation(const std::string& partition,
         completion->finish(E_ABORT);
         return;
     }
+    const auto* network = networkProfiles.begin(partition);
     // Session APIs also work before the application's first webview exists.
     static thread_local electrobun::WebView2SessionApartment apartment;
     if (FAILED(apartment.result)) { completion->finish(apartment.result); return; }
@@ -16492,10 +16072,11 @@ static void startWebView2SessionOperation(const std::string& partition,
         return;
     }
     electrobun::traceWebView2Session("creating offline environment");
-    auto options = createWebView2EnvironmentOptions();
+    auto options = createWebView2EnvironmentOptions(network);
+    if (!options) { completion->finish(E_FAIL); return; }
     const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [completion, operation](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+            [completion, operation, network](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
                 electrobun::traceWebView2Session("offline environment created", result);
                 if (FAILED(result) || !environment || completion->cancelled) {
                     completion->finish(FAILED(result) ? result : E_ABORT);
@@ -16505,18 +16086,24 @@ static void startWebView2SessionOperation(const std::string& partition,
                 // controller; no application window is needed or activated.
                 const HRESULT hr = environment->CreateCoreWebView2Controller(HWND_MESSAGE,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [completion, operation](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        [completion, operation, network, env = ComPtr<ICoreWebView2Environment>(environment)]
+                        (HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
                             electrobun::traceWebView2Session("offline controller created", result);
                             if (FAILED(result) || !controller) {
                                 completion->finish(FAILED(result) ? result : E_FAIL);
                                 return S_OK;
                             }
-                            completion->temporaryController = controller;
                             controller->put_IsVisible(FALSE);
                             ComPtr<ICoreWebView2> view;
                             const HRESULT hr = controller->get_CoreWebView2(&view);
-                            if (FAILED(hr) || !view) completion->finish(FAILED(hr) ? hr : E_FAIL);
-                            else invokeWebView2SessionOperation(view.Get(), completion, operation);
+                            if (FAILED(hr) || !view ||
+                                (network && !network->attach(view.Get(), env.Get(), completion->offlineDirectory))) {
+                                controller->Close();
+                                completion->finish(FAILED(hr) ? hr : E_FAIL);
+                                return S_OK;
+                            }
+                            completion->temporaryController = controller;
+                            invokeWebView2SessionOperation(view.Get(), completion, operation);
                             return S_OK;
                         }).Get());
                 if (FAILED(hr)) completion->finish(hr);

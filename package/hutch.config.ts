@@ -1,14 +1,17 @@
-// @hutch cli=0.32.0-canary.6 cottontail=0.7.3
+// @hutch cli=0.32.0-canary.13 cottontail=0.7.3
 
 // Architecture validation keeps compiled harnesses, runtime FFI ownership,
 // native lifecycle contracts and security boundaries. The complete unit suite
 // remains the primary-target/default task.
 const nativeUnitTestFiles = [
 	"src/shared/menu-commands.test.ts",
+	"src/shared/ui-ime.test.ts",
 	"src/shared/cef-response-filter.test.ts",
 	"src/shared/cef-find-session.test.ts",
 	"src/shared/linux-cef-lifecycle.test.ts",
 	"src/shared/linux-ui-focus.test.ts",
+	"src/shared/linux-global-shortcuts.test.ts",
+	"src/shared/native-wrapper-build.test.ts",
 	"src/shared/linux-desktop-wm-class.test.ts",
 	"src/shared/native-cpp-harness.test.ts",
 	"src/shared/native-compile-flags.test.ts",
@@ -40,6 +43,22 @@ const nativeUnitTestFiles = [
 	"src/preload/encryption.test.ts",
 ];
 
+// Fast, headless checks for native SDK entry points. These run in a clean
+// checkout before any devkit, preload or native binary has been built.
+const desktopContractTests = [
+	"src/shared/linux-x11-geometry.test.ts",
+	"src/sdks/main/__tests__/ffi-contract.test.ts",
+	"src/sdks/main/__tests__/uiLifecycle.test.ts",
+	"src/sdks/main/core/Dock.test.ts",
+	"src/sdks/main/core/Lifecycle.test.ts",
+	"src/sdks/main/core/NativeImage.test.ts",
+	"src/sdks/main/core/Sidecar.test.ts",
+	"src/sdks/main/core/WebviewPolicy.test.ts",
+	"src/sdks/main/core/desktop.test.ts",
+	"src/sdks/main/core/menuOwners.test.ts",
+	"src/sdks/main/core/windowActivation.test.ts",
+];
+
 // Share the entire native-fixture tail so adding a platform regression to the
 // normal unit task also adds it to architecture validation.
 const nativeUnitFixtureCommands = [
@@ -64,6 +83,7 @@ export default {
 		"dev:matrix": ["hutch", "scripts/dev-matrix.ts"],
 		"dev:test": ["hutch", "scripts/check-release.ts", "dev"],
 		"test:vm": ["hutch", "scripts/test-vm.ts"],
+		"test:perf": ["node", "scripts/perf/run.mjs"],
 		"clean:templates": ["node", "scripts/clean-template-artifacts.mjs"],
 		"preview:installer-ui": "node scripts/preview-installer-ui.mjs",
 		"preview:installer-ui:error":
@@ -98,7 +118,7 @@ export default {
 		"test:views-url-native": "hutch scripts/test-views-url-native.js",
 		"test:core-host-transport": "node --test scripts/core-host-transport.test.mjs",
 		"test:core-synchronization": "node scripts/core-synchronization-stress.mjs",
-		"test:windows-ui-native": "node --test scripts/windows-msvc-environment.test.mjs && hutch scripts/test-windows-ui-native.js",
+		"test:windows-ui-native": "node --test scripts/windows-msvc-environment.test.mjs scripts/windows-ui-wrapper.test.mjs && hutch scripts/test-windows-ui-native.js",
 		"test:windows-profile-paths": "node scripts/test-windows-profile-paths.mjs",
 		"test:windows-webview2-window": "node scripts/test-windows-webview2-window.mjs",
 		"test:windows-sessions": "node scripts/test-windows-sessions.mjs",
@@ -110,11 +130,12 @@ export default {
 		"test:windows-threaded-shutdown": "node scripts/test-windows-threaded-shutdown.mjs",
 		"test:webview2-lifecycle":
 			"node scripts/run-bun-test.js src/shared/windows-webview2-lifecycle.test.ts src/shared/windows-webview2-initialization.test.ts",
-		"test:windows-release-contract": "node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs",
+		"test:windows-release-contract": "node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs scripts/windows-zig-projects.test.mjs",
 		"test:windows-ui-native-integration":
 			"hutch scripts/test-windows-ui-native.js --require-native-wrapper",
 		"test:installer-ui":
 			"node scripts/run-bun-test.js src/shared/windows-installer-progress.test.ts",
+		"test:desktop-contracts": `node scripts/run-bun-test.js ${desktopContractTests.join(" ")}`,
 		"test:unit": `node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && ${nativeUnitFixtureCommands}`,
 		"test:unit-native": `node scripts/run-bun-test.js ${nativeUnitTestFiles.join(" ")} && ${nativeUnitFixtureCommands}`,
 		"test:warren": "node scripts/run-bun-test.js src/shared/warren/reactive.test.ts src/shared/warren/reactive-containment.test.ts src/shared/warren/reactive-scheduling.test.ts src/browser/ui/__tests__/dom.test.ts",
@@ -143,7 +164,7 @@ export default {
 		"test:macos-runtime-regressions": "node scripts/test-macos-runtime-regressions.mjs",
 		"test:native-rpc": "node scripts/test-native-rpc.mjs",
 		"test:templates": ["hutch", "scripts/check-release.ts", "templates"],
-		"test:odin-templates": "node scripts/test-odin-templates.mjs",
+		"test:odin-templates": "node --test scripts/odin-template-sdk.test.mjs && node scripts/test-odin-templates.mjs",
 		"test:template-publisher": "node --test ../scripts/publish-templates.test.mjs",
 		"test:signing": "node scripts/run-bun-test.js scripts/verify-macho-code-signing.test.ts",
 		"test:windows-signing": "node scripts/test-updater-lifecycle.mjs --windows-signing",
@@ -157,7 +178,7 @@ export default {
 		"test:windows-uninstaller":
 			"node scripts/test-windows-uninstaller.mjs",
 		"test:updater-unit":
-			"node scripts/run-bun-test.js src/sdks/main/core/InstallationConfig.test.ts src/sdks/main/core/InsightsConfig.test.ts src/sdks/main/core/UpdaterFacade.test.ts src/sdks/main/core/UtilsInstalledRoot.test.ts src/sdks/main/core/UtilsQuitApproval.test.ts && node --test scripts/updater-lifecycle-host.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/updater-lifecycle-fixture.test.mjs scripts/updater-lifecycle-windows-blocker.test.mjs && node scripts/test-updater-core.mjs && node scripts/test-updater-bindings.mjs",
+			"node scripts/run-bun-test.js src/sdks/main/core/InstallationConfig.test.ts src/sdks/main/core/InsightsConfig.test.ts src/sdks/main/core/UpdaterFacade.test.ts src/sdks/main/core/UtilsInstalledRoot.test.ts src/sdks/main/core/UtilsQuitApproval.test.ts && node --test scripts/updater-lifecycle-host.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/updater-lifecycle-fixture.test.mjs scripts/updater-lifecycle-windows-blocker.test.mjs scripts/test-wgpu-templates.test.mjs && node scripts/test-updater-core.mjs && node scripts/test-updater-bindings.mjs",
 		"test:managed-services":
 			"hutch src/preload/build.ts && node scripts/run-bun-test.js src/sdks/main/core/InstallationConfig.test.ts src/sdks/main/core/InsightsConfig.test.ts src/sdks/main/core/UpdaterFacade.test.ts src/shared/naming.test.ts src/shared/devkit-sdk-exports.test.ts && node --test scripts/updater-lifecycle-host.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/updater-lifecycle-fixture.test.mjs && node scripts/test-managed-core.mjs && node scripts/test-updater-core.mjs",
 		"test:managed-core": "node scripts/test-managed-core.mjs",

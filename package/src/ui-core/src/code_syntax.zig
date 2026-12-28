@@ -9,11 +9,31 @@ pub const Language = enum {
     json,
     zig,
     rust,
+    python,
+    shell,
+    go,
+    odin,
+    c,
+    cpp,
+    objc,
+    objcpp,
+    html,
+    css,
 
     pub fn parse(name: []const u8) ?Language {
         const eq = std.ascii.eqlIgnoreCase;
-        if (eq(name, "typescript") or eq(name, "ts") or eq(name, "assemblyscript")) return .typescript;
-        if (eq(name, "javascript") or eq(name, "js")) return .javascript;
+        if (eq(name, "go") or eq(name, "golang")) return .go;
+        if (eq(name, "odin")) return .odin;
+        if (eq(name, "c") or eq(name, "h")) return .c;
+        if (eq(name, "c++") or eq(name, "cpp") or eq(name, "cxx") or eq(name, "cc") or eq(name, "hpp") or eq(name, "hh") or eq(name, "hxx")) return .cpp;
+        if (eq(name, "m") or eq(name, "objc") or eq(name, "objective-c") or eq(name, "obj-c")) return .objc;
+        if (eq(name, "mm") or eq(name, "objcpp") or eq(name, "objc++") or eq(name, "objective-cpp") or eq(name, "objective-c++") or eq(name, "obj-c++")) return .objcpp;
+        if (eq(name, "html") or eq(name, "htm") or eq(name, "gpuui") or eq(name, "warren") or eq(name, "svg")) return .html;
+        if (eq(name, "css")) return .css;
+        if (eq(name, "py") or eq(name, "python") or eq(name, "python3")) return .python;
+        if (eq(name, "sh") or eq(name, "shell") or eq(name, "bash") or eq(name, "zsh")) return .shell;
+        if (eq(name, "typescriptreact") or eq(name, "cts") or eq(name, "mts") or eq(name, "tsx") or eq(name, "spark") or eq(name, "typescript") or eq(name, "ts") or eq(name, "assemblyscript")) return .typescript;
+        if (eq(name, "javascriptreact") or eq(name, "cjs") or eq(name, "jsx") or eq(name, "mjs") or eq(name, "javascript") or eq(name, "js")) return .javascript;
         if (eq(name, "json") or eq(name, "jsonc") or eq(name, "json5")) return .json;
         if (eq(name, "zig")) return .zig;
         if (eq(name, "rust") or eq(name, "rs")) return .rust;
@@ -32,6 +52,7 @@ pub const Kind = enum(u8) {
     bracket1,
     bracket2,
     bracket3,
+    function_call,
 
     pub fn color(kind: Kind, base: Color) Color {
         return Palette.forEditor(base, .transparent).color(kind, base);
@@ -100,6 +121,7 @@ pub const Palette = struct {
         var result = Color.hex(switch (kind) {
             .plain => return base,
             .keyword => self.keyword,
+            .function_call => self.type_name orelse self.keyword,
             .string => self.string,
             .number => self.number,
             .comment => self.comment,
@@ -119,13 +141,22 @@ fn contains(words: []const u8, word: []const u8) bool {
 }
 
 fn keyword(lang: Language, word: []const u8) bool {
-    if (word.len > 16) return false;
+    if (word.len > 24) return false;
+    if (lang == .go) return contains("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false iota", word);
+    if (lang == .odin) return contains("package import foreign proc struct union enum bit_set bit_field map dynamic matrix distinct when where using defer or_return or_else or_break or_continue if else for in not_in switch case break continue fallthrough return do cast transmute auto_cast context typeid any nil true false size_of align_of offset_of type_of", word);
+    if (cFamily(lang)) {
+        if (contains("alignas alignof auto break case const constexpr continue default do else enum extern false for goto if inline nullptr register restrict return sizeof static static_assert struct switch thread_local true typedef typeof union volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic _Noreturn _Static_assert _Thread_local NULL", word)) return true;
+        if ((lang == .objc or lang == .objcpp) and contains("self super nil Nil YES NO instancetype strong weak nonatomic readonly readwrite copy assign retain nullable nonnull", word)) return true;
+        return (lang == .cpp or lang == .objcpp) and contains("and asm catch class concept consteval constinit const_cast co_await co_return co_yield decltype delete dynamic_cast explicit export final friend mutable namespace new noexcept operator or override private protected public reinterpret_cast requires static_cast template this throw try typename typeid using virtual", word);
+    }
     if (lang == .json) return contains("true false null", word);
+    if (lang == .python) return contains("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield", word);
+    if (lang == .shell) return contains("case do done elif else esac export fi for function if in local return then until while", word);
     if (contains("break const continue else false for if return true while", word)) return true;
     switch (lang) {
         .zig => return contains("addrspace align allowzero and anyframe anytype asm async await callconv catch comptime defer enum errdefer error export extern fn inline linksection noalias noinline nosuspend null opaque or orelse packed pub resume struct suspend switch test threadlocal try undefined union unreachable usingnamespace var volatile", word),
         .rust => return contains("as async await crate dyn enum extern fn impl in let loop match mod move mut pub ref self Self static struct super trait type unsafe use where yield", word),
-        .json => unreachable,
+        .json, .python, .shell, .go, .odin, .c, .cpp, .objc, .objcpp, .html, .css => unreachable,
         .typescript, .javascript => {
             if (lang == .typescript and contains("abstract any as boolean declare enum implements infer interface keyof namespace never number private protected public readonly string type unknown", word)) return true;
             return contains("async await case catch class debugger default delete do export extends finally from function get import in instanceof let new null of set static super switch this throw try typeof undefined var void with yield", word);
@@ -133,6 +164,16 @@ fn keyword(lang: Language, word: []const u8) bool {
     }
 }
 
+fn cFamily(lang: Language) bool {
+    return lang == .c or lang == .cpp or lang == .objc or lang == .objcpp;
+}
+
+fn nativeType(lang: Language, word: []const u8) bool {
+    if (word.len > 24) return false;
+    if (lang == .go) return contains("bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any comparable", word);
+    if (lang == .odin) return contains("bool b8 b16 b32 b64 byte int uint uintptr rawptr rune string cstring i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f16 f32 f64 complex32 complex64 complex128", word);
+    return cFamily(lang) and (contains("void bool char int short long float double signed unsigned size_t ptrdiff_t wchar_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t uintptr_t intptr_t char8_t char16_t char32_t", word) or ((lang == .objc or lang == .objcpp) and contains("id Class SEL BOOL NSInteger NSUInteger CGFloat", word)));
+}
 fn identifier(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 128;
 }
@@ -157,7 +198,7 @@ fn typeName(lang: Language, word: []const u8) bool {
         },
         .rust => return contains("bool char str f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize", word),
         .typescript => return contains("any bigint boolean never number object string symbol unknown void i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool", word),
-        .javascript, .json => return false,
+        .javascript, .json, .shell, .python, .go, .odin, .c, .cpp, .objc, .objcpp, .html, .css => return false,
     }
 }
 
@@ -167,6 +208,35 @@ fn bracket(depth: usize) Kind {
 
 fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed: bool) ![]Kind {
     const kinds = try gpa.alloc(Kind, text.len);
+    fill(kinds, text, lang, themed);
+    return kinds;
+}
+
+/// Fence offsets refer to the original Markdown, including line breaks and
+/// invisible delimiters. Only allocate if the document uses a known lexer.
+pub fn fenced(a: std.mem.Allocator, text: []const u8, blocks: []const @import("markdown_blocks.zig").Block, theme: []const u8) ![]const Kind {
+    var kinds: []Kind = &.{};
+    const themed = Palette.parseTheme(theme) != null;
+    for (blocks) |block| {
+        if (block != .code) continue;
+        const code = block.code;
+        if (code.body == code.end_body) continue;
+        const open = std.mem.trimStart(u8, text[code.start..code.body], " \t");
+        var info = std.mem.tokenizeAny(u8, std.mem.trimStart(u8, open, open[0..1]), " \t\r\n");
+        const lang = Language.parse(info.next() orelse continue) orelse continue;
+        if (kinds.len == 0) {
+            kinds = try a.alloc(Kind, text.len);
+            @memset(kinds, .plain);
+        }
+        fill(kinds[code.body..code.end_body], text[code.body..code.end_body], lang, themed);
+    }
+    return kinds;
+}
+
+pub fn fill(kinds: []Kind, text: []const u8, lang: Language, themed: bool) void {
+    if (lang == .html or lang == .css) return @import("markup_syntax.zig").fill(kinds, text, lang, themed);
+    const native = cFamily(lang) or lang == .go or lang == .odin;
+    const hash_comment = lang == .python or lang == .shell;
     var nesting: usize = 0;
     // Retain matching pairs while the user types an incomplete expression.
     // For extreme nesting, keep cycling by depth without growing the stack.
@@ -179,10 +249,16 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
         i += 1;
         const next = if (i < text.len) text[i] else 0;
         var kind: Kind = .plain;
-        if ((c == '/' and next == '/') or (lang == .zig and c == '\\' and next == '\\')) {
-            kind = if (c == '/') .comment else .string;
+        if (c == '#' and (cFamily(lang) or lang == .odin)) {
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
+            while (i < text.len and identifier(text[i])) i += 1;
+            kind = .keyword;
+        } else if ((lang == .objc or lang == .objcpp) and c == '@' and next == '"') {
+            kind = .string;
+        } else if ((hash_comment and c == '#') or (!hash_comment and c == '/' and next == '/') or (lang == .zig and c == '\\' and next == '\\')) {
+            kind = if (c == '/' or c == '#') .comment else .string;
             i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
-        } else if (lang != .zig and c == '/' and next == '*') {
+        } else if (!hash_comment and lang != .zig and c == '/' and next == '*') {
             kind = .comment;
             i += 1;
             var depth: usize = 1;
@@ -190,7 +266,7 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
                 if (std.mem.startsWith(u8, text[i..], "*/")) {
                     depth -= 1;
                     i += 2;
-                } else if (lang == .rust and std.mem.startsWith(u8, text[i..], "/*")) {
+                } else if ((lang == .rust or lang == .odin) and std.mem.startsWith(u8, text[i..], "/*")) {
                     depth += 1;
                     i += 2;
                 } else i += 1;
@@ -198,14 +274,14 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
         } else if (lang == .rust and c == '\'' and identifier(next) and !(i + 1 < text.len and text[i + 1] == '\'')) {
             // A Rust lifetime like 'a must not consume the rest of the line.
             while (i < text.len and identifier(text[i])) i += 1;
-        } else if (c == '"' or c == '\'' or (js and c == '\x60')) {
+        } else if (c == '"' or c == '\'' or ((js or lang == .go or lang == .odin) and c == '\x60')) {
             kind = .string;
             while (i < text.len) {
                 const ch = text[i];
-                if (ch == '\n' and (js or lang == .json) and c != '\x60') break;
+                if (ch == '\n' and (js or lang == .json or native) and c != '\x60') break;
                 i += 1;
                 if (ch == c) break;
-                if (ch == '\\' and i < text.len) i += 1;
+                if (ch == '\\' and i < text.len and !(c == '\x60' and native)) i += 1;
             }
         } else if (std.ascii.isDigit(c) or (js and c == '.' and std.ascii.isDigit(next)) or
             (lang == .json and (c == '-' or c == '+' or c == '.') and std.ascii.isDigit(next)))
@@ -218,11 +294,19 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
                 if ((ch == '+' or ch == '-') and (text[i - 1] == 'e' or text[i - 1] == 'E')) continue;
                 break;
             }
-        } else if (identifier(c) or (lang == .zig and c == '@')) {
+        } else if (identifier(c) or ((lang == .zig or lang == .objc or lang == .objcpp or lang == .odin) and c == '@')) {
             while (i < text.len and identifier(text[i])) i += 1;
-            if (themed and typeName(lang, text[start..i])) {
+            if (native and (c == '@' or keyword(lang, text[start..i]))) {
+                kind = .keyword;
+            } else if (native and nativeType(lang, text[start..i])) {
+                kind = if (themed) .type_name else .keyword;
+            } else if (themed and typeName(lang, text[start..i])) {
                 kind = .type_name;
-            } else if (c == '@' or keyword(lang, text[start..i])) kind = .keyword;
+            } else if (c == '@' or keyword(lang, text[start..i])) {
+                kind = .keyword;
+            } else if ((js or native) and std.mem.startsWith(u8, std.mem.trimStart(u8, text[i..], " \t"), "(")) {
+                kind = .function_call;
+            }
         } else if (themed) switch (c) {
             '(', '[', '{' => {
                 kind = bracket(nesting);
@@ -240,7 +324,6 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
         };
         @memset(kinds[start..i], kind);
     }
-    return kinds;
 }
 
 const sample = "#012345 aabbcc 123456 abcDEF #876543 FEDCBA 000000 456789";
@@ -318,4 +401,26 @@ test "JSON manifests, comments and partially typed strings retain syntax on late
             for (kinds[start .. start + value.len]) |kind| try t.expectEqual(expected, kind);
         }
     }
+}
+
+test "native language keywords, builtins, directives, literals, comments and calls" {
+    const t = std.testing;
+    for ([_]Language{ .go, .odin, .c, .cpp, .objc, .objcpp }, [_][]const u8{ "golang", "odin", "c", "c++", "objective-c", "objective-c++" }, [_][]const u8{ "func", "proc", "typedef", "namespace", "@interface", "@implementation" }) |lang, name, word| {
+        try t.expectEqual(lang, Language.parse(name).?);
+        const src = try std.mem.concat(t.allocator, u8, &.{ word, " int print(\"ok\") // hi" });
+        defer t.allocator.free(src);
+        const tokens = try tokenizeTheme(t.allocator, src, lang, sample);
+        defer t.allocator.free(tokens);
+        try t.expectEqual(Kind.keyword, tokens[0]);
+        try t.expectEqual(Kind.type_name, tokens[word.len + 1]);
+        try t.expectEqual(Kind.function_call, tokens[word.len + 5]);
+        try t.expectEqual(Kind.string, tokens[word.len + 11]);
+        try t.expectEqual(Kind.comment, tokens[src.len - 1]);
+    }
+    const header = try tokenize(t.allocator, "#include <stdio.h>", .c);
+    defer t.allocator.free(header);
+    try t.expectEqual(Kind.keyword, header[2]);
+    const raw = try tokenize(t.allocator, "\x60raw\n// literal\x60", .go);
+    defer t.allocator.free(raw);
+    try t.expectEqual(Kind.string, raw[7]);
 }

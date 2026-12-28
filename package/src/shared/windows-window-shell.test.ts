@@ -1,22 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expectOverlayDipContract } from "../preload/__tests__/overlayDipContract";
+import * as internalRpc from "../preload/internalRpc";
 
 const windowsWrapper = readFileSync(
 	join(import.meta.dirname, "../native/win/nativeWrapper.cpp"),
-	"utf8",
-);
-const overlaySync = readFileSync(
-	join(import.meta.dirname, "../preload/overlaySync.ts"),
-	"utf8",
-);
-const webviewTag = readFileSync(
-	join(import.meta.dirname, "../preload/webviewTag.ts"),
-	"utf8",
-);
-const wgpuTag = readFileSync(
-	join(import.meta.dirname, "../preload/wgpuTag.ts"),
 	"utf8",
 );
 
@@ -120,7 +109,7 @@ describe("Windows per-monitor DPI and window shell", () => {
 	it("routes committed WM_CHAR text separately from virtual-key events", () => {
 		const textBridge = sourceBetween(
 			"typedef void (*WindowTextHandler)",
-			"static bool readAppsUseDarkTheme(",
+			"static void updateWindowTheme(",
 		);
 		const inputMessages = sourceBetween(
 			"// Forward mouse and keyboard events to CEF OSR view if present",
@@ -201,16 +190,9 @@ describe("Windows per-monitor DPI and window shell", () => {
 		expect(bridgeFrames).toContain("presentContext->Signal(");
 		expect(bridgeFrames).toContain("bridge->unusable.store(true)");
 		expect(bridgeFrames).not.toContain("pendingFences");
-		expect(deviceCreation).toContain("WGPUFeatureName zeroCopyFeatures[2]");
-		expect(deviceCreation).toContain(
-			"WGPUFeatureName_SharedTextureMemoryDXGISharedHandle",
-		);
-		expect(deviceCreation).toContain(
-			"WGPUFeatureName_SharedFenceDXGISharedHandle",
-		);
-		expect(deviceCreation).toContain(
-			"deviceDesc.requiredFeatures = zeroCopyFeatures",
-		);
+		// The shared request test verifies all four feature combinations.
+		// Only this platform opts its native wrapper into D3D12 interop.
+		expect(deviceCreation).toContain("electrobun::wgpu::AdapterMode::D3D12Interop");
 	});
 
 	it("converts public child-view DIPs to raw Win32 pixels and reapplies them on DPI changes", () => {
@@ -239,15 +221,77 @@ describe("Windows per-monitor DPI and window shell", () => {
 		expect(dpiChange).toContain("ResizeFixedViewsForDpi(");
 	});
 
-	it("keeps preload overlay frames and masks in DIPs until the native boundary", () => {
-		const preloadOverlaySources = `${overlaySync}\n${webviewTag}\n${wgpuTag}`;
-
-		expect(preloadOverlaySources).not.toContain("devicePixelRatio");
-		expect(preloadOverlaySources).not.toContain("toNativeOverlayRect");
-		expect(preloadOverlaySources).not.toContain("rectTransform");
-		expect(webviewTag).toContain("frame: initialRect");
-		expect(wgpuTag).toContain("frame: initialRect");
+	it("keeps preload overlay frames and masks in DIPs until the native boundary", async () => {
 		expectOverlayDipContract("windows");
+		// The scale can invalidate the native view without changing CSS geometry.
+		// Check what both real elements hand to the bridge at creation and on
+		// a cross-monitor move, including a custom hole and a clipped left edge.
+		const frame = { x: -20.25, y: 40.5, width: 800.5, height: 600.25 };
+		const mask = { getBoundingClientRect: () => ({ x: 15.25, y: 55.75, width: 10.5, height: 9.75 }) };
+		const host = Object.assign(new EventTarget(), {
+			__electrobunPlatform: "windows", innerWidth: 1200, innerHeight: 900, devicePixelRatio: 1,
+		});
+		const globals = {
+			window: host,
+			document: { querySelectorAll: (selector: string) => selector === "#mask" ? [mask] : [] },
+			HTMLElement: EventTarget,
+			ResizeObserver: class {
+				observe() {}
+				disconnect() {}
+			},
+			requestAnimationFrame: () => 0,
+		};
+		const originals = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+		const request = spyOn(internalRpc, "request").mockResolvedValue(42);
+		const send = spyOn(internalRpc, "send").mockImplementation(() => {});
+		try {
+			for (const [name, value] of Object.entries(globals)) {
+				Object.defineProperty(globalThis, name, { configurable: true, value });
+			}
+			const { ElectrobunWebviewTag } = await import("../preload/webviewTag");
+			const { ElectrobunWgpuTag } = await import("../preload/wgpuTag");
+			for (const scale of [1, 2]) {
+				for (const tag of [new ElectrobunWebviewTag(), new ElectrobunWgpuTag()]) {
+					host.devicePixelRatio = scale;
+					Object.assign(tag, {
+						isConnected: true,
+						getAttribute: (name: string) => name === "masks" ? "#mask" : null,
+						hasAttribute: (name: string) => name === "masks",
+						getBoundingClientRect: () => ({ ...frame }),
+					});
+					request.mockClear();
+					send.mockClear();
+					try {
+						const prefix = "initWebview" in tag ? "webviewTag" : "wgpuTag";
+						if ("initWebview" in tag) await tag.initWebview();
+						else await tag.initWgpuView();
+						expect(request).toHaveBeenCalledTimes(1);
+						expect(request).toHaveBeenCalledWith(`${prefix}Init`, expect.objectContaining({ frame }));
+						expect(send).toHaveBeenCalledTimes(1);
+						host.devicePixelRatio = scale === 1 ? 2 : 1;
+						host.dispatchEvent(new Event("scroll"));
+						expect(send).toHaveBeenCalledTimes(2);
+						for (const [type, payload] of send.mock.calls) {
+							expect(type).toBe(`${prefix}Resize`);
+							expect(payload).toMatchObject({ id: 42, frame });
+							expect(JSON.parse((payload as { masks: string }).masks)).toEqual([
+								{ x: 35.5, y: 15.25, width: 10.5, height: 9.75 },
+								{ x: 0, y: 0, width: 20.25, height: 600.25 },
+							]);
+						}
+					} finally {
+						tag.disconnectedCallback();
+					}
+				}
+			}
+		} finally {
+			send.mockRestore();
+			request.mockRestore();
+			for (const [name, descriptor] of originals) {
+				if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+				else Reflect.deleteProperty(globalThis, name);
+			}
+		}
 	});
 
 	it("reports CEF OSR geometry in DIPs while retaining physical paint buffers", () => {
@@ -301,7 +345,12 @@ describe("Windows per-monitor DPI and window shell", () => {
 	});
 
 	it("keeps native title bars synchronized with the Windows app theme", () => {
-		expect(windowsWrapper).toContain('L"AppsUseLightTheme"');
+		const appearance = readFileSync(
+			join(import.meta.dirname, "../native/win/appearance_observer.h"),
+			"utf8",
+		);
+		expect(appearance).toContain('L"AppsUseLightTheme"');
+		expect(windowsWrapper).toContain("readAppsUseDarkTheme(&useDarkTheme)");
 		expect(windowsWrapper).toContain("case WM_SETTINGCHANGE:");
 		expect(windowsWrapper).toContain("updateWindowTheme(hwnd)");
 		expect(windowsWrapper).toContain(

@@ -1,6 +1,6 @@
 import { dirname, join, resolve } from "node:path";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
 import { captureMacosHostResources } from "../../kitchen/scripts/kitchen-hang-diagnostics";
 import {
 	KITCHEN_MAIN_PROCESSES,
@@ -10,9 +10,12 @@ import {
 import {
 	resolveHutchBinary,
 	runCommandWithSignalForwarding,
+	windowsTaskkill,
 	type DevCommand,
 } from "./dev";
 import { createTestRunDiagnostics } from "./test-run-diagnostics.mjs";
+import { createMatrixDevCommands } from "./dev-matrix";
+import { createReleaseCheckCommands } from "./check-release";
 
 type CreateVmTestCommandsOptions = {
 	hutchBinary: string;
@@ -21,9 +24,11 @@ type CreateVmTestCommandsOptions = {
 	platform?: NodeJS.Platform;
 	arch?: string;
 	releaseValidation?: boolean;
+	callbackTestsInBuild?: boolean;
 	architectureOnly?: boolean;
 	reuseDevkit?: boolean;
 	excludeCottontail?: boolean;
+	cottontailOnly?: boolean;
 	macosIntelGraphicsOnly?: boolean;
 	macosWindowOnly?: boolean;
 	windowsGpuOnly?: boolean;
@@ -98,6 +103,50 @@ export type VmTestFailure = {
 type VmCommandRunner = (command: VmTestCommand) => Promise<void>;
 type VmFailureReporter = (failure: VmTestFailure) => void;
 
+type WindowsPair = { lifecycle: VmTestCommand; stress: VmTestCommand };
+
+// Full Core stress owns its own scratch directory and child
+// watchdogs. Run it beside a single app fixture on large x64 workers.
+// The installer fixtures still serialize all desktop and signing operations.
+export function planWindowsVmOverlap(commands: VmTestCommand[], {
+	enabled, releaseValidation, platform, arch, cpus, canStopTree,
+}: {
+	enabled: boolean; releaseValidation: boolean; platform: string;
+	arch: string; cpus: number; canStopTree: boolean;
+}): { commands: VmTestCommand[]; pair?: WindowsPair } {
+	if (!enabled || !releaseValidation || platform !== "win32" || arch !== "x64" ||
+		!Number.isInteger(cpus) || cpus < 8 || !canStopTree) return { commands };
+
+	const release = commands.find(command => command.args[0] === "scripts/check-release.ts" &&
+		command.args[1] === "release-vm");
+	const lifecycle = commands.find(command => command.args[0] === "scripts/test-updater-lifecycle.mjs" &&
+		command.args[1] === "--backend=bun");
+	if (!release || !lifecycle?.requires || commands.indexOf(release) <= commands.indexOf(lifecycle)) {
+		throw new Error("Windows overlap requires the full release VM plan");
+	}
+	// Expand the existing catalog directly into the VM report, so every
+	// check keeps independent logs and timings. There is no skip mode.
+	const checks = createReleaseCheckCommands({
+		hutchBinary: release.command, packageDir: release.cwd, suite: "release-vm",
+	});
+	const stress = checks.filter(check => check.args[0] === "test:core-synchronization");
+	if (stress.length !== 1) throw new Error("Expected one full Core synchronization check");
+	return {
+		commands: commands.flatMap(command => command === release ? checks : [command]),
+		pair: { lifecycle, stress: stress[0]! },
+	};
+}
+
+function linuxCefLifecycle(packageDir: string, kitchenDir: string, requires: string): VmTestCommand {
+	return {
+		label: "Linux CEF child removal and browser shutdown",
+		command: "node",
+		args: ["scripts/test-linux-cef-lifecycle.mjs", kitchenDir],
+		cwd: packageDir,
+		requires,
+	};
+}
+
 // Secondary release targets validate their shipped ABI and known architecture
 // regressions. Reuse the devkit produced by this job: rebuilding a Debug devkit
 // and running whole OS behavioral suites belongs to the primary VM jobs.
@@ -150,7 +199,8 @@ export function createArchitectureTestCommands({
 			AUTO_RUN_CATEGORY: undefined, AUTO_RUN_WGPU: undefined,
 			ELECTROBUN_KITCHEN_COVERAGE: "full",
 		},
-		}];
+		}, ...(platform === "linux" && webview === "cef"
+			? [linuxCefLifecycle(packageDir, kitchenDir, auditLabel)] : [])];
 	}), {
 		label: "Native queue and callback synchronization regressions",
 		command: "node", args: ["scripts/core-synchronization-stress.mjs", "--architecture"],
@@ -190,25 +240,35 @@ export function createVmTestCommands({
 	platform = process.platform,
 	arch = process.arch,
 	releaseValidation = false,
+	callbackTestsInBuild = false,
 	architectureOnly: explicitArchitecture = false,
 	reuseDevkit = false,
 	excludeCottontail = false,
+	cottontailOnly = false,
 	macosIntelGraphicsOnly = false,
 	macosWindowOnly = false,
 	windowsGpuOnly = false,
 	windowsSigning = process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1",
 	reportDir,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
-	if ([releaseValidation, explicitArchitecture, macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly].filter(Boolean).length > 1) {
-		throw new Error("Release validation cannot be combined with a focused VM diagnostic; select only one mode.");
+	if ([releaseValidation, explicitArchitecture, macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly, cottontailOnly].filter(Boolean).length > 1) {
+		throw new Error("Select only one release or focused VM diagnostic mode.");
 	}
 	if (releaseValidation) releaseVmCoverage(platform, arch); // Reject undeclared release targets.
 	if (explicitArchitecture) {
 		if (!reuseDevkit) throw new Error("Secondary architecture checks require --reuse-devkit in the release build job.");
 		return createArchitectureTestCommands({ hutchBinary, packageDir, kitchenDir, platform, arch, windowsSigning });
 	}
-	if (reuseDevkit) throw new Error("--reuse-devkit is only valid for secondary architecture checks.");
-	const javascriptRuntimes = excludeCottontail ? ["bun"] as const : ["bun", "cottontail"] as const;
+	if (reuseDevkit && !cottontailOnly) throw new Error("--reuse-devkit requires --architecture-only or --cottontail-only.");
+	if (cottontailOnly) {
+		if (excludeCottontail) throw new Error("--cottontail-only cannot run with ELECTROBUN_CI_EXCLUDE_COTTONTAIL=1.");
+		releaseVmCoverage(platform, arch); // Restrict the diagnostic to known desktop targets.
+		if (!supportedKitchenMainProcesses(platform, arch).includes("cottontail")) {
+			throw new Error(`Cottontail is unsupported on ${platform}/${arch}.`);
+		}
+	}
+	const javascriptRuntimes = cottontailOnly ? ["cottontail"] as const
+		: excludeCottontail ? ["bun"] as const : ["bun", "cottontail"] as const;
 	if (windowsGpuOnly && (platform !== "win32" || !["x64", "arm64"].includes(arch))) {
 		throw new Error("The focused Windows GPU diagnostic requires native Windows x64 or arm64.");
 	}
@@ -258,7 +318,10 @@ export function createVmTestCommands({
 	}
 	// The build stage builds the package devkit and every Kitchen variant;
 	// launch stages reuse both through the same override dev:matrix uses.
-	const kitchenEnv = { HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageDir, "dist") };
+	const kitchenEnv = {
+		HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageDir, "dist"),
+		...(cottontailOnly ? { HUTCH_BINARY: hutchBinary } : {}),
+	};
 	// A release or ordinary full run must not inherit an unrelated diagnostic
 	// selector. Native runtimes treat even an empty value as a named selection,
 	// so remove these keys from child environments rather than setting them blank.
@@ -270,32 +333,47 @@ export function createVmTestCommands({
 		AUTO_RUN_WGPU: undefined,
 		ELECTROBUN_KITCHEN_COVERAGE: "full",
 	};
+	const selectedMains = cottontailOnly || windowsGpuOnly ? javascriptRuntimes
+		: supportedKitchenMainProcesses(platform, arch).filter((main) => !excludeCottontail || main !== "cottontail");
 	const variants = macosIntelGraphicsOnly
 		? javascriptRuntimes.map((main) => ({ main, webview: "cef" as const }))
-		: VM_WEBVIEWS.flatMap((webview) =>
-			(windowsGpuOnly ? javascriptRuntimes : supportedKitchenMainProcesses(platform, arch)
-				.filter((main) => !excludeCottontail || main !== "cottontail")).map((main) => ({ main, webview })),
-		);
-	const buildLabel = "Build Electrobun package and Kitchen variants";
+		: VM_WEBVIEWS.flatMap((webview) => selectedMains.map((main) => ({ main, webview })));
+	const buildLabel = cottontailOnly ? "Build Cottontail Kitchen variants" : "Build Electrobun package and Kitchen variants";
 	const windowsDevkitVerifyLabel = "Verify Windows GPU diagnostic devkit binaries";
 	// On Windows, concurrent Kitchen builds deadlock: Go's cgo shells out to
 	// `zig cc` and the Rust variants likewise vendor `zig` for their C
 	// dependencies, so multiple variants race on Zig's shared global cache
 	// and freeze `link.exe`. Build variants serially there; other hosts keep
 	// the default parallelism.
-	const buildArgs = [
-		"dev:matrix",
+	const matrixArgs = [
 		"--build-only",
 		`--with=${variants.map(({ main, webview }) => `${main}:${webview}`).join(",")}`,
-		...(platform === "win32" || macosIntelGraphicsOnly ? ["--jobs=1"] : []),
+		...(platform === "win32" || macosIntelGraphicsOnly || cottontailOnly ? ["--jobs=1"] : []),
 	];
+	const prepare: VmTestCommand[] = [];
+	const verifiedCottontailDevkit = "Verify Cottontail devkit identity and native binaries";
+	if (cottontailOnly) {
+		// Only the JavaScript SDK is needed. Reuse still verifies the requested
+		// checkout's dist and always builds both Kitchen apps from current sources.
+		const fresh = "Build fresh Cottontail devkit";
+		if (!reuseDevkit) prepare.push({
+			label: fresh, command: hutchBinary, args: ["build.ts", "--core-only"], cwd: packageDir,
+		});
+		prepare.push({
+			label: verifiedCottontailDevkit, command: "node",
+			args: ["scripts/verify-architecture-devkit.mjs"], cwd: packageDir,
+			...(!reuseDevkit ? { requires: fresh } : {}),
+		});
+		const steps = createMatrixDevCommands({ hutchBinary, packageDir, kitchenDir, platform, matrixArgs, skipPackageBuild: true });
+		for (const step of steps) prepare.push({
+			...step, requires: prepare.at(-1)!.label,
+			...(step === steps.at(-1) ? { label: buildLabel, env: kitchenEnv } : {}),
+		});
+	} else {
+		prepare.push({ label: buildLabel, command: hutchBinary, args: ["dev:matrix", ...matrixArgs], cwd: packageDir });
+	}
 	const kitchenCommands: VmTestCommand[] = [
-		{
-			label: buildLabel,
-			command: hutchBinary,
-			args: buildArgs,
-			cwd: packageDir,
-		},
+		...prepare,
 		...(windowsGpuOnly ? [{
 			label: windowsDevkitVerifyLabel,
 			command: "node",
@@ -368,9 +446,27 @@ export function createVmTestCommands({
 			}];
 		}),
 	];
+	if (cottontailOnly) return [
+		...kitchenCommands,
+		// Keep renderer failures independent of each other and of Kitchen.
+		...(["native", "cef"] as const).map((renderer): VmTestCommand => ({
+			label: `Cottontail WebView RPC (${renderer})`,
+			command: "node", args: ["scripts/test-native-rpc.mjs"], cwd: packageDir,
+			requires: verifiedCottontailDevkit,
+			env: { ...kitchenEnv, ELECTROBUN_NATIVE_RPC_MAINS: "cottontail", ELECTROBUN_NATIVE_RPC_RENDERERS: renderer },
+		})),
+	];
 	if (macosIntelGraphicsOnly || windowsGpuOnly) return kitchenCommands;
+	// build:release replaces the Kitchen devkit in dist. All subsequent dist
+	// consumers depend on the verified replacement, even if Kitchen failed.
+	const releaseBuildLabel = "Build shared release devkit";
+	const releaseVerifyLabel = "Verify shared release devkit identity and native binaries";
+	const lifecycleEnv = { ...kitchenEnv, HUTCH_BINARY: hutchBinary };
 	return [
 		...kitchenCommands,
+		// Check the shutdown barrier in a fresh process while the already-built
+		// Bun + CEF Kitchen fixture is still available.
+		...(platform === "linux" ? [linuxCefLifecycle(packageDir, kitchenDir, buildLabel)] : []),
 		{
 			// Includes the desktop-only native tests (dialogs, DPI, X11 geometry,
 			// Wayland capture, views URLs, WebView2, Windows UI) that need a real
@@ -383,7 +479,7 @@ export function createVmTestCommands({
 		{
 			label: "Kitchen tooling tests",
 			command: hutchBinary,
-			args: ["test:tooling"],
+			args: [releaseValidation && callbackTestsInBuild ? "test:tooling:release-vm" : "test:tooling"],
 			cwd: kitchenDir,
 		},
 		{
@@ -393,23 +489,40 @@ export function createVmTestCommands({
 			cwd: packageDir,
 		},
 		{
-			label: "Full install/update/uninstall lifecycle",
+			label: releaseBuildLabel,
 			command: hutchBinary,
-			args: ["test:updater-lifecycle"],
+			args: ["build:release"],
 			cwd: packageDir,
+		},
+		{
+			label: releaseVerifyLabel,
+			command: "node",
+			args: ["scripts/verify-architecture-devkit.mjs"],
+			cwd: packageDir,
+			requires: releaseBuildLabel,
+		},
+		{
+			label: "Full install/update/uninstall lifecycle",
+			command: "node",
+			args: ["scripts/test-updater-lifecycle.mjs", "--backend=bun"],
+			cwd: packageDir,
+			requires: releaseVerifyLabel,
 			env: {
+				...lifecycleEnv,
 				ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
 				ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: "0",
 			},
 		},
 		{
 			label: "Zig install/update/uninstall lifecycle",
-			command: hutchBinary,
-			args: ["test:updater-lifecycle:zig"],
+			command: "node",
+			args: ["scripts/test-updater-lifecycle.mjs", "--backend=zig"],
 			cwd: packageDir,
+			requires: releaseVerifyLabel,
 			// Reuse the Zig lifecycle for signed headless install coverage. Bun
 			// retains the ordinary Setup path without another set of builds.
 			env: {
+				...lifecycleEnv,
 				ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
 				ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: platform === "win32" && windowsSigning ? "1" : "0",
 			},
@@ -441,7 +554,7 @@ export function createVmTestCommands({
 			args: ["test:native-rpc"],
 			cwd: packageDir,
 			env: { ...kitchenEnv, ...(excludeCottontail ? { ELECTROBUN_NATIVE_RPC_MAINS: "bun" } : {}) },
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		},
 		...javascriptRuntimes.map((mainProcess) => ({
 			label: `Hosted web app template navigation and persistence (${mainProcess})`,
@@ -449,7 +562,7 @@ export function createVmTestCommands({
 			args: ["test:remote-web-app-template"],
 			cwd: packageDir,
 			env: { ...kitchenEnv, ELECTROBUN_REMOTE_TEMPLATE_MAIN: mainProcess },
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		})),
 		...(platform === "linux" ? [{
 			label: "Linux hidden-progress installer",
@@ -463,28 +576,35 @@ export function createVmTestCommands({
 			args: excludeCottontail ? ["scripts/test-macos-window-input-os.mjs", "--runtime=bun"] : ["test:macos-window-input-os"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, {
 			label: "macOS packaged mixed-scale display transitions",
 			command: excludeCottontail ? "node" : hutchBinary,
 			args: excludeCottontail ? ["scripts/test-macos-window-display.mjs", "--runtime=bun"] : ["test:macos-window-display"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, {
 			label: "macOS CEF partition persistence across process restarts",
 			command: hutchBinary,
 			args: ["test:macos-cef-persistence"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
+		}, {
+			label: "macOS WebView focus transfers",
+			command: "node",
+			args: ["scripts/test-macos-webview-focus.mjs"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: releaseVerifyLabel,
 		}, ...(!excludeCottontail ? [{
 			label: "macOS runtime startup and watch memory regressions",
 			command: hutchBinary,
 			args: ["test:macos-runtime-regressions"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}] : []), {
 			label: "macOS expanded bundle and uninstaller regressions",
 			command: hutchBinary,
@@ -496,24 +616,24 @@ export function createVmTestCommands({
 			args: ["test:macos-expanded-lifecycle"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}, ...(!excludeCottontail ? [{
 			label: "macOS signed expanded Cottontail full and delta update lifecycle",
 			command: hutchBinary,
 			args: ["test:macos-expanded-cottontail-lifecycle"],
 			cwd: packageDir,
 			env: kitchenEnv,
-			requires: buildLabel,
+			requires: releaseVerifyLabel,
 		}] : [])] : []),
 	];
 }
 
 export function parseVmTestArgs(args: string[]): {
 	releaseValidation: boolean; architectureOnly: boolean; reuseDevkit: boolean;
-	macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean;
+	macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean; cottontailOnly: boolean;
 } {
 	for (const arg of args) {
-		if (!["--release-validation", "--architecture-only", "--reuse-devkit", "--macos-intel-graphics-only", "--macos-window-only", "--windows-gpu-only"].includes(arg)) {
+		if (!["--release-validation", "--architecture-only", "--reuse-devkit", "--macos-intel-graphics-only", "--macos-window-only", "--windows-gpu-only", "--cottontail-only"].includes(arg)) {
 			throw new Error(`Unknown VM test argument: ${arg}`);
 		}
 	}
@@ -524,16 +644,17 @@ export function parseVmTestArgs(args: string[]): {
 		macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only"),
 		macosWindowOnly: args.includes("--macos-window-only"),
 		windowsGpuOnly: args.includes("--windows-gpu-only"),
+		cottontailOnly: args.includes("--cottontail-only"),
 	};
 	if ([selection.releaseValidation, selection.architectureOnly, selection.macosIntelGraphicsOnly,
-		selection.macosWindowOnly, selection.windowsGpuOnly].filter(Boolean).length > 1) {
-		throw new Error("Release validation cannot be combined with a focused VM diagnostic; select only one mode.");
+		selection.macosWindowOnly, selection.windowsGpuOnly, selection.cottontailOnly].filter(Boolean).length > 1) {
+		throw new Error("Select only one release or focused VM diagnostic mode.");
 	}
 	if (selection.architectureOnly && !selection.reuseDevkit) {
 		throw new Error("--architecture-only requires --reuse-devkit from the release build job.");
 	}
-	if (selection.reuseDevkit && !selection.architectureOnly) {
-		throw new Error("--reuse-devkit requires architecture release validation.");
+	if (selection.reuseDevkit && !selection.architectureOnly && !selection.cottontailOnly) {
+		throw new Error("--reuse-devkit requires --architecture-only or --cottontail-only.");
 	}
 	return selection;
 }
@@ -568,20 +689,20 @@ export async function runVmTestCommands(
 	commands: VmTestCommand[],
 	runCommand: VmCommandRunner = runCommandWithSignalForwarding,
 	reportFailure: VmFailureReporter = defaultFailureReporter,
+	pair?: WindowsPair,
 ): Promise<VmTestFailure[]> {
 	const failures: VmTestFailure[] = [];
-	for (const command of commands) {
-		if (
-			command.requires &&
-			failures.some((failure) => failure.command.label === command.requires)
-		) {
+	const blocked = (command: VmTestCommand) => command.requires &&
+		failures.some(failure => failure.command.label === command.requires);
+	const run = async (command: VmTestCommand) => {
+		if (blocked(command)) {
 			const failure = {
 				command,
 				error: new Error(`Skipped because "${command.requires}" failed.`),
 			};
 			failures.push(failure);
 			reportFailure(failure);
-			continue;
+			return;
 		}
 		try {
 			await runCommand(command);
@@ -591,6 +712,20 @@ export async function runVmTestCommands(
 			const failure = { command, error };
 			failures.push(failure);
 			reportFailure(failure);
+		}
+	};
+	let stressRan = false;
+	for (const command of commands) {
+		if (pair && command === pair.lifecycle && !blocked(command)) {
+			// Settle both streams even on interruption, before finalizing
+			// the report or starting the next lifecycle.
+			const results = await Promise.allSettled([run(command), run(pair.stress)]);
+			for (const result of results) if (result.status === "rejected") throw result.reason;
+			stressRan = true;
+		} else if (!stressRan || command !== pair?.stress) {
+			// A failed devkit verification skips the lifecycle, but the
+			// independent stress suite must still run in its normal slot.
+			await run(command);
 		}
 	}
 	return failures;
@@ -604,7 +739,17 @@ async function main(): Promise<void> {
 		? mkdtempSync(join(process.env.ELECTROBUN_DIAGNOSTICS_TEMP || tmpdir(), "electrobun-window-diagnostic-"))
 		: undefined;
 	const excludeCottontail = process.env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === "1";
-	const commands = createVmTestCommands({ hutchBinary, packageDir, ...selection, excludeCottontail, reportDir });
+	const plan = createVmTestCommands({
+		hutchBinary, packageDir, ...selection, excludeCottontail, reportDir,
+		callbackTestsInBuild: process.env.ELECTROBUN_CALLBACK_TESTS_IN_BUILD === "1",
+	});
+	const { commands, pair } = planWindowsVmOverlap(plan, {
+		enabled: process.env.ELECTROBUN_WINDOWS_VM_OVERLAP === "1",
+		releaseValidation: selection.releaseValidation,
+		platform: process.platform, arch: process.arch, cpus: availableParallelism(),
+		canStopTree: process.platform === "win32" && existsSync(windowsTaskkill),
+	});
+	if (pair) console.log("[test:vm] Running full Core stress alongside the Windows Bun lifecycle");
 	if (selection.releaseValidation || selection.architectureOnly) {
 		console.log(`[test:vm] Release coverage: ${selection.architectureOnly ? "architecture" : "full"} (${process.platform}/${process.arch})`);
 	}
@@ -616,7 +761,10 @@ async function main(): Promise<void> {
 		failures = await runVmTestCommands(commands,
 			async (command) => {
 				await diagnostics.run(command, async (stage: VmTestCommand, options: Parameters<typeof runCommandWithSignalForwarding>[1]) => {
-					await runCommandWithSignalForwarding(stage, options);
+					await runCommandWithSignalForwarding(stage, {
+						...options,
+						stopWindowsTree: stage === pair?.lifecycle || stage === pair?.stress,
+					});
 					// Focused window runs must exercise real input/display behavior;
 					// a capability skip remains visible in its report and fails this
 					// diagnostic instead of being counted as a successful test.
@@ -636,6 +784,7 @@ async function main(): Promise<void> {
 				diagnostics.recordFailure(failure);
 				defaultFailureReporter(failure);
 			},
+			pair,
 		);
 		diagnostics.finish(failures);
 	} catch (error) {

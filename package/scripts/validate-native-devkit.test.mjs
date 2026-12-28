@@ -106,6 +106,22 @@ test("validates an exact devkit contract and every declared path", () => {
 	}
 });
 
+test("a paired devkit must ship its POSIX supervisor and declare the supported version", (t) => {
+	const manifest = fixture();
+	manifest.sidecarOwnerVersion = 1;
+	const coreRoot = makeCore(manifest);
+	t.after(() => rmSync(coreRoot, { recursive: true, force: true }));
+	const validate = () => validateNativeDevkitManifest({ coreRoot, ...expected });
+	assert.throws(validate, /libElectrobunSidecars/);
+	writeFileSync(join(coreRoot, "libElectrobunSidecars.dylib"), "fixture");
+	assert.equal(validate().sidecarOwnerVersion, 1);
+	for (const value of [null, "1", 2]) {
+		manifest.sidecarOwnerVersion = value;
+		writeFileSync(join(coreRoot, NATIVE_DEVKIT_MANIFEST_FILENAME), JSON.stringify(manifest));
+		assert.throws(validate, /sidecarOwnerVersion/);
+	}
+});
+
 test("accepts older devkits without the optional unattended installer", (t) => {
 	const manifest = fixture();
 	delete manifest.layout.runtime.headlessInstaller;

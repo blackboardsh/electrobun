@@ -1,10 +1,13 @@
 // Headless presenter ABI test. Run with either output of component_linux_shader.py:
 // c++ -std=c++17 -I<shader-dir> component_linux_test.cpp -o <test> && <test>
 // No DISPLAY, GPU or running GLib loop is used by the fake dynamic loader.
+// Also run staged GLSL on a real offscreen Mesa context (no X server):
+// LIBGL_ALWAYS_SOFTWARE=1 HOP_TEST_GL=1 <test>
 #include <assert.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
+#include "component_opacity_test.h"
 
 static void *load(const char *, int);
 static void *lookup(void *, const char *);
@@ -16,14 +19,25 @@ static int unload(void *) { return 0; }
 #undef dlopen
 #undef dlclose
 #undef dlsym
+#ifdef HOP_SPARK_RUNNER
+static int webkitFallbacks;
+extern "C" void thunderPrepareSoftwareUI() { ++webkitFallbacks; }
+#endif
 
+static void *offscreenEGL;
 static int handles[16];
 static Display *host = (Display *)&handles[0], *connection = (Display *)&handles[1];
 static const char *renderer = "hardware";
 static bool eglAvailable, failWait, failLink;
+static unsigned eglLoads;
 static Window nextPixmap = 10, background;
 static unsigned pixmaps, presented, uploadedImages, uploadedRows, nextName, offset, drawn, restores, blits;
 static int liveConnections;
+// Model only picture allocation and the first pixel sampled for each draw.
+static bool trackPictures;
+static unsigned bound, uploads;
+static size_t textureBytes[1024], resident;
+static uint32_t colors[1024], samples[257];
 static unsigned blurDraws, blurUploads;
 static bool clipped;
 static bool regionTest;
@@ -37,7 +51,10 @@ static void (*disposeTimer)(void *);
 
 static void *load(const char *name, int) {
     if (!strcmp(name, "libNativeWrapper.so")) return nullptr; // exercise CEF lookup
-    if (!strcmp(name, "libEGL.so.1") && !eglAvailable) return nullptr;
+    if (!strcmp(name, "libEGL.so.1")) {
+        ++eglLoads;
+        if (!eglAvailable) return nullptr;
+    }
     return handles;
 }
 
@@ -50,6 +67,38 @@ static void *lookup(void *library, const char *symbol) {
 #define FAKE(name, ...) if (!strcmp(symbol, #name)) return (void *)(+__VA_ARGS__)
 #define API(name, ...) if (!strcmp(symbol, #name)) { decltype(LinuxGL::name) f = __VA_ARGS__; return (void *)f; }
 #define EMPTY(name) if (!strcmp(symbol, #name)) return (void *)noop((decltype(LinuxGL::name))nullptr)
+    // Keep the existing X11 stubs, substituting a real pbuffer for the
+    // window's pixmap. EGL calls and all GL entry points use the driver.
+    if (offscreenEGL && !strncmp(symbol, "egl", 3)) {
+        API(eglGetPlatformDisplay, [](unsigned, void *, const intptr_t *) {
+            auto get = (decltype(LinuxGL::eglGetPlatformDisplay))dlsym(offscreenEGL, "eglGetPlatformDisplay");
+            assert(get);
+            return get(0x31dd /* EGL_PLATFORM_SURFACELESS_MESA */, nullptr, nullptr);
+        });
+        API(eglChooseConfig, [](void *d, const int *, void **configs, int size, int *count) {
+            auto choose = (decltype(LinuxGL::eglChooseConfig))dlsym(offscreenEGL, "eglChooseConfig");
+            assert(choose);
+            const int attrs[] = {0x3033, 1, 0x3040, 8, // PBUFFER_BIT, OPENGL_BIT
+                                 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038};
+            return choose(d, attrs, configs, size, count);
+        });
+        API(eglCreatePixmapSurface, [](void *d, void *config, Window, const int *) {
+            using Create = void *(*)(void *, void *, const int *);
+            auto create = (Create)dlsym(offscreenEGL, "eglCreatePbufferSurface");
+            assert(create);
+            const int size[] = {0x3057, 64, 0x3056, 64, 0x3038}; // EGL_WIDTH, EGL_HEIGHT
+            return create(d, config, size);
+        });
+        API(eglGetConfigAttrib, [](void *d, void *cfg, int attr, int *value) {
+            // Match the fake X11 visual. A surfaceless config has no X visual.
+            if (attr == 0x302e) { *value = 11; return 1u; }
+            auto get = (decltype(LinuxGL::eglGetConfigAttrib))dlsym(offscreenEGL, "eglGetConfigAttrib");
+            assert(get);
+            return get(d, cfg, attr, value);
+        });
+        return dlsym(offscreenEGL, symbol);
+    }
+
     FAKE(wgpuViewGetNativeHandle, [](void *) -> void * { return (void *)5; });
     FAKE(wgpuViewGetNativeDisplay, [](void *) -> void * { return host; });
     FAKE(g_timeout_add_full, [](int priority, unsigned ms, int (*fn)(void *), void *ctx, void (*freeJob)(void *)) {
@@ -144,9 +193,17 @@ static void *lookup(void *library, const char *symbol) {
             return;
         }
         assert(!clipped && type == 5 && !start && vertices == 4 && count > 0 && offset == drawn);
+        if (trackPictures) samples[drawn] = colors[bound];
         drawn += count;
     });
-    API(glTexImage2D, [](unsigned, int, int, int w, int, int, unsigned, unsigned, const void *bytes) {
+    API(glTexImage2D, [](unsigned, int, int, int w, int h, int, unsigned, unsigned, const void *bytes) {
+        if (trackPictures && bytes) {
+            ++uploads;
+            colors[bound] = *(const uint32_t *)bytes;
+            textureBytes[bound] = size_t(w)*h*4;
+            resident += textureBytes[bound];
+            assert(resident <= 128*1024*1024);
+        }
         if (w == 2 && bytes) ++uploadedImages;
     });
     API(glTexSubImage2D, [](unsigned, int, int, int y, int w, int h, unsigned fmt, unsigned, const void *bytes) {
@@ -173,7 +230,15 @@ static void *lookup(void *library, const char *symbol) {
         ++blurUploads;
     });
     EMPTY(glBindBufferBase); EMPTY(glBindVertexArray); EMPTY(glViewport);
-    EMPTY(glActiveTexture); EMPTY(glDeleteTextures); EMPTY(glBindTexture); EMPTY(glPixelStorei);
+    EMPTY(glActiveTexture); EMPTY(glPixelStorei);
+    API(glBindTexture, [](unsigned, unsigned id) { assert(id < 1024); bound = id; });
+    API(glDeleteTextures, [](int n, const unsigned *ids) {
+        for (int i = 0; i < n; ++i) {
+            resident -= textureBytes[ids[i]];
+            textureBytes[ids[i]] = 0;
+            colors[ids[i]] = 0;
+        }
+    });
     EMPTY(glTexParameteri); EMPTY(glBindFramebuffer); EMPTY(glFramebufferTexture2D);
     EMPTY(glBlendFunc); EMPTY(glClear);
     assert(false && "Unexpected dynamic symbol");
@@ -181,6 +246,91 @@ static void *lookup(void *library, const char *symbol) {
 #undef FAKE
 #undef API
 #undef EMPTY
+}
+
+static void opacityPixels() {
+    offscreenEGL = dlopen("libEGL.so.1", RTLD_NOW);
+    assert(offscreenEGL);
+    LinuxUI ui{};
+    ui.window = (void *)5;
+    ui.display = host;
+    auto &gl = ui.gpu;
+    bool driverless = false;
+    if (!gl.open(host, 5, driverless)) {
+        // The production presenter rejects llvmpipe for X11 presentation.
+        // Exercise its actual shader path on that context without changing
+        // the fallback decision or relying on pixels in the X11 window.
+        assert(driverless && gl.context && gl.glGetString && gl.glGetError);
+        LinuxGL::Current current(gl);
+        assert(gl.eglBindAPI(LinuxGL::openGL) && current.bind());
+        assert(gl.setup());
+    }
+    using ReadPixels = void (*)(int, int, int, int, unsigned, unsigned, void *);
+    auto readPixels = (ReadPixels)gl.eglGetProcAddress("glReadPixels");
+    assert(readPixels);
+    compareRectOpacityRGBA([&](const RectOpacityScene &scene, uint8_t *pixels) {
+        assert(componentNativeRender(&ui, 64, 64, 1, scene.prim, scene.bytes, false, nullptr, 0,
+                                     scene.layerCount ? scene.ops : nullptr, scene.layerCount));
+        assert(bool(gl.targets[1].id) == bool(scene.layerCount));
+        LinuxGL::Current current(gl);
+        assert(gl.eglBindAPI(LinuxGL::openGL) && current.bind());
+        // The RGBA8 source holds the unflipped image from the final blit.
+        gl.glBindFramebuffer(LinuxGL::framebuffer, gl.fbo);
+        readPixels(0, 0, 64, 64, LinuxGL::rgba, LinuxGL::byte, pixels);
+        assert(!gl.glGetError());
+    });
+    gl.close();
+    assert(!liveConnections && !pixmaps);
+    dlclose(offscreenEGL);
+    offscreenEGL = nullptr;
+    puts("Linux Thunder OpenGL opacity pixels passed");
+}
+
+static void pictureBudget() {
+    auto *ui = (LinuxUI *)componentNativeCreate(1, handles);
+    assert(ui && !componentNativeSoftware(ui));
+    trackPictures = true;
+    const uint32_t red = 0xff0000ff, blue = 0xffff0000, green = 0xff00ff00;
+    // The two keys collide. Two 64 MiB pictures and a repeat fit exactly.
+    uintptr_t images[257][6] = {{0,1,1,4096,4096,(uintptr_t)&red},
+        {1,513,1,4096,4096,(uintptr_t)&blue}, {2,1,1,4096,4096,(uintptr_t)&red}};
+    const unsigned char primitives[257*224] = {};
+    auto render = [&](size_t n) {
+        drawn = 0;
+        return componentNativeRender(ui, 8, 6, 1, primitives, n*224, false, images, n, nullptr, 0);
+    };
+    assert(render(3) && uploads == 2 && drawn == 3);
+    assert(samples[0] == red && samples[1] == blue && samples[2] == red);
+    const auto before = restores;
+    images[2][3] = 0;
+    assert(!render(3) && !drawn && !componentNativeSoftware(ui));
+    images[2][1] = 3;
+    images[2][3] = images[2][4] = 1;
+    assert(!render(3) && !drawn && uploads == 2 && restores == before && !componentNativeSoftware(ui));
+    const uint32_t pixel = 0xf0012304;
+    assert(componentNativeRender(ui, 1, 1, 1, &pixel, 4, true, nullptr, 0, nullptr, 0));
+    assert(render(2) && uploads == 2 && samples[0] == red && samples[1] == blue);
+    // Replacing a revision must release the old texture before uploading.
+    images[0][2]++;
+    images[0][5] = (uintptr_t)&green;
+    assert(render(2) && uploads == 3 && samples[0] == green && samples[1] == blue);
+    images[0][3] = 8;
+    assert(render(1) && uploads == 4 && resident == 8*4096*4 && samples[0] == green);
+    assert(render(0) && resident == 0);
+
+    for (unsigned i=0; i<257; ++i) {
+        auto &r = images[i];
+        r[0] = i;
+        r[1] = i*512;
+        r[2] = r[3] = r[4] = 1;
+        r[5] = (uintptr_t)&blue;
+    }
+    assert(!render(257) && !drawn && !resident && !componentNativeSoftware(ui));
+    assert(render(256) && drawn == 256 && resident == 256*4 && uploads == 260);
+    assert(render(0) && !resident);
+    trackPictures = false;
+    componentNativeDestroy(ui);
+    assert(!liveConnections && !pixmaps);
 }
 
 int main() {
@@ -206,6 +356,29 @@ int main() {
         assert(componentNativeRender(ui, 1, 1, 1, &pixel, 4, true, nullptr, 0, nullptr, 0));
     };
     assert(!componentNativeCreate(33, handles) && !componentNativeCreate(0, nullptr));
+    // Keep the software driver requested by the offscreen pixel fixture
+    // separate from the fake accelerated host below.
+    const char *env = getenv("LIBGL_ALWAYS_SOFTWARE");
+    char *savedDriver = env ? strdup(env) : nullptr;
+    assert(!env || savedDriver);
+    setenv("HOP_FORCE_CPU", "0", 1);
+    eglAvailable = true;
+    const char *software[] = {"1", "true"};
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        setenv("LIBGL_ALWAYS_SOFTWARE", software[slot], 1);
+        auto *ui = (LinuxUI *)componentNativeCreate(slot, handles);
+        assert(ui && componentNativeSoftware(ui) && !eglLoads);
+        cpu(ui);
+        componentNativeDestroy(ui);
+        assert(!liveConnections && !pixmaps);
+    }
+    assert(presented == 2);
+    presented = 0;
+#ifdef HOP_SPARK_RUNNER
+    assert(webkitFallbacks == (vs_main_glsl && fs_main_glsl ? 1 : 0));
+    webkitFallbacks = 0;
+#endif
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
     for (unsigned i = 0; i < 2; ++i) {
         eglAvailable = i == 0;
         setenv("HOP_FORCE_CPU", i == 0 ? "1" : "0", 1);
@@ -219,7 +392,7 @@ int main() {
     // Retain a single background pixmap across updates. Check that only
     // the islands are sent and that their contents have the correct stride.
     regionTest = true;
-    auto *retained = (LinuxUI *)componentNativeCreate(0, handles);
+    auto *retained = (LinuxUI *)componentNativeCreate(1, handles);
     assert(retained && componentNativeSoftware(retained));
     uint32_t data[40] = {};
     const uint32_t regions[][4] = {{0,0,1,1},{6,3,2,2}};
@@ -240,11 +413,19 @@ int main() {
     assert(!pixmaps);
     regionTest = false;
     presented = 0;
-    if (!vs_main_glsl) return 0;
+    const char *glTest = getenv("HOP_TEST_GL");
+    const bool pixels = glTest && !strcmp(glTest, "1");
+    if (pixels) assert(vs_main_glsl && fs_main_glsl && "Generate GLSL with Naga for the OpenGL test");
+    if (!vs_main_glsl) {
+        free(savedDriver);
+        return 0;
+    }
 
     eglAvailable = true;
+    setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
     auto *ui = (LinuxUI *)componentNativeCreate(32, handles);
     assert(ui && !componentNativeSoftware(ui) && restores == 1);
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
     unsigned char glyph[] = {41, 82};
     componentNativeAtlas(ui, 0, 1, 3, 2, 1, glyph);
     memset(glyph, 0, sizeof(glyph));
@@ -276,7 +457,7 @@ int main() {
     assert(!liveConnections && !pixmaps && presented == 5);
 
     failLink = true;
-    ui = (LinuxUI *)componentNativeCreate(32, handles);
+    ui = (LinuxUI *)componentNativeCreate(0, handles);
     assert(ui && componentNativeSoftware(ui) && restores == 6);
     assert(!liveConnections && !pixmaps);
     componentNativeDestroy(ui);
@@ -287,4 +468,20 @@ int main() {
     cpu(ui);
     componentNativeDestroy(ui);
     assert(!liveConnections && !pixmaps && presented == 6);
+#ifdef HOP_SPARK_RUNNER
+    // Forced CPU and unavailable EGL are root fallbacks. A failed shader
+    // link and a software-only child do not disable WebKit acceleration.
+    assert(webkitFallbacks == 2);
+    ui = (LinuxUI *)componentNativeCreate(0, handles);
+    assert(ui && componentNativeSoftware(ui) && webkitFallbacks == 3);
+    componentNativeDestroy(ui);
+#endif
+    failWait = false;
+    renderer = "hardware";
+    pictureBudget();
+    if (savedDriver) {
+        setenv("LIBGL_ALWAYS_SOFTWARE", savedDriver, 1);
+        free(savedDriver);
+    }
+    if (pixels) opacityPixels();
 }

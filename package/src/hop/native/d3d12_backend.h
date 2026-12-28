@@ -21,6 +21,16 @@ template<class T> struct LocalRelease {
     ~LocalRelease() { drop(ptr); }
 };
 
+#ifdef HOP_COMPONENT_UI_ONLY
+static bool softwareUIAdapter(const DXGI_ADAPTER_DESC1 &info) {
+    // The primary Microsoft Basic Render Driver can own the display and
+    // omit DXGI_ADAPTER_FLAG_SOFTWARE. It still rasterizes on the CPU.
+    // https://learn.microsoft.com/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi
+    return (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+           (info.VendorId == 0x1414 && info.DeviceId == 0x008c);
+}
+#endif
+
 struct Surface {
     ID3D12Device *dev;
     ID3D12CommandQueue *queue;
@@ -71,7 +81,7 @@ struct Surface {
             LocalRelease<IDXGIAdapter1> release_adapter{adapter};
             if (FAILED(factory->EnumAdapters1(i, &adapter))) return false;
             DXGI_ADAPTER_DESC1 info = {};
-            if (FAILED(adapter->GetDesc1(&info)) || (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            if (FAILED(adapter->GetDesc1(&info)) || softwareUIAdapter(info))
                 continue;
             if (SUCCEEDED(createDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) break;
         }

@@ -1,0 +1,628 @@
+---
+title: "Desktop capabilities"
+description: "Check desktop features across SDK and Core versions. Use WebView policies, print, downloads, preferences, clipboard, secrets, power and tray controls."
+---
+
+These examples run in the trusted Bun or Cottontail main process. For
+native hosts, see the [SDK names](#native-sdk-names) below. Spark has its
+own [desktop API](/electrobun/guides/spark-desktop/). For WebView
+output, download approval, power events and detailed tray clicks, use
+Cottontail or Bun 1.4.4 or later.
+
+## Handle mixed versions
+
+Build against an SDK that exports the APIs you use. An older SDK may
+lack the export or ignore an unfamiliar option. If you require a WebView policy or
+download approval, pin an SDK that supports it before loading the page.
+
+A current SDK resolves optional Core functions separately. An app can
+load against an older compatible Core even when a new operation is
+unavailable. Check the actual result on each call. The OS, renderer,
+permissions and current session can also affect support.
+
+| Result | What to do |
+| --- | --- |
+| `ok` | Use the returned value, including an empty string or `false`. |
+| `unavailable` | Disable the feature or choose an explicit, safe alternative. |
+| `denied`, `cancelled` | Respect the decision. Wait for another user action. |
+| `invalid_argument` | Correct the input before retrying. |
+| `invalid_handle`, `closed` | Stop using the expired object. |
+| `would_block`, `buffer_too_small` | Move work off the UI thread or retry with bounded capacity as appropriate. |
+| `failed` or an unknown status | Treat the operation as unsuccessful. |
+
+Some calls return a status directly, others return a result object, throw
+`DesktopError` with a `status`, or return `null`. Existing APIs keep their
+original return types and behavior. Adding the SDK does not opt existing
+views into a new policy.
+
+## Restrict WebView requests
+
+**Currently supported for named methods on macOS native WebKit only.**
+The TypeScript bridge requires Cottontail or Bun 1.4.4 or later. Windows,
+Linux and CEF return `unavailable`. Policies requesting `camera`,
+`microphone` or `geolocation` grants are also unavailable on current
+desktop backends. Declaring a grant never substitutes for OS consent.
+
+Give a new `BrowserWindow` or `BrowserView` an exact origin and a small
+set of methods. This example exposes one preference to a bundled page.
+
+```ts
+import { BrowserWindow, DesktopError, SystemAppearance } from "electrobun/main";
+
+function openPreview() {
+  try {
+    return new BrowserWindow({
+      title: "Preview",
+      url: "views://preview/index.html",
+      renderer: "native",
+      sandbox: true,
+      policy: {
+        origin: "views://preview",
+        methods: {
+          theme(params) {
+            if (params !== null) throw new Error("Unexpected input");
+            return SystemAppearance.get()?.colorScheme ?? "light";
+          },
+        },
+      },
+    });
+  } catch (error) {
+    if (error instanceof DesktopError && error.status === "unavailable") {
+      return null; // Keep the privileged preview closed.
+    }
+    throw error;
+  }
+}
+```
+
+In the page's main frame, request the preference after the document loads.
+
+```ts
+type PreviewWindow = Window & {
+  electrobunPolicy?: { request(method: "theme"): Promise<unknown> };
+};
+
+const bridge = (window as PreviewWindow).electrobunPolicy;
+const theme = await bridge?.request("theme").catch(() => null);
+document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+```
+
+- Use a canonical lowercase `https://` or `views://` origin without a
+  path, wildcard, trailing slash or default port. The initial URL must
+  match. Every script in that document can call the exposed methods.
+- The host installs the policy before navigation. Use a fresh sandboxed
+  view without inline HTML, a custom preload, legacy RPC or app-data
+  access. Create a new view to change policy. Never retry a failed
+  creation by dropping the policy.
+- WebKit and Core check the main document, origin and document lifetime.
+  Navigation rules separately control where a view can go. They do not
+  grant method access. For async handlers, use the second argument's
+  `signal` to cancel work when the document is replaced or the view closes.
+- Validate input and return JSON or a promise of JSON. Keep each request
+  value and reply within 32 KiB of UTF-8 JSON. A view can expose up to
+  64 methods and have up to 32 outstanding Core requests.
+
+## Follow system appearance
+
+Subscribe before reading the initial preferences. Changes can coalesce,
+and subscribing does not deliver an initial event. A snapshot reflects
+system preferences independently of an app theme override.
+
+```ts
+import { SystemAppearance, type SystemAppearanceSnapshot } from "electrobun/main";
+
+function followMotion(setAnimations: (enabled: boolean) => void) {
+  const apply = (prefs: SystemAppearanceSnapshot | null) => {
+    setAnimations(prefs?.reducedMotion === false);
+  };
+  const unsubscribe = SystemAppearance.onChange(apply);
+  apply(SystemAppearance.get());
+  return () => unsubscribe?.();
+}
+```
+
+Call the returned cleanup function when the UI closes. Observation needs
+Cottontail or Bun 1.4.4 or later. If `onChange` returns `null`, a one-time
+`get()` may still work. Choose a fallback for a `null` snapshot.
+
+Any field can be `null` when unknown. `colorScheme` is `"light"` or
+`"dark"`, `highContrast` and `reducedMotion` are booleans, and
+`accentRGBA` is an unsigned sRGB `0xRRGGBBAA` value with straight alpha.
+[Native Spark uses an exported callback.](/electrobun/guides/spark-desktop/#read-system-appearance)
+
+## Copy and paste multiple formats
+
+Publish all representations together in response to a copy action.
+Separate writes may replace the preceding content. Read only the
+representation the user wants to paste.
+
+```ts
+import { Utils } from "electrobun/main";
+
+function copyReportTitle() {
+  return Utils.clipboardWrite({
+    text: "Quarterly report",
+    html: "<strong>Quarterly report</strong>",
+  });
+}
+
+function pasteTitle() {
+  const result = Utils.clipboardRead("text");
+  return result.status === "ok" ? result.value : null;
+}
+```
+
+Check the write status before reporting success. An unavailable read may
+mean the current clipboard lacks that format. Another app can replace
+the clipboard between reads.
+
+| Format | Host value and limits |
+| --- | --- |
+| `text` | String, up to 4 MiB UTF-8. |
+| `html` | String, up to 4 MiB UTF-8. Include a `text` alternative, which may be empty. |
+| `png` | Encoded PNG in a `Uint8Array`, up to 32 MiB, 16,384 pixels per side and 67,108,864 pixels total. |
+| `files` | 1–64 absolute paths, up to 128 KiB UTF-8 each and 1 MiB total. Host only. |
+
+Treat clipboard contents as untrusted. Sanitize markup before rendering
+and validate paths before opening files. Existing [single-format
+helpers](/electrobun/apis/utils/#clipboard) remain available. Native Spark
+has [smaller limits for rich copy](/electrobun/guides/spark-desktop/#copy-and-paste-html).
+
+## Store a credential
+
+`Secrets` uses the OS credential store from the **trusted desktop worker**
+of a verified, installed app. Calls are synchronous. Dev runs, loose
+bundles and installations without matching registration can return
+`unavailable`. The native UI thread returns `would_block`. This API is
+absent from browser and Spark guest bindings.
+
+Use a nonempty UTF-8 key of at most 256 bytes without NULs and a binary
+value of 1–2,048 bytes. The example takes ownership of its input bytes.
+
+```ts
+import { Secrets } from "electrobun/main";
+
+function rememberToken(token: Uint8Array) {
+  try {
+    return Secrets.set("session-token", token);
+  } finally {
+    token.fill(0);
+  }
+}
+
+async function resumeSession(authenticate: (token: Uint8Array) => Promise<void>) {
+  const result = Secrets.get("session-token");
+  if (result.status !== "ok") return result.status;
+  try {
+    await authenticate(result.value);
+    return "ok";
+  } finally {
+    result.value.fill(0);
+  }
+}
+
+function forgetToken() {
+  const status = Secrets.delete("session-token");
+  return status === "ok" || status === "not_found";
+}
+```
+
+Check `rememberToken` for `"ok"` before promising persistent sign-in.
+`not_found` means there is no saved value. For `locked`, let the user
+unlock their store before retrying. If storage is unavailable, offer a
+session-only sign-in. Avoid logging tokens or writing plaintext fallbacks.
+Wiping a buffer cannot erase copies made elsewhere.
+
+The namespace uses the installed app identifier and release channel.
+It separates channels but does not protect against all code running as
+the same OS user.
+
+- **macOS** uses Data Protection Keychain without authentication prompts.
+  The signed host needs a usable `com.apple.application-identifier` entitlement.
+- **Windows** uses a local generic credential in Credential Manager.
+- **Linux** needs libsecret and a Secret Service session with a supported
+  encrypted transport and an accessible default collection.
+
+## Print or save a WebView
+
+Check the **live view** before offering an output action. A `null`
+capability result means the SDK cannot confirm support. The examples
+below use independent actions on an existing `BrowserView`.
+
+```ts
+import type { BrowserView } from "electrobun/main";
+
+async function saveReport(view: BrowserView, signal: AbortSignal) {
+  if (!view.getOutputCapabilities()?.pdf) return { status: "unavailable" } as const;
+  return view.exportPDF({
+    saveAs: { filename: "report.pdf" }, signal,
+  });
+}
+
+async function savePreview(view: BrowserView, path: string) {
+  if (!view.getOutputCapabilities()?.png) return "unavailable";
+  return (await view.capturePNG({ path })).status;
+}
+
+async function openPrintDialog(view: BrowserView) {
+  if (!view.getOutputCapabilities()?.print) return "unavailable";
+  return (await view.print()).status;
+}
+```
+
+| Native renderer | Print dialog | PDF | Visible viewport PNG |
+| --- | --- | --- | --- |
+| macOS WebKit | Yes, with optional page settings | Default layout | Yes |
+| Windows WebView2 | Launch only on supported versions | Depends on runtime, query settings separately | Yes |
+| Linux WebKitGTK | Unavailable | Unavailable | Yes |
+| Windowed CEF on macOS, Windows and Linux | Unavailable | Yes, with optional page settings | Yes, while shown and attached |
+| Windowless CEF and CEF popups | Unavailable | Unavailable | Unavailable |
+
+For either CEF export, keep the primary view attached and visible. Another
+window can cover it. The snapshot captures the visible viewport. PDF export
+uses the document's print layout and can span multiple pages. Without
+explicit settings, CSS `@page` can specify the paper size. Only one export
+can be pending per view. A reload or navigation cancels the pending request.
+
+When `printLaunchOnly` is true, `ok` means the renderer accepted the
+dialog launch. **Never use this status as proof of submission or physical
+printing.** Check `printPageSettings` or `pdfPageSettings` before passing
+`page` with `width`, `height`, `marginTop`, `marginRight`, `marginBottom`
+and `marginLeft` in points (72 per inch).
+
+For files, supply either `saveAs` or a new absolute `path` ending in
+`.pdf` or `.png`. **Existing files are never automatically replaced.**
+Ask the user to choose a different name on collision. Only one output
+request can run per view. Read the saved path only when the result status
+is `ok`. Pass an `AbortSignal` to request cancellation.
+With `saveAs`, wait for the document to finish loading before calling
+the API. The host checks the original document again when the picker
+closes. A reload at the same URL also invalidates the request. If the
+runtime cannot verify document identity, Save As returns `unavailable`.
+Direct output to `path` starts without a picker.
+Navigation or view removal can interrupt rendering. Cancellation cannot
+retract a print job already handed to the OS.
+
+Native Spark supports `outputCapabilities()`, `print`, `savePDF` and
+`saveSnapshot` on active bundled views. Save As keeps the chosen path
+in the host. A zero return accepts the request. Read the completion
+status in the named handler.
+
+### Save the document the user selected
+
+With the native SDKs, capture a document ticket **before** opening a
+picker or waiting for confirmation. Keep this opaque 64-bit value in
+the trusted host. Pass it back with the same view ID when starting the
+export. The ticket needs no release. JavaScript handles these steps
+automatically when you pass `saveAs`.
+
+| SDK | Capture before prompting | Start after confirmation | PDF / PNG |
+| --- | --- | --- | --- |
+| Zig | `getWebviewOutputDocument` | `startWebviewOutputForDocument` | `.pdf` / `.snapshot` |
+| Odin | `getWebviewOutputDocument` | `startWebviewOutputForDocument` | `.PDF` / `.PNG` |
+| Go | `GetWebviewOutputDocument` | `StartWebviewOutputForDocument` | `WebviewPDF` / `WebviewSnapshotPNG` |
+| Rust | `webview_output_document` | `start_webview_output_for_document` | `WebviewOutput::Pdf` / `WebviewOutput::PngSnapshot` |
+
+If capture would block, wait for a committed document before prompting.
+Navigation, including a **reload at the same URL**, invalidates the
+ticket. A stale ticket on a live view returns cancellation without
+starting output. A removed view can return an invalid handle. If the
+runtime lacks either guarded method, report that export is unavailable.
+Never retry with an unguarded start or silently capture a new ticket
+for the old selection.
+
+For example, call this Go function from a worker goroutine while the
+UI loop runs. Check PDF support on the live view first.
+
+```go
+func saveReport(core *electrobun.Core, windowID, viewID uint32) error {
+    doc, err := core.GetWebviewOutputDocument(viewID)
+    if err != nil { return err }
+
+    picker, err := core.SaveAs(windowID, electrobun.SaveAsOptions{
+        Filename: "report.pdf", Extensions: []string{"pdf"},
+    })
+    if err != nil { return err }
+    <-picker.Done()
+    path, err := picker.Read()
+    closeErr := picker.Close()
+    if err != nil { return err }
+    if closeErr != nil { return closeErr }
+
+    job, err := core.StartWebviewOutputForDocument(
+        viewID, doc, electrobun.WebviewPDF, path, nil,
+    )
+    if err != nil { return err }
+    <-job.Done()
+    result := job.Read()
+    releaseErr := job.Release()
+    if result != nil { return result }
+    return releaseErr
+}
+```
+
+Keep a started request until it finishes. In Zig and Odin, call
+`readWebviewOutput` after starting and on each wake. Rust uses
+`request.read()`. A wake can arrive before start returns. While the
+result would block, keep the request and callback alive. Release every
+terminal result, including errors and cancellation, with
+`releaseWebviewOutput` in Zig and Odin, `Release()` in Go or
+`release()` in Rust. Dropping a pending Rust request attempts to
+cancel and release it. View removal can discard the job without a wake,
+so stop tracking it on teardown.
+
+### Screen sharing
+
+`capturePNG` saves the visible WebView content. Electrobun has no portable
+picker-based stream for sharing a monitor or window. WebView policy has
+no display grant. CEF rejects desktop capture and captured-surface control
+in its permission callbacks. App-level recording permission does not
+authorize a document to share a screen. Avoid polling region screenshots
+or exposing a privileged capture bridge as a substitute.
+
+## Approve downloads
+
+Set `onDownload` on a **new** `BrowserWindow` or `BrowserView` before
+navigation. Handle `requested` within 30 seconds, including time spent
+in Save As. Use a host-chosen filename and treat the URL and suggested
+filename as untrusted.
+
+```ts
+import { BrowserView, BrowserWindow } from "electrobun/main";
+
+function openReports(showStatus: (message: string) => void) {
+  return new BrowserWindow({
+    url: "https://reports.example.com/",
+    sandbox: true,
+    async onDownload(event) {
+      const view = BrowserView.getById(event.webviewId);
+      if (!view) return;
+      const id = event.downloadId;
+      if (event.phase === "requested") {
+        if (event.url !== "https://reports.example.com/report.pdf") {
+          view.cancelDownload(id);
+          return;
+        }
+        const status = await view.saveDownloadAs(id, { filename: "report.pdf" });
+        if (status !== "ok") showStatus(status);
+      } else if (event.phase === "completed") {
+        showStatus("Saved");
+      } else if (event.phase === "failed" || event.phase === "cancelled") {
+        showStatus(event.phase);
+      }
+    },
+  });
+}
+```
+
+Approval is separate from completion. Alternatively, call
+`acceptDownload(id, absolutePath)` with a new, host-approved destination.
+A collision can fail the transfer. Never delete an existing file to
+make room. Use `cancelDownload(id)` to stop an active transfer. Use the latest `canPause` and `canResume` before calling
+`pauseDownload` or `resumeDownload`. Progress can coalesce and
+`totalBytes === -1` means the size is unknown.
+
+This opt-in flow targets WebKit, WebView2 and WebKitGTK 2.40 or newer.
+CEF, guarded views and views with a privileged `policy` cannot use it.
+If construction throws `DesktopError`, keep the view closed when approval
+is required. Legacy download event listeners do not enforce preflight.
+
+## Monitor power and prevent idle sleep
+
+Subscribe with `Power.onEvent` before calling `Power.getState()`. There
+is no initial event. Both the subscription and snapshot can be `null`.
+Call the returned unsubscribe function when finished. Check
+`sleepNotifications` before relying on `will-sleep` or `did-wake` events.
+Unknown battery, power and lock fields are `null`.
+
+```ts
+import { Power } from "electrobun/main";
+
+function watchBattery(show: (percent: number | null) => void) {
+  const stop = Power.onEvent(({ state }) => show(state.batteryPercent));
+  show(Power.getState()?.batteryPercent ?? null);
+  return () => stop?.();
+}
+
+async function exportVideo(render: () => Promise<void>) {
+  const hold = Power.acquireSleepInhibitor("system", "Exporting video");
+  if (hold.status !== "ok") return hold.status;
+  try {
+    await render();
+    return "ok";
+  } finally {
+    hold.release();
+  }
+}
+```
+
+Choose `"display"` when the display should also stay awake. Users can
+still put the machine to sleep or lock it manually. On Linux, `"system"`
+only inhibits logind's idle action. Desktop power managers can have
+independent timers. The Linux `"display"` hold requires GNOME SessionManager
+support and can also delay automatic screen locking.
+
+Release each hold once, including on cancellation. Native Spark uses
+`PowerState.get()`, `PowerState.onChange` and `SleepInhibitor.acquire`.
+
+In Rust, retain the guard returned by `core.acquire_sleep_inhibitor`
+for the duration of the task. Call `guard.release()` to check the
+result, or let it drop for best-effort cleanup. Dropping a `Core`
+client releases its own outstanding inhibitors only. Other clients
+in the same process keep their holds.
+
+## Update a live tray
+
+Keep the existing [tray menu actions](/electrobun/apis/tray/) and add
+button details independently. A rejected `updateMenu` leaves the previous
+menu and its actions intact.
+
+```ts
+import type { Tray } from "electrobun/main";
+
+function configureTray(tray: Tray, showPanel: () => void) {
+  const status = tray.updateMenu([{ type: "normal", label: "Quit", action: "quit" }]);
+  if (status !== "ok") return status;
+  const trigger = tray.setMenuTrigger("right");
+  if (trigger !== "ok") return trigger;
+  return tray.setClickHandler(({ button }) => {
+    if (button === "left") showPanel();
+  });
+}
+```
+
+Use `setClickHandler(null)` to detach. Check each operation separately.
+The trigger controls when the menu opens. Use `popupMenu("cursor")` to
+open it explicitly. A busy menu can return `would_block`.
+
+macOS and Windows support detailed clicks, popup controls and tooltips.
+`setTooltip(text)` accepts up to 4096 UTF-8 bytes. Windows also limits
+text to 127 UTF-16 code units. Pass `""` to clear it.
+`getVisibleBounds()` and `getPopupBounds(width, height, gap)` return
+logical screen coordinates on success. Hidden trays can have no bounds.
+
+Linux AppIndicator supports live menu replacement. The panel controls
+activation, tooltips, popup placement and geometry, so use menu actions
+on Linux. Native Spark exposes `Tray.onClick` and `Tray.updateMenu`.
+
+## Configure a native session
+
+Configure a dedicated partition once per process, before using its
+cookies, storage or first WebView. Use the same partition when opening
+the view. If routing is required, stop on failure.
+
+```ts
+import { BrowserWindow, Session } from "electrobun/main";
+
+function openProxiedView() {
+  const partition = "persist:reports";
+  const status = Session.configureNetwork(partition, {
+    proxy: "http://127.0.0.1:8080",
+  });
+  if (status !== "ok") return { status };
+
+  const window = new BrowserWindow({
+    partition, renderer: "native", sandbox: true,
+    url: "https://reports.example.com/",
+  });
+  return { status, window };
+}
+```
+
+This assumes a trusted HTTP proxy already runs at the given address.
+Credentials, custom bypass lists and TLS overrides are unsupported.
+The OS or engine may exempt traffic such as loopback connections.
+Configured partitions cannot be shared with CEF.
+
+| Native renderer | Profile support |
+| --- | --- |
+| WebView2 runtime 130 or later | HTTP proxy and HTTP(S) request rules. Leave `WEBVIEW2_USER_DATA_FOLDER` and `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` unset. |
+| WebKit on macOS 14 or later | HTTP CONNECT proxy for TCP connections. No request rules. |
+| WebKitGTK | HTTP proxy only. No request rules. |
+| CEF | Unavailable |
+
+Never silently retry without a required rule. WebView2 applies rules to
+requests the engine exposes to its resource handler. The first matching
+exact HTTP(S) origin and optional method wins. The `setHeader` action
+requires HTTPS and accepts only `X-Electrobun-Client` or
+`X-Electrobun-Channel`. Use a non-secret label of 1–64 ASCII letters,
+digits, dots, underscores or hyphens.
+
+A partition proxy or request handler cannot guarantee
+network isolation for all browser processes.
+`Session.readNetwork(partition)` returns cumulative `matches` in rule
+order on success. A `null` count means the engine cannot measure it.
+
+## Stream a bundled resource
+
+Use a fresh, sandboxed **CEF** view with a bundled page. Configure
+`resources` at construction. Only the first local main document can
+request data. Access begins when CEF commits that document, which can
+precede the page's `load` event. The host must be able to verify the
+document and request initiator. Native WebViews and the
+reserved origin `views://internal` cannot use this API.
+
+```ts
+import { BrowserWindow } from "electrobun/main";
+
+function openChart(csv: Uint8Array) {
+  return new BrowserWindow({
+    renderer: "cef", sandbox: true,
+    url: "views://chart/index.html",
+    resources: {
+      origin: "views://chart",
+      handle({ path }) {
+        const found = path === "series.csv";
+        return {
+          status: found ? 200 : 404,
+          mime: "text/csv",
+          total: found ? csv.byteLength : 0,
+          read: (offset, length) => csv.subarray(offset, offset + length),
+        };
+      },
+    },
+  });
+}
+```
+
+From the bundled page's `load` handler, call
+`fetch("/__electrobun_resource/series.csv")`. Only same-origin GET
+subrequests from that main frame qualify. Map decoded names to allowed
+data explicitly. Never turn a request name into an arbitrary file path.
+
+Return the full byte count. Core handles single byte ranges, and the SDK
+requests chunks up to 64 KiB as capacity becomes available. Use the
+third `read` argument, an `AbortSignal`, to stop pending I/O. Navigation,
+including a same-origin reload, revokes access. Create a **new view**
+to serve another document. The TypeScript API requires Cottontail or
+Bun 1.4.4 or later and a CEF build with resource support.
+
+## Create a native image
+
+`NativeImage` operations are synchronous. Run large conversions off the
+UI thread. Each transformation creates an independently owned image.
+Release every image, including temporary ones.
+
+```ts
+import { NativeImage, type Tray } from "electrobun/main";
+
+function updateIcon(tray: Tray, encoded: Uint8Array) {
+  const icon = NativeImage.decode(encoded, { maxEdge: 44, scale: 2000 });
+  try {
+    tray.setNativeImage(icon);
+    return icon.copy("png");
+  } finally {
+    icon.release();
+  }
+}
+```
+
+The tray retains its successful update and the caller owns the copied
+bytes. Handle `DesktopError` if the codec or tray integration is unavailable.
+Scale uses thousandths, so `2000` means 2×. PNG and JPEG inputs are
+limited to 32 MiB, 8,192 pixels per side and 16,777,216 pixels total,
+even for thumbnails. For raw pixels, `NativeImage.fromRGBA` accepts
+tightly packed, top-down RGBA8 with straight alpha.
+
+[Native Spark icons](/electrobun/guides/spark-desktop/#use-an-icon-in-a-tray-or-on-the-clipboard)
+have smaller limits and use `close()` for cleanup.
+
+## Native SDK names
+
+These are entry points for the same operations. Follow each SDK's error
+and allocation conventions.
+
+| Host | Create a policy view | Read appearance | Write clipboard | Read secret |
+| --- | --- | --- | --- | --- |
+| Zig and Odin | `createPolicyWebview` | `getSystemAppearance` | `writeClipboard` | `getSecret` |
+| Go | `CreatePolicyWebview` | `GetSystemAppearance` | `WriteClipboard` | `GetSecret` |
+| Rust | `create_policy_webview` | `get_system_appearance` | `write_clipboard` | `get_secret` |
+
+| Host | Check output | Configure downloads | Read power | Handle tray clicks |
+| --- | --- | --- | --- | --- |
+| Zig and Odin | `webviewOutputCapabilities` | `configureWebviewDownloads` | `getPowerState` | `setTrayClickHandler` |
+| Go | `WebviewOutputCapabilities` | `ConfigureWebviewDownloads` | `GetPowerState` | `SetTrayClickHandler` |
+| Rust | `webview_output_capabilities` | `configure_webview_downloads` | `get_power_state` | `set_tray_click_handler` |
+
+Release returned secret bytes with `freeSecret` in Zig and Odin. In Go,
+`clear` the returned slice. Rust's `SecretBytes` wipes its storage on drop.

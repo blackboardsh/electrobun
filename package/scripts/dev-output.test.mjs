@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { runCommand, runCommandWithSignalForwarding } from "./dev.ts";
 
@@ -72,6 +73,38 @@ test("a missing child executable remains a normal start failure with capture ena
 		assert.equal(error.cause.code, "ENOENT");
 		return true;
 	});
+});
+
+test("overlapping Windows checks terminate their own child and grandchild if logging fails", {
+	skip: process.platform !== "win32", timeout: 20_000,
+}, async () => {
+	let ready = "";
+	await assert.rejects(runCommandWithSignalForwarding(command(`
+		const { spawn } = require("node:child_process");
+		const worker = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"],
+			{ stdio: "ignore", windowsHide: true });
+		worker.once("spawn", () => console.log(JSON.stringify([process.pid, worker.pid])));
+	`), {
+		stopWindowsTree: true,
+		onOutput(stream, chunk) {
+			if (stream === "stdout") ready += chunk.toString();
+			if (ready.includes("\n")) throw new Error("fixture output failure");
+		},
+	}), /Could not record output/);
+	const pids = JSON.parse(ready);
+	assert.equal(pids.length, 2);
+	for (const pid of pids) {
+		assert.ok(Number.isSafeInteger(pid) && pid > 0);
+		for (let attempt = 0; attempt < 40; attempt++) {
+			try { process.kill(pid, 0); }
+			catch (error) {
+				assert.equal(error.code, "ESRCH");
+				break;
+			}
+			await delay(50);
+		}
+		assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+	}
 });
 
 test("child and Kitchen grandchild omit inherited selectors while preserving explicit focused selections", { timeout: 20_000 }, async () => {

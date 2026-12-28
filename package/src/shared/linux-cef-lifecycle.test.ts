@@ -51,26 +51,26 @@ describe("Linux CEF view lifecycle", () => {
 		);
 
 		expect(destructor).toContain("client->DetachOwnerCallbacks()");
+		expect(destructor).toContain("osr_input_.reset()");
 		expect(destructor).toContain("browser->GetHost()->CloseBrowser(false)");
 		expect(remove).toContain("client->DetachOwnerCallbacks()");
+		expect(remove).toContain("osr_input_.reset()");
 		expect(remove).not.toContain("OperationGuard guard;");
 		expect(remove).toContain("if (isRemoved) return");
 		expect(remove).toContain("CloseBrowser(true)");
 		expect(remove).toContain("removeForParentDestruction()");
 	});
 
-	test("closes a browser created after its owner was removed", () => {
+	test("defers close if shutdown, owner removal or a retired asset grant wins creation", () => {
 		const afterCreated = source.slice(
 			source.indexOf("void OnAfterCreated"),
 			source.indexOf("void OnBeforeClose"),
 		);
 
-		expect(afterCreated).toContain(
-			"if (g_shuttingDown.load() || owner_detached_.load())",
+		expect(afterCreated).toMatch(
+			/if\s*\(g_shuttingDown\.load\(\)\s*\|\|\s*owner_detached_\.load\(\)\s*\|\|\s*!browserAssets\.publish\(browser->GetIdentifier\(\), assetOwner\)\)\s*\{\s*electrobun::deferCreatedBrowserClose\(browser\);\s*return;\s*\}/,
 		);
-		expect(afterCreated).toContain(
-			"browser->GetHost()->CloseBrowser(g_shuttingDown.load())",
-		);
+		expect(afterCreated).not.toContain("->CloseBrowser(");
 	});
 
 	test("runs CEF's supported message loop and drains browsers before shutdown", () => {
@@ -189,25 +189,37 @@ describe("Linux CEF view lifecycle", () => {
 	});
 
 	test("forwards OSR input from the shared X11 loop without per-view polling", () => {
-		const osrSetupStart = source.indexOf(
-			"if (this->parentTransparent && x11win && x11win->transparent)",
-		);
-		const osrSetup = source.slice(
-			osrSetupStart,
-			source.indexOf("SetBrowserCloseCallback", osrSetupStart),
-		);
+		const created = source.indexOf("client->SetBrowserCreatedCallback(");
+		const closed = source.indexOf("client->SetBrowserCloseCallback(", created);
+		expect(created).toBeGreaterThan(-1);
+		expect(closed).toBeGreaterThan(created);
+		const osrSetup = source.slice(created, closed).replace(/\s+/g, " ");
 		const x11LoopStart = source.indexOf("gboolean process_x11_events");
 		const x11Loop = source.slice(
 			x11LoopStart,
 			source.indexOf("void runCEFEventLoop()", x11LoopStart),
 		);
 
-		expect(osrSetup).toContain("registerOSRClientForWindow");
-		expect(osrSetup.includes("g_timeout_add_full")).toBe(false);
-		expect(osrSetup.includes("g_idle_add_full")).toBe(false);
+		// The view owns the target. The asynchronous creation callback must
+		// not keep the parent connection alive or capture its raw window.
+		expect(osrSetup).toContain(
+			"[this, connection = std::weak_ptr<X11Connection>(x11win->connection)]",
+		);
+		expect(osrSetup).toContain(
+			"if (this->parentTransparent) { if (auto parent = connection.lock()) { " +
+				"osr_input_ = parent->osr.attach(client);",
+		);
+		expect(source.slice(closed)).toMatch(
+			/SetBrowserCloseCallback\([^}]*osr_input_\.reset\(\)/,
+		);
+		expect(osrSetup).not.toMatch(/g_(?:timeout|idle)_add(?:_full)?\s*\(/);
 		expect(osrSetup.includes("processX11EventsForOSR")).toBe(false);
 		expect(source.includes("osr_timeout_source_id_")).toBe(false);
 		expect(source.includes("osr_idle_source_id_")).toBe(false);
-		expect(x11Loop).toContain("forwardX11EventToOSRClient");
+		expect(source).toMatch(/x11win->events\.attach\(display,\s*process_x11_events,/);
+		expect(x11Loop).toContain("forwardX11EventToOSRClient(event, *x11win)");
+		expect(source).toMatch(
+			/forwardX11EventToOSRClient\([^{]+\{\s*auto target = parent\.connection->osr\.current\(\)/,
+		);
 	});
 });

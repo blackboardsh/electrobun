@@ -27,9 +27,31 @@ static bool presentBitmap(void *window, void *, unsigned w, unsigned h, const vo
     return ok;
 }
 
-// One buffer per view. The presenter owns the complete, current RGBA surface.
-// GDI needs tightly packed scanlines, so copy narrow rectangles into bounded
-// scratch space. Wide or oversized updates can use full rows directly.
+// GDI's generic BI_BITFIELDS conversion is costly on large RGBA updates.
+// Pack damage directly into native BGRA scanlines. Both buffers can be
+// unaligned and the source belongs to the retained raster.
+static void packBgra(unsigned char *out, const unsigned char *in, unsigned pixels) {
+#ifdef __clang__
+    // Zig compiles this host with -Os, which leaves a scalar loop unvectorized.
+    using Block = unsigned char __attribute__((vector_size(16)));
+    while (pixels >= 4) {
+        Block b;
+        memcpy(&b, in, sizeof(b));
+        b = __builtin_shufflevector(b, b, 2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+        memcpy(out, &b, sizeof(b));
+        in += 16;
+        out += 16;
+        pixels -= 4;
+    }
+#endif
+    for (; pixels; --pixels, in += 4, out += 4) {
+        out[0] = in[2];
+        out[1] = in[1];
+        out[2] = in[0];
+        out[3] = in[3];
+    }
+}
+
 struct ComponentGdiBitmap {
     unsigned width, height;
     unsigned char *scratch;
@@ -62,7 +84,9 @@ struct ComponentGdiBitmap {
         }
         if (!total) {
             // A partial failure cannot leave the other tiles stale.
-            if (!writeBitmap(dc, 0, 0, w, h, pixels)) return 0;
+            const uint32_t full[] = {0, 0, w, h};
+            // Preserve the allocation-free path on scratch or GDI failure.
+            if (!submitTile(dc, w, h, pixels, full) && !writeBitmap(dc, 0, 0, w, h, pixels)) return 0;
             total = size_t(w) * h * 4;
         }
         width = w;
@@ -72,33 +96,38 @@ struct ComponentGdiBitmap {
 
     size_t submitTile(HDC dc, unsigned w, unsigned h, const unsigned char *pixels,
                       const uint32_t dirty[4]) {
-        if (dirty[0] < w && dirty[1] < h && dirty[2] && dirty[3]) {
-            unsigned x = dirty[0], y = dirty[1];
-            unsigned dx = dirty[2] < w - x ? dirty[2] : w - x;
-            unsigned dy = dirty[3] < h - y ? dirty[3] : h - y;
-            const auto *source = pixels + size_t(y) * w * 4;
-            const size_t bytes = size_t(dx) * dy * 4;
-            if (dx < w && bytes <= 1024 * 1024) {
-                if (bytes > capacity) {
-                    const size_t size = (bytes + 65535) & ~size_t(65535);
-                    if (auto *p = static_cast<unsigned char *>(realloc(scratch, size))) {
-                        scratch = p;
-                        capacity = size;
-                    }
-                }
-                if (bytes <= capacity) {
-                    for (unsigned row = 0; row < dy; ++row)
-                        memcpy(scratch + row * dx * 4, source + (row * w + x) * 4, dx * 4);
-                    source = scratch;
-                }
-            }
-            if (source != scratch) {
-                x = 0;
-                dx = w;
-            }
-            if (writeBitmap(dc, x, y, dx, dy, source)) return size_t(dx) * dy * 4;
+        const unsigned x = dirty[0], y = dirty[1];
+        if (x >= w || y >= h || !dirty[2] || !dirty[3]) return 0;
+        const unsigned dx = dirty[2] < w - x ? dirty[2] : w - x;
+        const unsigned dy = dirty[3] < h - y ? dirty[3] : h - y;
+        const size_t stride = size_t(dx) * 4, bytes = stride * dy;
+        // Even the widest valid surface fits four rows. Cap per-view memory
+        // independently of frame size and reuse the buffer between updates.
+        constexpr size_t limit = 256 * 1024;
+        const size_t needed = bytes < limit ? bytes : limit;
+        if (needed > capacity) {
+            const size_t size = (needed + 65535) & ~size_t(65535);
+            auto *p = static_cast<unsigned char *>(realloc(scratch, size));
+            if (!p) return 0;
+            scratch = p;
+            capacity = size;
         }
-        return 0;
+        const unsigned rows = unsigned(capacity / stride);
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = dx;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        for (unsigned top = 0; top < dy; top += rows) {
+            const unsigned n = rows < dy - top ? rows : dy - top;
+            for (unsigned row = 0; row < n; ++row)
+                packBgra(scratch + row * stride, pixels + (size_t(y + top + row) * w + x) * 4, dx);
+            info.bmiHeader.biHeight = -LONG(n);
+            if (SetDIBitsToDevice(dc, x, y + top, dx, n, 0, 0, 0, n, scratch, &info, DIB_RGB_COLORS) <= 0)
+                return 0;
+        }
+        return bytes;
     }
 };
 #else

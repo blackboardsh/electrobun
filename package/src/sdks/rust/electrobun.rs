@@ -4,7 +4,7 @@ use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const INSTALL_ROOT_NAME_ENVIRONMENT_VARIABLE: &str = "ELECTROBUN_INSTALL_ROOT_NAME";
@@ -148,6 +148,11 @@ pub type WebviewPostMessageHandler = extern "C" fn(u32, *const c_char);
 pub type StatusItemHandler = extern "C" fn(u32, *const c_char);
 pub type GlobalShortcutHandler = extern "C" fn(*const c_char);
 pub type QuitRequestedHandler = extern "C" fn();
+/// Only schedule a drain on the application loop. This callback can run
+/// synchronously during registration or on a Core producer thread. Never
+/// block, unwind, stop the launcher or drop the last Core reference here.
+pub type LaunchWakeHandler = extern "C" fn();
+
 pub type URLOpenHandler = extern "C" fn(*const c_char);
 pub type AppReopenHandler = extern "C" fn();
 
@@ -205,6 +210,167 @@ impl AppInfo {
     pub fn is_packaged(&self) -> bool {
         matches!(self.channel.as_str(), "stable" | "canary")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceRole {
+    /// This process owns the profile until Core shutdown.
+    Primary,
+    /// The existing process accepted this launch. The caller decides when to exit.
+    Forwarded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopError {
+    Unavailable,
+    Denied,
+    Cancelled,
+    Failed,
+    InvalidArgument,
+    InvalidHandle,
+    BufferTooSmall(usize),
+    WouldBlock,
+    Closed,
+    InvalidResponse,
+    UnknownStatus(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginItemState {
+    Disabled,
+    Enabled,
+    RequiresApproval,
+    NotFound,
+}
+
+impl LoginItemState {
+    fn decode(value: u32) -> Result<Self, DesktopError> {
+        match value {
+            0 => Ok(Self::Disabled),
+            1 => Ok(Self::Enabled),
+            2 => Ok(Self::RequiresApproval),
+            3 => Ok(Self::NotFound),
+            _ => Err(DesktopError::InvalidResponse),
+        }
+    }
+}
+
+/// Setting a login item can be denied pending explicit OS approval.
+/// Other failures carry no reliable state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginItemError {
+    pub status: DesktopError,
+    pub state: Option<LoginItemState>,
+}
+
+impl From<DesktopError> for LoginItemError {
+    fn from(status: DesktopError) -> Self {
+        Self {
+            status,
+            state: None,
+        }
+    }
+}
+
+impl std::fmt::Display for LoginItemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "login item update failed ({:?}, {:?})",
+            self.status, self.state
+        )
+    }
+}
+
+impl std::error::Error for LoginItemError {}
+
+/// Launch operations use the same status codes as the other desktop APIs.
+pub use DesktopError as LaunchError;
+
+impl std::fmt::Display for DesktopError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "desktop operation failed ({self:?})")
+    }
+}
+
+impl std::error::Error for DesktopError {}
+
+fn desktop_status(status: u32, required: u32) -> Result<(), DesktopError> {
+    use DesktopError::*;
+    Err(match status {
+        0 => return Ok(()),
+        1 => Unavailable,
+        2 => Denied,
+        3 => Cancelled,
+        4 => Failed,
+        5 => InvalidArgument,
+        6 => InvalidHandle,
+        7 => BufferTooSmall(required as usize),
+        8 => WouldBlock,
+        9 => Closed,
+        other => UnknownStatus(other),
+    })
+}
+
+type SetLaunchWakeFn = unsafe extern "C" fn(Option<LaunchWakeHandler>) -> u32;
+type ReleaseInstanceFn = unsafe extern "C" fn() -> u32;
+
+#[derive(Default)]
+struct LaunchState {
+    unregister: Option<SetLaunchWakeFn>,
+    release: Option<ReleaseInstanceFn>,
+}
+
+fn instance_request(
+    app: &AppInfo,
+    profile: Option<&str>,
+    argv: &[&str],
+    cwd: Option<&str>,
+) -> Result<String, LaunchError> {
+    let fields = [
+        app.identifier.as_str(),
+        app.channel.as_str(),
+        profile.unwrap_or_default(),
+    ];
+    if app.identifier.is_empty()
+        || fields.iter().any(|s| s.len() > 4096 || s.contains('\0'))
+        || argv.len() > 4096
+    {
+        return Err(LaunchError::InvalidArgument);
+    }
+    let mut remaining: usize = 256 * 1024;
+    for text in argv.iter().copied().chain(cwd) {
+        if text.len() > remaining || text.contains('\0') {
+            return Err(LaunchError::InvalidArgument);
+        }
+        remaining -= text.len();
+    }
+    let mut json = format!(
+        r#"{{"identifier":{},"channel":{}"#,
+        json_string_literal(&app.identifier),
+        json_string_literal(&app.channel)
+    );
+    if let Some(profile) = profile {
+        json.push_str(r#","profile":"#);
+        json.push_str(&json_string_literal(profile));
+    }
+    json.push_str(r#","argv":["#);
+    for (i, arg) in argv.iter().enumerate() {
+        if i != 0 {
+            json.push(',');
+        }
+        json.push_str(&json_string_literal(arg));
+    }
+    json.push(']');
+    if let Some(cwd) = cwd {
+        json.push_str(r#","cwd":"#);
+        json.push_str(&json_string_literal(cwd));
+    }
+    json.push('}');
+    if json.len() > (1 << 20) {
+        return Err(LaunchError::InvalidArgument);
+    }
+    Ok(json)
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +485,911 @@ impl<'a> WindowOptions<'a> {
     }
 }
 
+/// Permanent dispatcher on the event producer's thread. Only enqueue the
+/// webview ID. Never block, unwind, or drop the final Core reference here.
+pub type WebviewLifecycleWakeHandler = extern "C" fn(u32);
+type SetLifecycleWakeFn = unsafe extern "C" fn(Option<WebviewLifecycleWakeHandler>) -> u32;
+type ReadWebviewJsonFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewLifecyclePhase {
+    Started,
+    Redirected,
+    Committed,
+    Finished,
+    Failed,
+    Blocked,
+    /// Remove the view and recreate it with a fresh ID.
+    RendererGone,
+    Cancelled,
+    Destroyed,
+}
+
+/// Authoritative native main-document event, independent of page messages.
+/// A gap in a view's sequence means older events were dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebviewLifecycleEvent {
+    pub webview_id: u32,
+    pub sequence: u64,
+    pub navigation_id: u64,
+    pub document_epoch: u64,
+    pub phase: WebviewLifecyclePhase,
+    pub url: String,
+    /// HTTP status on finish or native failure code when available, otherwise zero.
+    pub code: i32,
+    pub reason: String,
+}
+
+impl WebviewLifecycleEvent {
+    fn decode(view_id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        use WebviewLifecyclePhase::*;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(json).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let string = |key| insights_decode_string(get(key)?).ok_or(InvalidResponse);
+        let webview_id = get("webviewId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let sequence = get("sequence")?
+            .parse::<u64>()
+            .map_err(|_| InvalidResponse)?;
+        let phase = match string("phase")?.as_str() {
+            "started" => Started,
+            "redirected" => Redirected,
+            "committed" => Committed,
+            "finished" => Finished,
+            "failed" => Failed,
+            "blocked" => Blocked,
+            "renderer-gone" => RendererGone,
+            "cancelled" => Cancelled,
+            "destroyed" => Destroyed,
+            _ => return Err(InvalidResponse),
+        };
+        let navigation_id = get("navigationId")?.parse().map_err(|_| InvalidResponse)?;
+        if webview_id == 0
+            || webview_id != view_id
+            || sequence == 0
+            || (navigation_id == 0) != matches!(phase, RendererGone | Destroyed)
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(Self {
+            webview_id,
+            sequence,
+            navigation_id,
+            document_epoch: get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?,
+            phase,
+            url: string("url")?,
+            code: get("code")?.parse().map_err(|_| InvalidResponse)?,
+            reason: string("reason")?,
+        })
+    }
+}
+
+/// Latest native main-document activity, independent of the event backlog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebviewLifecycleState {
+    pub webview_id: u32,
+    pub sequence: u64,
+    /// Zero when there is no active navigation.
+    pub navigation_id: u64,
+    pub document_epoch: u64,
+    pub loading: bool,
+    pub renderer_gone: bool,
+    /// Last observed commit, possibly before the active navigation. Excludes
+    /// same-document changes and can be empty if no URL was observed.
+    pub committed_url: String,
+}
+
+impl WebviewLifecycleState {
+    fn decode(view_id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(json).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let state = Self {
+            webview_id: get("webviewId")?.parse().map_err(|_| InvalidResponse)?,
+            sequence: get("sequence")?.parse().map_err(|_| InvalidResponse)?,
+            navigation_id: get("navigationId")?.parse().map_err(|_| InvalidResponse)?,
+            document_epoch: get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?,
+            loading: get("loading")?.parse().map_err(|_| InvalidResponse)?,
+            renderer_gone: get("rendererGone")?.parse().map_err(|_| InvalidResponse)?,
+            committed_url: insights_decode_string(get("committedURL")?).ok_or(InvalidResponse)?,
+        };
+        if state.webview_id == 0
+            || state.webview_id != view_id
+            || state.sequence == 0
+            || state.loading != (state.navigation_id != 0)
+            || (state.loading && state.renderer_gone)
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(state)
+    }
+}
+
+fn read_webview_json<T>(
+    read: ReadWebviewJsonFn,
+    webview_id: u32,
+    limit: usize,
+    decode: impl FnOnce(&[u8]) -> Result<T, DesktopError>,
+) -> Result<T, DesktopError> {
+    use DesktopError::*;
+    // No heap allocation for an empty drain. If the queue overflows,
+    // the next entry can grow between calls, so retry once at the cap.
+    let mut small = [0u8; 2048];
+    let mut large;
+    let mut buf: &mut [u8] = &mut small;
+    loop {
+        let mut len = 0;
+        let status = unsafe { read(webview_id, buf.as_mut_ptr(), buf.len() as u32, &mut len) };
+        match desktop_status(status, len) {
+            Err(BufferTooSmall(n)) if n > buf.len() && n <= limit => {
+                large = vec![0; limit];
+                buf = &mut large;
+            }
+            Ok(()) if len > 0 && len as usize <= buf.len() => {
+                return decode(&buf[..len as usize]);
+            }
+            Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Permanent dispatcher. Only schedule a drain by view ID, even when called
+/// inline. Never block, unwind, remove the view or access UI from this callback.
+pub type WebviewRequestWakeHandler = extern "C" fn(u32);
+type ReplyWebviewRequestFn = unsafe extern "C" fn(u32, u64, bool, *const c_char) -> u32;
+const MAX_SAFE_JSON_ID: u64 = (1 << 53) - 1;
+
+/// Allow the verified document to request normal browser/OS consent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewGrant {
+    Camera,
+    Microphone,
+    Geolocation,
+}
+
+/// Exact native main-frame policy. Core validates the canonical lowercase
+/// HTTPS or views:// origin, method names and unique grants before installation.
+pub struct WebviewPolicy<'a> {
+    pub origin: &'a str,
+    pub methods: &'a [&'a str],
+    pub grants: &'a [WebviewGrant],
+}
+
+impl WebviewPolicy<'_> {
+    fn encode(&self) -> Result<CString, DesktopError> {
+        use DesktopError::InvalidArgument;
+        if self.origin.len() > 280
+            || self.origin.contains('\0')
+            || self.methods.len() > 64
+            || self.grants.len() > 3
+            || (self.methods.is_empty() && self.grants.is_empty())
+        {
+            return Err(InvalidArgument);
+        }
+        let mut json = format!(
+            r#"{{"origin":{},"methods":["#,
+            json_string_literal(self.origin)
+        );
+        for (i, name) in self.methods.iter().enumerate() {
+            if !(1..=64).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            {
+                return Err(InvalidArgument);
+            }
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&json_string_literal(name));
+        }
+        json.push_str(r#"],"grants":["#);
+        for (i, grant) in self.grants.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(match grant {
+                WebviewGrant::Camera => r#""camera""#,
+                WebviewGrant::Microphone => r#""microphone""#,
+                WebviewGrant::Geolocation => r#""geolocation""#,
+            });
+        }
+        json.push_str("]}");
+        CString::new(json).map_err(|_| InvalidArgument)
+    }
+}
+
+/// An authenticated request envelope. The params remain untrusted: validate
+/// their schema and application-level authorization before taking any action.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WebviewRequest {
+    pub webview_id: u32,
+    pub request_id: u64,
+    /// Independent of the lifecycle event counter.
+    pub document_epoch: u64,
+    pub origin: String,
+    pub method: String,
+    pub params_json: String,
+}
+
+impl WebviewRequest {
+    fn decode(id: u32, policy: &WebviewPolicy<'_>, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        // The request envelope adds one level around up to 64 levels of params.
+        let fields = json_object_fields_with_depth(json, 65).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let view = get("webviewId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let request_id = get("requestId")?.parse().map_err(|_| InvalidResponse)?;
+        let document_epoch = get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?;
+        let origin = insights_decode_string(get("origin")?).ok_or(InvalidResponse)?;
+        let method = insights_decode_string(get("method")?).ok_or(InvalidResponse)?;
+        let params = get("params")?;
+        if view != id
+            || !(1..=MAX_SAFE_JSON_ID).contains(&request_id)
+            || !(1..=MAX_SAFE_JSON_ID).contains(&document_epoch)
+            || origin != policy.origin
+            || !policy.methods.contains(&method.as_str())
+            || params.len() > 32768
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(Self {
+            webview_id: id,
+            request_id,
+            document_epoch,
+            origin,
+            method,
+            params_json: params.to_owned(),
+        })
+    }
+}
+
+/// Dropping this handle removes the view and detaches its dispatcher.
+/// Keep it alive while the view is in use and recreate it on renderer loss.
+#[must_use = "dropping this handle removes the policy WebView"]
+pub struct PolicyWebview<'a> {
+    view: GuardedWebview<'a>,
+    policy: WebviewPolicy<'a>,
+    read: ReadWebviewJsonFn,
+    reply: ReplyWebviewRequestFn,
+}
+
+impl Core {
+    /// Create an empty sandboxed view, install the strict native policy, then
+    /// load options.url. Supply the existing comma-separated 32-byte secret
+    /// required by the creation ABI. No legacy preload or message callbacks.
+    /// Unsupported backends return Unavailable without any bridge fallback.
+    pub fn create_policy_webview<'a>(
+        &'a self,
+        options: WebviewOptions<'_>,
+        policy: WebviewPolicy<'a>,
+        wake: Option<WebviewRequestWakeHandler>,
+    ) -> Result<PolicyWebview<'a>, DesktopError> {
+        use DesktopError::*;
+        validate_guarded_options(&options)?;
+        if !policy.methods.is_empty() && wake.is_none() {
+            return Err(InvalidArgument);
+        }
+        let json = policy.encode()?;
+        let configure: unsafe extern "C" fn(
+            u32,
+            *const c_char,
+            Option<WebviewRequestWakeHandler>,
+        ) -> u32 = self.desktop_symbol("electrobunConfigureWebviewPolicy")?;
+        let read = self.desktop_symbol("electrobunReadWebviewRequest")?;
+        let reply = self.desktop_symbol("electrobunReplyWebviewRequest")?;
+        let view = self.open_guarded_webview(options, |id| {
+            desktop_status(unsafe { configure(id, json.as_ptr(), wake) }, 0)
+        })?;
+        Ok(PolicyWebview {
+            view,
+            policy,
+            read,
+            reply,
+        })
+    }
+}
+
+impl PolicyWebview<'_> {
+    pub fn id(&self) -> u32 {
+        self.view.id
+    }
+
+    /// Use one reader. Drain after creation and each wake until WouldBlock.
+    pub fn read_request(&self) -> Result<WebviewRequest, DesktopError> {
+        read_webview_json(self.read, self.view.id, 65536, |bytes| {
+            WebviewRequest::decode(self.view.id, &self.policy, bytes)
+        })
+    }
+
+    /// Reply once with one complete JSON value. Navigation or destruction
+    /// invalidates outstanding IDs. Never retry through a legacy transport.
+    pub fn reply(
+        &self,
+        request_id: u64,
+        success: bool,
+        result_json: &str,
+    ) -> Result<(), DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) || result_json.len() > 32768 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let start = insights_skip_space(result_json, 0);
+        let end =
+            insights_json_value_end(result_json, start, 64).ok_or(DesktopError::InvalidArgument)?;
+        if insights_skip_space(result_json, end) != result_json.len() {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let result = CString::new(result_json).map_err(|_| DesktopError::InvalidArgument)?;
+        desktop_status(
+            unsafe { (self.reply)(self.view.id, request_id, success, result.as_ptr()) },
+            0,
+        )
+    }
+}
+
+fn validate_guarded_options(options: &WebviewOptions<'_>) -> Result<(), DesktopError> {
+    let callbacks = &options.callbacks;
+    if !options.sandbox
+        || !options.preload.is_empty()
+        || options.allowed_protocols.app_data
+        || options.host_webview_id != 0
+        || options.url.is_empty()
+        || options.url.contains('\0')
+        || options.secret_key.is_empty()
+        || callbacks.event.is_some()
+        || callbacks.event_bridge.is_some()
+        || callbacks.host_bridge.is_some()
+        || callbacks.bun_bridge.is_some()
+        || callbacks.internal_bridge.is_some()
+    {
+        return Err(DesktopError::InvalidArgument);
+    }
+    Ok(())
+}
+
+struct GuardedWebview<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Core {
+    fn open_guarded_webview(
+        &self,
+        mut options: WebviewOptions<'_>,
+        install: impl FnOnce(u32) -> Result<(), DesktopError>,
+    ) -> Result<GuardedWebview<'_>, DesktopError> {
+        let target = mem::replace(&mut options.url, "");
+        let id = self
+            .create_webview(options)
+            .map_err(|_| DesktopError::Failed)?;
+        let view = GuardedWebview { core: self, id };
+        install(id)?;
+        self.load_url_in_webview(id, target)
+            .map_err(|_| DesktopError::Failed)?;
+        Ok(view)
+    }
+}
+
+impl Drop for GuardedWebview<'_> {
+    fn drop(&mut self) {
+        let _ = self.core.remove_webview(self.id);
+    }
+}
+
+/// Permanent producer-thread dispatcher. Only enqueue the WebView ID.
+/// Never block, unwind, or access a view directly in this callback.
+pub type WebviewResourceWakeHandler = extern "C" fn(u32);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WebviewResourceEvent {
+    /// Decoded relative resource name, never a filesystem authorization.
+    Request {
+        request_id: u64,
+        path: String,
+        range: String,
+    },
+    Writable {
+        request_id: u64,
+    },
+    Cancelled {
+        request_id: u64,
+    },
+}
+
+impl WebviewResourceEvent {
+    fn decode(bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let source = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(source).ok_or(InvalidResponse)?;
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, v)| (name == key).then_some(*v))
+                .ok_or(InvalidResponse)
+        };
+        let string = |key| insights_decode_string(field(key)?).ok_or(InvalidResponse);
+        let request_id = field("requestId")?
+            .parse::<u64>()
+            .map_err(|_| InvalidResponse)?;
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) {
+            return Err(InvalidResponse);
+        }
+        match string("kind")?.as_str() {
+            "request" => {
+                let path = string("path")?;
+                if path.len() > 4096
+                    || path.contains(['\0', '\\'])
+                    || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+                {
+                    return Err(InvalidResponse);
+                }
+                let range = string("range")?;
+                if range.len() > 64 || !range.is_ascii() || range.contains('\0') {
+                    return Err(InvalidResponse);
+                }
+                Ok(Self::Request {
+                    request_id,
+                    path,
+                    range,
+                })
+            }
+            "writable" => Ok(Self::Writable { request_id }),
+            "cancelled" => Ok(Self::Cancelled { request_id }),
+            _ => Err(InvalidResponse),
+        }
+    }
+}
+
+/// Host-owned streams for one verified local document origin. Dropping this
+/// handle removes the view, releases pending work and detaches the callback.
+#[must_use = "dropping the handle removes the resource WebView"]
+pub struct ResourceWebview<'a> {
+    view: GuardedWebview<'a>,
+    read: ReadWebviewJsonFn,
+    begin: unsafe extern "C" fn(u32, u64, u32, *const c_char, u64, *mut u64, *mut u64) -> u32,
+    write: unsafe extern "C" fn(u32, u64, *const u8, u32) -> u32,
+    cancel: unsafe extern "C" fn(u32, u64) -> u32,
+}
+
+impl Core {
+    /// Install a trusted host route at `views://host/__electrobun_resource/`
+    /// before loading a bundled document from the same exact origin. Provide
+    /// the standard 32-byte secret in options. Only the first committed local
+    /// document can serve requests. After a reload or renderer loss recreate
+    /// the view. No guest bridge or fallback on unsupported engines.
+    pub fn create_resource_webview(
+        &self,
+        options: WebviewOptions<'_>,
+        origin: &str,
+        wake: WebviewResourceWakeHandler,
+    ) -> Result<ResourceWebview<'_>, DesktopError> {
+        validate_guarded_options(&options)?;
+        let host = origin
+            .strip_prefix("views://")
+            .ok_or(DesktopError::InvalidArgument)?;
+        if !options.allowed_protocols.views
+            || !valid_host_labels(host)
+            || !options
+                .url
+                .strip_prefix(origin)
+                .is_some_and(|rest| rest.starts_with('/') && !reserved_resource_route(rest))
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let origin = CString::new(origin).map_err(|_| DesktopError::InvalidArgument)?;
+        let install: unsafe extern "C" fn(u32, *const c_char, WebviewResourceWakeHandler) -> u32 =
+            self.desktop_symbol("electrobunInstallWebviewResources")?;
+        let read = self.desktop_symbol("electrobunReadWebviewResourceEvent")?;
+        let begin = self.desktop_symbol("electrobunBeginWebviewResourceResponse")?;
+        let write = self.desktop_symbol("electrobunWriteWebviewResource")?;
+        let cancel = self.desktop_symbol("electrobunCancelWebviewResource")?;
+        let view = self.open_guarded_webview(options, |id| {
+            desktop_status(unsafe { install(id, origin.as_ptr(), wake) }, 0)
+        })?;
+        Ok(ResourceWebview {
+            view,
+            read,
+            begin,
+            write,
+            cancel,
+        })
+    }
+}
+
+impl ResourceWebview<'_> {
+    pub fn id(&self) -> u32 {
+        self.view.id
+    }
+
+    /// Drain after creation and on every wake until WouldBlock.
+    pub fn read_event(&self) -> Result<WebviewResourceEvent, DesktopError> {
+        read_webview_json(self.read, self.id(), 32768, WebviewResourceEvent::decode)
+    }
+
+    /// Begin once. Core interprets the range and returns exactly the byte
+    /// interval to send. An empty interval is complete without writing.
+    pub fn begin_response(
+        &self,
+        request_id: u64,
+        status: u32,
+        mime: &str,
+        total: u64,
+    ) -> Result<std::ops::Range<u64>, DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id)
+            || total > MAX_SAFE_JSON_ID
+            || !matches!(status,200|400..=415|417..=599)
+            || mime.len() > 127
+            || !mime
+                .split_once('/')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+            || !mime.bytes().all(|b| b.is_ascii_graphic() && b != b';')
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let mime = CString::new(mime).map_err(|_| DesktopError::InvalidArgument)?;
+        let (mut offset, mut len) = (u64::MAX, u64::MAX);
+        desktop_status(
+            unsafe {
+                (self.begin)(
+                    self.id(),
+                    request_id,
+                    status,
+                    mime.as_ptr(),
+                    total,
+                    &mut offset,
+                    &mut len,
+                )
+            },
+            0,
+        )?;
+        if offset > total || len > total - offset {
+            let _ = self.cancel(request_id);
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(offset..offset + len)
+    }
+
+    /// Write a whole chunk. On WouldBlock retain the same bytes and retry
+    /// only after Writable. Cancel the request if the source fails.
+    pub fn write(&self, request_id: u64, bytes: &[u8]) -> Result<(), DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) || !(1..=65536).contains(&bytes.len()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        desktop_status(
+            unsafe { (self.write)(self.id(), request_id, bytes.as_ptr(), bytes.len() as u32) },
+            0,
+        )
+    }
+
+    pub fn cancel(&self, request_id: u64) -> Result<(), DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        desktop_status(unsafe { (self.cancel)(self.id(), request_id) }, 0)
+    }
+}
+
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
+fn reserved_resource_route(path: &str) -> bool {
+    const ROUTE: &[u8] = b"__electrobun_resource";
+    if path.starts_with("/__electrobun_resource/") {
+        return true;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut decoded = Vec::new();
+    let mut depth = 0usize;
+    let mut reserved = false;
+    for raw in path.split(['/', '\\']) {
+        let mut part = raw.as_bytes();
+        if raw.contains('%') {
+            decoded.clear();
+            let mut chunks = raw.split('%');
+            decoded.extend_from_slice(chunks.next().unwrap_or_default().as_bytes());
+            for chunk in chunks {
+                let Some(hex) = chunk.get(..2) else {
+                    return false;
+                };
+                let Ok(byte) = u8::from_str_radix(hex, 16) else {
+                    return false;
+                };
+                decoded.push(byte);
+                decoded.extend_from_slice(&chunk.as_bytes()[2..]);
+            }
+            part = &decoded;
+        }
+        match part {
+            b"" if depth == 0 => continue,
+            b"." => continue,
+            b".." => depth = depth.saturating_sub(1),
+            _ => {
+                if depth == 0 {
+                    reserved = if cfg!(any(windows, target_os = "macos")) {
+                        while matches!(part.last(), Some(b' ' | b'.')) {
+                            part = &part[..part.len() - 1];
+                        }
+                        part.eq_ignore_ascii_case(ROUTE)
+                    } else {
+                        part == ROUTE
+                    };
+                }
+                depth += 1;
+            }
+        }
+    }
+    depth != 0 && reserved
+}
+
+fn valid_host_labels(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+impl NetworkMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Options => "OPTIONS",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum NetworkAction<'a> {
+    Observe,
+    Block,
+    /// Replace X-Electrobun-Client with a non-secret tag over HTTPS only.
+    SetClient(&'a str),
+    /// Replace X-Electrobun-Channel with a non-secret tag over HTTPS only.
+    SetChannel(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkRule<'a> {
+    /// Exact lowercase HTTP(S) origin, without credentials, path or default port.
+    pub origin: &'a str,
+    /// None matches all methods.
+    pub method: Option<NetworkMethod>,
+    pub action: NetworkAction<'a>,
+}
+
+#[derive(Default)]
+pub struct SessionNetwork<'a> {
+    /// Explicit http://host:port only. Platform-mandated bypasses may apply.
+    pub proxy: Option<&'a str>,
+    /// First match wins. No cookies, query data or request headers are observed.
+    pub rules: &'a [NetworkRule<'a>],
+}
+
+fn network_partition(partition: &str) -> Result<CString, DesktopError> {
+    let name = partition.strip_prefix("persist:").unwrap_or(partition);
+    if !(1..=48).contains(&name.len())
+        || matches!(name, "default" | "system" | "private")
+        || !name.as_bytes()[0].is_ascii_lowercase()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(DesktopError::InvalidArgument);
+    }
+    CString::new(partition).map_err(|_| DesktopError::InvalidArgument)
+}
+
+// Bound the request before serialization. Core owns final canonicalization,
+// platform support checks and the immutable partition reservation.
+fn network_url(url: &str, proxy: bool) -> bool {
+    let (authority, default_port) = if let Some(host) = url.strip_prefix("http://") {
+        (host, 80)
+    } else if let Some(host) = url.strip_prefix("https://").filter(|_| !proxy) {
+        (host, 443)
+    } else {
+        return false;
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if !valid_host_labels(host) {
+        return false;
+    }
+    match port {
+        None => !proxy,
+        Some(port) => {
+            !port.starts_with('0')
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port
+                    .parse::<u16>()
+                    .is_ok_and(|p| proxy || p != default_port)
+        }
+    }
+}
+
+impl SessionNetwork<'_> {
+    fn encode(&self) -> Result<CString, DesktopError> {
+        use DesktopError::InvalidArgument;
+        use NetworkAction::*;
+        if self.rules.len() > 64 || (self.proxy.is_none() && self.rules.is_empty()) {
+            return Err(InvalidArgument);
+        }
+        let mut json = String::from("{");
+        if let Some(proxy) = self.proxy {
+            if !network_url(proxy, true) {
+                return Err(InvalidArgument);
+            }
+            json.push_str(r#""proxy":"#);
+            json.push_str(&json_string_literal(proxy));
+            if !self.rules.is_empty() {
+                json.push(',');
+            }
+        }
+        if !self.rules.is_empty() {
+            json.push_str(r#""rules":["#);
+            for (index, rule) in self.rules.iter().enumerate() {
+                if !network_url(rule.origin, false) {
+                    return Err(InvalidArgument);
+                }
+                if index != 0 {
+                    json.push(',');
+                }
+                json.push_str(r#"{"origin":"#);
+                json.push_str(&json_string_literal(rule.origin));
+                if let Some(method) = rule.method {
+                    json.push_str(r#","method":"#);
+                    json.push_str(&json_string_literal(method.as_str()));
+                }
+                match rule.action {
+                    Observe => json.push_str(r#","action":"observe""#),
+                    Block => json.push_str(r#","action":"block""#),
+                    SetClient(value) | SetChannel(value) => {
+                        if !rule.origin.starts_with("https://")
+                            || !(1..=64).contains(&value.len())
+                            || !value.bytes().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')
+                            })
+                        {
+                            return Err(InvalidArgument);
+                        }
+                        let name = if matches!(rule.action, SetClient(_)) {
+                            "X-Electrobun-Client"
+                        } else {
+                            "X-Electrobun-Channel"
+                        };
+                        json.push_str(r#","action":"setHeader","name":"#);
+                        json.push_str(&json_string_literal(name));
+                        json.push_str(r#","value":"#);
+                        json.push_str(&json_string_literal(value));
+                    }
+                }
+                json.push('}');
+            }
+            json.push(']');
+        }
+        json.push('}');
+        if json.len() > 32768 {
+            return Err(InvalidArgument);
+        }
+        CString::new(json).map_err(|_| InvalidArgument)
+    }
+}
+
+fn network_matches(bytes: &[u8]) -> Option<Vec<Option<u64>>> {
+    let json = std::str::from_utf8(bytes).ok()?;
+    let entries = insights_json_field(json, "matches")?
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .trim();
+    let mut counts = Vec::new();
+    if !entries.is_empty() {
+        for entry in entries.split(',') {
+            if counts.len() == 64 {
+                return None;
+            }
+            counts.push(match entry.trim() {
+                "null" => None,
+                value => Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n <= MAX_SAFE_JSON_ID)?,
+                ),
+            });
+        }
+    }
+    Some(counts)
+}
+
+type ReadNetworkFn = unsafe extern "C" fn(*const c_char, *mut u8, u32, *mut u32) -> u32;
+
+impl Core {
+    /// Configure a named native profile once before its first session or
+    /// WebView use. A successful policy lasts until process exit. Never
+    /// proceed with an unconfigured profile when installation fails.
+    pub fn configure_session_network(
+        &self,
+        partition: &str,
+        options: SessionNetwork<'_>,
+    ) -> Result<(), DesktopError> {
+        let partition = network_partition(partition)?;
+        let json = options.encode()?;
+        let set: unsafe extern "C" fn(*const c_char, *const c_char) -> u32 =
+            self.desktop_symbol("electrobunConfigureSessionNetwork")?;
+        let _: ReadNetworkFn = self.desktop_symbol("electrobunReadSessionNetwork")?;
+        desktop_status(unsafe { set(partition.as_ptr(), json.as_ptr()) }, 0)
+    }
+
+    /// Cumulative counts in rule order. None means the engine cannot report
+    /// this rule's count. Reading never exposes individual requests.
+    pub fn read_session_network(&self, partition: &str) -> Result<Vec<Option<u64>>, DesktopError> {
+        let partition = network_partition(partition)?;
+        let read: ReadNetworkFn = self.desktop_symbol("electrobunReadSessionNetwork")?;
+        let mut bytes = [0u8; 2048];
+        let mut len = 0;
+        let status = unsafe {
+            read(
+                partition.as_ptr(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                &mut len,
+            )
+        };
+        match desktop_status(status, len) {
+            Ok(()) => bytes
+                .get(..len as usize)
+                .and_then(network_matches)
+                .ok_or(DesktopError::InvalidResponse),
+            Err(DesktopError::BufferTooSmall(_)) => Err(DesktopError::InvalidResponse),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WebviewCallbacks {
     pub decide_navigation: Option<DecideNavigationHandler>,
@@ -407,6 +1478,231 @@ impl WGPUViewOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TrayButton {
+    Unknown,
+    Left,
+    Right,
+    Middle,
+}
+
+/// Owned copy of the detailed activation. Alt includes Option and Meta includes Command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct TrayClick {
+    pub button: TrayButton,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl TrayClick {
+    fn decode(json: &str) -> Option<Self> {
+        let fields = insights_json_object_fields(json)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, val)| (name == key).then_some(*val))?
+                .parse::<u32>()
+                .ok()
+        };
+        let button = match get("button")? {
+            0 => TrayButton::Unknown,
+            1 => TrayButton::Left,
+            2 => TrayButton::Right,
+            3 => TrayButton::Middle,
+            _ => return None,
+        };
+        let flags = get("modifiers")?;
+        Some(Self {
+            button,
+            shift: flags & 1 != 0,
+            control: flags & 2 != 0,
+            alt: flags & 4 != 0,
+            meta: flags & 8 != 0,
+        })
+    }
+}
+
+/// Called before an automatic menu opens. May run on a native thread.
+/// Enqueue the owned event; never block or unwind in the callback.
+pub type TrayClickHandler = extern "C" fn(u32, TrayClick);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TrayMenuTrigger {
+    PlatformDefault = 0,
+    Left = 1,
+    Right = 2,
+    LeftOrRight = 3,
+    Manual = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrayMenuPosition {
+    Tray,
+    Cursor,
+    Logical { x: f64, y: f64 },
+}
+
+extern "C" fn tray_click_callback(id: u32, json: *const c_char) {
+    if json.is_null() {
+        return;
+    }
+    let handler = TRAY_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|tray| tray.id == id)
+        .and_then(|tray| tray.click);
+    if let Some(handler) = handler {
+        // The native JSON is borrowed only until this callback returns.
+        if let Some(click) = unsafe { CStr::from_ptr(json) }
+            .to_str()
+            .ok()
+            .and_then(TrayClick::decode)
+        {
+            handler(id, click);
+        }
+    }
+}
+
+fn tray_rect(read: impl FnOnce(*mut f64) -> u32) -> Result<Rect, DesktopError> {
+    let mut out = [f64::NAN; 4];
+    desktop_status(read(out.as_mut_ptr()), 0)?;
+    let [x, y, w, h] = out;
+    if !out.iter().all(|n| n.is_finite())
+        || w <= 0.0
+        || h <= 0.0
+        || !(x + w).is_finite()
+        || !(y + h).is_finite()
+    {
+        return Err(DesktopError::InvalidResponse);
+    }
+    Ok(Rect::new(x, y, w, h))
+}
+
+impl Core {
+    /// Serialize tray mutations on the owner thread. Empty text clears the tooltip.
+    pub fn set_tray_tooltip(&self, id: u32, text: &str) -> Result<(), DesktopError> {
+        if text.len() > 4096 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let text = CString::new(text).map_err(|_| DesktopError::InvalidArgument)?;
+        let set: unsafe extern "C" fn(u32, *const c_char) -> u32 =
+            self.desktop_symbol("electrobunSetTrayTooltip")?;
+        desktop_status(unsafe { set(id, text.as_ptr()) }, 0)
+    }
+
+    /// Add detailed clicks without changing the original tray action handler.
+    /// Serialize on the owner thread. Pass None to detach. Failed replacements
+    /// keep the prior handler. An in-flight click may complete after removal.
+    pub fn set_tray_click_handler(
+        &self,
+        id: u32,
+        handler: Option<TrayClickHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, Option<StatusItemHandler>) -> u32 =
+            self.desktop_symbol("electrobunSetTrayClickHandler")?;
+        let owned = |tray: &&mut TrayRegistration| tray.owner == self.tray_owner && tray.id == id;
+        {
+            let mut trays = TRAY_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+            let tray = trays
+                .iter_mut()
+                .find(owned)
+                .ok_or(DesktopError::InvalidHandle)?;
+            if tray.updating_click {
+                return Err(DesktopError::WouldBlock);
+            }
+            tray.updating_click = true;
+        }
+        let result = desktop_status(
+            unsafe {
+                set(
+                    id,
+                    handler.map(|_| tray_click_callback as StatusItemHandler),
+                )
+            },
+            0,
+        );
+        let mut trays = TRAY_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+        let tray = trays
+            .iter_mut()
+            .find(owned)
+            .ok_or(DesktopError::InvalidHandle)?;
+        tray.updating_click = false;
+        if result.is_ok() {
+            tray.click = handler;
+        }
+        result
+    }
+
+    pub fn set_tray_menu_trigger(
+        &self,
+        id: u32,
+        trigger: TrayMenuTrigger,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, u32) -> u32 =
+            self.desktop_symbol("electrobunSetTrayMenuTrigger")?;
+        desktop_status(unsafe { set(id, trigger as u32) }, 0)
+    }
+
+    /// Display the cached menu. Menu actions can remove the tray during this call.
+    pub fn popup_tray_menu(&self, id: u32, position: TrayMenuPosition) -> Result<(), DesktopError> {
+        let (mode, x, y) = match position {
+            TrayMenuPosition::Tray => (0, 0., 0.),
+            TrayMenuPosition::Cursor => (1, 0., 0.),
+            TrayMenuPosition::Logical { x, y } if x.is_finite() && y.is_finite() => (2, x, y),
+            _ => return Err(DesktopError::InvalidArgument),
+        };
+        let popup: unsafe extern "C" fn(u32, u32, f64, f64) -> u32 =
+            self.desktop_symbol("electrobunPopupTrayMenu")?;
+        desktop_status(unsafe { popup(id, mode, x, y) }, 0)
+    }
+
+    /// Atomically replace the menu items. Create the tray with an action
+    /// handler for menu actions. A rejected update preserves the prior menu.
+    pub fn update_tray_menu_json(&self, id: u32, menu: &str) -> Result<(), DesktopError> {
+        if menu.len() > 1 << 20 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let json = CString::new(menu).map_err(|_| DesktopError::InvalidArgument)?;
+        let set: unsafe extern "C" fn(u32, *const c_char) -> u32 =
+            self.desktop_symbol("electrobunUpdateTrayMenu")?;
+        desktop_status(unsafe { set(id, json.as_ptr()) }, 0)
+    }
+
+    /// Current visible tray rectangle in global top-left logical coordinates.
+    /// Never substitute legacy coordinates if this query is unavailable.
+    pub fn get_visible_tray_bounds(&self, id: u32) -> Result<Rect, DesktopError> {
+        let get: unsafe extern "C" fn(u32, *mut f64) -> u32 =
+            self.desktop_symbol("electrobunGetTrayBounds")?;
+        tray_rect(|out| unsafe { get(id, out) })
+    }
+
+    /// Logical popup placement clamped to the tray monitor's work area.
+    pub fn get_tray_popup_bounds(
+        &self,
+        id: u32,
+        width: f64,
+        height: f64,
+        gap: f64,
+    ) -> Result<Rect, DesktopError> {
+        if ![width, height, gap].iter().all(|n| n.is_finite())
+            || width <= 0.
+            || height <= 0.
+            || gap < 0.
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let get: unsafe extern "C" fn(u32, f64, f64, f64, *mut f64) -> u32 =
+            self.desktop_symbol("electrobunGetTrayPopupBounds")?;
+        tray_rect(|out| unsafe { get(id, width, height, gap, out) })
+    }
+}
+
 pub struct TrayOptions<'a> {
     pub title: &'a str,
     pub image: &'a str,
@@ -421,6 +1717,17 @@ pub struct NotificationOptions<'a> {
     pub subtitle: &'a str,
     pub silent: bool,
 }
+
+/// Wrapper support, independent of OS notification permission or Focus settings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NotificationCapabilities {
+    pub click_events: bool,
+    pub foreground_presentation: bool,
+}
+
+/// The first argument is 0. The JSON belongs to Core and is valid only until
+/// the callback returns. Copy it before deferring work. Do not unwind across FFI.
+pub type NotificationHandler = extern "C" fn(u32, *const c_char);
 
 pub struct MessageBoxOptions<'a> {
     pub box_type: &'a str,
@@ -440,6 +1747,1534 @@ pub struct OpenFileDialogOptions<'a> {
     pub allows_multiple_selection: bool,
 }
 
+/// Status only. The host never receives store diagnostics, keys or values
+/// through this error. Unavailable also covers missing packaged app identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretError {
+    Unavailable,
+    Denied,
+    Cancelled,
+    Failed,
+    InvalidArgument,
+    WouldBlock,
+    NotFound,
+    Locked,
+}
+
+impl std::fmt::Display for SecretError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "secret store operation failed ({self:?})")
+    }
+}
+
+impl std::error::Error for SecretError {}
+
+const SECRET_LIMIT: usize = 2048;
+
+fn wipe_secret(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: each pointer denotes one live, exclusively borrowed byte.
+        // Volatile writes survive dead-store elimination before deallocation.
+        unsafe { ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Caller-owned binary secret. Borrow with AsRef and drop promptly to wipe.
+/// Avoid copying the data. Any further copies must be wiped by their owner.
+/// Intentionally does not implement Debug, Display or Clone.
+pub struct SecretBytes(Box<[u8]>);
+
+impl AsRef<[u8]> for SecretBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        wipe_secret(&mut self.0)
+    }
+}
+
+struct SecretScratch([u8; SECRET_LIMIT]);
+
+impl Drop for SecretScratch {
+    fn drop(&mut self) {
+        wipe_secret(&mut self.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum SecretOp {
+    Get = 1,
+    Set = 2,
+    Delete = 3,
+}
+
+impl Core {
+    /// Trusted host, background workers only. Fetch one binary value from
+    /// the OS store scoped to this packaged application and channel.
+    /// Keep [SecretBytes] private and drop promptly. No fallback storage.
+    pub fn get_secret(&self, key: &str) -> Result<SecretBytes, SecretError> {
+        let mut scratch = SecretScratch([0; SECRET_LIMIT]);
+        let used = self.secret_call(SecretOp::Get, key, &mut scratch.0)?;
+        Ok(SecretBytes(Box::from(&scratch.0[..used])))
+    }
+
+    /// Trusted host, background workers only. Store 1..=2048 binary bytes.
+    /// The caller retains ownership and should wipe its input after use.
+    pub fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        if !(1..=SECRET_LIMIT).contains(&value.len()) {
+            return Err(SecretError::InvalidArgument);
+        }
+        // Rust permits key and value to alias. Core requires disjoint buffers.
+        let mut scratch = SecretScratch([0; SECRET_LIMIT]);
+        let bytes = &mut scratch.0[..value.len()];
+        bytes.copy_from_slice(value);
+        self.secret_call(SecretOp::Set, key, bytes).map(|_| ())
+    }
+
+    /// Trusted host, background workers only. Missing keys return NotFound.
+    pub fn delete_secret(&self, key: &str) -> Result<(), SecretError> {
+        self.secret_call(SecretOp::Delete, key, &mut []).map(|_| ())
+    }
+
+    fn secret_call(&self, op: SecretOp, key: &str, bytes: &mut [u8]) -> Result<usize, SecretError> {
+        use SecretError::*;
+        if !(1..=256).contains(&key.len()) || key.contains('\0') {
+            return Err(InvalidArgument);
+        }
+        let call: unsafe extern "C" fn(u32, *const u8, u32, *mut u8, u32, *mut u32) -> u32 = self
+            ._lib
+            .symbol("electrobunSecret")
+            .map_err(|_| Unavailable)?;
+        let mut used = 0;
+        let data = if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        };
+        let status = unsafe {
+            call(
+                op as u32,
+                key.as_ptr(),
+                key.len() as u32,
+                data,
+                bytes.len() as u32,
+                &mut used,
+            )
+        };
+        match status {
+            0 => match op {
+                SecretOp::Get if (1..=SECRET_LIMIT as u32).contains(&used) => Ok(used as usize),
+                SecretOp::Set | SecretOp::Delete if used == 0 => Ok(0),
+                _ => Err(Failed),
+            },
+            1 => Err(Unavailable),
+            2 => Err(Denied),
+            3 => Err(Cancelled),
+            5 => Err(InvalidArgument),
+            8 => Err(WouldBlock),
+            10 => Err(NotFound),
+            11 => Err(Locked),
+            _ => Err(Failed),
+        }
+    }
+}
+
+/// Image dimensions in physical pixels. Scale is in thousandths (1000 = 1x).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+}
+
+fn image_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return None;
+    }
+    let pixels = width as usize * height as usize;
+    (pixels <= 16_777_216).then_some(pixels * 4)
+}
+
+impl ImageInfo {
+    fn rgba_len(self) -> Option<usize> {
+        image_rgba_len(self.width, self.height).filter(|_| (1..=16000).contains(&self.scale))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// Top-down tightly packed straight-alpha RGBA8.
+    Rgba,
+    Png,
+    /// Quality 1..=100. Transparent pixels are composited on white.
+    Jpeg {
+        quality: u8,
+    },
+}
+
+const IMAGE_ENCODED_LIMIT: usize = 32 << 20;
+type ReleaseImageFn = unsafe extern "C" fn(u32) -> u32;
+
+type ImageBytesSink = unsafe extern "C" fn(*mut c_void, *const u8, u32) -> u32;
+type ImageCopyToFn = unsafe extern "C" fn(u32, u32, u32, *mut c_void, ImageBytesSink) -> u32;
+
+enum EncodedImageSink {
+    Empty,
+    Complete(Vec<u8>),
+    Failed,
+}
+
+unsafe extern "C" fn collect_encoded_image(context: *mut c_void, data: *const u8, len: u32) -> u32 {
+    // SAFETY: Core invokes the sink synchronously on this thread, borrowing
+    // the stack context and the immutable byte slice only for this call.
+    let Some(sink) = (unsafe { context.cast::<EncodedImageSink>().as_mut() }) else {
+        return 4;
+    };
+    let len = len as usize;
+    if !matches!(sink, EncodedImageSink::Empty)
+        || data.is_null()
+        || !(1..=IMAGE_ENCODED_LIMIT).contains(&len)
+    {
+        *sink = EncodedImageSink::Failed;
+        return 4;
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len).is_err() {
+        *sink = EncodedImageSink::Failed;
+        return 4;
+    }
+    bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    *sink = EncodedImageSink::Complete(bytes);
+    0
+}
+
+/// Immutable host-owned pixels. Serialize calls and run expensive operations
+/// on a worker. Handles stay private and cannot outlive their originating Core.
+#[must_use = "dropping the image releases its handle"]
+pub struct NativeImage<'core> {
+    core: &'core Core,
+    id: u32,
+    release: ReleaseImageFn,
+}
+
+impl Core {
+    fn new_image(
+        &self,
+        create: impl FnOnce(*mut u32) -> u32,
+    ) -> Result<NativeImage<'_>, DesktopError> {
+        let release = self.desktop_symbol("electrobunImageRelease")?;
+        let mut id = 0;
+        desktop_status(create(&mut id), 0)?;
+        if id == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(NativeImage {
+            core: self,
+            id,
+            release,
+        })
+    }
+
+    /// Create immutable pixels from top-down RGBA8, without row padding
+    /// or premultiplication. The input is borrowed only during the call.
+    pub fn create_image_rgba(
+        &self,
+        rgba: &[u8],
+        info: ImageInfo,
+    ) -> Result<NativeImage<'_>, DesktopError> {
+        if info.rgba_len() != Some(rgba.len()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let create: unsafe extern "C" fn(*const u8, u32, u32, u32, u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunImageCreate")?;
+        self.new_image(|out| unsafe {
+            create(
+                rgba.as_ptr(),
+                rgba.len() as u32,
+                info.width,
+                info.height,
+                info.scale,
+                out,
+            )
+        })
+    }
+
+    /// Decode PNG or JPEG bytes. max_edge=0 keeps the full image, otherwise
+    /// fit within the edge limit preserving aspect ratio, without enlargement.
+    pub fn decode_image(
+        &self,
+        encoded: &[u8],
+        max_edge: u32,
+        scale: u32,
+    ) -> Result<NativeImage<'_>, DesktopError> {
+        if !(1..=IMAGE_ENCODED_LIMIT).contains(&encoded.len())
+            || max_edge > 8192
+            || !(1..=16000).contains(&scale)
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let decode: unsafe extern "C" fn(*const u8, u32, u32, u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunImageDecode")?;
+        self.new_image(|out| unsafe {
+            decode(encoded.as_ptr(), encoded.len() as u32, max_edge, scale, out)
+        })
+    }
+}
+
+impl<'core> NativeImage<'core> {
+    pub fn info(&self) -> Result<ImageInfo, DesktopError> {
+        let get: unsafe extern "C" fn(u32, *mut u32) -> u32 =
+            self.core.desktop_symbol("electrobunImageInfo")?;
+        let mut out = [0; 3];
+        desktop_status(unsafe { get(self.id, out.as_mut_ptr()) }, 0)?;
+        let [width, height, scale] = out;
+        let info = ImageInfo {
+            width,
+            height,
+            scale,
+        };
+        info.rgba_len().ok_or(DesktopError::InvalidResponse)?;
+        Ok(info)
+    }
+
+    fn transform(
+        &self,
+        op: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<NativeImage<'core>, DesktopError> {
+        let transform: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, *mut u32) -> u32 =
+            self.core.desktop_symbol("electrobunImageTransform")?;
+        self.core
+            .new_image(|out| unsafe { transform(self.id, op, x, y, w, h, out) })
+    }
+
+    /// Resize to exact physical dimensions while preserving scale.
+    pub fn resize(&self, width: u32, height: u32) -> Result<NativeImage<'core>, DesktopError> {
+        if image_rgba_len(width, height).is_none() {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.transform(1, 0, 0, width, height)
+    }
+
+    /// Crop within the source image in physical pixel coordinates.
+    pub fn crop(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<NativeImage<'core>, DesktopError> {
+        if image_rgba_len(width, height).is_none() || x > 8192 - width || y > 8192 - height {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.transform(2, x, y, width, height)
+    }
+
+    /// Resample to the new scale while preserving logical size.
+    pub fn scale_variant(&self, scale: u32) -> Result<NativeImage<'core>, DesktopError> {
+        if !(1..=16000).contains(&scale) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.transform(3, 0, 0, scale, 0)
+    }
+
+    /// Copy into a caller-owned buffer. PNG and JPEG use a single encode
+    /// when supported. Older cores retain bounded probe-and-copy retries.
+    pub fn copy(&self, format: ImageFormat) -> Result<Vec<u8>, DesktopError> {
+        use DesktopError::*;
+        let (kind, quality, limit) = match format {
+            ImageFormat::Rgba => (1, 0, self.info()?.rgba_len().ok_or(InvalidResponse)?),
+            ImageFormat::Png => (2, 0, IMAGE_ENCODED_LIMIT),
+            ImageFormat::Jpeg {
+                quality: quality @ 1..=100,
+            } => (3, quality as u32, IMAGE_ENCODED_LIMIT),
+            _ => return Err(InvalidArgument),
+        };
+        let copy_to = if format == ImageFormat::Rgba {
+            None
+        } else {
+            self.core
+                .desktop_symbol::<ImageCopyToFn>("electrobunImageCopyTo")
+                .ok()
+        };
+        let bytes = if let Some(copy_to) = copy_to {
+            let mut sink = EncodedImageSink::Empty;
+            let context = ptr::addr_of_mut!(sink).cast::<c_void>();
+            // A codec may fail after emission. Never return tentative bytes
+            // or start a second encode when the one-pass call reports an error.
+            desktop_status(
+                unsafe { copy_to(self.id, kind, quality, context, collect_encoded_image) },
+                0,
+            )?;
+            let EncodedImageSink::Complete(bytes) = sink else {
+                return Err(InvalidResponse);
+            };
+            bytes
+        } else {
+            let copy: unsafe extern "C" fn(u32, u32, u32, *mut u8, u32, *mut u32) -> u32 =
+                self.core.desktop_symbol("electrobunImageCopy")?;
+            read_bounded_bytes(0, limit, |dst, cap, used| unsafe {
+                copy(self.id, kind, quality, dst, cap, used)
+            })?
+        };
+        let valid = match format {
+            ImageFormat::Rgba => bytes.len() == limit,
+            ImageFormat::Png => bytes.starts_with(PNG_SIGNATURE),
+            ImageFormat::Jpeg { .. } => bytes.starts_with(&[0xff, 0xd8]),
+        };
+        if !valid {
+            return Err(InvalidResponse);
+        }
+        Ok(bytes)
+    }
+
+    /// A successful tray update retains the image after this handle is dropped.
+    pub fn set_tray_image(&self, tray_id: u32) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, u32) -> u32 =
+            self.core.desktop_symbol("electrobunSetTrayNativeImage")?;
+        desktop_status(unsafe { set(tray_id, self.id) }, 0)
+    }
+
+    /// Publish PNG to the host clipboard. For multiple formats, use
+    /// [Self::copy] with [ImageFormat::Png] and [Core::write_clipboard].
+    pub fn write_clipboard(&self) -> Result<(), DesktopError> {
+        let write: unsafe extern "C" fn(u32) -> u32 =
+            self.core.desktop_symbol("electrobunWriteClipboardImage")?;
+        desktop_status(unsafe { write(self.id) }, 0)
+    }
+
+    /// Explicit release reports status. Drop releases automatically otherwise.
+    pub fn release(mut self) -> Result<(), DesktopError> {
+        let id = mem::take(&mut self.id);
+        desktop_status(unsafe { (self.release)(id) }, 0)
+    }
+}
+
+impl Drop for NativeImage<'_> {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            unsafe { (self.release)(self.id) };
+        }
+    }
+}
+
+/// One atomic clipboard publication by a trusted host. None omits the
+/// format. HTML requires an explicit plain-text fallback (which may be empty).
+#[derive(Clone, Copy, Default)]
+pub struct ClipboardWrite<'a> {
+    pub text: Option<&'a str>,
+    pub html: Option<&'a str>,
+    pub png: Option<&'a [u8]>,
+    pub files: Option<&'a [&'a str]>,
+}
+
+/// Each read requests exactly one format. Files are never read implicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ClipboardFormat {
+    Text = 1,
+    Html = 2,
+    Png = 4,
+    Files = 8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClipboardData {
+    Text(String),
+    Html(String),
+    Png(Vec<u8>),
+    Files(Vec<PathBuf>),
+}
+
+const CLIPBOARD_TEXT_LIMIT: usize = 4 << 20;
+const CLIPBOARD_PNG_LIMIT: usize = 32 << 20;
+
+// These are path strings, not URLs or a CSV list. Bound the decoded data
+// independently of the size of the escaped JSON envelope.
+fn clipboard_paths(json: &str) -> Option<Vec<PathBuf>> {
+    let mut offset = insights_skip_space(json, 0);
+    if json.as_bytes().get(offset) != Some(&b'[') {
+        return None;
+    }
+    let mut files = Vec::new();
+    let mut remaining: usize = 1 << 20;
+    loop {
+        if files.len() == 64 {
+            return None;
+        }
+        let (path, end) = decoded_json_string(json, insights_skip_space(json, offset + 1))?;
+        if path.len() > FILE_PATH_LIMIT
+            || path.contains('\0')
+            || !std::path::Path::new(&path).is_absolute()
+        {
+            return None;
+        }
+        remaining = remaining.checked_sub(path.len())?;
+        files.push(PathBuf::from(path));
+        offset = insights_skip_space(json, end);
+        match json.as_bytes().get(offset)? {
+            b',' => {}
+            b']' if insights_skip_space(json, offset + 1) == json.len() => return Some(files),
+            _ => return None,
+        }
+    }
+}
+
+fn clipboard_string(value: Option<&str>) -> Result<Option<CString>, DesktopError> {
+    value
+        .map(|s| {
+            if s.len() > CLIPBOARD_TEXT_LIMIT {
+                return Err(DesktopError::InvalidArgument);
+            }
+            CString::new(s).map_err(|_| DesktopError::InvalidArgument)
+        })
+        .transpose()
+}
+
+impl Core {
+    /// Trusted hosts only. Publish all requested formats together or report
+    /// the native error. Never clear first or fall back to sequential writes.
+    /// Core checks PNG structure and dimensions before native publication.
+    pub fn write_clipboard(&self, data: ClipboardWrite<'_>) -> Result<(), DesktopError> {
+        use DesktopError::InvalidArgument;
+        if data.text.is_none()
+            && (data.html.is_some() || (data.png.is_none() && data.files.is_none()))
+        {
+            return Err(InvalidArgument);
+        }
+        let (png, len) = match data.png {
+            Some(png) if png.len() <= CLIPBOARD_PNG_LIMIT && png.starts_with(PNG_SIGNATURE) => {
+                (png.as_ptr(), png.len() as u32)
+            }
+            Some(_) => return Err(InvalidArgument),
+            None => (ptr::null(), 0),
+        };
+        let text = clipboard_string(data.text)?;
+        let html = clipboard_string(data.html)?;
+        let files = data
+            .files
+            .map(absolute_file_strings)
+            .transpose()?
+            .unwrap_or_default();
+        let paths: Vec<_> = files.iter().map(|p| p.as_ptr()).collect();
+        let write: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const u8,
+            u32,
+            *const *const c_char,
+            u32,
+        ) -> u32 = self.desktop_symbol("electrobunWriteClipboard")?;
+        desktop_status(
+            unsafe {
+                write(
+                    text.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    html.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    png,
+                    len,
+                    if paths.is_empty() {
+                        ptr::null()
+                    } else {
+                        paths.as_ptr()
+                    },
+                    paths.len() as u32,
+                )
+            },
+            0,
+        )
+    }
+
+    /// Trusted hosts only. Missing formats return Unavailable. Clipboard data
+    /// is untrusted. Do not forward it or grant path access to a guest.
+    pub fn read_clipboard(&self, format: ClipboardFormat) -> Result<ClipboardData, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let read = self.desktop_symbol("electrobunReadClipboard")?;
+        let limit = match format {
+            ClipboardFormat::Text | ClipboardFormat::Html => CLIPBOARD_TEXT_LIMIT,
+            ClipboardFormat::Png => CLIPBOARD_PNG_LIMIT,
+            ClipboardFormat::Files => 6 << 20,
+        };
+        let bytes = read_bounded_snapshot(read, format as u32, limit)?;
+        let text = |bytes: Vec<u8>| {
+            if bytes.contains(&0) {
+                return Err(InvalidResponse);
+            }
+            String::from_utf8(bytes).map_err(|_| InvalidResponse)
+        };
+        Ok(match format {
+            ClipboardFormat::Text => ClipboardData::Text(text(bytes)?),
+            ClipboardFormat::Html => ClipboardData::Html(text(bytes)?),
+            ClipboardFormat::Files => {
+                ClipboardData::Files(clipboard_paths(&text(bytes)?).ok_or(InvalidResponse)?)
+            }
+            ClipboardFormat::Png if bytes.starts_with(PNG_SIGNATURE) => ClipboardData::Png(bytes),
+            ClipboardFormat::Png => return Err(InvalidResponse),
+        })
+    }
+}
+
+fn absolute_file_strings(paths: &[&str]) -> Result<Vec<CString>, DesktopError> {
+    use DesktopError::InvalidArgument;
+    if !(1..=64).contains(&paths.len()) {
+        return Err(InvalidArgument);
+    }
+    let mut remaining = 1 << 20;
+    let mut strings = Vec::with_capacity(paths.len());
+    for &path in paths {
+        if path.len() > FILE_PATH_LIMIT
+            || path.len() > remaining
+            || !std::path::Path::new(path).is_absolute()
+        {
+            return Err(InvalidArgument);
+        }
+        remaining -= path.len();
+        strings.push(CString::new(path).map_err(|_| InvalidArgument)?);
+    }
+    Ok(strings)
+}
+
+fn read_bounded_snapshot(
+    copy: CopySnapshotFn,
+    selector: u32,
+    limit: usize,
+) -> Result<Vec<u8>, DesktopError> {
+    read_bounded_bytes(4096, limit, |dst, cap, len| unsafe {
+        copy(selector, dst, cap, len)
+    })
+}
+
+fn read_bounded_bytes(
+    initial: usize,
+    limit: usize,
+    mut copy: impl FnMut(*mut u8, u32, &mut u32) -> u32,
+) -> Result<Vec<u8>, DesktopError> {
+    let mut bytes = vec![0; initial.min(limit)];
+    for attempt in 0..4 {
+        let mut len = 0;
+        let dst = if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        };
+        let status = copy(dst, bytes.len() as u32, &mut len);
+        match desktop_status(status, len) {
+            Ok(()) if len as usize <= bytes.len() => {
+                bytes.truncate(len as usize);
+                // A large selection can be replaced with a tiny item mid-read.
+                if bytes.capacity() > 4096 && bytes.len() < bytes.capacity() / 2 {
+                    bytes.shrink_to_fit();
+                }
+                return Ok(bytes);
+            }
+            Err(DesktopError::BufferTooSmall(n)) if n > bytes.len() && n <= limit => {
+                if attempt == 3 {
+                    break;
+                }
+                bytes
+                    .try_reserve_exact(n - bytes.len())
+                    .map_err(|_| DesktopError::Failed)?;
+                bytes.resize(n, 0);
+            }
+            Ok(()) | Err(DesktopError::BufferTooSmall(_)) => {
+                return Err(DesktopError::InvalidResponse)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(DesktopError::WouldBlock)
+}
+
+/// Suggested defaults for the native Save As sheet. Extensions are hints
+/// such as `&["txt", "tar.gz"]`, without leading dots. Empty fields use OS defaults.
+#[derive(Clone, Copy, Default)]
+pub struct SaveAsOptions<'a> {
+    pub starting_folder: &'a str,
+    pub filename: &'a str,
+    pub extensions: &'a [&'a str],
+}
+
+/// A permanent dispatcher, called at most once on any thread, possibly before
+/// [Core::save_as] returns. Only enqueue the token, without blocking or
+/// unwinding. Match it to a live [SaveAs] later. Window teardown may omit a
+/// wake, and an already queued token may no longer have a live request.
+pub type SaveAsWakeHandler = extern "C" fn(u64);
+
+const FILE_PATH_LIMIT: usize = 131072;
+type FileRequestActionFn = unsafe extern "C" fn(u32, u64) -> u32;
+
+/// Permanent dispatcher. Enqueue the view ID only. Never wait for user
+/// input, block, unwind, or access UI from this callback. It may run inline.
+pub type WebviewDownloadWakeHandler = extern "C" fn(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewDownloadPhase {
+    Requested,
+    Started,
+    Progress,
+    Completed,
+    Cancelled,
+    Failed,
+    Paused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WebviewDownloadEvent {
+    pub webview_id: u32,
+    pub download_id: u32,
+    pub phase: WebviewDownloadPhase,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub url: String,
+    /// Untrusted suggestion only. Never use as an approved destination.
+    pub filename: String,
+    /// Actual path on Started and Completed. No destination at Requested.
+    pub destination_path: Option<PathBuf>,
+    pub error_message: String,
+}
+
+const DOWNLOAD_PATH_LIMIT: usize = 16 << 10;
+
+impl WebviewDownloadEvent {
+    fn decode(id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        use WebviewDownloadPhase::*;
+        let source = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(source).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, val)| (name == key).then_some(*val))
+                .ok_or(InvalidResponse)
+        };
+        let string = |key| insights_decode_string(get(key)?).ok_or(InvalidResponse);
+        let boolean = |key| get(key)?.parse::<bool>().map_err(|_| InvalidResponse);
+        let number = |key| get(key)?.parse::<i64>().map_err(|_| InvalidResponse);
+        let view = get("webviewId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let download_id = get("downloadId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let phase = match string("phase")?.as_str() {
+            "requested" => Requested,
+            "started" => Started,
+            "progress" => Progress,
+            "completed" => Completed,
+            "cancelled" => Cancelled,
+            "failed" => Failed,
+            "paused" => Paused,
+            _ => return Err(InvalidResponse),
+        };
+        let path = string("destinationPath")?;
+        let destination_path = if path.is_empty() {
+            if matches!(phase, Started | Completed) {
+                return Err(InvalidResponse);
+            }
+            None
+        } else {
+            if phase == Requested
+                || path.len() > DOWNLOAD_PATH_LIMIT
+                || path.contains('\0')
+                || !std::path::Path::new(&path).is_absolute()
+            {
+                return Err(InvalidResponse);
+            }
+            Some(PathBuf::from(path))
+        };
+        let received = number("receivedBytes")?;
+        let total = number("totalBytes")?;
+        if view != id || download_id == 0 || received < 0 || total < -1 {
+            return Err(InvalidResponse);
+        }
+        Ok(Self {
+            webview_id: view,
+            download_id,
+            phase,
+            can_pause: boolean("canPause")?,
+            can_resume: boolean("canResume")?,
+            received_bytes: received as u64,
+            total_bytes: (total >= 0).then_some(total as u64),
+            url: string("url")?,
+            filename: string("filename")?,
+            destination_path,
+            error_message: string("errorMessage")?,
+        })
+    }
+}
+
+pub enum WebviewDownloadAction<'a> {
+    /// A host-approved absolute destination. Existing files are never silently replaced.
+    Accept(&'a str),
+    Cancel,
+    Pause,
+    Resume,
+}
+
+/// One consumer per WebView. Keep this handle while the view is live.
+/// Dropping it does not restore legacy downloads. Only view teardown
+/// detaches the permanent callback and cancels outstanding downloads.
+#[must_use = "retain the download consumer until view teardown"]
+pub struct WebviewDownloads<'core> {
+    _core: &'core Core,
+    view_id: u32,
+    read: ReadWebviewJsonFn,
+    control: unsafe extern "C" fn(u32, u32, u32, *const c_char) -> u32,
+}
+
+impl Core {
+    /// Trusted host only. Opt in once before any untrusted navigation.
+    /// If unavailable, remove the view instead of relying on legacy handling.
+    /// Remove configured views before unloading the host callback or Core.
+    pub fn configure_webview_downloads(
+        &self,
+        view_id: u32,
+        wake: WebviewDownloadWakeHandler,
+    ) -> Result<WebviewDownloads<'_>, DesktopError> {
+        if view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let configure: unsafe extern "C" fn(u32, WebviewDownloadWakeHandler) -> u32 =
+            self.desktop_symbol("electrobunConfigureWebviewDownloads")?;
+        let consumer = WebviewDownloads {
+            _core: self,
+            view_id,
+            read: self.desktop_symbol("electrobunReadWebviewDownload")?,
+            control: self.desktop_symbol("electrobunControlWebviewDownload")?,
+        };
+        desktop_status(unsafe { configure(view_id, wake) }, 0)?;
+        Ok(consumer)
+    }
+}
+
+impl WebviewDownloads<'_> {
+    /// Drain until WouldBlock after each wake. Progress may be coalesced.
+    /// Unanswered requests expire, so arrange asynchronous approval promptly.
+    pub fn read(&mut self) -> Result<WebviewDownloadEvent, DesktopError> {
+        read_webview_json(self.read, self.view_id, 256 << 10, |bytes| {
+            WebviewDownloadEvent::decode(self.view_id, bytes)
+        })
+    }
+
+    /// Controls may wake inline. Pause and resume depend on current capabilities.
+    pub fn control(
+        &self,
+        download_id: u32,
+        action: WebviewDownloadAction<'_>,
+    ) -> Result<(), DesktopError> {
+        use WebviewDownloadAction::*;
+        if download_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let (op, path) = match action {
+            Accept(path) if path.len() <= DOWNLOAD_PATH_LIMIT => (1, Some(host_destination(path)?)),
+            Accept(_) => return Err(DesktopError::InvalidArgument),
+            Cancel => (2, None),
+            Pause => (3, None),
+            Resume => (4, None),
+        };
+        desktop_status(
+            unsafe {
+                (self.control)(
+                    self.view_id,
+                    download_id,
+                    op,
+                    path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                )
+            },
+            0,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebviewOutputCapabilities {
+    pub print_dialog: bool,
+    pub pdf: bool,
+    pub png_snapshot: bool,
+    pub print_page_settings: bool,
+    pub pdf_page_settings: bool,
+    /// Print success only confirms that the UI was launched. Cancellation
+    /// cannot dismiss a dialog once the platform has opened it.
+    pub print_dialog_launch_only: bool,
+}
+
+/// All lengths are points (72 per inch). Swap width and height for landscape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSettings {
+    pub width: f64,
+    pub height: f64,
+    pub margin_top: f64,
+    pub margin_right: f64,
+    pub margin_bottom: f64,
+    pub margin_left: f64,
+}
+
+impl PageSettings {
+    fn encode(self) -> Result<CString, DesktopError> {
+        let Self {
+            width,
+            height,
+            margin_top,
+            margin_right,
+            margin_bottom,
+            margin_left,
+        } = self;
+        if !(36.0..=14400.0).contains(&width)
+            || !(36.0..=14400.0).contains(&height)
+            || [margin_top, margin_right, margin_bottom, margin_left]
+                .iter()
+                .any(|&n| !n.is_finite() || n < 0.0)
+            || width - margin_left - margin_right < 1.0
+            || height - margin_top - margin_bottom < 1.0
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        CString::new(format!(r#"{{"width":{width:?},"height":{height:?},"marginTop":{margin_top:?},"marginRight":{margin_right:?},"marginBottom":{margin_bottom:?},"marginLeft":{margin_left:?}}}"#)).map_err(|_| DesktopError::InvalidArgument)
+    }
+}
+
+/// User-initiated output only. None selects the renderer's page defaults.
+/// File destinations must be absolute and must not already exist.
+pub enum WebviewOutput<'a> {
+    PrintDialog {
+        settings: Option<PageSettings>,
+    },
+    Pdf {
+        path: &'a str,
+        settings: Option<PageSettings>,
+    },
+    /// Visible viewport, even when another window occludes it.
+    PngSnapshot {
+        path: &'a str,
+    },
+}
+
+/// Permanent, thread-safe dispatcher. Enqueue the token only. A wake can
+/// occur before start returns. Keep the callback alive through release.
+pub type WebviewOutputWakeHandler = extern "C" fn(u64);
+
+#[must_use = "keep the output request until terminal completion"]
+pub struct WebviewOutputRequest<'core> {
+    request: FileRequest<'core>,
+    read: FileRequestActionFn,
+}
+
+struct WebviewOutputLifecycle {
+    read: FileRequestActionFn,
+    cancel: FileRequestActionFn,
+    release: FileRequestActionFn,
+}
+
+struct GuardedWebviewOutput {
+    lifecycle: WebviewOutputLifecycle,
+    capture: unsafe extern "C" fn(u32, *mut u64) -> u32,
+    start: unsafe extern "C" fn(
+        u32,
+        u64,
+        u32,
+        *const c_char,
+        *const c_char,
+        Option<WebviewOutputWakeHandler>,
+        *mut u64,
+    ) -> u32,
+}
+
+fn output_destination(path: &str, extension: &str) -> Result<CString, DesktopError> {
+    if !path
+        .get(path.len().saturating_sub(extension.len())..)
+        .is_some_and(|s| s.eq_ignore_ascii_case(extension))
+    {
+        return Err(DesktopError::InvalidArgument);
+    }
+    host_destination(path)
+}
+
+fn host_destination(path: &str) -> Result<CString, DesktopError> {
+    if path.len() > FILE_PATH_LIMIT || !std::path::Path::new(path).is_absolute() {
+        return Err(DesktopError::InvalidArgument);
+    }
+    CString::new(path).map_err(|_| DesktopError::InvalidArgument)
+}
+
+impl Core {
+    /// Query support on this live WebView without initiating any output.
+    pub fn webview_output_capabilities(
+        &self,
+        view_id: u32,
+    ) -> Result<WebviewOutputCapabilities, DesktopError> {
+        let query: unsafe extern "C" fn(u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunWebviewOutputCapabilities")?;
+        let mut flags = 0;
+        desktop_status(unsafe { query(view_id, &mut flags) }, 0)?;
+        Ok(WebviewOutputCapabilities {
+            print_dialog: flags & 1 != 0,
+            pdf: flags & 2 != 0,
+            png_snapshot: flags & 4 != 0,
+            print_page_settings: flags & 8 != 0,
+            pdf_page_settings: flags & 16 != 0,
+            print_dialog_launch_only: flags & 32 != 0,
+        })
+    }
+
+    fn webview_output_lifecycle(&self) -> Result<WebviewOutputLifecycle, DesktopError> {
+        Ok(WebviewOutputLifecycle {
+            read: self.desktop_symbol("electrobunReadWebviewOutput")?,
+            cancel: self.desktop_symbol("electrobunCancelWebviewOutput")?,
+            release: self.desktop_symbol("electrobunReleaseWebviewOutput")?,
+        })
+    }
+
+    fn guarded_webview_output(&self) -> Result<GuardedWebviewOutput, DesktopError> {
+        Ok(GuardedWebviewOutput {
+            lifecycle: self.webview_output_lifecycle()?,
+            capture: self.desktop_symbol("electrobunGetWebviewOutputDocument")?,
+            start: self.desktop_symbol("electrobunStartWebviewOutputForDocument")?,
+        })
+    }
+
+    /// Capture the committed document before prompting for a destination.
+    /// Keep this opaque value in the trusted host. It needs no release.
+    /// Returns [DesktopError::WouldBlock] while the document is unstable.
+    pub fn webview_output_document(&self, view_id: u32) -> Result<u64, DesktopError> {
+        let guarded = self.guarded_webview_output()?;
+        let mut document = 0;
+        desktop_status(unsafe { (guarded.capture)(view_id, &mut document) }, 0)?;
+        if document == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(document)
+    }
+
+    /// Start trusted host output after a prompt using [Self::webview_output_document].
+    /// Navigation, including a same-URL reload, invalidates the document and
+    /// returns [DesktopError::Cancelled]. Never retry with unguarded output.
+    pub fn start_webview_output_for_document(
+        &self,
+        view_id: u32,
+        document: u64,
+        output: WebviewOutput<'_>,
+        wake: Option<WebviewOutputWakeHandler>,
+    ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
+        if document == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.begin_webview_output(view_id, Some(document), output, wake)
+    }
+
+    /// Trusted host only. Never accept paths or print commands directly from
+    /// a guest. One request owns the view's output slot until released.
+    /// This targets the current document. For asynchronous decisions, call
+    /// [Self::webview_output_document] before prompting the user.
+    pub fn start_webview_output(
+        &self,
+        view_id: u32,
+        output: WebviewOutput<'_>,
+        wake: Option<WebviewOutputWakeHandler>,
+    ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
+        self.begin_webview_output(view_id, None, output, wake)
+    }
+
+    fn begin_webview_output(
+        &self,
+        view_id: u32,
+        document: Option<u64>,
+        output: WebviewOutput<'_>,
+        wake: Option<WebviewOutputWakeHandler>,
+    ) -> Result<WebviewOutputRequest<'_>, DesktopError> {
+        // Keep legacy immediate validation. Guarded calls use Core's view
+        // lookup, including InvalidHandle for a zero view ID.
+        if document.is_none() && view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let (kind, path, settings) = match output {
+            WebviewOutput::PrintDialog { settings } => (1, None, settings),
+            WebviewOutput::Pdf { path, settings } => {
+                (2, Some(output_destination(path, ".pdf")?), settings)
+            }
+            WebviewOutput::PngSnapshot { path } => {
+                (4, Some(output_destination(path, ".png")?), None)
+            }
+        };
+        let settings = settings.map(PageSettings::encode).transpose()?;
+        let path_ptr = path.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let settings_ptr = settings.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let mut token = 0;
+        let (status, lifecycle) = if let Some(document) = document {
+            let guarded = self.guarded_webview_output()?;
+            let status = unsafe {
+                (guarded.start)(
+                    view_id,
+                    document,
+                    kind,
+                    path_ptr,
+                    settings_ptr,
+                    wake,
+                    &mut token,
+                )
+            };
+            (status, guarded.lifecycle)
+        } else {
+            let lifecycle = self.webview_output_lifecycle()?;
+            let start: unsafe extern "C" fn(
+                u32,
+                u32,
+                *const c_char,
+                *const c_char,
+                Option<WebviewOutputWakeHandler>,
+                *mut u64,
+            ) -> u32 = self.desktop_symbol("electrobunStartWebviewOutput")?;
+            let status = unsafe { start(view_id, kind, path_ptr, settings_ptr, wake, &mut token) };
+            (status, lifecycle)
+        };
+        desktop_status(status, 0)?;
+        Ok(WebviewOutputRequest {
+            request: FileRequest::new(self, view_id, token, lifecycle.cancel, lifecycle.release)?,
+            read: lifecycle.read,
+        })
+    }
+}
+
+impl WebviewOutputRequest<'_> {
+    pub fn token(&self) -> u64 {
+        self.request.token
+    }
+
+    /// Check immediately after start, then on wakes. WouldBlock means
+    /// pending. All terminal results are repeatable until release.
+    pub fn read(&self) -> Result<(), DesktopError> {
+        self.request.call(self.read)
+    }
+
+    /// Best effort. Cannot retract a completed export or a submitted print.
+    pub fn cancel(&self) -> Result<(), DesktopError> {
+        self.request.call(self.request.cancel)
+    }
+
+    /// Releases the slot after a terminal result. WouldBlock keeps it live.
+    pub fn release(&mut self) -> Result<(), DesktopError> {
+        self.request.release()
+    }
+}
+
+struct FileRequest<'core> {
+    _core: &'core Core,
+    owner: u32,
+    token: u64,
+    cancel: FileRequestActionFn,
+    release: FileRequestActionFn,
+}
+
+impl<'core> FileRequest<'core> {
+    fn new(
+        core: &'core Core,
+        owner: u32,
+        token: u64,
+        cancel: FileRequestActionFn,
+        release: FileRequestActionFn,
+    ) -> Result<Self, DesktopError> {
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(Self {
+            _core: core,
+            owner,
+            token,
+            cancel,
+            release,
+        })
+    }
+    fn call(&self, action: FileRequestActionFn) -> Result<(), DesktopError> {
+        if self.token == 0 {
+            return Err(DesktopError::InvalidHandle);
+        }
+        desktop_status(unsafe { action(self.owner, self.token) }, 0)
+    }
+    fn release(&mut self) -> Result<(), DesktopError> {
+        let result = self.call(self.release);
+        if matches!(result, Ok(()) | Err(DesktopError::InvalidHandle)) {
+            self.token = 0;
+        }
+        result
+    }
+}
+
+impl Drop for FileRequest<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            let _ = self.call(self.cancel);
+            let _ = self.release();
+        }
+    }
+}
+
+/// One nonblocking request tied to its originating Core and window.
+/// Retain it until completion. Dropping it abandons the dialog.
+#[must_use = "dropping a Save As request cancels and releases it"]
+pub struct SaveAs<'core> {
+    request: FileRequest<'core>,
+    read: unsafe extern "C" fn(u32, u64, *mut u8, u32, *mut u32) -> u32,
+}
+
+impl Core {
+    /// Open a Save As sheet without waiting for the user. A live window may
+    /// own only one request, including unread results. Pass None to check
+    /// readiness on a later application event instead of receiving a wake.
+    pub fn save_as(
+        &self,
+        window_id: u32,
+        options: SaveAsOptions<'_>,
+        wake: Option<SaveAsWakeHandler>,
+    ) -> Result<SaveAs<'_>, DesktopError> {
+        use DesktopError::InvalidArgument;
+        let folder = options.starting_folder;
+        let name = options.filename;
+        if window_id == 0
+            || folder.len() > FILE_PATH_LIMIT
+            || (!folder.is_empty() && !std::path::Path::new(folder).is_absolute())
+            || name.len() > 255
+            || matches!(name, "." | "..")
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+            || options.extensions.len() > 32
+            || options.extensions.iter().any(|ext| {
+                ext.len() > 63
+                    || ext.split('.').any(|part| {
+                        part.is_empty()
+                            || !part.bytes().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'_')
+                            })
+                    })
+            })
+        {
+            return Err(InvalidArgument);
+        }
+        let folder = CString::new(folder).map_err(|_| InvalidArgument)?;
+        let name = CString::new(name).map_err(|_| InvalidArgument)?;
+        let extensions = CString::new(options.extensions.join(",")).map_err(|_| InvalidArgument)?;
+        // Never open a dialog unless all operations needed for cleanup exist.
+        let start: unsafe extern "C" fn(
+            u32,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            Option<SaveAsWakeHandler>,
+            *mut u64,
+        ) -> u32 = self.desktop_symbol("electrobunSaveAs")?;
+        let read = self.desktop_symbol("electrobunReadSaveAs")?;
+        let cancel = self.desktop_symbol("electrobunCancelSaveAs")?;
+        let release = self.desktop_symbol("electrobunReleaseSaveAs")?;
+        let mut token = 0;
+        desktop_status(
+            unsafe {
+                start(
+                    window_id,
+                    folder.as_ptr(),
+                    name.as_ptr(),
+                    extensions.as_ptr(),
+                    wake,
+                    &mut token,
+                )
+            },
+            0,
+        )?;
+        Ok(SaveAs {
+            request: FileRequest::new(self, window_id, token, cancel, release)?,
+            read,
+        })
+    }
+}
+
+impl SaveAs<'_> {
+    /// The dispatcher token, or zero after release.
+    pub fn token(&self) -> u64 {
+        self.request.token
+    }
+
+    /// Return the selected absolute UTF-8 path only after successful completion.
+    /// Results are repeatable. On [DesktopError::WouldBlock] await a wake or
+    /// another application event. Never spin on the UI thread.
+    pub fn read(&self) -> Result<PathBuf, DesktopError> {
+        use DesktopError::*;
+        if self.request.token == 0 {
+            return Err(InvalidHandle);
+        }
+        read_file_path(|bytes, capacity, len| unsafe {
+            (self.read)(self.request.owner, self.request.token, bytes, capacity, len)
+        })
+    }
+
+    /// The first terminal outcome wins, even if cancellation races a selection.
+    pub fn cancel(&self) -> Result<(), DesktopError> {
+        self.request.call(self.request.cancel)
+    }
+
+    /// Release a terminal result. Pending requests stay live on WouldBlock.
+    pub fn release(&mut self) -> Result<(), DesktopError> {
+        self.request.release()
+    }
+}
+
+/// Permitted operations. Copy is preferred if both are supported. Moving
+/// a file is never requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FileActions {
+    Copy = 1,
+    Link = 2,
+    CopyOrLink = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAction {
+    Copy,
+    Link,
+}
+
+impl FileAction {
+    fn decode(action: u32) -> Result<Self, DesktopError> {
+        match action {
+            1 => Ok(Self::Copy),
+            2 => Ok(Self::Link),
+            _ => Err(DesktopError::InvalidResponse),
+        }
+    }
+}
+
+/// One accepted file, in logical coordinates relative to the view's top left.
+#[derive(Debug, PartialEq)]
+pub struct FileDrop {
+    pub path: PathBuf,
+    pub x: f64,
+    pub y: f64,
+    pub action: FileAction,
+}
+
+/// Permanent, thread-safe dispatcher. Enqueue the view ID only, even when
+/// invoked inline. The owner must revalidate the registration before reading.
+pub type FileDropWakeHandler = extern "C" fn(u32);
+/// Permanent, thread-safe dispatcher. Enqueue the token only. A wake may
+/// precede the return from drag_files, arrive after release, or be omitted
+/// when the view is destroyed. Never wait or unwind inside a dispatcher.
+pub type DragFilesWakeHandler = extern "C" fn(u64);
+
+/// Observe one drag from a live WGPU view. Releasing or dropping this
+/// handle abandons observation and cannot retract an OS drag already started.
+#[must_use = "dropping the request releases its result"]
+pub struct DragFiles<'core> {
+    _core: &'core Core,
+    view_id: u32,
+    token: u64,
+    actions: FileActions,
+    read: unsafe extern "C" fn(u32, u64, *mut u32) -> u32,
+    release: FileRequestActionFn,
+}
+
+impl Core {
+    /// Override GPU UI file drops on this WGPU view. Use (None, None) to
+    /// detach. Replacing or detaching clears unread drops, as does view
+    /// destruction. Revoke any guest permissions scoped to the old registration.
+    /// Call on the owner thread without holding UI locks. Detach before
+    /// destroying the view. Core drop also detaches remaining registrations.
+    pub fn set_file_drop(
+        &self,
+        view_id: u32,
+        actions: Option<FileActions>,
+        wake: Option<FileDropWakeHandler>,
+    ) -> Result<(), DesktopError> {
+        if view_id == 0 || (actions.is_none() && wake.is_some()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let set: SetFileDropFn = self.desktop_symbol("electrobunSetFileDrop")?;
+        if actions.is_some() {
+            let _: ReadFileDropFn = self.desktop_symbol("electrobunReadFileDrop")?;
+        }
+        // Reserve this view during native dispatch, which may wake inline.
+        // Never hold the lock across a UI call. A failed replacement keeps
+        // the previous registration eligible for cleanup before unload.
+        let previous = {
+            let mut targets = self.drop_targets.lock().unwrap_or_else(|e| e.into_inner());
+            match targets.insert(view_id, None) {
+                Some(None) => return Err(DesktopError::WouldBlock),
+                previous => previous.flatten(),
+            }
+        };
+        let result = desktop_status(
+            unsafe { set(view_id, actions.map_or(0, |a| a as u32), wake) },
+            0,
+        );
+        let active = match result {
+            Ok(()) => actions.map(|_| set),
+            Err(DesktopError::InvalidHandle) => None,
+            Err(_) => previous,
+        };
+        let mut targets = self.drop_targets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = targets.get_mut(&view_id) {
+            if active.is_some() {
+                *slot = active;
+            } else {
+                targets.remove(&view_id);
+            }
+        }
+        result
+    }
+
+    /// Drain FIFO drops on the owner thread until [DesktopError::WouldBlock].
+    /// Use a single consumer per WGPU view. Grant guests read access only to
+    /// files received by this view, only during the current registration.
+    pub fn read_file_drop(&self, view_id: u32) -> Result<FileDrop, DesktopError> {
+        if view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let read: ReadFileDropFn = self.desktop_symbol("electrobunReadFileDrop")?;
+        let (mut x, mut y, mut action) = (0.0, 0.0, 0);
+        let path = read_file_path(|bytes, capacity, len| {
+            x = f64::NAN;
+            y = f64::NAN;
+            action = 0;
+            unsafe { read(view_id, bytes, capacity, len, &mut x, &mut y, &mut action) }
+        })?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(FileDrop {
+            path,
+            x,
+            y,
+            action: FileAction::decode(action)?,
+        })
+    }
+
+    /// Start a drag during a primary pointer gesture on this WGPU view.
+    /// Do not hold UI locks. Verify host authorization for each path first:
+    /// guest-provided filenames alone are never evidence of access.
+    pub fn drag_files(
+        &self,
+        view_id: u32,
+        paths: &[&str],
+        actions: FileActions,
+        wake: Option<DragFilesWakeHandler>,
+    ) -> Result<DragFiles<'_>, DesktopError> {
+        use DesktopError::InvalidArgument;
+        if view_id == 0 {
+            return Err(InvalidArgument);
+        }
+        let strings = absolute_file_strings(paths)?;
+        let pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+        let start: unsafe extern "C" fn(
+            u32,
+            *const *const c_char,
+            u32,
+            u32,
+            Option<DragFilesWakeHandler>,
+            *mut u64,
+        ) -> u32 = self.desktop_symbol("electrobunDragFiles")?;
+        let read = self.desktop_symbol("electrobunReadDragFiles")?;
+        let release = self.desktop_symbol("electrobunReleaseDragFiles")?;
+        let mut token = 0;
+        desktop_status(
+            unsafe {
+                start(
+                    view_id,
+                    pointers.as_ptr(),
+                    pointers.len() as u32,
+                    actions as u32,
+                    wake,
+                    &mut token,
+                )
+            },
+            0,
+        )?;
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(DragFiles {
+            _core: self,
+            view_id,
+            token,
+            actions,
+            read,
+            release,
+        })
+    }
+}
+
+type SetFileDropFn = unsafe extern "C" fn(u32, u32, Option<FileDropWakeHandler>) -> u32;
+type ReadFileDropFn =
+    unsafe extern "C" fn(u32, *mut u8, u32, *mut u32, *mut f64, *mut f64, *mut u32) -> u32;
+
+impl DragFiles<'_> {
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Repeatable terminal result. On WouldBlock wait for a wake or a later
+    /// application event. Release after observing success, cancellation or error.
+    pub fn read(&self) -> Result<FileAction, DesktopError> {
+        let mut action = 0;
+        desktop_status(
+            unsafe { (self.read)(self.view_id, self.token, &mut action) },
+            0,
+        )?;
+        if action & self.actions as u32 == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        FileAction::decode(action)
+    }
+
+    pub fn release(mut self) -> Result<(), DesktopError> {
+        let token = mem::take(&mut self.token);
+        desktop_status(unsafe { (self.release)(self.view_id, token) }, 0)
+    }
+}
+
+impl Drop for DragFiles<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            unsafe { (self.release)(self.view_id, self.token) };
+        }
+    }
+}
+
+// Save As and file drops use the same length probe and bounded path ABI.
+fn read_file_path(
+    mut read: impl FnMut(*mut u8, u32, &mut u32) -> u32,
+) -> Result<PathBuf, DesktopError> {
+    use DesktopError::*;
+    let mut len = 0;
+    let status = read(ptr::null_mut(), 0, &mut len);
+    match desktop_status(status, len) {
+        Err(BufferTooSmall(n)) if (1..=FILE_PATH_LIMIT).contains(&n) => {}
+        Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+        Err(error) => return Err(error),
+    }
+    let mut bytes = vec![0; len as usize];
+    let mut written = 0;
+    let status = read(bytes.as_mut_ptr(), len, &mut written);
+    match desktop_status(status, written) {
+        Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+        result => result?,
+    }
+    if written != len || bytes.contains(&0) {
+        return Err(InvalidResponse);
+    }
+    let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| InvalidResponse)?);
+    if !path.is_absolute() {
+        return Err(InvalidResponse);
+    }
+    Ok(path)
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Point {
     pub x: f64,
@@ -453,6 +3288,509 @@ pub struct Display {
     pub work_area: Rect,
     pub scale_factor: f64,
     pub is_primary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMode {
+    Normal,
+    Maximized,
+    Minimized,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy)]
+pub struct WindowPlacement {
+    pub frame: Rect,
+    pub maximized: bool,
+}
+
+/// Opt-in logical window placement, compatible with Zig window_state.zig v1.
+/// The application supplies a stable label, storage and save timing. Seed
+/// this with a normal frame, then observe settled changes only. Keep app
+/// defaults if decoding fails or the current desktop cannot be queried.
+#[derive(Clone)]
+pub struct WindowState {
+    label: String,
+    normal_bounds: Rect,
+    maximized: bool,
+}
+
+impl WindowState {
+    fn valid(r: Rect) -> bool {
+        r.x.is_finite()
+            && r.y.is_finite()
+            && r.width >= 1.0
+            && r.height >= 1.0
+            && (r.x + r.width).is_finite()
+            && (r.y + r.height).is_finite()
+    }
+
+    pub fn new(label: &str, normal_bounds: Rect) -> Result<Self, DesktopError> {
+        if label.is_empty()
+            || label.len() > 256
+            || label.contains('\0')
+            || !Self::valid(normal_bounds)
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        Ok(Self {
+            label: label.into(),
+            normal_bounds,
+            maximized: false,
+        })
+    }
+
+    /// Never save a transient, maximized or fullscreen frame as normal bounds.
+    pub fn observe(&mut self, mode: WindowMode, frame: Rect) -> Result<(), DesktopError> {
+        match mode {
+            WindowMode::Normal => {
+                if !Self::valid(frame) {
+                    return Err(DesktopError::InvalidArgument);
+                }
+                self.normal_bounds = frame;
+                self.maximized = false;
+            }
+            WindowMode::Maximized => self.maximized = true,
+            WindowMode::Minimized | WindowMode::Fullscreen => {}
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> String {
+        let r = self.normal_bounds;
+        format!(
+            r#"{{"schemaVersion":1,"label":{},"normalBounds":{{"x":{:?},"y":{:?},"width":{:?},"height":{:?}}},"maximized":{}}}"#,
+            json_string_literal(&self.label),
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+            self.maximized
+        )
+    }
+
+    pub fn decode(label: &str, json: &str) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidArgument;
+        if json.len() > 4096 {
+            return Err(InvalidArgument);
+        }
+        let fields = insights_json_object_fields(json).ok_or(InvalidArgument)?;
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(k, v)| (k == key).then_some(*v))
+                .ok_or(InvalidArgument)
+        };
+        if field("schemaVersion")? != "1"
+            || insights_decode_string(field("label")?).as_deref() != Some(label)
+        {
+            return Err(InvalidArgument);
+        }
+        let bounds = insights_json_object_fields(field("normalBounds")?).ok_or(InvalidArgument)?;
+        let number = |key: &str| {
+            bounds
+                .iter()
+                .find_map(|(k, v)| (k == key).then_some(*v))
+                .and_then(|v| v.parse::<f64>().ok())
+                .ok_or(InvalidArgument)
+        };
+        let mut state = Self::new(
+            label,
+            Rect::new(
+                number("x")?,
+                number("y")?,
+                number("width")?,
+                number("height")?,
+            ),
+        )?;
+        state.maximized = match field("maximized")? {
+            "true" => true,
+            "false" => false,
+            _ => return Err(InvalidArgument),
+        };
+        Ok(state)
+    }
+
+    /// Use a single get_all_displays snapshot. Apply the returned frame
+    /// first, then maximize if requested. No backing-scale conversion.
+    pub fn restore(
+        &self,
+        core: &Core,
+        displays: &[Display],
+    ) -> Result<WindowPlacement, DesktopError> {
+        let index = core.best_display(displays, self.normal_bounds)?;
+        self.fit(displays[index].work_area)
+    }
+
+    /// Fit the full frame inside an already selected logical work area.
+    pub fn fit(&self, area: Rect) -> Result<WindowPlacement, DesktopError> {
+        if !Self::valid(area) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let saved = self.normal_bounds;
+        let width = saved.width.min(area.width);
+        let height = saved.height.min(area.height);
+        Ok(WindowPlacement {
+            frame: Rect::new(
+                saved.x.clamp(area.x, area.x + (area.width - width)),
+                saved.y.clamp(area.y, area.y + (area.height - height)),
+                width,
+                height,
+            ),
+            maximized: self.maximized,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSource {
+    External,
+    Battery,
+}
+
+/// Unknown preferences are None, independent of values carried in the flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerState {
+    pub source: Option<PowerSource>,
+    pub battery_present: Option<bool>,
+    pub charging: Option<bool>,
+    pub battery_percent: Option<u8>,
+    pub session_locked: Option<bool>,
+    pub supports_sleep_wake_events: bool,
+}
+
+impl PowerState {
+    pub fn from_raw(available: u32, flags: u32, percent: u32) -> Result<Self, DesktopError> {
+        let known = |bit| (available & bit != 0).then_some(flags & bit != 0);
+        if available & 8 != 0 && percent > 100 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(Self {
+            source: known(1).map(|external| {
+                if external {
+                    PowerSource::External
+                } else {
+                    PowerSource::Battery
+                }
+            }),
+            battery_present: known(2),
+            charging: known(4),
+            battery_percent: (available & 8 != 0).then_some(percent as u8),
+            session_locked: known(16),
+            supports_sleep_wake_events: available & 32 != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerEvent {
+    StateChanged(PowerState),
+    WillSleep(PowerState),
+    DidWake(PowerState),
+}
+
+impl PowerEvent {
+    pub fn from_raw(
+        event: u32,
+        available: u32,
+        flags: u32,
+        percent: u32,
+    ) -> Result<Self, DesktopError> {
+        let state = PowerState::from_raw(available, flags, percent)?;
+        match event {
+            0 => Ok(Self::StateChanged(state)),
+            1 => Ok(Self::WillSleep(state)),
+            2 => Ok(Self::DidWake(state)),
+            _ => Err(DesktopError::InvalidResponse),
+        }
+    }
+}
+
+/// Permanent dispatcher receiving (event, available, flags, percent) on the
+/// native UI thread. Only enqueue [PowerEvent::from_raw] or the four words.
+/// Never block, unwind, initiate shutdown or drop the final Core reference.
+pub type PowerEventHandler = extern "C" fn(u32, u32, u32, u32);
+type SetPowerEventFn = unsafe extern "C" fn(Option<PowerEventHandler>) -> u32;
+
+// Core has one observer per loaded library. Track Rust clients by stable
+// allocation identity, independent of Core moves and reused callback addresses.
+struct PowerClient(SetPowerEventFn);
+
+#[derive(Default)]
+struct PowerSlot {
+    owner: Option<usize>,
+    changing: bool,
+}
+
+impl PowerClient {
+    fn change(
+        &self,
+        handler: Option<PowerEventHandler>,
+        dropping: bool,
+    ) -> Result<(), DesktopError> {
+        use std::collections::BTreeMap;
+        static SLOTS: Mutex<BTreeMap<usize, PowerSlot>> = Mutex::new(BTreeMap::new());
+        let slots = || SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let setter = self.0 as usize;
+        let client = self as *const Self as usize;
+        let replacing = {
+            let mut all = slots();
+            if handler.is_none() && !all.contains_key(&setter) {
+                return Ok(());
+            }
+            let slot = all.entry(setter).or_default();
+            if slot.changing {
+                // A replacement in progress owns cleanup if it fails after
+                // the old client has gone away.
+                if dropping && slot.owner == Some(client) {
+                    slot.owner = None;
+                }
+                return Err(DesktopError::WouldBlock);
+            }
+            if handler.is_none() && slot.owner != Some(client) {
+                return Ok(());
+            }
+            slot.changing = true;
+            slot.owner.is_some()
+        };
+        // Native dispatch may synchronously reenter the SDK.
+        let result = desktop_status(unsafe { (self.0)(handler) }, 0);
+        let mut all = slots();
+        let slot = all.get_mut(&setter).unwrap();
+        if result.is_ok() || dropping {
+            slot.owner = handler.map(|_| client);
+        }
+        if slot.owner.is_some() {
+            slot.changing = false;
+        } else {
+            if result.is_err() && replacing && !dropping {
+                drop(all);
+                unsafe { (self.0)(None) };
+                all = slots();
+            }
+            all.remove(&setter);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SleepInhibitorKind {
+    IdleSystem = 1,
+    IdleSystemAndDisplay = 2,
+}
+
+struct Inhibitors {
+    acquire: unsafe extern "C" fn(u32, *const c_char, *mut u64) -> u32,
+    release: unsafe extern "C" fn(u64) -> u32,
+    owned: Mutex<Vec<u64>>,
+}
+
+impl Inhibitors {
+    fn release_token(&self, token: u64) -> Result<(), DesktopError> {
+        // A release consumes the token even on error. Never hold the lock across FFI.
+        {
+            let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+            let index = owned
+                .iter()
+                .position(|&id| id == token)
+                .ok_or(DesktopError::InvalidHandle)?;
+            owned.swap_remove(index);
+        }
+        desktop_status(unsafe { (self.release)(token) }, 0)
+    }
+}
+
+/// Prevents idle sleep only. Does not override user sleep or screen lock.
+/// Scope to the work that requires it and release before UI shutdown.
+#[must_use = "dropping the guard releases the sleep inhibitor"]
+pub struct SleepInhibitor<'core> {
+    functions: &'core Inhibitors,
+    token: u64,
+}
+
+impl SleepInhibitor<'_> {
+    /// Consume the handle even when the platform reports a release error.
+    pub fn release(mut self) -> Result<(), DesktopError> {
+        let token = mem::take(&mut self.token);
+        self.functions.release_token(token)
+    }
+}
+
+impl Drop for SleepInhibitor<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            let _ = self.functions.release_token(self.token);
+        }
+    }
+}
+
+impl Core {
+    pub fn get_power_state(&self) -> Result<PowerState, DesktopError> {
+        let get: unsafe extern "C" fn(*mut u32, *mut u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunGetPowerState")?;
+        let (mut available, mut flags, mut percent) = (0, 0, 0);
+        desktop_status(unsafe { get(&mut available, &mut flags, &mut percent) }, 0)?;
+        PowerState::from_raw(available, flags, percent)
+    }
+
+    /// Register once on the owner thread and read [Core::get_power_state]
+    /// for the initial snapshot. A successful registration replaces the prior
+    /// process-wide handler. Only the current Rust owner detaches on None or drop.
+    /// Serialize changes through this SDK instance. Registrations made outside
+    /// it cannot be tracked. Pass None to detach before stopping the UI.
+    pub fn set_power_event_handler(
+        &self,
+        handler: Option<PowerEventHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetPowerEventFn = self.desktop_symbol("electrobunSetPowerEventHandler")?;
+        self.power_client
+            .get_or_init(|| Box::new(PowerClient(set)))
+            .change(handler, false)
+    }
+
+    /// Acquire a scoped inhibitor using a short human-readable UTF-8 reason.
+    pub fn acquire_sleep_inhibitor(
+        &self,
+        kind: SleepInhibitorKind,
+        reason: &str,
+    ) -> Result<SleepInhibitor<'_>, DesktopError> {
+        if !(1..=255).contains(&reason.len()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let reason = CString::new(reason).map_err(|_| DesktopError::InvalidArgument)?;
+        let functions = self
+            .inhibitors
+            .get_or_init(|| {
+                // Verify the complete service ABI. Only the process owner may
+                // release all inhibitors, never an individual SDK client.
+                let _: unsafe extern "C" fn() -> u32 =
+                    self.desktop_symbol("electrobunReleaseAllSleepInhibitors")?;
+                Ok(Inhibitors {
+                    acquire: self.desktop_symbol("electrobunAcquireSleepInhibitor")?,
+                    release: self.desktop_symbol("electrobunReleaseSleepInhibitor")?,
+                    owned: Mutex::new(Vec::new()),
+                })
+            })
+            .as_ref()
+            .map_err(|error| *error)?;
+        let mut token = 0;
+        desktop_status(
+            unsafe { (functions.acquire)(kind as u32, reason.as_ptr(), &mut token) },
+            0,
+        )?;
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        functions
+            .owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(token);
+        Ok(SleepInhibitor { functions, token })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemColorScheme {
+    Light,
+    Dark,
+}
+
+/// System preferences, independent of the application's theme override.
+/// None means the platform cannot report that preference.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SystemAppearance {
+    pub color_scheme: Option<SystemColorScheme>,
+    /// Straight-alpha sRGB in 0xRRGGBBAA order.
+    pub accent_rgba: Option<u32>,
+    pub high_contrast: Option<bool>,
+    pub reduced_motion: Option<bool>,
+}
+
+impl SystemAppearance {
+    /// Decode the three words delivered by [SystemAppearanceChangeHandler].
+    pub fn from_raw(available: u32, flags: u32, accent_rgba: u32) -> Self {
+        const SCHEME: u32 = 1;
+        const ACCENT: u32 = 2;
+        const CONTRAST: u32 = 4;
+        const MOTION: u32 = 8;
+        let preference = |bit| (available & bit != 0).then_some(flags & bit != 0);
+        Self {
+            color_scheme: preference(SCHEME).map(|dark| {
+                if dark {
+                    SystemColorScheme::Dark
+                } else {
+                    SystemColorScheme::Light
+                }
+            }),
+            accent_rgba: (available & ACCENT != 0).then_some(accent_rgba),
+            high_contrast: preference(CONTRAST),
+            reduced_motion: preference(MOTION),
+        }
+    }
+}
+
+/// Permanent callback receiving (available, flags, accent_rgba). May run on
+/// the UI thread. Only enqueue [SystemAppearance::from_raw] or the three
+/// words. Never block, unwind, or drop the final Core reference here.
+pub type SystemAppearanceChangeHandler = extern "C" fn(u32, u32, u32);
+type SetAppearanceFn = unsafe extern "C" fn(Option<SystemAppearanceChangeHandler>) -> u32;
+
+/// Called on the UI thread. Schedule a fresh snapshot on the application
+/// loop, without blocking, unwinding or dropping the last Core reference.
+pub type DisplayChangeHandler = extern "C" fn();
+type SetDisplayChangeFn = unsafe extern "C" fn(Option<DisplayChangeHandler>) -> u32;
+type CopySnapshotFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
+type ConvertDisplayFn = unsafe extern "C" fn(*const f64, *const f64, *mut f64) -> u32;
+
+fn read_display_snapshot(copy: CopySnapshotFn, primary: bool) -> Result<String, DesktopError> {
+    let bytes = read_bounded_snapshot(copy, primary.into(), 1 << 20)?;
+    if bytes.is_empty() {
+        return Err(DesktopError::InvalidResponse);
+    }
+    String::from_utf8(bytes).map_err(|_| DesktopError::InvalidResponse)
+}
+
+// Keep the Rust SDK's public layout independent of Core's packed doubles.
+fn rect_values(rect: Rect) -> [f64; 4] {
+    [rect.x, rect.y, rect.width, rect.height]
+}
+
+fn display_record(display: &Display) -> [f64; 6] {
+    let [x, y, width, height] = rect_values(display.bounds);
+    [
+        x,
+        y,
+        width,
+        height,
+        display.scale_factor,
+        u8::from(display.is_primary).into(),
+    ]
+}
+
+fn convert_rect(
+    convert: ConvertDisplayFn,
+    display: &Display,
+    input: Rect,
+) -> Result<Rect, DesktopError> {
+    let mut out = [0.0; 4];
+    desktop_status(
+        unsafe {
+            convert(
+                display_record(display).as_ptr(),
+                rect_values(input).as_ptr(),
+                out.as_mut_ptr(),
+            )
+        },
+        0,
+    )?;
+    let [x, y, width, height] = out;
+    if !out.iter().all(|n| n.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return Err(DesktopError::InvalidResponse);
+    }
+    Ok(Rect::new(x, y, width, height))
 }
 
 #[derive(Clone)]
@@ -562,6 +3900,23 @@ impl WgpuNative {
             Ok(queue)
         }
     }
+
+    /// Drops one owned queue reference.
+    ///
+    /// # Safety
+    /// Pass a live queue obtained from this library. Call once per successful
+    /// get_queue or device_get_queue, even for repeated identical pointers.
+    pub unsafe fn release_queue(&self, queue: *mut c_void) {
+        self.release("wgpuQueueRelease", queue);
+    }
+
+    fn release(&self, name: &str, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            if let Ok(release) = self.symbol::<unsafe extern "C" fn(*mut c_void)>(name) {
+                unsafe { release(ptr) };
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -574,23 +3929,70 @@ pub struct WgpuContext {
 }
 
 impl WgpuContext {
+    const EMPTY: Self = Self {
+        view_ptr: std::ptr::null_mut(),
+        instance_ptr: std::ptr::null_mut(),
+        surface_ptr: std::ptr::null_mut(),
+        adapter_ptr: std::ptr::null_mut(),
+        device_ptr: std::ptr::null_mut(),
+    };
+
+    /// Retires the owned Dawn handles and clears this value. Repeated calls
+    /// on the same value are harmless. The native view remains borrowed.
+    ///
+    /// # Safety
+    /// Release only the original context, with the same live Core and Dawn
+    /// library, before removing its native view. Stop rendering and release
+    /// all frame, pipeline, buffer and queue references first. Copies borrow
+    /// the handles and must not be released separately or used afterwards.
+    pub unsafe fn release(&mut self, core: &Core, native: &WgpuNative) {
+        self.release_owned(core, native);
+    }
+
+    fn release_owned(&mut self, core: &Core, native: &WgpuNative) {
+        let owned = std::mem::replace(self, Self::EMPTY);
+        if !owned.surface_ptr.is_null() {
+            // The Windows wrapper must retire its bridge and HWND mapping
+            // before releasing the device. Other wrappers defer to Dawn.
+            native.release("wgpuSurfaceUnconfigure", owned.surface_ptr);
+            let released = core
+                ._lib
+                .symbol::<unsafe extern "C" fn(*mut c_void) -> bool>("wgpuReleaseSurfaceForView")
+                .is_ok_and(|f| unsafe { f(owned.surface_ptr) });
+            if !released {
+                native.release("wgpuSurfaceRelease", owned.surface_ptr);
+            }
+        }
+        native.release("wgpuDeviceRelease", owned.device_ptr);
+        native.release("wgpuAdapterRelease", owned.adapter_ptr);
+        native.release("wgpuInstanceRelease", owned.instance_ptr);
+    }
+
     pub fn create_for_view(
         core: &Core,
         native: &WgpuNative,
         view_ptr: *mut c_void,
     ) -> Result<Self, String> {
-        let instance_ptr = native.create_instance()?;
-        let surface_ptr = core.wgpu_create_surface_for_view(instance_ptr, view_ptr)?;
-        let adapter_device =
-            core.wgpu_create_adapter_device_main_thread(instance_ptr, surface_ptr)?;
-
-        Ok(Self {
+        let mut ctx = Self {
             view_ptr,
-            instance_ptr,
-            surface_ptr,
-            adapter_ptr: adapter_device.adapter,
-            device_ptr: adapter_device.device,
-        })
+            instance_ptr: native.create_instance()?,
+            ..Self::EMPTY
+        };
+        ctx.surface_ptr = match core.wgpu_create_surface_for_view(ctx.instance_ptr, view_ptr) {
+            Ok(surface) => surface,
+            Err(err) => {
+                ctx.release_owned(core, native);
+                return Err(err);
+            }
+        };
+        let (pair, status) = core.wgpu_adapter_device(ctx.instance_ptr, ctx.surface_ptr);
+        ctx.adapter_ptr = pair.adapter;
+        ctx.device_ptr = pair.device;
+        if let Err(err) = status {
+            ctx.release_owned(core, native);
+            return Err(err);
+        }
+        Ok(ctx)
     }
 
     pub fn create_for_wgpu_view(
@@ -602,7 +4004,11 @@ impl WgpuContext {
         Self::create_for_view(core, native, view_ptr)
     }
 
+    /// Returns an owned reference. Balance each call with WgpuNative::release_queue.
     pub fn get_queue(&self, native: &WgpuNative) -> Result<*mut c_void, String> {
+        if self.device_ptr.is_null() {
+            return Err("WGPU context has no live device".to_string());
+        }
         native.device_get_queue(self.device_ptr)
     }
 }
@@ -900,9 +4306,13 @@ fn insights_json_string(source: &str, key: &str) -> Option<String> {
 }
 
 fn insights_json_object_fields(source: &str) -> Option<Vec<(String, &str)>> {
+    json_object_fields_with_depth(source, 64)
+}
+
+fn json_object_fields_with_depth(source: &str, depth: usize) -> Option<Vec<(String, &str)>> {
     let source = source.trim();
     // Validate the complete object, including trailing members and values.
-    if !source.starts_with('{') || insights_json_value_end(source, 0, 0)? != source.len() {
+    if !source.starts_with('{') || insights_json_value_end(source, 0, depth)? != source.len() {
         return None;
     }
     let mut fields = Vec::new();
@@ -912,14 +4322,13 @@ fn insights_json_object_fields(source: &str) -> Option<Vec<(String, &str)>> {
         if source.as_bytes().get(offset) == Some(&b'}') {
             return Some(fields);
         }
-        let end = insights_json_string_end(source, offset)?;
-        let key = insights_decode_string(&source[offset..end])?;
+        let (key, end) = decoded_json_string(source, offset)?;
         if fields.iter().any(|(name, _)| name == &key) {
             return None;
         }
         offset = insights_skip_space(source, end) + 1; // Validated colon.
         offset = insights_skip_space(source, offset);
-        let end = insights_json_value_end(source, offset, 0)?;
+        let end = insights_json_value_end(source, offset, 64)?;
         fields.push((key, &source[offset..end]));
         offset = insights_skip_space(source, end);
         if source.as_bytes().get(offset) == Some(&b'}') {
@@ -940,6 +4349,10 @@ fn insights_skip_space(source: &str, mut offset: usize) -> usize {
 }
 
 fn insights_json_string_end(source: &str, start: usize) -> Option<usize> {
+    decoded_json_string(source, start).map(|(_, end)| end)
+}
+
+fn decoded_json_string(source: &str, start: usize) -> Option<(String, usize)> {
     if source.as_bytes().get(start) != Some(&b'"') {
         return None;
     }
@@ -948,8 +4361,7 @@ fn insights_json_string_end(source: &str, start: usize) -> Option<usize> {
         match byte {
             b'"' => {
                 let end = offset + 1;
-                insights_decode_string(&source[start..end])?;
-                return Some(end);
+                return Some((insights_decode_string(&source[start..end])?, end));
             }
             b'\\' => {
                 offset += 1;
@@ -1007,13 +4419,11 @@ fn insights_decode_string(source: &str) -> Option<String> {
 }
 
 fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<usize> {
-    if depth > 64 {
-        return None;
-    }
     let bytes = source.as_bytes();
     match *bytes.get(start)? {
         b'"' => insights_json_string_end(source, start),
         b'{' | b'[' => {
+            let depth = depth.checked_sub(1)?;
             let object = bytes[start] == b'{';
             let close = if object { b'}' } else { b']' };
             let mut offset = insights_skip_space(source, start + 1);
@@ -1030,7 +4440,7 @@ fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<u
                 }
                 offset = insights_skip_space(
                     source,
-                    insights_json_value_end(source, offset, depth + 1)?,
+                    insights_json_value_end(source, offset, depth)?,
                 );
                 if bytes.get(offset) == Some(&close) {
                     return Some(offset + 1);
@@ -1086,6 +4496,259 @@ fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<u
         }
         _ => None,
     }
+}
+
+/// Errors from Core's sidecar ABI. `WouldBlock` transfers no bytes. Retry
+/// later when capacity is available. `Closed` on an output indicates EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarError {
+    Unavailable,
+    Denied,
+    Cancelled,
+    Failed,
+    InvalidArgument,
+    InvalidHandle,
+    BufferTooSmall,
+    WouldBlock,
+    Closed,
+    UnknownStatus(u32),
+    InvalidResponse,
+}
+
+impl std::fmt::Display for SidecarError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "sidecar operation failed ({self:?})")
+    }
+}
+
+impl std::error::Error for SidecarError {}
+
+fn sidecar_status(status: u32) -> Result<(), SidecarError> {
+    use SidecarError::*;
+    Err(match status {
+        0 => return Ok(()),
+        1 => Unavailable,
+        2 => Denied,
+        3 => Cancelled,
+        4 => Failed,
+        5 => InvalidArgument,
+        6 => InvalidHandle,
+        7 => BufferTooSmall,
+        8 => WouldBlock,
+        9 => Closed,
+        other => UnknownStatus(other),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SidecarStream {
+    Stdin = 0,
+    Stdout = 1,
+    Stderr = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarExit {
+    Exited(u32),
+    Signaled(u32),
+    Stopped(u32),
+    Unknown(u32),
+}
+
+fn sidecar_request(
+    name: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<String, SidecarError> {
+    const LIMIT: usize = 64 * 1024;
+    fn append(json: &mut String, value: &str) -> Result<(), SidecarError> {
+        if value.len() > LIMIT.saturating_sub(json.len()) || value.contains('\0') {
+            return Err(SidecarError::InvalidArgument);
+        }
+        json.push_str(&json_string_literal(value));
+        Ok(())
+    }
+
+    if name.is_empty() || args.len() > 1024 || env.len() > 256 {
+        return Err(SidecarError::InvalidArgument);
+    }
+    let mut json = String::from(r#"{"name":"#);
+    append(&mut json, name)?;
+    json.push_str(r#","args":["#);
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            json.push(',');
+        }
+        append(&mut json, arg)?;
+    }
+    json.push_str(r#"],"env":{"#);
+    for (i, &(key, value)) in env.iter().enumerate() {
+        if key.is_empty()
+            || env[..i]
+                .iter()
+                .any(|(old, _)| old.eq_ignore_ascii_case(key))
+        {
+            return Err(SidecarError::InvalidArgument);
+        }
+        if i != 0 {
+            json.push(',');
+        }
+        append(&mut json, key)?;
+        json.push(':');
+        append(&mut json, value)?;
+    }
+    json.push_str("}}");
+    if json.len() > LIMIT {
+        return Err(SidecarError::InvalidArgument);
+    }
+    Ok(json)
+}
+
+type SidecarActionFn = unsafe extern "C" fn(u64) -> u32;
+
+/// A running or exited named helper owned by this Core. Keep the owner on a
+/// worker thread. Both [Self::release] and dropping it can block while Core
+/// terminates the remaining process tree and joins its workers.
+///
+/// I/O never waits for pipe capacity. Handle partial transfers and schedule
+/// a later retry on [SidecarError::WouldBlock]. Drain **both** outputs until
+/// [SidecarError::Closed], including after exit, before releasing a child whose
+/// final output matters. Waiting for exit alone can stall a full output pipe.
+#[must_use = "dropping the handle terminates and releases the sidecar"]
+pub struct Sidecar<'core> {
+    _core: &'core Core,
+    id: u64,
+    ready: unsafe extern "C" fn(u64, u32) -> u32,
+    read: unsafe extern "C" fn(u64, u32, *mut u8, u32, *mut u32) -> u32,
+    write: unsafe extern "C" fn(u64, *const u8, u32, *mut u32) -> u32,
+    close_input: SidecarActionFn,
+    wait: unsafe extern "C" fn(u64, u32, *mut u32, *mut u32) -> u32,
+    cancel: SidecarActionFn,
+    release: SidecarActionFn,
+}
+
+impl Core {
+    /// Worker threads only. Start a declared helper by name without a shell.
+    /// Arguments and environment entries require explicit manifest permission.
+    /// The UTF-8 JSON request must fit in 64 KiB.
+    pub fn start_sidecar(
+        &self,
+        name: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Sidecar<'_>, SidecarError> {
+        let request = sidecar_request(name, args, env)?;
+        // Resolve every required operation before starting the child. This
+        // keeps older Core builds usable and avoids symbol lookups per chunk.
+        let missing = |_| SidecarError::Unavailable;
+        let lib = &self._lib;
+        let start: unsafe extern "C" fn(*const u8, u32, *mut u64) -> u32 =
+            lib.symbol("electrobunSidecarStart").map_err(missing)?;
+        let mut child = Sidecar {
+            _core: self,
+            id: 0,
+            ready: lib.symbol("electrobunSidecarReady").map_err(missing)?,
+            read: lib.symbol("electrobunSidecarRead").map_err(missing)?,
+            write: lib.symbol("electrobunSidecarWrite").map_err(missing)?,
+            close_input: lib.symbol("electrobunSidecarCloseInput").map_err(missing)?,
+            wait: lib.symbol("electrobunSidecarWait").map_err(missing)?,
+            cancel: lib.symbol("electrobunSidecarCancel").map_err(missing)?,
+            release: lib.symbol("electrobunSidecarRelease").map_err(missing)?,
+        };
+        let mut id = 0;
+        sidecar_status(unsafe { start(request.as_ptr(), request.len() as u32, &mut id) })?;
+        if id == 0 {
+            return Err(SidecarError::InvalidResponse);
+        }
+        child.id = id;
+        Ok(child)
+    }
+}
+
+impl Sidecar<'_> {
+    /// Worker threads only. After [SidecarError::WouldBlock], wait for space
+    /// on stdin or data on stdout/stderr. Readiness does not reserve bytes.
+    /// Drain the outputs on separate workers so one quiet stream cannot stall
+    /// the other. Cancellation and shutdown also wake blocked workers.
+    pub fn wait_ready(&self, stream: SidecarStream) -> Result<(), SidecarError> {
+        sidecar_status(unsafe { (self.ready)(self.id, stream as u32) })
+    }
+
+    fn read_output(&self, output: u32, buf: &mut [u8]) -> Result<usize, SidecarError> {
+        let len = sidecar_length(buf.len())?;
+        let mut used = 0;
+        sidecar_status(unsafe { (self.read)(self.id, output, buf.as_mut_ptr(), len, &mut used) })?;
+        sidecar_count(used, len)
+    }
+
+    pub fn read_stdout(&self, buf: &mut [u8]) -> Result<usize, SidecarError> {
+        self.read_output(SidecarStream::Stdout as u32, buf)
+    }
+
+    pub fn read_stderr(&self, buf: &mut [u8]) -> Result<usize, SidecarError> {
+        self.read_output(SidecarStream::Stderr as u32, buf)
+    }
+
+    /// Queue a prefix of `bytes` for stdin. Retry only the unconsumed suffix.
+    pub fn write(&self, bytes: &[u8]) -> Result<usize, SidecarError> {
+        let len = sidecar_length(bytes.len())?;
+        let mut used = 0;
+        sidecar_status(unsafe { (self.write)(self.id, bytes.as_ptr(), len, &mut used) })?;
+        sidecar_count(used, len)
+    }
+
+    /// Request EOF after queued input is delivered.
+    pub fn close_input(&self) -> Result<(), SidecarError> {
+        sidecar_status(unsafe { (self.close_input)(self.id) })
+    }
+
+    /// Zero checks once. Positive timeouts are worker-only. A timeout returns
+    /// [SidecarError::WouldBlock] without terminating the helper.
+    pub fn wait(&self, timeout_ms: u32) -> Result<SidecarExit, SidecarError> {
+        let (mut kind, mut code) = (0, 0);
+        sidecar_status(unsafe { (self.wait)(self.id, timeout_ms, &mut kind, &mut code) })?;
+        Ok(match kind {
+            1 => SidecarExit::Exited(code),
+            2 => SidecarExit::Signaled(code),
+            3 => SidecarExit::Stopped(code),
+            4 => SidecarExit::Unknown(code),
+            _ => return Err(SidecarError::InvalidResponse),
+        })
+    }
+
+    /// Force termination and discard buffered data without waiting for cleanup.
+    pub fn cancel(&self) -> Result<(), SidecarError> {
+        sidecar_status(unsafe { (self.cancel)(self.id) })
+    }
+
+    /// Worker threads only. Terminate any remaining processes, join and release.
+    pub fn release(mut self) -> Result<(), SidecarError> {
+        let id = mem::take(&mut self.id);
+        sidecar_status(unsafe { (self.release)(id) })
+    }
+}
+
+impl Drop for Sidecar<'_> {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            unsafe { (self.release)(self.id) };
+        }
+    }
+}
+
+fn sidecar_length(len: usize) -> Result<u32, SidecarError> {
+    if len == 0 {
+        return Err(SidecarError::InvalidArgument);
+    }
+    len.try_into().map_err(|_| SidecarError::InvalidArgument)
+}
+
+fn sidecar_count(used: u32, len: u32) -> Result<usize, SidecarError> {
+    if used == 0 || used > len {
+        return Err(SidecarError::InvalidResponse);
+    }
+    Ok(used as usize)
 }
 
 /// Updater failures are reported explicitly, including cores predating this API.
@@ -1343,7 +5006,7 @@ impl<'a> UpdaterJson<'a> {
                 return Ok(values);
             }
             let end =
-                insights_json_value_end(source, offset, 0).ok_or_else(|| Self::invalid(key))?;
+                insights_json_value_end(source, offset, 64).ok_or_else(|| Self::invalid(key))?;
             values.push(parse(&source[offset..end])?);
             offset = insights_skip_space(source, end);
             if source.as_bytes().get(offset) == Some(&b',') {
@@ -2174,12 +5837,54 @@ struct Symbols {
     wgpu_surface_present_main_thread: WgpuSurfacePresentMainThreadFn,
 }
 
+const MAX_CLIPBOARD_PNG: usize = 16 << 20;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+type ListWindowIdsFn = unsafe extern "C" fn(*mut u32, u32, *mut u32) -> u32;
+type SetNotificationHandlerFn = unsafe extern "C" fn(Option<NotificationHandler>) -> bool;
+
+// The C callback has no context pointer. Native menus can retain a callback
+// while open, and Windows can dispatch a click from another thread after
+// removeTray. Route only to live trays and never hold the lock across user code.
+struct TrayRegistration {
+    owner: usize,
+    id: u32,
+    handler: Option<StatusItemHandler>,
+    click: Option<TrayClickHandler>,
+    updating_click: bool,
+}
+
+static NEXT_TRAY_OWNER: AtomicUsize = AtomicUsize::new(1);
+static TRAY_HANDLERS: Mutex<Vec<TrayRegistration>> = Mutex::new(Vec::new());
+
+extern "C" fn tray_callback(id: u32, action: *const c_char) {
+    let handler = TRAY_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|tray| tray.id == id)
+        .and_then(|tray| tray.handler);
+    if let Some(handler) = handler {
+        handler(id, action);
+    }
+}
+
 pub struct Core {
     _lib: dynlib::DynamicLibrary,
     symbols: Symbols,
     installation: InstallationSymbols,
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
+    lifecycle_read: std::sync::OnceLock<Result<ReadWebviewJsonFn, DesktopError>>,
+    lifecycle_unregister: Mutex<Option<SetLifecycleWakeFn>>,
+    launch: Mutex<LaunchState>,
+    notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
+    power_client: std::sync::OnceLock<Box<PowerClient>>,
+    inhibitors: std::sync::OnceLock<Result<Inhibitors, DesktopError>>,
+    appearance_unregister: Mutex<Option<SetAppearanceFn>>,
+    display_unregister: Mutex<Option<SetDisplayChangeFn>>,
+    drop_targets: Mutex<std::collections::HashMap<u32, Option<SetFileDropFn>>>,
+    tray_owner: usize,
     updater: UpdaterBinding,
 }
 
@@ -2346,6 +6051,16 @@ impl Core {
             symbols,
             installation,
             insights,
+            lifecycle_read: std::sync::OnceLock::new(),
+            lifecycle_unregister: Mutex::new(None),
+            launch: Mutex::new(LaunchState::default()),
+            notification_unregister: Mutex::new(None),
+            power_client: std::sync::OnceLock::new(),
+            inhibitors: std::sync::OnceLock::new(),
+            appearance_unregister: Mutex::new(None),
+            display_unregister: Mutex::new(None),
+            drop_targets: Mutex::default(),
+            tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
             insights_configured: AtomicBool::new(false),
             updater,
         };
@@ -2811,6 +6526,140 @@ impl Core {
         Ok(Rect::new(x, y, width, height))
     }
 
+    /// Change size constraints in logical content units, excluding window
+    /// decorations. Zero clears the corresponding limit. Values must be
+    /// finite and in 0..=1,000,000. Active minima cannot exceed maxima.
+    pub fn set_window_content_limits(
+        &self,
+        window_id: u32,
+        min_width: f64,
+        min_height: f64,
+        max_width: f64,
+        max_height: f64,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, f64, f64, f64, f64) -> u32 =
+            self.desktop_symbol("electrobunSetWindowContentLimits")?;
+        desktop_status(
+            unsafe { set(window_id, min_width, min_height, max_width, max_height) },
+            0,
+        )
+    }
+
+    /// Enable or disable interactive resizing of a live window.
+    pub fn set_window_resizable(&self, window_id: u32, enabled: bool) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, bool) -> u32 =
+            self.desktop_symbol("electrobunSetWindowResizable")?;
+        desktop_status(unsafe { set(window_id, enabled) }, 0)
+    }
+
+    /// Set ownership, optionally making the child modal. Pass parent ID 0
+    /// and modal=false to detach. A conflicting modal child returns WouldBlock.
+    pub fn set_window_parent(
+        &self,
+        child_id: u32,
+        parent_id: u32,
+        modal: bool,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, u32, bool) -> u32 =
+            self.desktop_symbol("electrobunSetWindowParent")?;
+        desktop_status(unsafe { set(child_id, parent_id, modal) }, 0)
+    }
+
+    /// Window-local content area in logical pixels, excluding decorations.
+    pub fn get_window_content_bounds(&self, window_id: u32) -> Result<Rect, String> {
+        let size: unsafe extern "C" fn(u32, *mut f64, *mut f64) =
+            self._lib.symbol("getWindowContentSize")?;
+        let (mut width, mut height) = (0.0, 0.0);
+        unsafe { size(window_id, &mut width, &mut height) };
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return Err(format!(
+                "window {window_id} has no available content bounds"
+            ));
+        }
+        Ok(Rect::new(0.0, 0.0, width, height))
+    }
+
+    /// Ascending snapshot of borrowed Core window IDs. A window can close immediately after this call.
+    pub fn list_window_ids(&self) -> Result<Vec<u32>, String> {
+        let list: ListWindowIdsFn = self._lib.symbol("electrobunListWindowIds")?;
+        // Most apps need one registry lock. Bound retries if windows keep opening.
+        const BUFFER_TOO_SMALL: u32 = 7;
+        let mut ids = vec![0; 8];
+        for _ in 0..4 {
+            let mut count = 0;
+            let status = unsafe { list(ids.as_mut_ptr(), ids.len() as u32, &mut count) };
+            let count = count as usize;
+            match status {
+                0 if count <= ids.len() => {
+                    ids.truncate(count);
+                    return Ok(ids);
+                }
+                BUFFER_TOO_SMALL if count > ids.len() => {
+                    ids.try_reserve_exact(count - ids.len())
+                        .map_err(|err| err.to_string())?;
+                    ids.resize(count, 0);
+                }
+                _ => return Err(format!("electrobunListWindowIds returned status {status}")),
+            }
+        }
+        Err("window list changed repeatedly during enumeration".into())
+    }
+
+    fn lifecycle_reader(&self) -> Result<ReadWebviewJsonFn, DesktopError> {
+        *self
+            .lifecycle_read
+            .get_or_init(|| self.desktop_symbol("electrobunReadWebviewLifecycleEvent"))
+    }
+
+    /// Subscribe once before creating views. Changing the handler or passing
+    /// None to detach clears the backlog. A wake may arrive before creation
+    /// returns. Older cores return Unavailable without using page events.
+    pub fn set_webview_lifecycle_wake_handler(
+        &self,
+        handler: Option<WebviewLifecycleWakeHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetLifecycleWakeFn =
+            self.desktop_symbol("electrobunSetWebviewLifecycleWakeHandler")?;
+        if handler.is_some() {
+            self.lifecycle_reader()?;
+        }
+        let mut unregister = self
+            .lifecycle_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// Use one reader per view. Drain after creation and on each wake until
+    /// WouldBlock, or InvalidHandle after draining the destroyed event.
+    pub fn read_webview_lifecycle_event(
+        &self,
+        webview_id: u32,
+    ) -> Result<WebviewLifecycleEvent, DesktopError> {
+        read_webview_json(self.lifecycle_reader()?, webview_id, 32768, |bytes| {
+            WebviewLifecycleEvent::decode(webview_id, bytes)
+        })
+    }
+
+    /// Recover after a sequence gap or drain without consuming events. Apply
+    /// only events newer than `sequence` when updating this snapshot. Returns
+    /// Unavailable on older cores or without a lifecycle wake handler, WouldBlock
+    /// before the first observation, and InvalidHandle after removal.
+    pub fn get_webview_lifecycle_state(
+        &self,
+        webview_id: u32,
+    ) -> Result<WebviewLifecycleState, DesktopError> {
+        if webview_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let get = self.desktop_symbol("electrobunGetWebviewLifecycleState")?;
+        read_webview_json(get, webview_id, 32768, |bytes| {
+            WebviewLifecycleState::decode(webview_id, bytes)
+        })
+    }
+
     pub fn create_webview(&self, options: WebviewOptions<'_>) -> Result<u32, String> {
         let renderer = to_c_string(options.renderer.as_str(), "renderer")?;
         let url = to_c_string(options.url, "webview url")?;
@@ -2924,6 +6773,12 @@ impl Core {
         unsafe {
             (self.symbols.webview_reload)(webview_id);
         }
+        self.ensure_last_call_succeeded()
+    }
+
+    pub fn focus_webview(&self, webview_id: u32) -> Result<(), String> {
+        let focus: unsafe extern "C" fn(u32) = self._lib.symbol("webviewFocus")?;
+        unsafe { focus(webview_id) };
         self.ensure_last_call_succeeded()
     }
 
@@ -3149,7 +7004,12 @@ impl Core {
         unsafe {
             (self.symbols.remove_wgpu_view)(wgpu_view_id);
         }
-        self.ensure_last_call_succeeded()
+        self.ensure_last_call_succeeded()?;
+        self.drop_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&wgpu_view_id);
+        Ok(())
     }
 
     pub fn get_wgpu_view_pointer(&self, wgpu_view_id: u32) -> Result<*mut c_void, String> {
@@ -3239,7 +7099,28 @@ impl Core {
         Some((webview_id, message))
     }
 
+    /// Create a display-only tray. Use [Self::create_tray_with_handler] for menus.
     pub fn create_tray(&self, options: TrayOptions<'_>) -> Result<u32, String> {
+        self.create_tray_inner(options, None)
+    }
+
+    /// Register a tray click and menu handler at creation time, as required by
+    /// Windows. It receives the tray ID and a borrowed action string valid only
+    /// during the call. It may run on a native thread and must not unwind.
+    /// Hiding retains the handler. Call [Self::remove_tray] before shutdown.
+    pub fn create_tray_with_handler(
+        &self,
+        options: TrayOptions<'_>,
+        handler: StatusItemHandler,
+    ) -> Result<u32, String> {
+        self.create_tray_inner(options, Some(handler))
+    }
+
+    fn create_tray_inner(
+        &self,
+        options: TrayOptions<'_>,
+        handler: Option<StatusItemHandler>,
+    ) -> Result<u32, String> {
         let title = to_c_string(options.title, "tray title")?;
         let image = to_c_string(options.image, "tray image")?;
         let tray_id = unsafe {
@@ -3249,12 +7130,19 @@ impl Core {
                 options.is_template,
                 options.width,
                 options.height,
-                None,
+                handler.map(|_| tray_callback as StatusItemHandler),
             )
         };
         if tray_id == 0 {
             return Err(self.last_error());
         }
+        TRAY_HANDLERS.lock().unwrap().push(TrayRegistration {
+            owner: self.tray_owner,
+            id: tray_id,
+            handler,
+            click: None,
+            updating_click: false,
+        });
         Ok(tray_id)
     }
 
@@ -3282,7 +7170,34 @@ impl Core {
         self.ensure_last_call_succeeded()
     }
 
+    pub fn set_tray_image(&self, tray_id: u32, image: &str) -> Result<(), String> {
+        let set: unsafe extern "C" fn(u32, *const c_char) = self._lib.symbol("setTrayImage")?;
+        let image = to_c_string(image, "tray image")?;
+        unsafe { set(tray_id, image.as_ptr()) };
+        self.ensure_last_call_succeeded()
+    }
+
+    /// Replace a menu on a tray created with [Self::create_tray_with_handler].
+    /// Windows ignores menus without a handler, so report this error directly.
+    pub fn set_tray_menu_json(&self, tray_id: u32, menu_json: &str) -> Result<(), String> {
+        if !TRAY_HANDLERS.lock().unwrap().iter().any(|tray| {
+            tray.owner == self.tray_owner && tray.id == tray_id && tray.handler.is_some()
+        }) {
+            return Err("tray menus require create_tray_with_handler".into());
+        }
+        let set: unsafe extern "C" fn(u32, *const c_char) = self._lib.symbol("setTrayMenu")?;
+        let menu = to_c_string(menu_json, "tray menu json")?;
+        unsafe { set(tray_id, menu.as_ptr()) };
+        self.ensure_last_call_succeeded()
+    }
+
+    /// Stop accepting new clicks before releasing the native tray. An already
+    /// executing callback may finish after removal.
     pub fn remove_tray(&self, tray_id: u32) -> Result<(), String> {
+        TRAY_HANDLERS
+            .lock()
+            .unwrap()
+            .retain(|tray| tray.owner != self.tray_owner || tray.id != tray_id);
         unsafe {
             (self.symbols.remove_tray)(tray_id);
         }
@@ -3309,22 +7224,138 @@ impl Core {
         unsafe { (self.symbols.is_dock_icon_visible)() }
     }
 
-    pub fn get_primary_display(&self) -> Result<Display, String> {
-        let ptr = unsafe { (self.symbols.get_primary_display)() };
+    fn desktop_symbol<T: Copy>(&self, name: &str) -> Result<T, DesktopError> {
+        self._lib
+            .symbol(name)
+            .map_err(|_| DesktopError::Unavailable)
+    }
+
+    /// Snapshot without subscribing. Older cores and platforms without a
+    /// system source return [DesktopError::Unavailable].
+    pub fn get_system_appearance(&self) -> Result<SystemAppearance, DesktopError> {
+        let get: unsafe extern "C" fn(*mut u32, *mut u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunGetSystemAppearance")?;
+        let (mut available, mut flags, mut accent) = (0, 0, 0);
+        desktop_status(unsafe { get(&mut available, &mut flags, &mut accent) }, 0)?;
+        Ok(SystemAppearance::from_raw(available, flags, accent))
+    }
+
+    /// Register on the owner thread, then call [Core::get_system_appearance]
+    /// for the initial state. Only subsequent changes trigger a callback.
+    /// Pass None to detach before stopping the event loop. Failed changes
+    /// preserve the previous subscription.
+    pub fn set_system_appearance_change_handler(
+        &self,
+        handler: Option<SystemAppearanceChangeHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetAppearanceFn =
+            self.desktop_symbol("electrobunSetSystemAppearanceChangeHandler")?;
+        let mut unregister = self
+            .appearance_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    // The allocating wrapper must release its own JSON. Only use legacy
+    // pointers when the copy ABI or its wrapper-side release is unavailable.
+    fn display_json(&self, primary: bool) -> Result<String, String> {
+        let copy: Result<CopySnapshotFn, _> = self.desktop_symbol("electrobunCopyDisplayJSON");
+        if let Ok(copy) = copy {
+            match read_display_snapshot(copy, primary) {
+                Ok(text) => return Ok(text),
+                Err(DesktopError::Unavailable) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let get = if primary {
+            self.symbols.get_primary_display
+        } else {
+            self.symbols.get_all_displays
+        };
+        let ptr = unsafe { get() };
         if ptr.is_null() {
             return Err(self.last_error());
         }
-        let json = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
-        Ok(parse_display_json(&json))
+        Ok(unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() })
+    }
+
+    pub fn get_primary_display(&self) -> Result<Display, String> {
+        Ok(parse_display_json(&self.display_json(true)?))
     }
 
     pub fn get_all_displays(&self) -> Result<Vec<Display>, String> {
-        let ptr = unsafe { (self.symbols.get_all_displays)() };
-        if ptr.is_null() {
-            return Err(self.last_error());
+        Ok(parse_display_array_json(&self.display_json(false)?))
+    }
+
+    /// Subscribe once the UI loop is running, then read the initial snapshot.
+    /// A wake may cover multiple changes. Pass None to detach before stopping
+    /// the UI loop. Concurrent or reentrant changes return WouldBlock.
+    pub fn set_display_change_handler(
+        &self,
+        handler: Option<DisplayChangeHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetDisplayChangeFn = self.desktop_symbol("electrobunSetDisplayChangeHandler")?;
+        let mut unregister = self
+            .display_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// Index into the supplied snapshot with the greatest overlap, or the
+    /// nearest display when the global logical rectangle is off screen.
+    pub fn best_display(&self, displays: &[Display], logical: Rect) -> Result<usize, DesktopError> {
+        let best: unsafe extern "C" fn(*const f64, u32, *const f64, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunBestDisplay")?;
+        let count = u32::try_from(displays.len()).map_err(|_| DesktopError::InvalidArgument)?;
+        let records: Vec<_> = displays.iter().map(display_record).collect();
+        let mut index = u32::MAX;
+        desktop_status(
+            unsafe {
+                best(
+                    records.as_ptr().cast(),
+                    count,
+                    rect_values(logical).as_ptr(),
+                    &mut index,
+                )
+            },
+            0,
+        )?;
+        if index >= count {
+            return Err(DesktopError::InvalidResponse);
         }
-        let json = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
-        Ok(parse_display_array_json(&json))
+        Ok(index as usize)
+    }
+
+    /// Convert a global logical rectangle to display-local backing pixels.
+    pub fn logical_to_physical(
+        &self,
+        display: &Display,
+        logical: Rect,
+    ) -> Result<Rect, DesktopError> {
+        convert_rect(
+            self.desktop_symbol("electrobunLogicalToPhysical")?,
+            display,
+            logical,
+        )
+    }
+
+    /// Convert display-local backing pixels to global logical coordinates.
+    pub fn physical_to_logical(
+        &self,
+        display: &Display,
+        pixels: Rect,
+    ) -> Result<Rect, DesktopError> {
+        convert_rect(
+            self.desktop_symbol("electrobunPhysicalToLogical")?,
+            display,
+            pixels,
+        )
     }
 
     pub fn get_cursor_screen_point(&self) -> Result<Point, String> {
@@ -3401,6 +7432,90 @@ impl Core {
             );
         }
         self.ensure_last_call_succeeded()
+    }
+
+    pub fn notification_capabilities(&self) -> NotificationCapabilities {
+        let Ok(probe) = self
+            ._lib
+            .symbol::<unsafe extern "C" fn() -> i32>("notificationCapabilities")
+        else {
+            return NotificationCapabilities::default();
+        };
+        let flags = unsafe { probe() };
+        NotificationCapabilities {
+            click_events: flags & 1 != 0,
+            foreground_presentation: flags & 2 != 0,
+        }
+    }
+
+    /// Submit up to 64 KiB of UTF-8 JSON with id, title, body, subtitle,
+    /// silent, showWhenFocused and optional data. Acceptance does not mean
+    /// the OS displayed the notification.
+    pub fn show_notification_with_options_json(&self, options_json: &str) -> Result<bool, String> {
+        if options_json.len() > 64 * 1024 {
+            return Err("notification options exceed 64 KiB".into());
+        }
+        let show: unsafe extern "C" fn(*const c_char) -> bool =
+            self._lib.symbol("showNotificationWithOptions")?;
+        let options = to_c_string(options_json, "notification options")?;
+        Ok(unsafe { show(options.as_ptr()) })
+    }
+
+    /// Replace the process-wide click handler on the app's single Core or pass None
+    /// to detach. Unregister before shutting down the event loop. A callback
+    /// already in progress can finish after removal. Concurrent or reentrant
+    /// changes return an error. Retry after the current change finishes.
+    pub fn set_notification_handler(
+        &self,
+        handler: Option<NotificationHandler>,
+    ) -> Result<(), String> {
+        // Commit native and Rust state together. A wrapper may synchronously
+        // dispatch to the UI thread, so waiting here could deadlock it.
+        let mut unregister = self
+            .notification_unregister
+            .try_lock()
+            .map_err(|_| "notification handler registration busy")?;
+        let set: SetNotificationHandlerFn = self._lib.symbol("setNotificationHandler")?;
+        if !unsafe { set(handler) } {
+            return Err("notification callbacks unavailable".into());
+        }
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// None means no supported PNG was present (including an oversized image).
+    pub fn clipboard_read_png(&self) -> Result<Option<Vec<u8>>, String> {
+        let copy: unsafe extern "C" fn(*mut u8, usize) -> usize =
+            self._lib.symbol("clipboardCopyPNG")?;
+        let size = unsafe { copy(ptr::null_mut(), 0) };
+        if size == 0 {
+            return Ok(None);
+        }
+        if !(PNG_SIGNATURE.len()..=MAX_CLIPBOARD_PNG).contains(&size) {
+            return Err("invalid clipboard PNG size".into());
+        }
+        let mut bytes = vec![0; size];
+        let written = unsafe { copy(bytes.as_mut_ptr(), size) };
+        // The clipboard may have changed between sizing and copying.
+        if written == 0 {
+            return Ok(None);
+        }
+        if written > size || written < PNG_SIGNATURE.len() || !bytes.starts_with(PNG_SIGNATURE) {
+            return Err("invalid clipboard PNG response".into());
+        }
+        bytes.truncate(written);
+        Ok(Some(bytes))
+    }
+
+    /// Submit PNG data to the native clipboard. The platform has no write acknowledgement.
+    pub fn clipboard_write_png(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > MAX_CLIPBOARD_PNG || !bytes.starts_with(PNG_SIGNATURE) {
+            return Err("expected PNG data up to 16 MiB".into());
+        }
+        let write: unsafe extern "C" fn(*const u8, u64) =
+            self._lib.symbol("clipboardWriteImage")?;
+        unsafe { write(bytes.as_ptr(), bytes.len() as u64) };
+        Ok(())
     }
 
     pub fn clipboard_read_text(&self) -> Result<Option<String>, String> {
@@ -3598,6 +7713,93 @@ impl Core {
         self.ensure_last_call_succeeded()
     }
 
+    /// Opt in to a single process for this app, channel and optional profile.
+    /// Supply only the application arguments, preserving any `--` and omitting
+    /// executable/script paths. A missing cwd uses the original launcher cwd.
+    /// Call at startup outside callbacks. Core teardown releases the primary.
+    pub fn claim_instance(
+        &self,
+        app: &AppInfo,
+        profile: Option<&str>,
+        argv: &[&str],
+        cwd: Option<&str>,
+    ) -> Result<InstanceRole, LaunchError> {
+        let request = instance_request(app, profile, argv, cwd)?;
+        let claim: unsafe extern "C" fn(*const u8, u32, *mut u32) -> u32 = self
+            ._lib
+            .symbol("electrobunClaimInstance")
+            .map_err(|_| LaunchError::Unavailable)?;
+        // Verify teardown support before acquiring ownership.
+        let release: ReleaseInstanceFn = self
+            ._lib
+            .symbol("electrobunReleaseInstance")
+            .map_err(|_| LaunchError::Unavailable)?;
+        let mut state = self
+            .launch
+            .try_lock()
+            .map_err(|_| LaunchError::WouldBlock)?;
+        let mut primary = u32::MAX;
+        let status = unsafe { claim(request.as_ptr(), request.len() as u32, &mut primary) };
+        desktop_status(status, 0)?;
+        match primary {
+            0 => Ok(InstanceRole::Forwarded),
+            1 => {
+                state.release = Some(release);
+                Ok(InstanceRole::Primary)
+            }
+            _ => Err(LaunchError::InvalidResponse),
+        }
+    }
+
+    /// Register the trusted application's one wake handler before draining
+    /// pending opens. While attached, it takes priority over the legacy URL
+    /// callback. Pass None to detach. Concurrent changes return WouldBlock.
+    pub fn set_launch_wake_handler(
+        &self,
+        handler: Option<LaunchWakeHandler>,
+    ) -> Result<(), LaunchError> {
+        let set: SetLaunchWakeFn = self
+            ._lib
+            .symbol("electrobunSetLaunchWakeHandler")
+            .map_err(|_| LaunchError::Unavailable)?;
+        // Registration can synchronously wake a consumer. Never wait on it.
+        let mut state = self
+            .launch
+            .try_lock()
+            .map_err(|_| LaunchError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        state.unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// A single reader must drain each wake until [LaunchError::WouldBlock].
+    /// Success copies one UTF-8 JSON event (url, file or second-instance)
+    /// into the returned prefix without a terminator. Keep launch data private.
+    /// An empty or short slice returns [LaunchError::BufferTooSmall] with
+    /// the required byte count and leaves the event queued.
+    pub fn read_launch_event(&self, bytes: &mut [u8]) -> Result<usize, LaunchError> {
+        let read: unsafe extern "C" fn(*mut u8, u32, *mut u32) -> u32 = self
+            ._lib
+            .symbol("electrobunReadLaunchEvent")
+            .map_err(|_| LaunchError::Unavailable)?;
+        let data = if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        };
+        let capacity = bytes.len().min(1 << 20) as u32;
+        let mut len = 0;
+        let status = unsafe { read(data, capacity, &mut len) };
+        match desktop_status(status, len) {
+            Ok(()) if len > 0 && len <= capacity => Ok(len as usize),
+            Ok(()) => Err(LaunchError::InvalidResponse),
+            Err(LaunchError::BufferTooSmall(_)) if len <= capacity || len > 1 << 20 => {
+                Err(LaunchError::InvalidResponse)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn set_url_open_handler(&self, handler: Option<URLOpenHandler>) -> Result<(), String> {
         unsafe {
             (self.symbols.set_url_open_handler)(handler);
@@ -3610,6 +7812,66 @@ impl Core {
             (self.symbols.set_app_reopen_handler)(handler);
         }
         self.ensure_last_call_succeeded()
+    }
+
+    /// Read the current OS login-item state without prompting.
+    pub fn get_login_item(&self) -> Result<LoginItemState, DesktopError> {
+        let get: unsafe extern "C" fn(*mut u32) -> u32 =
+            self.desktop_symbol("electrobunGetLoginItem")?;
+        let mut state = u32::MAX;
+        desktop_status(unsafe { get(&mut state) }, 0)?;
+        LoginItemState::decode(state)
+    }
+
+    /// Request a login-item change in response to an explicit user choice.
+    pub fn set_login_item(&self, enabled: bool) -> Result<LoginItemState, LoginItemError> {
+        let set: unsafe extern "C" fn(bool, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunSetLoginItem")?;
+        let mut state = u32::MAX;
+        if let Err(status) = desktop_status(unsafe { set(enabled, &mut state) }, 0) {
+            return Err(LoginItemError {
+                status,
+                state: (status == DesktopError::Denied && state == 2)
+                    .then_some(LoginItemState::RequiresApproval),
+            });
+        }
+        Ok(LoginItemState::decode(state)?)
+    }
+
+    /// Relaunch with application arguments only, preserving empty strings and `--`.
+    /// Rust's quit-requested notification cannot return a decision, so supply
+    /// the same application approval policy here. It must not quit the app.
+    /// A veto returns Cancelled without calling Core. On success Core handles
+    /// shutdown itself. A failed launch leaves this process running.
+    pub fn relaunch(
+        &self,
+        argv: &[&str],
+        before_quit: impl FnOnce() -> bool,
+    ) -> Result<(), DesktopError> {
+        const LIMIT: usize = 64 * 1024;
+        if argv.len() > 4096 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let mut json = String::from("[");
+        for (index, arg) in argv.iter().enumerate() {
+            if index != 0 {
+                json.push(',');
+            }
+            if json.len() + arg.len() + 3 > LIMIT || arg.contains('\0') {
+                return Err(DesktopError::InvalidArgument);
+            }
+            json.push_str(&json_string_literal(arg));
+            if json.len() >= LIMIT {
+                return Err(DesktopError::InvalidArgument);
+            }
+        }
+        json.push(']');
+        let launch: unsafe extern "C" fn(*const u8, u32) -> u32 =
+            self.desktop_symbol("electrobunRelaunchApproved")?;
+        if !before_quit() {
+            return Err(DesktopError::Cancelled);
+        }
+        desktop_status(unsafe { launch(json.as_ptr(), json.len() as u32) }, 0)
     }
 
     /// Override the default quit behaviour. Pass `None` to restore the SDK
@@ -3676,6 +7938,27 @@ impl Core {
         instance: *mut c_void,
         surface: *mut c_void,
     ) -> Result<WgpuAdapterDevice, String> {
+        let (pair, status) = self.wgpu_adapter_device(instance, surface);
+        if let Err(err) = status {
+            // This entry point borrows instance and surface. Only the returned
+            // handles are ours. Context construction already holds Dawn.
+            if !pair.adapter.is_null() || !pair.device.is_null() {
+                let native = WgpuNative::load()
+                    .map_err(|cause| format!("{err} (could not release WGPU handles: {cause})"))?;
+                native.release("wgpuDeviceRelease", pair.device);
+                native.release("wgpuAdapterRelease", pair.adapter);
+            }
+            return Err(err);
+        }
+        Ok(pair)
+    }
+
+    // An adapter can be returned even when requesting its device fails.
+    fn wgpu_adapter_device(
+        &self,
+        instance: *mut c_void,
+        surface: *mut c_void,
+    ) -> (WgpuAdapterDevice, Result<(), String>) {
         let mut adapter_device = [0_usize; 2];
         unsafe {
             (self.symbols.wgpu_create_adapter_device_main_thread)(
@@ -3686,11 +7969,14 @@ impl Core {
         }
         let adapter = adapter_device[0] as *mut c_void;
         let device = adapter_device[1] as *mut c_void;
-        if device.is_null() {
-            Err(self.last_error())
-        } else {
-            Ok(WgpuAdapterDevice { adapter, device })
-        }
+        let status = self.ensure_last_call_succeeded().and_then(|()| {
+            if adapter.is_null() || device.is_null() {
+                Err("missing WGPU adapter or device".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        (WgpuAdapterDevice { adapter, device }, status)
     }
 
     pub fn wgpu_surface_configure_main_thread(
@@ -3754,6 +8040,80 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if let Some(unregister) = self
+            .lifecycle_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
+        }
+        let launch = self.launch.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(release) = launch.release.take() {
+            unsafe { release() };
+        }
+        if let Some(unregister) = launch.unregister.take() {
+            unsafe { unregister(None) };
+        }
+        if let Some(client) = self.power_client.get() {
+            let _ = client.change(None, true);
+        }
+        if let Some(Ok(functions)) = self.inhibitors.get_mut() {
+            // Outstanding tokens can remain if their guards were forgotten.
+            let owned = functions.owned.get_mut().unwrap_or_else(|e| e.into_inner());
+            for token in owned.drain(..) {
+                unsafe { (functions.release)(token) };
+            }
+        }
+        if let Some(unregister) = self
+            .appearance_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
+        }
+        if let Some(unregister) = self
+            .display_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
+        }
+        for (view, setter) in self
+            .drop_targets
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            if let Some(set) = setter {
+                unsafe { set(view, 0, None) };
+            }
+        }
+        // Unregister all tray callbacks before native removal. Removing a
+        // tray can itself run the event loop and dispatch pending clicks.
+        let mut trays = Vec::new();
+        TRAY_HANDLERS.lock().unwrap().retain(|tray| {
+            if tray.owner == self.tray_owner {
+                trays.push(tray.id);
+                return false;
+            }
+            true
+        });
+        for id in trays {
+            unsafe { (self.symbols.remove_tray)(id) };
+        }
+        // Exclusive access on drop. Use the exact setter that registered the
+        // handler, while its library is still loaded.
+        if let Some(unregister) = self
+            .notification_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
+        }
         // The core joins its updater worker before the library can unload.
         self.updater.shutdown_if_configured();
         self.insights_shutdown();
@@ -4851,17 +9211,35 @@ mod updater_tests {
         assert!(fake.requests.is_empty());
     }
 
-    #[test]
-    fn core_drop_shuts_down_before_the_native_library_unloads() {
+    struct FixtureDir(PathBuf);
+
+    impl FixtureDir {
+        fn client(&self) -> Core {
+            Core::load_bundle(BundlePaths {
+                exe_dir: self.0.clone(),
+                resources_dir: self.0.join("Resources"),
+            })
+            .unwrap()
+        }
+    }
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn load_fixture(extra_exports: &str) -> (FixtureDir, PathBuf, Core) {
+        load_fixture_with_overrides(extra_exports, &[])
+    }
+
+    fn load_fixture_with_overrides(
+        extra_exports: &str,
+        overrides: &[&str],
+    ) -> (FixtureDir, PathBuf, Core) {
         use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        struct FixtureDir(PathBuf);
-        impl Drop for FixtureDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -4891,7 +9269,26 @@ static void record(const char *value) {{ FILE *f = _wfopen(L{log_path}, L"ab"); 
 #define fixture_strdup strdup
 static void record(const char *value) {{ FILE *f = fopen({log_path}, "ab"); if (f) {{ fputs(value, f); fclose(f); }} }}
 #endif
-EB_EXPORT const char *electrobun_core_last_error(void) {{ return ""; }}
+static const char *fixture_error = "";
+EB_EXPORT const char *electrobun_core_last_error(void) {{ return fixture_error; }}
+EB_EXPORT void setNextWebviewAllowedProtocols(bool views, bool app_data) {{ (void)views; (void)app_data; }}
+typedef void (*Post)(uint32_t, const char *);
+EB_EXPORT uint32_t createWebview(uint32_t window, uint32_t host, const char *renderer, const char *url,
+    double x, double y, double w, double h, bool resize, const char *partition,
+    uint32_t (*navigate)(uint32_t, const char *), void (*event)(uint32_t, const char *, const char *),
+    Post bridge, Post host_bridge, Post internal, const char *secret, const char *preload, const char *root,
+    bool sandbox, bool transparent, bool passthrough, bool spelling) {{
+    if (!sandbox || *url || *preload || !*secret || event || bridge || host_bridge || internal) return 0;
+    record("empty\n");
+    return 71;
+}}
+EB_EXPORT void loadURLInWebView(uint32_t id, const char *url) {{
+    if (id != 71 || strstr(url,"/fail")) {{ fixture_error="failed"; record("load-failed\n"); }}
+    else record("load\n");
+}}
+EB_EXPORT void webviewRemove(uint32_t id) {{ fixture_error=""; record("remove-view\n"); }}
+EB_EXPORT char *getPrimaryDisplay(void) {{ record("primary\n"); return "{{\"id\":7}}"; }}
+EB_EXPORT char *getAllDisplays(void) {{ record("all\n"); return "[{{\"id\":7}}]"; }}
 EB_EXPORT void setExitOnLastWindowClosed(bool enabled) {{ (void)enabled; }}
 EB_EXPORT void setQuitRequestedHandler(void (*handler)(void)) {{ (void)handler; }}
 EB_EXPORT void stopEventLoop(void) {{ record("quit\n"); }}
@@ -4902,6 +9299,20 @@ EB_EXPORT char *updaterRequest(const char *json) {{ (void)json; record("request\
 EB_EXPORT char *updaterGetState(void) {{ record("state\n"); return fixture_strdup({state}); }}
 EB_EXPORT char *updaterGetEvents(uint64_t after, uint32_t limit) {{ (void)after; (void)limit; return fixture_strdup({events}); }}
 EB_EXPORT void updaterShutdown(void) {{ record("shutdown\n"); }}
+typedef void (*TrayHandler)(uint32_t, const char *);
+static TrayHandler handlers[8];
+static uint32_t next_tray = 3;
+EB_EXPORT uint32_t createTray(const char *title, const char *image, bool is_template,
+                              uint32_t width, uint32_t height, TrayHandler handler) {{
+    if (next_tray >= 8 || width != 18 || height != 20) return 0;
+    handlers[next_tray] = handler;
+    record(handler ? "interactive\n" : "plain\n");
+    return next_tray++;
+}}
+EB_EXPORT void removeTray(uint32_t id) {{
+    record("remove\n");
+    if (id < 8 && handlers[id]) handlers[id](id, "late");
+}}
 #ifdef _WIN32
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {{
     (void)instance; (void)reserved;
@@ -4928,22 +9339,31 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             .next()
             .unwrap();
         let implemented = [
+            "setNextWebviewAllowedProtocols",
+            "createWebview",
+            "loadURLInWebView",
+            "webviewRemove",
             "electrobun_core_last_error",
+            "getPrimaryDisplay",
+            "getAllDisplays",
             "setExitOnLastWindowClosed",
             "setQuitRequestedHandler",
             "stopEventLoop",
             "forceExit",
             "freeCoreString",
+            "createTray",
+            "removeTray",
         ];
         for symbol in table
             .split(".symbol(\"")
             .skip(1)
             .map(|part| part.split('"').next().unwrap())
         {
-            if !implemented.contains(&symbol) {
+            if !implemented.contains(&symbol) && !overrides.contains(&symbol) {
                 source.push_str(&format!("EB_EXPORT void {symbol}(void) {{}}\n"));
             }
         }
+        source.push_str(extra_exports);
         fs::write(&c_file, source).unwrap();
         // Pass the executable path directly so spaces work on every platform.
         // Darwin uses the system linker: the vendored Zig linker does not run
@@ -4987,11 +9407,3521 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let core = Core::load_bundle(BundlePaths {
-            exe_dir: directory.0.clone(),
-            resources_dir: directory.0.join("Resources"),
-        })
-        .unwrap();
+        let core = directory.client();
+        (directory, log, core)
+    }
+
+    #[test]
+    fn wgpu_context_failure_releases_only_owned_handles() {
+        let (directory, log, core) = load_fixture_with_overrides(
+            r#"
+static int mode, instance, surface, adapter, device, queue;
+EB_EXPORT void* wgpuCreateInstance(const void *unused) {
+    fixture_error = "";
+    return ++mode == 1 ? NULL : &instance;
+}
+EB_EXPORT void* wgpuCreateSurfaceForView(void *i, void *view) {
+    return i == &instance && view && mode != 2 ? &surface : NULL;
+}
+EB_EXPORT void wgpuCreateAdapterDeviceMainThread(void *i, void *s, void *out) {
+    void **pair = out;
+    if (i != &instance || s != &surface) return;
+    pair[0] = mode == 4 ? NULL : &adapter;
+    pair[1] = mode == 3 ? NULL : &device;
+    if (mode == 5) fixture_error = "request failed";
+}
+EB_EXPORT bool wgpuReleaseSurfaceForView(void *s) {
+    fixture_error = "";
+    if (mode == 3) return false;
+    record(s == &surface ? "W" : "!");
+    return true;
+}
+EB_EXPORT void wgpuSurfaceUnconfigure(void *s) { record(s == &surface ? "U" : "!"); }
+EB_EXPORT void wgpuSurfaceRelease(void *s) { record(s == &surface ? "S" : "!"); }
+EB_EXPORT void wgpuDeviceRelease(void *d) { record(d == &device ? "D" : "!"); }
+EB_EXPORT void wgpuAdapterRelease(void *a) { record(a == &adapter ? "A" : "!"); }
+EB_EXPORT void wgpuInstanceRelease(void *i) { record(i == &instance ? "I" : "!"); }
+EB_EXPORT void* wgpuDeviceGetQueue(void *d) { return d == &device ? &queue : NULL; }
+EB_EXPORT void wgpuQueueRelease(void *q) { record(q == &queue ? "Q" : "!"); }
+"#,
+            &[
+                "wgpuCreateSurfaceForView",
+                "wgpuCreateAdapterDeviceMainThread",
+            ],
+        );
+        let lib = dynlib::DynamicLibrary::open(&directory.0.join(core_library_name())).unwrap();
+        let native = WgpuNative {
+            create_instance: lib.symbol("wgpuCreateInstance").unwrap(),
+            device_get_queue: lib.symbol("wgpuDeviceGetQueue").unwrap(),
+            _lib: lib,
+        };
+        let mut view = 0u8;
+        let ptr = std::ptr::addr_of_mut!(view).cast();
+        for trace in ["", "I", "USAI", "UWDI", "UWDAI"] {
+            fs::write(&log, "").unwrap();
+            let err = WgpuContext::create_for_view(&core, &native, ptr)
+                .err()
+                .unwrap();
+            if trace == "UWDAI" {
+                assert_eq!(err, "request failed");
+            }
+            assert_eq!(fs::read_to_string(&log).unwrap(), trace);
+        }
+        fs::write(&log, "").unwrap();
+        let mut ctx = WgpuContext::create_for_view(&core, &native, ptr).unwrap();
+        assert_eq!(ctx.view_ptr, ptr);
+        assert!(!ctx.device_ptr.is_null());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        for _ in 0..2 {
+            let queue = ctx.get_queue(&native).unwrap();
+            unsafe { native.release_queue(queue) };
+        }
+        unsafe {
+            ctx.release(&core, &native);
+            ctx.release(&core, &native);
+        }
+        assert!(ctx.view_ptr.is_null() && ctx.instance_ptr.is_null());
+        assert!(ctx.surface_ptr.is_null() && ctx.adapter_ptr.is_null() && ctx.device_ptr.is_null());
+        assert!(ctx.get_queue(&native).is_err());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "QQUWDAI");
+    }
+
+    #[test]
+    fn sidecar_requests_bound_the_encoded_json_and_keep_argument_boundaries() {
+        assert_eq!(
+            sidecar_request("worker", &["", "a b", "雪\n\"\\\u{1}"], &[("TAG", "v\t1")]).unwrap(),
+            r#"{"name":"worker","args":["","a b","雪\n\"\\\u0001"],"env":{"TAG":"v\t1"}}"#
+        );
+        let room = 65536 - sidecar_request("worker", &[""], &[]).unwrap().len();
+        assert_eq!(
+            sidecar_request("worker", &[&"a".repeat(room)], &[])
+                .unwrap()
+                .len(),
+            65536
+        );
+        for request in [
+            sidecar_request("worker", &[&"a".repeat(room + 1)], &[]),
+            sidecar_request("worker", &[&"\"".repeat(room)], &[]),
+            sidecar_request("worker", &["a\0b"], &[]),
+            sidecar_request("worker", &[], &[("TAG", "v"), ("tag", "w")]),
+        ] {
+            assert_eq!(request, Err(SidecarError::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn sidecar_handles_preserve_partial_io_and_release_exactly_once() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+#define CHILD UINT64_C(8589934593)
+static unsigned launches;
+static bool closed, cancelled;
+EB_EXPORT uint32_t electrobunSidecarStart(const uint8_t *req, uint32_t len, uint64_t *out) {
+    const char expected[] = "{\"name\":\"worker\",\"args\":[\"a b\"],\"env\":{\"TAG\":\"1\"}}";
+    if (len != sizeof(expected) - 1 || memcmp(req, expected, len)) return 2;
+    *out = CHILD + launches++;
+    return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarReady(uint64_t id, uint32_t stream) {
+    if (id == CHILD + 1 && cancelled) return 3;
+    if (id != CHILD) return 6;
+    if (stream == 0) return closed ? 9 : 0;
+    if (stream == 1 && closed) return 0;
+    return 5;
+}
+EB_EXPORT uint32_t electrobunSidecarRead(uint64_t id, uint32_t output, uint8_t *dst,
+                                         uint32_t len, uint32_t *used) {
+    if (id == CHILD + 1 && cancelled) return 3;
+    if (id != CHILD || len < 2) return 5;
+    if (!closed) return 8;
+    if (output == 2) { dst[0] = 'E'; *used = 1; return 0; }
+    if (output != 1) return 5;
+    static bool drained;
+    if (drained) return 9;
+    dst[0] = 0; dst[1] = 255; *used = 2; drained = true; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarWrite(uint64_t id, const uint8_t *src, uint32_t len, uint32_t *used) {
+    if (id != CHILD) return 6;
+    if (closed) return 9;
+    if (len == 1) return 8;
+    if (len != 3 || src[0] != 0 || src[1] != 255) return 5;
+    *used = 2; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarCloseInput(uint64_t id) {
+    if (id != CHILD) return 6;
+    closed = true; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarWait(uint64_t id, uint32_t ms, uint32_t *kind, uint32_t *code) {
+    if (id == CHILD + 1 && cancelled) { *kind = 2; *code = 15; return 0; }
+    if (id != CHILD || !ms) return 8;
+    if (ms != 125 || !closed) return 5;
+    *kind = 1; *code = 42; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarCancel(uint64_t id) {
+    if (id != CHILD + 1) return 6;
+    cancelled = true; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarRelease(uint64_t id) {
+    record(id == CHILD ? "first\n" : id == CHILD + 1 ? "second\n" : "invalid\n");
+    return 0;
+}
+"#,
+        );
+        use SidecarError::*;
+        assert!(matches!(core.start_sidecar("other", &[], &[]), Err(Denied)));
+        let spawn = || {
+            core.start_sidecar("worker", &["a b"], &[("TAG", "1")])
+                .unwrap()
+        };
+        let first = spawn();
+        let second = spawn();
+        let mut buf = [42; 4];
+        assert_eq!(first.wait(0), Err(WouldBlock));
+        assert_eq!(first.read_stdout(&mut buf), Err(WouldBlock));
+        assert_eq!(first.write(&[]), Err(InvalidArgument));
+        let input = [0, 255, 1];
+        let used = first.write(&input).unwrap();
+        assert_eq!(used, 2);
+        assert_eq!(first.write(&input[used..]), Err(WouldBlock));
+        first.wait_ready(SidecarStream::Stdin).unwrap();
+        first.close_input().unwrap();
+        assert_eq!(first.wait_ready(SidecarStream::Stdin), Err(Closed));
+        assert_eq!(first.write(&input), Err(Closed));
+        first.wait_ready(SidecarStream::Stdout).unwrap();
+        assert_eq!(first.wait(125), Ok(SidecarExit::Exited(42)));
+        assert_eq!(first.read_stdout(&mut buf), Ok(2));
+        assert_eq!(buf, [0, 255, 42, 42]);
+        assert_eq!(first.read_stdout(&mut buf), Err(Closed));
+        assert_eq!(first.read_stderr(&mut buf), Ok(1));
+        assert_eq!(buf[0], b'E');
+        first.release().unwrap();
+        second.cancel().unwrap();
+        assert_eq!(second.wait_ready(SidecarStream::Stderr), Err(Cancelled));
+        assert_eq!(second.read_stderr(&mut buf), Err(Cancelled));
+        assert_eq!(second.wait(0), Ok(SidecarExit::Signaled(15)));
+        drop(second);
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "first\nsecond\nunload\n");
+    }
+
+    #[test]
+    fn window_constraints_and_parent_statuses_are_forwarded() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunSetWindowContentLimits(uint32_t id, double a, double b, double c, double d) {
+    if (id != 42) return 6;
+    if (a == 0 && b == 0 && c == 0 && d == 0) return 0;
+    return a == 123.5 && b == 51 && c == 801 && d == 402.25 ? 0 : 5;
+}
+EB_EXPORT uint32_t electrobunSetWindowResizable(uint32_t id, bool enabled) {
+    return id != 42 ? 6 : enabled ? 0 : 2;
+}
+EB_EXPORT uint32_t electrobunSetWindowParent(uint32_t child, uint32_t parent, bool modal) {
+    if (child != 42) return 6;
+    if (!parent) return modal ? 5 : 0;
+    if (parent == 12 && modal) return 0;
+    return 8;
+}
+"#,
+        );
+        core.set_window_content_limits(42, 123.5, 51., 801., 402.25)
+            .unwrap();
+        core.set_window_content_limits(42, 0., 0., 0., 0.).unwrap();
+        assert_eq!(
+            core.set_window_content_limits(42, 8., 0., 7., 0.),
+            Err(DesktopError::InvalidArgument)
+        );
+        core.set_window_resizable(42, true).unwrap();
+        assert_eq!(
+            core.set_window_resizable(42, false),
+            Err(DesktopError::Denied)
+        );
+        core.set_window_parent(42, 12, true).unwrap();
+        core.set_window_parent(42, 0, false).unwrap();
+        assert_eq!(
+            core.set_window_parent(42, 13, true),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(
+            core.set_window_parent(77, 12, false),
+            Err(DesktopError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn display_copy_retries_growth_but_only_falls_back_on_unavailable() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+static uint32_t mode;
+EB_EXPORT void setMode(uint32_t value) { mode = value; }
+EB_EXPORT uint32_t electrobunCopyDisplayJSON(uint32_t primary, uint8_t *dst, uint32_t cap, uint32_t *len) {
+    if (mode == 1) return 1;
+    if (mode == 2) { *len = 1048577; return 7; }
+    if (mode == 3) { *len = cap + 1; return 0; }
+    if (mode == 4) { *len = cap + 1; return 7; }
+    if (mode == 5) { *len = 1; dst[0] = 255; return 0; }
+    if (mode == 6) return 4;
+    const char *json = primary ? "{\"id\":9,\"scaleFactor\":1.25}" : "[{\"id\":9},{\"id\":12}]";
+    *len = primary ? (uint32_t)strlen(json) : 5000;
+    if (cap < *len) return 7;
+    memset(dst, ' ', *len);
+    memcpy(dst, json, strlen(json));
+    return 0;
+}
+"#,
+        );
+        let primary = core.get_primary_display().unwrap();
+        assert_eq!((primary.id, primary.scale_factor), (9, 1.25));
+        let all = core.get_all_displays().unwrap();
+        assert_eq!((all.len(), all[1].id), (2, 12));
+        let mode: unsafe extern "C" fn(u32) = core._lib.symbol("setMode").unwrap();
+        for value in 2..=6 {
+            unsafe { mode(value) };
+            assert!(core.get_all_displays().is_err());
+        }
+        assert!(!log.exists());
+        unsafe { mode(1) };
+        assert_eq!(core.get_primary_display().unwrap().id, 7);
+        assert_eq!(core.get_all_displays().unwrap()[0].id, 7);
+        assert_eq!(fs::read_to_string(log).unwrap(), "primary\nall\n");
+    }
+
+    #[test]
+    fn display_geometry_uses_an_index_and_display_local_backing_pixels() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunBestDisplay(const double *d, uint32_t n, const double *r, uint32_t *i) {
+    if (n == 0) return 1;
+    if (n != 2 || d[5] != 1 || d[6] != -1024 || d[7] != 128 ||
+        d[8] != 1024 || d[9] != 640 || d[10] != 1.5 || d[11] != 0) return 5;
+    *i = r[0] == -1020 ? 1 : n;
+    return 0;
+}
+EB_EXPORT uint32_t electrobunLogicalToPhysical(const double *d, const double *r, double *p) {
+    for (int j = 0; j < 4; j++) p[j] = (r[j] - (j < 2 ? d[j] : 0)) * d[4];
+    return 0;
+}
+EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p, double *r) {
+    for (int j = 0; j < 4; j++) r[j] = p[j] / d[4] + (j < 2 ? d[j] : 0);
+    return 0;
+}
+"#,
+        );
+        let displays = [
+            Display {
+                is_primary: true,
+                scale_factor: 2.,
+                ..Display::default()
+            },
+            Display {
+                id: 13,
+                bounds: Rect::new(-1024., 128., 1024., 640.),
+                scale_factor: 1.5,
+                ..Display::default()
+            },
+        ];
+        let rect = Rect::new(-1020., 127., 100.5, 20.);
+        assert_eq!(core.best_display(&displays, rect), Ok(1));
+        assert_eq!(core.best_display(&[], rect), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.best_display(&displays, Rect::default()),
+            Err(DesktopError::InvalidResponse)
+        );
+        let pixel = core.logical_to_physical(&displays[1], rect).unwrap();
+        assert_eq!(rect_values(pixel), [6., -1.5, 150.75, 30.]);
+        let inverse = core.physical_to_logical(&displays[1], pixel).unwrap();
+        assert_eq!(rect_values(inverse), rect_values(rect));
+    }
+
+    fn policy_options() -> WebviewOptions<'static> {
+        let mut options = WebviewOptions::new(3, "https://app.example.org/start", Rect::default());
+        options.secret_key =
+            "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31";
+        options
+    }
+
+    fn test_policy() -> WebviewPolicy<'static> {
+        WebviewPolicy {
+            origin: "https://app.example.org",
+            methods: &["getTheme"],
+            grants: &[WebviewGrant::Camera],
+        }
+    }
+
+    #[test]
+    fn network_mock_checks_profile_scope_order_and_anonymous_counters() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static int configured;
+    EB_EXPORT uint32_t electrobunConfigureSessionNetwork(const char *partition,const char *json){
+        if(!strcmp(partition,"proxy"))return strcmp(json,"{\"proxy\":\"http://127.0.0.1:8080\"}")?5:1;
+        if(strcmp(partition,"persist:work"))return 5;
+        const char *expected="{\"rules\":[{\"origin\":\"https://app.test\",\"method\":\"GET\",\"action\":\"observe\"},"
+            "{\"origin\":\"http://ads.test:8080\",\"action\":\"block\"},"
+            "{\"origin\":\"https://api.test\",\"action\":\"setHeader\",\"name\":\"X-Electrobun-Client\",\"value\":\"desktop\"}]}";
+        if(strcmp(json,expected))return 5;
+        if(configured++)return 2;
+        record("configured\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadSessionNetwork(const char *partition,uint8_t *dst,uint32_t cap,uint32_t *len){
+        if(strcmp(partition,"persist:work")|| !configured)return 1;
+        const char json[]="{\"matches\":[9007199254740991,null,0]}";
+        *len=sizeof(json)-1;
+        if(cap<*len)return 7;
+        memcpy(dst,json,*len);return 0;
+    }
+    "#,
+        );
+        let rules = [
+            NetworkRule {
+                origin: "https://app.test",
+                method: Some(NetworkMethod::Get),
+                action: NetworkAction::Observe,
+            },
+            NetworkRule {
+                origin: "http://ads.test:8080",
+                method: None,
+                action: NetworkAction::Block,
+            },
+            NetworkRule {
+                origin: "https://api.test",
+                method: None,
+                action: NetworkAction::SetClient("desktop"),
+            },
+        ];
+        let options = || SessionNetwork {
+            proxy: None,
+            rules: &rules,
+        };
+        core.configure_session_network("persist:work", options())
+            .unwrap();
+        assert_eq!(
+            core.configure_session_network("persist:work", options()),
+            Err(DesktopError::Denied)
+        );
+        assert_eq!(
+            core.read_session_network("work"),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.read_session_network("persist:work").unwrap(),
+            [Some(MAX_SAFE_JSON_ID), None, Some(0)]
+        );
+        assert_eq!(
+            core.configure_session_network(
+                "proxy",
+                SessionNetwork {
+                    proxy: Some("http://127.0.0.1:8080"),
+                    rules: &[]
+                }
+            ),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "configured\nunload\n");
+    }
+
+    #[test]
+    fn network_rejects_aliases_credentials_and_invalid_rules_without_side_effects() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        for bad in [
+            "default",
+            "persist:system",
+            "persist:private",
+            "persist:",
+            "Work",
+            "a/b",
+            "1abc",
+            "a\0b",
+        ] {
+            assert_eq!(
+                core.read_session_network(bad),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        for proxy in [
+            "http://user@proxy.test:8080",
+            "https://proxy.test:443",
+            "http://proxy.test",
+            "http://proxy.test:0",
+            "http://proxy.test:80/path",
+        ] {
+            assert!(SessionNetwork {
+                proxy: Some(proxy),
+                rules: &[]
+            }
+            .encode()
+            .is_err());
+        }
+        let rule = NetworkRule {
+            origin: "https://example.test",
+            method: None,
+            action: NetworkAction::SetChannel("preview"),
+        };
+        for bad in [
+            NetworkRule {
+                origin: "http://example.test",
+                ..rule
+            },
+            NetworkRule {
+                origin: "https://test:443",
+                ..rule
+            },
+            NetworkRule {
+                origin: "https://example.test/?q=x",
+                ..rule
+            },
+            NetworkRule {
+                action: NetworkAction::SetClient("invalid value"),
+                ..rule
+            },
+        ] {
+            assert!(SessionNetwork {
+                proxy: None,
+                rules: &[bad]
+            }
+            .encode()
+            .is_err());
+        }
+        assert!(SessionNetwork {
+            proxy: None,
+            rules: &[rule; 65]
+        }
+        .encode()
+        .is_err());
+        for bad in [
+            r#"{"matches":[-1]}"#,
+            r#"{"matches":[9007199254740992]}"#,
+            r#"{"matches":[0.5]}"#,
+            r#"{"matches":[true]}"#,
+        ] {
+            assert!(network_matches(bad.as_bytes()).is_none());
+        }
+        assert_eq!(network_matches(br#"{"matches":[]}"#), Some(Vec::new()));
+        assert_eq!(
+            core.configure_session_network(
+                "work",
+                SessionNetwork {
+                    proxy: None,
+                    rules: &[rule]
+                }
+            ),
+            Err(DesktopError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn resource_mock_installs_before_load_and_delivers_ranges_with_backpressure() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #define REQ UINT64_C(9007199254740991)
+    static void (*wake_io)(uint32_t);
+    static int event,attempt;
+    EB_EXPORT uint32_t electrobunInstallWebviewResources(uint32_t v,const char *origin,void (*wake)(uint32_t)) {
+        record("install\n");
+        if (v!=71 || strcmp(origin,"views://app") || !wake) return 5;
+        static int installs;
+        if (!installs++) return 1;
+        wake_io=wake;event=1;wake(v);return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewResourceEvent(uint32_t v,uint8_t *dst,uint32_t cap,uint32_t *len) {
+        const char *json[]={NULL,
+            "{\"kind\":\"request\",\"requestId\":9007199254740991,\"path\":\"doc/\\u96ea\",\"range\":\"bytes=4-5\"}",
+            "{\"kind\":\"writable\",\"requestId\":9007199254740991}",
+            "{\"kind\":\"cancelled\",\"requestId\":2}"};
+        if (v!=71)return 6;
+        if (!event)return 8;
+        *len=(uint32_t)strlen(json[event]);
+        if(cap<*len)return 7;
+        memcpy(dst,json[event],*len);event=0;return 0;
+    }
+    EB_EXPORT uint32_t electrobunBeginWebviewResourceResponse(uint32_t v,uint64_t id,uint32_t status,const char *mime,
+                                                             uint64_t total,uint64_t *offset,uint64_t *length) {
+        if (v!=71 || status!=200 || strcmp(mime,"text/plain")) return 5;
+        if (id==REQ && total==8) {*offset=4;*length=2;return 0;}
+        if (id==2) {*offset=total;*length=1;return 0;}
+        if (id==3) {*offset=*length=0;return 0;}
+        return 6;
+    }
+    EB_EXPORT uint32_t electrobunWriteWebviewResource(uint32_t v,uint64_t id,const uint8_t *data,uint32_t len) {
+        if(v!=71||id!=REQ||len!=2||data[0]!=0||data[1]!=255)return 5;
+        if(!attempt++){event=2;wake_io(v);return 8;}
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunCancelWebviewResource(uint32_t v,uint64_t id){
+        if(v!=71||id!=2)return 6;
+        event=3;wake_io(v);return 0;
+    }
+    "#,
+        );
+        use WebviewResourceEvent::*;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(view: u32) {
+            if view == 71 {
+                WAKES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let options = || {
+            let mut o = policy_options();
+            o.renderer = Renderer::Cef;
+            o.url = "views://app/index.html";
+            o
+        };
+        assert!(matches!(
+            core.create_resource_webview(options(), "views://app", wake),
+            Err(DesktopError::Unavailable)
+        ));
+        let view = core
+            .create_resource_webview(options(), "views://app", wake)
+            .unwrap();
+        let request_id = MAX_SAFE_JSON_ID;
+        assert_eq!(
+            view.read_event(),
+            Ok(Request {
+                request_id,
+                path: "doc/雪".into(),
+                range: "bytes=4-5".into()
+            })
+        );
+        assert_eq!(view.read_event(), Err(DesktopError::WouldBlock));
+        assert_eq!(
+            view.begin_response(request_id, 200, "text/plain", 8),
+            Ok(4..6)
+        );
+        assert_eq!(
+            view.write(request_id, &[0, 255]),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(view.read_event(), Ok(Writable { request_id }));
+        view.write(request_id, &[0, 255]).unwrap();
+        assert_eq!(
+            view.begin_response(2, 200, "text/plain", 8),
+            Err(DesktopError::InvalidResponse)
+        );
+        assert_eq!(view.read_event(), Ok(Cancelled { request_id: 2 }));
+        assert_eq!(view.begin_response(3, 200, "text/plain", 0), Ok(0..0));
+        assert_eq!(
+            view.begin_response(3, 416, "text/plain", 0),
+            Err(DesktopError::InvalidArgument)
+        );
+        assert_eq!(view.write(3, &[]), Err(DesktopError::InvalidArgument));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 3);
+        drop(view);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "empty\ninstall\nremove-view\nempty\ninstall\nload\nremove-view\nunload\n"
+        );
+    }
+
+    #[test]
+    fn resource_routes_match_cef_reservations() {
+        // The standalone crate omits the repository's shared test vectors.
+        let vectors = PathBuf::from("../zig");
+        if !vectors.exists() {
+            return;
+        }
+        let cases = fs::read_to_string(vectors.join("resource-routes.txt")).unwrap();
+        for line in cases.lines() {
+            let (mode, path) = line.split_once(' ').unwrap();
+            let blocked =
+                mode == "block" || (mode == "fold" && cfg!(any(windows, target_os = "macos")));
+            assert_eq!(reserved_resource_route(path), blocked, "{path}");
+        }
+        assert!(!reserved_resource_route("/"));
+        assert!(reserved_resource_route("/.\\__electrobun_resource"));
+    }
+
+    #[test]
+    fn resource_routes_require_exact_bundled_origin_and_complete_support() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture("");
+        extern "C" fn wake(_: u32) {}
+        for url in [
+            "https://app/start",
+            "views://app.other/index",
+            "views://app/__electrobun_resource/data",
+        ] {
+            let mut options = policy_options();
+            options.url = url;
+            assert!(matches!(
+                core.create_resource_webview(options, "views://app", wake),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        let mut options = policy_options();
+        options.url = "views://app/start";
+        assert!(matches!(
+            core.create_resource_webview(options, "views://app", wake),
+            Err(DesktopError::Unavailable)
+        ));
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn policy_webview_is_empty_until_native_enforcement_and_removes_on_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static int calls, consumed, replied;
+    EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *json, void (*wake)(uint32_t)) {
+        if (id != 71) return 6;
+        record("configure-policy\n");
+        if (!wake && !strcmp(json,"{\"origin\":\"views://app\",\"methods\":[],\"grants\":[\"geolocation\",\"microphone\"]}")) return 0;
+        if (!wake || strcmp(json,"{\"origin\":\"https://app.example.org\",\"methods\":[\"getTheme\"],\"grants\":[\"camera\"]}")) return 5;
+        if (!calls++) return 1;
+        wake(id);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewRequest(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (id != 71) return 6;
+        if (consumed) return 8;
+        *len = 34000;
+        if (cap < *len) return 7;
+        const char event[] = "{\"webviewId\":71,\"requestId\":9007199254740991,\"documentEpoch\":12,\"origin\":\"https://app.example.org\",\"method\":\"getTheme\",\"params\":{\"msg\":\"x\",\"n\":12345678901234567890}}";
+        memset(dst, ' ', *len);
+        memcpy(dst,event,sizeof(event)-1);
+        consumed = 1;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReplyWebviewRequest(uint32_t id,uint64_t req,bool success,const char *value) {
+        if (id != 71 || req != UINT64_C(9007199254740991) || !success || strcmp(value,"\"light\"")) return 5;
+        if (replied++) return 2;
+        record("reply\n");
+        return 0;
+    }
+    "#,
+        );
+        static WAKE: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(id: u32) {
+            WAKE.store(id as usize, Ordering::Release);
+        }
+        assert!(matches!(
+            core.create_policy_webview(policy_options(), test_policy(), Some(wake)),
+            Err(DesktopError::Unavailable)
+        ));
+        let mut failed = policy_options();
+        failed.url = "https://app.example.org/fail";
+        assert!(matches!(
+            core.create_policy_webview(failed, test_policy(), Some(wake)),
+            Err(DesktopError::Failed)
+        ));
+        let view = core
+            .create_policy_webview(policy_options(), test_policy(), Some(wake))
+            .unwrap();
+        assert_eq!(WAKE.load(Ordering::Acquire), view.id() as usize);
+        let request = view.read_request().unwrap();
+        assert_eq!(request.request_id, MAX_SAFE_JSON_ID);
+        assert_eq!(request.document_epoch, 12);
+        assert_eq!(request.method, "getTheme");
+        assert_eq!(
+            request.params_json,
+            r#"{"msg":"x","n":12345678901234567890}"#
+        );
+        assert_eq!(view.read_request(), Err(DesktopError::WouldBlock));
+        for bad in ["null null", "[1,]", "\0", &" ".repeat(32769)] {
+            assert_eq!(
+                view.reply(request.request_id, true, bad),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        view.reply(request.request_id, true, r#""light""#).unwrap();
+        assert_eq!(
+            view.reply(request.request_id, true, r#""light""#),
+            Err(DesktopError::Denied)
+        );
+        drop(view);
+        let grants = WebviewPolicy {
+            origin: "views://app",
+            methods: &[],
+            grants: &[WebviewGrant::Geolocation, WebviewGrant::Microphone],
+        };
+        let mut options = policy_options();
+        options.url = "views://app/index.html";
+        drop(core.create_policy_webview(options, grants, None).unwrap());
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            concat!(
+                "empty\nconfigure-policy\nremove-view\n",
+                "empty\nconfigure-policy\nload-failed\nremove-view\n",
+                "empty\nconfigure-policy\nload\nreply\nremove-view\n",
+                "empty\nconfigure-policy\nload\nremove-view\nunload\n",
+            )
+        );
+    }
+
+    #[test]
+    fn policy_never_falls_back_to_legacy_channels_or_partial_symbols() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *json, void (*wake)(uint32_t)) {
+    record("unexpected installation\n");
+    return 0;
+}
+"#,
+        );
+        extern "C" fn wake(_: u32) {}
+        assert!(matches!(
+            core.create_policy_webview(policy_options(), test_policy(), Some(wake)),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.create_policy_webview(policy_options(), test_policy(), None),
+            Err(DesktopError::InvalidArgument)
+        ));
+        for i in 0..5 {
+            let mut options = policy_options();
+            match i {
+                0 => options.sandbox = false,
+                1 => options.preload = "legacy",
+                2 => options.callbacks.host_bridge = Some(noop_webview_post_message),
+                3 => options.callbacks.internal_bridge = Some(noop_webview_post_message),
+                _ => options.allowed_protocols.app_data = true,
+            }
+            assert!(matches!(
+                core.create_policy_webview(options, test_policy(), Some(wake)),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn policy_requests_reject_cross_view_unlisted_and_invalid_data() {
+        let request = r#"{"webviewId":71,"requestId":1,"documentEpoch":9,"origin":"https://app.example.org","method":"getTheme","params":null}"#;
+        let nested = |depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let decode = |event: &str| WebviewRequest::decode(71, &test_policy(), event.as_bytes());
+        assert_eq!(
+            decode(&request.replace("null", &nested(64)))
+                .unwrap()
+                .params_json,
+            nested(64)
+        );
+        for bad in [
+            request.replace("71", "72"),
+            request.replace("app.example.org", "app.example.org.invalid"),
+            request.replace("getTheme", "setTheme"),
+            request.replace(":9", ":0"),
+            request.replace(":1,", ":9007199254740992,"),
+            request.replace("null", &nested(65)),
+            request.replace("null", "null,\"method\":\"getTheme\""),
+        ] {
+            assert_eq!(decode(&bad), Err(DesktopError::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn webview_lifecycle_preserves_exact_values_and_rejects_corrupt_events() {
+        use WebviewLifecyclePhase::*;
+        let sample = r#"{"webviewId":42,"sequence":18446744073709551615,"navigationId":9007199254740993,"documentEpoch":0,"phase":"failed","url":"views://a/\u96ea","code":-2147483648,"reason":"network","future":true}"#;
+        for (tag, phase) in [
+            ("started", Started),
+            ("redirected", Redirected),
+            ("committed", Committed),
+            ("finished", Finished),
+            ("failed", Failed),
+            ("blocked", Blocked),
+            ("cancelled", Cancelled),
+            ("renderer-gone", RendererGone),
+            ("destroyed", Destroyed),
+        ] {
+            let mut json = sample.replace("failed", tag);
+            if matches!(phase, RendererGone | Destroyed) {
+                json = json.replace("9007199254740993", "0");
+            }
+            let event = WebviewLifecycleEvent::decode(42, json.as_bytes()).unwrap();
+            assert_eq!(event.phase, phase);
+            assert_eq!(event.code, i32::MIN);
+            assert_eq!(event.url, "views://a/雪");
+            assert_eq!(event.sequence, u64::MAX);
+            assert_eq!(event.document_epoch, 0);
+            assert_eq!(
+                event.navigation_id,
+                if matches!(phase, RendererGone | Destroyed) {
+                    0
+                } else {
+                    9007199254740993
+                }
+            );
+        }
+        for invalid in [
+            sample.replace("42", "43"),
+            sample.replace("failed", "dom-ready"),
+            sample.replace("9007199254740993", "0"),
+            sample.replace("18446744073709551615", "0"),
+            sample.replace("18446744073709551615", "18446744073709551616"),
+            sample.replace("-2147483648", "-2147483649"),
+            sample.replace("\"network\"", "null"),
+            sample.replace("\"code\":", "\"code\":0,\"code\":"),
+            sample.replace("\"url\"", "\"other\""),
+        ] {
+            assert_eq!(
+                WebviewLifecycleEvent::decode(42, invalid.as_bytes()),
+                Err(DesktopError::InvalidResponse)
+            );
+        }
+    }
+
+    #[test]
+    fn webview_lifecycle_state_preserves_exact_values_and_rejects_incomplete_snapshots() {
+        let sample = r#"{"webviewId":42,"sequence":18446744073709551615,"navigationId":0,"documentEpoch":9007199254740993,"loading":false,"rendererGone":true,"committedURL":"","future":true}"#;
+        let decode = |json: &str| WebviewLifecycleState::decode(42, json.as_bytes());
+        assert_eq!(
+            decode(sample).unwrap(),
+            WebviewLifecycleState {
+                webview_id: 42,
+                sequence: u64::MAX,
+                navigation_id: 0,
+                document_epoch: 9007199254740993,
+                loading: false,
+                renderer_gone: true,
+                committed_url: String::new(),
+            }
+        );
+        for invalid in [
+            sample.replace("42", "43"),
+            sample.replace("18446744073709551615", "0"),
+            sample.replace("18446744073709551615", "18446744073709551616"),
+            sample.replace("\"navigationId\":0,", ""),
+            sample.replace("\"navigationId\":0", "\"navigationId\":3"),
+            sample.replace("false", "true").replace(":0,", ":3,"),
+            sample.replace("false", "\"false\""),
+            sample.replace("\"rendererGone\":true,", ""),
+            sample.replace("\"\"", "null"),
+            sample.replace("\"future\"", "\"loading\""),
+        ] {
+            assert_eq!(decode(&invalid), Err(DesktopError::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn webview_lifecycle_state_does_not_subscribe_or_drain() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static void (*observer)(uint32_t);
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        observer = wake;
+        record(wake ? "subscribe\n" : "detach\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewLifecycleEvent(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int drained;
+        if (!observer) return 1;
+        if (id != 42) return 6;
+        if (drained++) return 8;
+        const char json[] = "{\"webviewId\":42,\"sequence\":47,\"navigationId\":12,\"documentEpoch\":5,\"phase\":\"started\",\"url\":\"views://a/new\",\"code\":0,\"reason\":\"\"}";
+        *len = sizeof(json)-1;
+        if (cap < *len) return 7;
+        memcpy(dst, json, *len);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunGetWebviewLifecycleState(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (!observer) return 1;
+        if (id == 9) return 8;
+        if (id == 10) { *len = 32769; return 7; }
+        if (id == 11) { *len = cap+1; return 0; }
+        if (id != 42) return 6;
+        const char json[] = "{\"webviewId\":42,\"sequence\":47,\"navigationId\":12,\"documentEpoch\":5,\"loading\":true,\"rendererGone\":false,\"committedURL\":\"views://a/\\u96ea\"}";
+        *len = 32768;
+        if (cap < *len) return 7;
+        memset(dst, ' ', *len);
+        memcpy(dst, json, sizeof(json)-1);
+        return 0;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        let snapshot = |id| core.get_webview_lifecycle_state(id);
+        assert_eq!(snapshot(42), Err(DesktopError::Unavailable));
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        let expected = WebviewLifecycleState {
+            webview_id: 42,
+            sequence: 47,
+            navigation_id: 12,
+            document_epoch: 5,
+            loading: true,
+            renderer_gone: false,
+            committed_url: "views://a/雪".to_string(),
+        };
+        assert_eq!(snapshot(42).unwrap(), expected);
+        let event = core.read_webview_lifecycle_event(42).unwrap();
+        assert_eq!(event.sequence, expected.sequence);
+        assert_eq!(event.url, "views://a/new");
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(snapshot(42).unwrap(), expected);
+        assert_eq!(snapshot(0), Err(DesktopError::InvalidArgument));
+        assert_eq!(snapshot(7), Err(DesktopError::InvalidHandle));
+        assert_eq!(snapshot(9), Err(DesktopError::WouldBlock));
+        for id in [10, 11] {
+            assert_eq!(snapshot(id), Err(DesktopError::InvalidResponse));
+        }
+        core.set_webview_lifecycle_wake_handler(None).unwrap();
+        assert_eq!(snapshot(42), Err(DesktopError::Unavailable));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "subscribe\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_lifecycle_drains_growth_and_detaches_before_unloading() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static void (*observer)(uint32_t);
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        if (wake && observer && wake != observer) return 8;
+        observer = wake;
+        record(wake ? "subscribe\n" : "detach\n");
+        if (wake) wake(42);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewLifecycleEvent(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int done;
+        if (!observer) return 1;
+        if (id == 9) return 8;
+        if (id == 10) { *len = 32769; return 7; }
+        if (id == 11) { *len = cap+1; return 0; }
+        if (id != 42 || done) return 6;
+        if (cap < 4096) { *len = 3000; return 7; }
+        const char json[] = "{\"webviewId\":42,\"sequence\":33,\"navigationId\":0,\"documentEpoch\":4,\"phase\":\"destroyed\",\"url\":\"\",\"code\":0,\"reason\":\"\"}";
+        memset(dst, ' ', 4096);
+        memcpy(dst,json,sizeof(json)-1);
+        *len = 4096;
+        done = 1;
+        return 0;
+    }
+    "#,
+        );
+        static VIEW: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(view: u32) {
+            VIEW.store(view as usize, Ordering::Release);
+        }
+        extern "C" fn replacement(_: u32) {}
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::Unavailable)
+        );
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        assert_eq!(VIEW.load(Ordering::Acquire), 42);
+        // A Core with the event stream but no state export still delivers events.
+        assert_eq!(
+            core.get_webview_lifecycle_state(42),
+            Err(DesktopError::Unavailable)
+        );
+        let event = core.read_webview_lifecycle_event(42).unwrap();
+        assert_eq!(event.phase, WebviewLifecyclePhase::Destroyed);
+        assert_eq!(event.sequence, 33);
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::InvalidHandle)
+        );
+        assert_eq!(
+            core.read_webview_lifecycle_event(9),
+            Err(DesktopError::WouldBlock)
+        );
+        for view in [10, 11] {
+            assert_eq!(
+                core.read_webview_lifecycle_event(view),
+                Err(DesktopError::InvalidResponse)
+            );
+        }
+        core.set_webview_lifecycle_wake_handler(None).unwrap();
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        assert_eq!(
+            core.set_webview_lifecycle_wake_handler(Some(replacement)),
+            Err(DesktopError::WouldBlock)
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "subscribe\ndetach\nsubscribe\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_lifecycle_requires_native_reader_before_subscribing() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        record("unexpected subscription\n");
+        return 0;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        assert_eq!(
+            core.set_webview_lifecycle_wake_handler(Some(wake)),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.read_webview_lifecycle_event(1),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn power_mock_preserves_unknown_values_and_detaches_before_inhibitor_cleanup() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    typedef void (*PowerWake)(uint32_t,uint32_t,uint32_t,uint32_t);
+    static PowerWake observer;
+    EB_EXPORT uint32_t electrobunSetPowerEventHandler(PowerWake wake) {
+        if (observer && wake) return 4;
+        observer=wake;record(wake?"attach\n":"detach\n");return 0;
+    }
+    EB_EXPORT void emitPower(void) {if (observer) observer(1,32|16|8|4|2|1,16|2,0);}
+    EB_EXPORT uint32_t electrobunGetPowerState(uint32_t *available,uint32_t *flags,uint32_t *percent){
+        *available=1;*flags=1;*percent=0;return 0;
+    }
+    EB_EXPORT uint32_t electrobunAcquireSleepInhibitor(uint32_t kind,const char *reason,uint64_t *token) {
+        if (strcmp(reason,"test")) return 5;
+        *token=UINT64_C(8589934592)+kind;
+        record("acquire\n");return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSleepInhibitor(uint64_t token) {
+        record("release\n");
+        return token==UINT64_C(8589934593)?4:0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseAllSleepInhibitors(void) {record("release-all\n");return 0;}
+    "#,
+        );
+        static EVENT: Mutex<Option<PowerEvent>> = Mutex::new(None);
+        extern "C" fn wake(event: u32, available: u32, flags: u32, percent: u32) {
+            if let Ok(mut value) = EVENT.try_lock() {
+                *value = PowerEvent::from_raw(event, available, flags, percent).ok();
+            }
+        }
+        core.set_power_event_handler(Some(wake)).unwrap();
+        assert_eq!(
+            core.get_power_state().unwrap(),
+            PowerState {
+                source: Some(PowerSource::External),
+                ..Default::default()
+            }
+        );
+        assert_eq!(EVENT.lock().unwrap().take(), None);
+        assert_eq!(
+            core.set_power_event_handler(Some(wake)),
+            Err(DesktopError::Failed)
+        );
+        let emit: unsafe extern "C" fn() = core._lib.symbol("emitPower").unwrap();
+        unsafe { emit() };
+        assert_eq!(
+            EVENT.lock().unwrap().take(),
+            Some(PowerEvent::WillSleep(PowerState {
+                source: Some(PowerSource::Battery),
+                battery_present: Some(true),
+                charging: Some(false),
+                battery_percent: Some(0),
+                session_locked: Some(true),
+                supports_sleep_wake_events: true,
+            }))
+        );
+        use SleepInhibitorKind::*;
+        let first = core.acquire_sleep_inhibitor(IdleSystem, "test").unwrap();
+        assert_eq!(first.release(), Err(DesktopError::Failed));
+        drop(
+            core.acquire_sleep_inhibitor(IdleSystemAndDisplay, "test")
+                .unwrap(),
+        );
+        mem::forget(core.acquire_sleep_inhibitor(IdleSystem, "test").unwrap());
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\nacquire\nrelease\nacquire\nrelease\nacquire\ndetach\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn power_replacement_survives_displaced_client_teardown() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (dir, log, first) = load_fixture(
+            r#"
+    typedef void (*PowerWake)(uint32_t,uint32_t,uint32_t,uint32_t);
+    static PowerWake observer;
+    EB_EXPORT uint32_t electrobunSetPowerEventHandler(PowerWake wake) {
+        observer=wake;
+        record(wake?"attach\n":"detach\n");
+        return 0;
+    }
+    EB_EXPORT void emitPower(void) {if (observer) observer(0,0,0,0);}
+    "#,
+        );
+        let second = dir.client();
+        static EVENTS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(_: u32, _: u32, _: u32, _: u32) {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // Even identical callback addresses can belong to different clients.
+        first.set_power_event_handler(Some(wake)).unwrap();
+        second.set_power_event_handler(Some(wake)).unwrap();
+        let emit: unsafe extern "C" fn() = second._lib.symbol("emitPower").unwrap();
+        drop(first);
+        unsafe { emit() };
+        assert_eq!(EVENTS.load(Ordering::Relaxed), 1);
+        drop(second);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\nattach\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn power_failed_replacement_finishes_reentrant_owner_teardown() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (dir, log, first) = load_fixture(
+            r#"
+    typedef void (*PowerWake)(uint32_t,uint32_t,uint32_t,uint32_t);
+    static PowerWake observer;
+    EB_EXPORT uint32_t electrobunSetPowerEventHandler(PowerWake wake) {
+        if (observer && wake) {
+            wake(0,0,0,0);
+            record("reject\n");
+            return 4;
+        }
+        observer=wake;
+        record(wake?"attach\n":"detach\n");
+        return 0;
+    }
+    "#,
+        );
+        let second = dir.client();
+        static FIRST: Mutex<Option<Core>> = Mutex::new(None);
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        extern "C" fn wake(_: u32, _: u32, _: u32, _: u32) {
+            if let Some(first) = FIRST.lock().unwrap().take() {
+                BUSY.store(
+                    first.set_power_event_handler(None) == Err(DesktopError::WouldBlock),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        first.set_power_event_handler(Some(wake)).unwrap();
+        *FIRST.lock().unwrap() = Some(first);
+        second.set_power_event_handler(None).unwrap();
+        assert_eq!(
+            second.set_power_event_handler(Some(wake)),
+            Err(DesktopError::Failed)
+        );
+        assert!(BUSY.load(Ordering::Relaxed));
+        drop(second);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\nreject\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn power_clients_release_only_their_successfully_acquired_tokens() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (dir, log, owner) = load_fixture(
+            r#"
+    static unsigned active;
+    EB_EXPORT uint32_t electrobunAcquireSleepInhibitor(uint32_t kind,const char *reason,uint64_t *token) {
+        *token=kind;
+        if (!strcmp(reason,"deny")) return 4;
+        active |= kind;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSleepInhibitor(uint64_t token) {
+        if (!(active & token)) return 6;
+        active &= ~token;
+        record(token==1?"first\n":"second\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseAllSleepInhibitors(void) {
+        active=0;
+        record("global\n");
+        return 0;
+    }
+    "#,
+        );
+        use SleepInhibitorKind::*;
+        let first = owner.acquire_sleep_inhibitor(IdleSystem, "first").unwrap();
+        assert!(matches!(
+            dir.client().acquire_sleep_inhibitor(IdleSystem, "deny"),
+            Err(DesktopError::Failed)
+        ));
+        let other = dir.client();
+        mem::forget(
+            other
+                .acquire_sleep_inhibitor(IdleSystemAndDisplay, "second")
+                .unwrap(),
+        );
+        drop(other);
+        first.release().unwrap();
+        drop(owner);
+        assert_eq!(fs::read_to_string(log).unwrap(), "second\nfirst\nunload\n");
+    }
+
+    #[test]
+    fn power_requires_complete_inhibitor_abi_and_valid_reason() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunAcquireSleepInhibitor(uint32_t kind,const char *reason,uint64_t *token){
+        record("unexpected acquisition\n");return 4;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSleepInhibitor(uint64_t token){return 0;}
+    "#,
+        );
+        use SleepInhibitorKind::*;
+        for reason in ["", "a\0b", &"é".repeat(128)] {
+            assert!(matches!(
+                core.acquire_sleep_inhibitor(IdleSystem, reason),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        assert!(matches!(
+            core.acquire_sleep_inhibitor(IdleSystem, "reason"),
+            Err(DesktopError::Unavailable)
+        ));
+        assert_eq!(core.get_power_state(), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.set_power_event_handler(None),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            PowerEvent::from_raw(2, 0, 0, 0),
+            Ok(PowerEvent::DidWake(PowerState::default()))
+        );
+        assert_eq!(
+            PowerEvent::from_raw(0, 8, 0, 101),
+            Err(DesktopError::InvalidResponse)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn appearance_preserves_unknown_fields_and_transparent_black() {
+        assert_eq!(
+            SystemAppearance::from_raw(0x80, 0xff, 0xffffffff),
+            SystemAppearance::default()
+        );
+        assert_eq!(
+            SystemAppearance::from_raw(0xf, 0, 0),
+            SystemAppearance {
+                color_scheme: Some(SystemColorScheme::Light),
+                accent_rgba: Some(0),
+                high_contrast: Some(false),
+                reduced_motion: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn appearance_observer_delivers_changes_only_and_unregisters_before_unload() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    typedef void (*Appearance)(uint32_t,uint32_t,uint32_t);
+    static Appearance appearance;
+    EB_EXPORT uint32_t electrobunGetSystemAppearance(uint32_t *available,uint32_t *flags,uint32_t *accent) {
+        static int sample;
+        if (!available || !flags || !accent) return 5;
+        *available=11; *flags=9; *accent=0x8248f27a;
+        return sample++ ? 1 : 0;
+    }
+    EB_EXPORT uint32_t electrobunSetSystemAppearanceChangeHandler(Appearance handler) {
+        if (handler && appearance && appearance != handler) return 4;
+        appearance=handler;
+        record(handler ? "watch\n" : "detach\n");
+        return 0;
+    }
+    EB_EXPORT void emitAppearance(void) { if (appearance) appearance(5,4,0); }
+    "#,
+        );
+        static CHANGE: Mutex<Option<SystemAppearance>> = Mutex::new(None);
+        extern "C" fn wake(available: u32, flags: u32, accent: u32) {
+            if let Ok(mut change) = CHANGE.try_lock() {
+                *change = Some(SystemAppearance::from_raw(available, flags, accent));
+            }
+        }
+        extern "C" fn other(_: u32, _: u32, _: u32) {}
+        let emit: unsafe extern "C" fn() = core._lib.symbol("emitAppearance").unwrap();
+        core.set_system_appearance_change_handler(Some(wake))
+            .unwrap();
+        assert_eq!(
+            core.get_system_appearance().unwrap(),
+            SystemAppearance {
+                color_scheme: Some(SystemColorScheme::Dark),
+                accent_rgba: Some(0x8248f27a),
+                high_contrast: None,
+                reduced_motion: Some(true),
+            }
+        );
+        assert_eq!(core.get_system_appearance(), Err(DesktopError::Unavailable));
+        assert_eq!(CHANGE.lock().unwrap().take(), None);
+        unsafe { emit() };
+        assert_eq!(
+            CHANGE.lock().unwrap().take(),
+            Some(SystemAppearance {
+                color_scheme: Some(SystemColorScheme::Light),
+                high_contrast: Some(true),
+                ..Default::default()
+            })
+        );
+        core.set_system_appearance_change_handler(None).unwrap();
+        unsafe { emit() };
+        assert_eq!(CHANGE.lock().unwrap().take(), None);
+        core.set_system_appearance_change_handler(Some(wake))
+            .unwrap();
+        assert_eq!(
+            core.set_system_appearance_change_handler(Some(other)),
+            Err(DesktopError::Failed)
+        );
+        unsafe { emit() };
+        assert!(CHANGE.lock().unwrap().take().is_some());
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "watch\ndetach\nwatch\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn display_subscription_survives_failed_replacement_and_detaches_on_drop() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+static void (*observer)(void);
+EB_EXPORT uint32_t electrobunSetDisplayChangeHandler(void (*wake)(void)) {
+    if (wake && observer) return 8;
+    observer = wake;
+    record(wake ? "observe\n" : "detach\n");
+    return 0;
+}
+EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
+"#,
+        );
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake() {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+        let signal: unsafe extern "C" fn() = core._lib.symbol("signalDisplay").unwrap();
+        core.set_display_change_handler(Some(wake)).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            core.set_display_change_handler(Some(wake)),
+            Err(DesktopError::WouldBlock)
+        );
+        unsafe { signal() };
+        core.set_display_change_handler(None).unwrap();
+        unsafe { signal() };
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        core.set_display_change_handler(Some(wake)).unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "observe\ndetach\nobserve\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn older_desktop_core_uses_legacy_getters_without_new_symbols() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture("");
+        assert_eq!(core.get_system_appearance(), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.set_system_appearance_change_handler(None),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(core.get_primary_display().unwrap().id, 7);
+        assert_eq!(core.get_all_displays().unwrap()[0].id, 7);
+        assert_eq!(
+            core.set_display_change_handler(None),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_window_parent(1, 0, false),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_window_resizable(1, false),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_window_content_limits(1, 0., 0., 0., 0.),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.best_display(&[], Rect::default()),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(fs::read_to_string(log).unwrap(), "primary\nall\n");
+    }
+
+    #[test]
+    fn secret_mock_observes_disjoint_binary_buffers_and_one_fetch() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSecret(uint32_t op,const uint8_t *key,uint32_t size,
+                                        uint8_t *bytes,uint32_t len,uint32_t *used) {
+        if (!used || !key || size != 3 || memcmp(key,"abc",3) || key == bytes) return 5;
+        *used=0;
+        if (op == 1) {
+            if (!bytes || len != 2048) return 5;
+            record("get\n");
+            bytes[0]=0; bytes[1]=255; bytes[2]=0;
+            *used=3;
+            return 0;
+        }
+        if (op == 2) {
+            if (!bytes || !((len == 3 && !memcmp(bytes,key,3)) ||
+                (len == 2048 && bytes[0] == 255 && !bytes[1] && bytes[2047] == 128))) return 5;
+            record("set\n");
+            return 0;
+        }
+        if (op == 3 && !bytes && !len) {
+            record("delete\n");
+            return 0;
+        }
+        return 5;
+    }
+    "#,
+        );
+        let key = "abc";
+        core.set_secret(key, key.as_bytes()).unwrap();
+        let mut binary = [0; SECRET_LIMIT];
+        binary[0] = 255;
+        binary[2047] = 128;
+        core.set_secret(key, &binary).unwrap();
+        wipe_secret(&mut binary);
+        assert!(binary.iter().all(|&b| b == 0));
+        let result = core.get_secret(key).unwrap();
+        assert!(result.as_ref() == [0, 255, 0]);
+        drop(result);
+        core.delete_secret(key).unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "set\nset\nget\ndelete\nunload\n"
+        );
+    }
+
+    #[test]
+    fn secret_mock_maps_service_status_without_exposing_failed_output() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSecret(uint32_t op,const uint8_t *key,uint32_t size,
+                                        uint8_t *bytes,uint32_t len,uint32_t *used) {
+        if (bytes) memset(bytes,0xa5,len);
+        *used=op==1?len:0;
+        switch (key[0]) {
+            case 'a': return 1;
+            case 'b': return 2;
+            case 'c': return 3;
+            case 'd': return 4;
+            case 'e': return 5;
+            case 'f': return 8;
+            case 'g': return 10;
+            case 'h': return 11;
+            case 'i': return 255;
+            case 'j': *used=0; return 0;
+            case 'k': *used=len+1; return 0;
+            default: return 0;
+        }
+    }
+    "#,
+        );
+        use SecretError::*;
+        for (key, status) in [
+            ("a", Unavailable),
+            ("b", Denied),
+            ("c", Cancelled),
+            ("d", Failed),
+            ("e", InvalidArgument),
+            ("f", WouldBlock),
+            ("g", NotFound),
+            ("h", Locked),
+            ("i", Failed),
+            ("j", Failed),
+            ("k", Failed),
+        ] {
+            assert_eq!(core.get_secret(key).err(), Some(status));
+        }
+        assert_eq!(core.delete_secret("g"), Err(NotFound));
+        assert_eq!(core.delete_secret("k"), Err(Failed));
+        assert_eq!(core.set_secret("k", &[0]), Err(Failed));
+        assert_eq!(
+            core.get_secret(&"é".repeat(128)).unwrap().as_ref().len(),
+            SECRET_LIMIT
+        );
+    }
+
+    #[test]
+    fn secret_limits_apply_before_optional_lookup() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        use SecretError::*;
+        for key in ["", "a\0b", &"é".repeat(129)] {
+            assert_eq!(core.get_secret(key).err(), Some(InvalidArgument));
+            assert_eq!(core.delete_secret(key), Err(InvalidArgument));
+        }
+        assert_eq!(core.set_secret("a", &[]), Err(InvalidArgument));
+        assert_eq!(
+            core.set_secret("a", &[0; SECRET_LIMIT + 1]),
+            Err(InvalidArgument)
+        );
+        assert_eq!(core.get_secret("a").err(), Some(Unavailable));
+        assert_eq!(core.set_secret("a", &[0]), Err(Unavailable));
+        assert_eq!(core.delete_secret("a"), Err(Unavailable));
+    }
+
+    #[test]
+    fn encoded_images_use_one_call_and_discard_tentative_output_on_failure() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    typedef uint32_t (*ImageSink)(void *, const uint8_t *, uint32_t);
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *b,uint32_t n,uint32_t w,uint32_t h,uint32_t s,uint32_t *id) {
+        *id=17;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageCopyTo(uint32_t id,uint32_t format,uint32_t quality,void *ctx,ImageSink sink){
+        if(id!=17||!ctx||!sink)return 5;
+        if(format==2 && quality==0){
+            uint8_t data[]={137,80,78,71,13,10,26,10,13};
+            record("png\n");
+            uint32_t status=sink(ctx,data,sizeof(data));
+            memset(data,0,sizeof(data));
+            return status;
+        }
+        if(format!=3)return 5;
+        uint8_t data[]={255,216,255,217};
+        switch(quality){
+            case 80: record("jpeg\n");return sink(ctx,data,sizeof(data));
+            case 81: if(sink(ctx,data,sizeof(data)))return 5;return 4;
+            case 82: return sink(ctx,data,33554433);
+            case 83: return 1;
+            case 84: return 0;
+            case 85: sink(ctx,data,sizeof(data));sink(ctx,data,sizeof(data));return 0;
+            case 86: return sink(ctx,NULL,sizeof(data));
+            case 87: return sink(ctx,data,0);
+            case 88: return sink(ctx,data+1,3);
+            default: return 5;
+        }
+    }
+    EB_EXPORT uint32_t electrobunImageCopy(uint32_t id,uint32_t format,uint32_t quality,uint8_t *dst,uint32_t cap,uint32_t *used){
+        record("unexpected legacy copy\n");return 4;
+    }
+    EB_EXPORT uint32_t electrobunImageRelease(uint32_t id){record("release\n");return 0;}
+    "#,
+        );
+        use DesktopError::*;
+        let image = core
+            .create_image_rgba(
+                &[0; 4],
+                ImageInfo {
+                    width: 1,
+                    height: 1,
+                    scale: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            image.copy(ImageFormat::Png).unwrap(),
+            [137, 80, 78, 71, 13, 10, 26, 10, 13]
+        );
+        let jpeg = |quality| image.copy(ImageFormat::Jpeg { quality });
+        assert_eq!(jpeg(80).unwrap(), [255, 216, 255, 217]);
+        assert_eq!(jpeg(81), Err(Failed));
+        assert_eq!(jpeg(82), Err(Failed));
+        assert_eq!(jpeg(83), Err(Unavailable));
+        assert_eq!(jpeg(84), Err(InvalidResponse));
+        assert_eq!(jpeg(85), Err(InvalidResponse));
+        assert_eq!(jpeg(86), Err(Failed));
+        assert_eq!(jpeg(87), Err(Failed));
+        assert_eq!(jpeg(88), Err(InvalidResponse));
+        drop(image);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "png\njpeg\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn image_copy_to_is_optional_independently_of_legacy_copy() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *b,uint32_t n,uint32_t w,uint32_t h,uint32_t s,uint32_t *id) {
+        *id=1;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageCopyTo(uint32_t id,uint32_t format,uint32_t quality,void *ctx,
+            uint32_t (*sink)(void *, const uint8_t *, uint32_t)){
+        const uint8_t data[]={255,216,255,217};
+        return sink(ctx,data,sizeof(data));
+    }
+    EB_EXPORT uint32_t electrobunImageRelease(uint32_t id){return 0;}
+    "#,
+        );
+        let image = core
+            .create_image_rgba(
+                &[0; 4],
+                ImageInfo {
+                    width: 1,
+                    height: 1,
+                    scale: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            image.copy(ImageFormat::Jpeg { quality: 75 }).unwrap(),
+            [255, 216, 255, 217]
+        );
+    }
+
+    #[test]
+    fn native_image_mock_validates_transforms_copy_growth_and_ownership() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static const uint8_t rgba[]={1,2,3,4,5,6,7,8};
+    static const uint8_t png[]={137,80,78,71,13,10,26,10,1,2};
+    static const uint8_t jpeg[]={255,216,255,217};
+    static int released[6],retained;
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *bytes,uint32_t n,uint32_t w,uint32_t h,uint32_t s,uint32_t *out){
+        if(n!=8 || w!=2 || h!=1 || s!=1500 || memcmp(bytes,rgba,n))return 5;
+        *out=1;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageDecode(const uint8_t *bytes,uint32_t n,uint32_t edge,uint32_t s,uint32_t *out){
+        if(n!=sizeof(png)||memcmp(bytes,png,n)||edge!=1||s!=1000)return 4;
+        *out=2;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageInfo(uint32_t id,uint32_t *out){
+        if(id==0||id>5||released[id])return 6;
+        out[0]=id==1?2:1;out[1]=1;out[2]=id==2?1000:1500;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageTransform(uint32_t id,uint32_t op,uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint32_t *out){
+        if(id!=1||y)return 5;
+        if(op==1&&!x&&w==3&&h==2)*out=3;
+        else if(op==2&&x==1&&w==1&&h==1)*out=4;
+        else if(op==3&&!x&&w==2000&&!h)*out=5;
+        else return 5;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageCopy(uint32_t id,uint32_t format,uint32_t quality,uint8_t *dst,uint32_t cap,uint32_t *used){
+        if(!id||id>5||released[id])return 6;
+        if(id==3){*used=33554433;return 7;}
+        if(id==4){*used=cap+1;return 0;}
+        if(id==5){*used=cap+1;return 7;}
+        if((!dst)!=(cap==0))return 5;
+        const uint8_t *source=NULL;
+        if(format==1&&!quality){source=rgba;*used=sizeof(rgba);}
+        else if(format==2&&!quality){source=png;*used=cap?sizeof(png):8;}
+        else if(format==3&&quality==88){source=jpeg;*used=sizeof(jpeg);}
+        else return 5;
+        if(cap<*used)return 7;
+        memcpy(dst,source,*used);return 0;
+    }
+    EB_EXPORT uint32_t electrobunSetTrayNativeImage(uint32_t tray,uint32_t id){
+        if(tray!=8||id!=1||released[id])return 6;
+        retained=1;record("tray\n");return 0;
+    }
+    EB_EXPORT uint32_t electrobunWriteClipboardImage(uint32_t id){
+        if(id!=2||released[id])return 6;
+        record("clipboard\n");return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageRelease(uint32_t id){
+        if(id>5||!id||released[id]++){record("bad release\n");return 6;}
+        record("release\n");
+        return id==5?4:0;
+    }
+    EB_EXPORT int mockRetainedTray(void){return retained && released[1]==1;}
+    "#,
+        );
+        use ImageFormat::*;
+        let info = ImageInfo {
+            width: 2,
+            height: 1,
+            scale: 1500,
+        };
+        let pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+        let image = core.create_image_rgba(&pixels, info).unwrap();
+        assert_eq!(image.info(), Ok(info));
+        let png = image.copy(Png).unwrap();
+        assert_eq!(png.len(), 10);
+        assert_eq!(
+            image.copy(Jpeg { quality: 88 }).unwrap(),
+            [255, 216, 255, 217]
+        );
+        assert_eq!(
+            image.copy(Jpeg { quality: 0 }),
+            Err(DesktopError::InvalidArgument)
+        );
+        let thumbnail = core.decode_image(&png, 1, 1000).unwrap();
+        assert_eq!(thumbnail.info().unwrap().width, 1);
+        thumbnail.write_clipboard().unwrap();
+        let resized = image.resize(3, 2).unwrap();
+        let crop = image.crop(1, 0, 1, 1).unwrap();
+        let variant = image.scale_variant(2000).unwrap();
+        assert_eq!(image.copy(Rgba).unwrap(), pixels);
+        image.set_tray_image(8).unwrap();
+        image.release().unwrap();
+        let retained: unsafe extern "C" fn() -> i32 = core._lib.symbol("mockRetainedTray").unwrap();
+        assert_eq!(unsafe { retained() }, 1);
+        assert_eq!(resized.copy(Png), Err(DesktopError::InvalidResponse));
+        assert_eq!(crop.copy(Png), Err(DesktopError::InvalidResponse));
+        assert_eq!(variant.copy(Png), Err(DesktopError::WouldBlock));
+        assert_eq!(variant.release(), Err(DesktopError::Failed));
+        drop((resized, crop, thumbnail));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "clipboard\ntray\nrelease\nrelease\nrelease\nrelease\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn image_limits_and_missing_release_reject_before_creation() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *bytes,uint32_t len,uint32_t w,uint32_t h,uint32_t scale,uint32_t *out){
+        record("unexpected create\n");return 4;
+    }
+    "#,
+        );
+        let info = ImageInfo {
+            width: 1,
+            height: 1,
+            scale: 1000,
+        };
+        assert_eq!(image_rgba_len(4096, 4096), Some(64 << 20));
+        assert_eq!(image_rgba_len(4097, 4096), None);
+        assert_eq!(image_rgba_len(1, 8193), None);
+        assert!(matches!(
+            core.create_image_rgba(&[0; 4], ImageInfo { scale: 0, ..info }),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.create_image_rgba(&[0; 3], info),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.decode_image(&[], 0, 1000),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.decode_image(&[0], 8193, 1000),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.create_image_rgba(&[0; 4], info),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.decode_image(&[0], 0, 1000),
+            Err(DesktopError::Unavailable)
+        ));
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn clipboard_formats_use_one_transaction_and_explicit_reads() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static const uint8_t png[] = {
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,4,0,0,0,181,28,12,2,0,
+        0,0,11,73,68,65,84,120,218,99,100,248,15,0,1,5,1,1,39,24,227,102,0,0,0,0,73,69,78,68,174,66,96,130
+    };
+    EB_EXPORT uint32_t electrobunWriteClipboard(const char *text, const char *html,
+            const uint8_t *image, uint32_t n, const char *const *paths, uint32_t count) {
+        record("publish\n");
+        if (!text || *text || !html || strcmp(html,"<b></b>")) return 5;
+        if (!image && !n && !paths && !count) return 0;
+        if (!image || n!=sizeof(png) || memcmp(image,png,n) || !paths || count!=2 ||
+            strcmp(paths[0],ROOT "one,two") || strcmp(paths[1],ROOT "\xe9\x9b\xaa")) return 5;
+        return 1;
+    }
+    EB_EXPORT uint32_t electrobunReadClipboard(uint32_t format, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        const char files[]="[\"" ROOT "one,two\", \"" ROOT "\\u96ea\"]";
+        switch (format) {
+            case 1: record("text\n"); *len=0; return 0;
+            case 2:
+                if (cap<6000) { *len=6000; return 7; }
+                record("html\n"); *len=7; memcpy(dst,"<b></b>",7); return 0;
+            case 4: record("png\n"); *len=sizeof(png); memcpy(dst,png,*len); return 0;
+            case 8: record("paths\n"); *len=sizeof(files)-1; memcpy(dst,files,*len); return 0;
+            default: return 5;
+        }
+    }
+    "#,
+        );
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Text),
+            Ok(ClipboardData::Text(String::new()))
+        );
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Html),
+            Ok(ClipboardData::Html("<b></b>".into()))
+        );
+        let ClipboardData::Png(png) = core.read_clipboard(ClipboardFormat::Png).unwrap() else {
+            panic!()
+        };
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let files = [format!("{root}one,two"), format!("{root}雪")];
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Files),
+            Ok(ClipboardData::Files(
+                files.iter().map(PathBuf::from).collect()
+            ))
+        );
+        let fallback = ClipboardWrite {
+            text: Some(""),
+            html: Some("<b></b>"),
+            ..Default::default()
+        };
+        core.write_clipboard(fallback).unwrap();
+        assert_eq!(
+            core.write_clipboard(ClipboardWrite {
+                png: Some(&png),
+                files: Some(&[&files[0], &files[1]]),
+                ..fallback
+            }),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "text\nhtml\npng\npaths\npublish\npublish\nunload\n"
+        );
+    }
+
+    #[test]
+    fn clipboard_snapshots_reject_bad_lengths_paths_and_corrupt_bytes() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunReadClipboard(uint32_t format, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int changes;
+        switch (format) {
+            case 1:
+                switch (changes++) {
+                    case 0: *len=1; dst[0]=255; return 0;
+                    case 1: *len=cap+1; return 0;
+                    case 2: *len=4194305; return 7;
+                    default: return 2;
+                }
+            case 2: *len=cap+1; return 7;
+            case 4: *len=1; dst[0]=0; return 0;
+            case 8: *len=2; memcpy(dst,"[]",2); return 0;
+            default: return 5;
+        }
+    }
+    "#,
+        );
+        use ClipboardFormat::*;
+        for format in [Text, Text, Text, Png, Files] {
+            assert_eq!(
+                core.read_clipboard(format),
+                Err(DesktopError::InvalidResponse)
+            );
+        }
+        assert_eq!(core.read_clipboard(Text), Err(DesktopError::Denied));
+        assert_eq!(core.read_clipboard(Html), Err(DesktopError::WouldBlock));
+        for bad in [
+            r#"["relative"]"#,
+            r#"["file:///tmp/name"]"#,
+            r#"["/a",]"#,
+            r#"["/a\u0000x"]"#,
+            r#"[123]"#,
+        ] {
+            assert!(clipboard_paths(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn clipboard_write_requires_explicit_text_fallback_and_bounded_formats() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        let empty = ClipboardWrite::default();
+        for item in [
+            empty,
+            ClipboardWrite {
+                html: Some("<b>test</b>"),
+                ..empty
+            },
+            ClipboardWrite {
+                text: Some("a\0b"),
+                ..empty
+            },
+            ClipboardWrite {
+                text: Some(&"a".repeat(CLIPBOARD_TEXT_LIMIT + 1)),
+                ..empty
+            },
+            ClipboardWrite {
+                png: Some(&[]),
+                ..empty
+            },
+            ClipboardWrite {
+                files: Some(&[]),
+                ..empty
+            },
+            ClipboardWrite {
+                files: Some(&["relative"]),
+                ..empty
+            },
+        ] {
+            assert_eq!(
+                core.write_clipboard(item),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Text),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.write_clipboard(ClipboardWrite {
+                text: Some(""),
+                ..empty
+            }),
+            Err(DesktopError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn detailed_tray_clicks_coexist_with_actions_and_ignore_stale_callbacks() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static TrayHandler detail[8],late;
+    static int menu;
+    EB_EXPORT uint32_t electrobunSetTrayClickHandler(uint32_t id,TrayHandler handler){
+        if(id>=8)return 6;
+        if(handler && detail[id])return 8;
+        if(handler)late=handler;
+        detail[id]=handler;
+        return 0;
+    }
+    EB_EXPORT void activateTray(uint32_t id) {
+        if(detail[id])detail[id](id,"{\"button\":2,\"modifiers\":13}");
+        if(handlers[id])handlers[id](id,"click");
+    }
+    EB_EXPORT void lateTray(uint32_t id){late(id,"{\"button\":3,\"modifiers\":2}");}
+    EB_EXPORT uint32_t electrobunSetTrayTooltip(uint32_t id,const char* text){
+        return !strcmp(text,"tip") || !*text ? 0:5;
+    }
+    EB_EXPORT uint32_t electrobunSetTrayMenuTrigger(uint32_t id,uint32_t mode){return mode==4?0:1;}
+    EB_EXPORT uint32_t electrobunUpdateTrayMenu(uint32_t id,const char* json){
+        if(strcmp(json,"[{\"label\":\"Test\"}]"))return 5;
+        menu=1;return 0;
+    }
+    EB_EXPORT uint32_t electrobunPopupTrayMenu(uint32_t id,uint32_t mode,double x,double y){
+        if(!menu)return 1;
+        if(mode==2)return x==-124.25 && y==3.5 ? 0:5;
+        return mode<2 && !x && !y?0:5;
+    }
+    "#,
+        );
+        static CLICK: Mutex<Option<TrayClick>> = Mutex::new(None);
+        static ACTIONS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn click(_: u32, value: TrayClick) {
+            if let Ok(mut slot) = CLICK.try_lock() {
+                *slot = Some(value);
+            }
+        }
+        extern "C" fn other(_: u32, _: TrayClick) {}
+        extern "C" fn action(_: u32, _: *const c_char) {
+            ACTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        let activate: unsafe extern "C" fn(u32) = core._lib.symbol("activateTray").unwrap();
+        let late: unsafe extern "C" fn(u32) = core._lib.symbol("lateTray").unwrap();
+        let options = || TrayOptions {
+            title: "Demo",
+            image: "",
+            is_template: false,
+            width: 18,
+            height: 20,
+        };
+        let id = core.create_tray_with_handler(options(), action).unwrap();
+        core.set_tray_tooltip(id, "tip").unwrap();
+        core.set_tray_tooltip(id, "").unwrap();
+        for invalid in ["bad\0text", &"é".repeat(2049)] {
+            assert_eq!(
+                core.set_tray_tooltip(id, invalid),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        core.set_tray_menu_trigger(id, TrayMenuTrigger::Manual)
+            .unwrap();
+        assert_eq!(
+            core.popup_tray_menu(id, TrayMenuPosition::Tray),
+            Err(DesktopError::Unavailable)
+        );
+        core.update_tray_menu_json(id, r#"[{"label":"Test"}]"#)
+            .unwrap();
+        assert_eq!(
+            core.update_tray_menu_json(id, "{}"),
+            Err(DesktopError::InvalidArgument)
+        );
+        for pos in [
+            TrayMenuPosition::Cursor,
+            TrayMenuPosition::Tray,
+            TrayMenuPosition::Logical { x: -124.25, y: 3.5 },
+        ] {
+            core.popup_tray_menu(id, pos).unwrap();
+        }
+        core.set_tray_click_handler(id, Some(click)).unwrap();
+        assert_eq!(
+            core.set_tray_click_handler(id, Some(other)),
+            Err(DesktopError::WouldBlock)
+        );
+        unsafe { activate(id) };
+        assert_eq!(
+            CLICK.lock().unwrap().take(),
+            Some(TrayClick {
+                button: TrayButton::Right,
+                shift: true,
+                control: false,
+                alt: true,
+                meta: true
+            })
+        );
+        core.set_tray_click_handler(id, None).unwrap();
+        unsafe { activate(id) };
+        assert_eq!(CLICK.lock().unwrap().take(), None);
+        assert_eq!(ACTIONS.load(Ordering::Relaxed), 2);
+        let plain = core.create_tray(options()).unwrap();
+        core.set_tray_click_handler(plain, Some(click)).unwrap();
+        unsafe { activate(plain) };
+        assert!(CLICK.lock().unwrap().take().is_some());
+        core.remove_tray(plain).unwrap();
+        unsafe { late(plain) };
+        assert!(CLICK.lock().unwrap().is_none());
+        assert_eq!(
+            core.set_tray_click_handler(plain, Some(click)),
+            Err(DesktopError::InvalidHandle)
+        );
+        drop(core);
+        assert_eq!(ACTIONS.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "interactive\nplain\nremove\nremove\nunload\n"
+        );
+    }
+
+    #[test]
+    fn tray_geometry_uses_fresh_top_left_bounds_and_partial_older_core_support() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunGetTrayBounds(uint32_t id,double *rect){
+        rect[0]=-800.5;rect[1]=-33;rect[2]=19;rect[3]=id==4?0:20;
+        return id==5?1:0;
+    }
+    EB_EXPORT uint32_t electrobunGetTrayPopupBounds(uint32_t id,double w,double h,double gap,double *rect){
+        if(id!=3)return 6;
+        rect[0]=-850;rect[1]=-13+gap;rect[2]=w;rect[3]=h;
+        return 0;
+    }
+    "#,
+        );
+        assert_eq!(
+            rect_values(core.get_visible_tray_bounds(3).unwrap()),
+            [-800.5, -33., 19., 20.]
+        );
+        assert!(matches!(
+            core.get_visible_tray_bounds(4),
+            Err(DesktopError::InvalidResponse)
+        ));
+        assert!(matches!(
+            core.get_visible_tray_bounds(5),
+            Err(DesktopError::Unavailable)
+        ));
+        assert_eq!(
+            rect_values(core.get_tray_popup_bounds(3, 200., 130., 2.).unwrap()),
+            [-850., -11., 200., 130.]
+        );
+        assert!(matches!(
+            core.get_tray_popup_bounds(3, 200., 130., -1.),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert_eq!(
+            core.set_tray_tooltip(3, "test"),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_tray_click_handler(3, None),
+            Err(DesktopError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn desktop_bindings_round_trip_and_unregister_before_unload() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        static CLICK: Mutex<Option<(u32, String)>> = Mutex::new(None);
+        extern "C" fn on_click(id: u32, json: *const c_char) {
+            let copy = unsafe { CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned();
+            *CLICK.lock().unwrap() = Some((id, copy));
+        }
+
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT void getWindowContentSize(uint32_t id, double *w, double *h) {
+    if (id == 3) { *w = 512.5; *h = 320; }
+}
+EB_EXPORT uint32_t electrobunListWindowIds(uint32_t *ids, uint32_t capacity, uint32_t *count) {
+    if (!ids) return 5;
+    if (capacity < 9) { *count = 9; return 7; }
+    if (capacity == 9) { *count = 12; return 7; }
+    *count = 2; ids[0] = 3; ids[1] = 9; return 0;
+}
+EB_EXPORT void webviewFocus(uint32_t id) { if (id == 8) record("focus\n"); }
+EB_EXPORT void setTrayImage(uint32_t id, const char *image) {
+    if (id == 4 && !strcmp(image, "new icon.png")) record("image\n");
+}
+EB_EXPORT void setTrayMenu(uint32_t id, const char *menu) {
+    if (id < 8 && handlers[id]) {
+        record("menu\n");
+        handlers[id](id, !strcmp(menu, "[]") ? "empty" : "open");
+    }
+}
+static uint8_t png[8] = {137,80,78,71,13,10,26,10};
+static int reads;
+EB_EXPORT size_t clipboardCopyPNG(uint8_t *dest, size_t capacity) {
+    if (!dest) return (reads == 2) ? (16u << 20) + 1 : 10;
+    if (capacity != 10 || ++reads != 1) return 0;
+    memcpy(dest, png, sizeof png);
+    return sizeof png;
+}
+EB_EXPORT void clipboardWriteImage(const uint8_t *bytes, uint64_t length) {
+    if (length == sizeof png && !memcmp(bytes, png, length)) record("png\n");
+}
+static void (*notify)(uint32_t, const char *);
+EB_EXPORT int32_t notificationCapabilities(void) { return 1; }
+EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
+    notify = handler;
+    record(handler ? "register\n" : "unregister\n");
+    return true;
+}
+EB_EXPORT bool showNotificationWithOptions(const char *json) {
+    if (!notify) return false;
+    notify(0, json);
+    return true;
+}
+"#,
+        );
+        assert_eq!(core.list_window_ids().unwrap(), [3, 9]);
+        let frame = core.get_window_content_bounds(3).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (0.0, 0.0, 512.5, 320.0)
+        );
+        assert!(core.get_window_content_bounds(99).is_err());
+        core.focus_webview(8).unwrap();
+        static ACTIONS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+        extern "C" fn on_action(id: u32, action: *const c_char) {
+            let copy = unsafe { CStr::from_ptr(action) }
+                .to_string_lossy()
+                .into_owned();
+            ACTIONS.lock().unwrap().push((id, copy));
+        }
+        let options = || TrayOptions {
+            title: "Demo",
+            image: "",
+            is_template: true,
+            width: 18,
+            height: 20,
+        };
+        let plain = core.create_tray(options()).unwrap();
+        assert!(core.set_tray_menu_json(plain, "[]").is_err());
+        core.remove_tray(plain).unwrap();
+        let first = core.create_tray_with_handler(options(), on_action).unwrap();
+        let second = core.create_tray_with_handler(options(), on_action).unwrap();
+        assert!(core.set_tray_image(first, "bad\0image").is_err());
+        core.set_tray_image(first, "new icon.png").unwrap();
+        core.set_tray_menu_json(first, r#"[{"label":"Open","action":"open"}]"#)
+            .unwrap();
+        core.set_tray_menu_json(first, "[]").unwrap();
+        core.remove_tray(first).unwrap();
+        assert!(core.set_tray_menu_json(first, "[]").is_err());
+        core.set_tray_menu_json(second, "[]").unwrap();
+
+        let png = core.clipboard_read_png().unwrap().unwrap();
+        assert_eq!(png, PNG_SIGNATURE);
+        assert!(core.clipboard_read_png().unwrap().is_none());
+        assert!(core.clipboard_read_png().is_err());
+        assert!(core.clipboard_write_png(b"invalid").is_err());
+        core.clipboard_write_png(&png).unwrap();
+
+        let caps = core.notification_capabilities();
+        assert!(caps.click_events);
+        assert!(!caps.foreground_presentation);
+        let options = r#"{"id":"a","title":"Snow 雪","data":{"key":1}}"#;
+        assert!(!core.show_notification_with_options_json(options).unwrap());
+        core.set_notification_handler(Some(on_click)).unwrap();
+        assert!(core
+            .show_notification_with_options_json(&"x".repeat(65537))
+            .is_err());
+        assert!(core.show_notification_with_options_json(options).unwrap());
+        assert_eq!(CLICK.lock().unwrap().take(), Some((0, options.to_string())));
+        core.set_notification_handler(None).unwrap();
+        assert!(!core.show_notification_with_options_json(options).unwrap());
+        core.set_notification_handler(Some(on_click)).unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            concat!(
+                "focus\nplain\nremove\ninteractive\ninteractive\nimage\nmenu\nmenu\nremove\nmenu\n",
+                "png\nregister\nunregister\nregister\nremove\nunregister\nunload\n"
+            )
+        );
+        // The fixture invokes a retained handler inside removeTray. Neither
+        // explicit removal nor drop should let that late click reach the app.
+        assert_eq!(
+            *ACTIONS.lock().unwrap(),
+            [
+                (first, "open".into()),
+                (first, "empty".into()),
+                (second, "empty".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn notification_registration_rejects_overlapping_changes_and_detaches_on_drop() {
+        use std::sync::{Arc, Weak};
+        let _lock = TEST_LOCK.lock().unwrap();
+        static APP: Mutex<Weak<Core>> = Mutex::new(Weak::new());
+        static RESULTS: Mutex<Vec<Result<(), String>>> = Mutex::new(Vec::new());
+
+        extern "C" fn during_install(_: u32, _: *const c_char) {
+            let app = APP.lock().unwrap().upgrade().unwrap();
+            let reentrant = app.set_notification_handler(None);
+            let concurrent = std::thread::spawn(move || app.set_notification_handler(None))
+                .join()
+                .unwrap();
+            RESULTS.lock().unwrap().extend([reentrant, concurrent]);
+        }
+
+        let (_dir, log, core) = load_fixture(
+            r#"
+static bool registered;
+EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
+    if (handler && registered) return false;
+    registered = handler != NULL;
+    record(handler ? "register\n" : "unregister\n");
+    if (handler) handler(0, "{}");
+    return true;
+}
+"#,
+        );
+        let app = Arc::new(core);
+        *APP.lock().unwrap() = Arc::downgrade(&app);
+        app.set_notification_handler(Some(during_install)).unwrap();
+        let results = RESULTS.lock().unwrap();
+        assert_eq!(results.len(), 2);
+        for result in results.iter() {
+            assert_eq!(
+                result.as_ref().unwrap_err(),
+                "notification handler registration busy"
+            );
+        }
+        drop(results);
+        // A rejected replacement must not erase the original registration.
+        assert!(app.set_notification_handler(Some(during_install)).is_err());
+        drop(app);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "register\nunregister\nunload\n"
+        );
+    }
+
+    fn launch_app() -> AppInfo {
+        AppInfo {
+            identifier: "dev.example".into(),
+            name: "Ignored".into(),
+            channel: "stable".into(),
+        }
+    }
+
+    #[test]
+    fn launch_forwarding_preserves_the_app_tail_and_never_releases_a_secondary() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let app = launch_app();
+        assert_eq!(
+            instance_request(
+                &app,
+                Some("p 雪"),
+                &["--", "", "a b", "\"\\\n"],
+                Some("/tmp/案")
+            )
+            .unwrap(),
+            r#"{"identifier":"dev.example","channel":"stable","profile":"p 雪","argv":["--","","a b","\"\\\n"],"cwd":"/tmp/案"}"#
+        );
+        assert_eq!(
+            instance_request(&app, None, &["\0"], None),
+            Err(LaunchError::InvalidArgument)
+        );
+        assert_eq!(
+            instance_request(&app, None, &[""; 4097], None),
+            Err(LaunchError::InvalidArgument)
+        );
+        assert_eq!(
+            instance_request(&app, None, &[&"\u{1}".repeat(256 * 1024)], None),
+            Err(LaunchError::InvalidArgument)
+        );
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunClaimInstance(const uint8_t *req, uint32_t len, uint32_t *primary) {
+    const char expected[] = "{\"identifier\":\"dev.example\",\"channel\":\"stable\",\"argv\":[\"--\",\"a b\"]}";
+    if (len != sizeof(expected) - 1 || memcmp(req, expected, len)) {
+        *primary = 1; return 2; // garbage output must be ignored on failure
+    }
+    *primary = 0; return 0;
+}
+EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\n"); return 0; }
+"#,
+        );
+        assert_eq!(
+            core.claim_instance(&app, None, &[], None),
+            Err(LaunchError::Denied)
+        );
+        assert_eq!(
+            core.claim_instance(&app, None, &["--", "a b"], None),
+            Ok(InstanceRole::Forwarded)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn file_drop_wakes_inline_drains_one_item_per_read_and_detaches() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static uint32_t mask, index_;
+    EB_EXPORT uint32_t electrobunSetFileDrop(uint32_t id, uint32_t actions, void (*wake)(uint32_t)) {
+        if (id != 42) return 6;
+        if (mask && actions == 1) return 8;
+        if (!actions) record("detach\n");
+        mask = actions;
+        index_ = 0;
+        if (wake) wake(id);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadFileDrop(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len,
+                                             double *x, double *y, uint32_t *action) {
+        if (id != 42 || !mask) return 6;
+        if (index_ == 2) return 8;
+        if (!x || !y || !action) return 5;
+        const char *path = index_ ? ROOT "b" : ROOT "a,\xe9\x9b\xaa";
+        *len = (uint32_t)strlen(path);
+        if (!dst && !cap) return 7;
+        if (cap != *len || !dst) return 5;
+        memcpy(dst, path, *len);
+        *x = 7.25; *y = 0.5;
+        *action = mask == 3 ? ++index_ : 3;
+        return 0;
+    }
+    "#,
+        );
+        static VIEW: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(view: u32) {
+            VIEW.store(view as usize, Ordering::Release);
+        }
+        assert_eq!(
+            core.set_file_drop(42, None, Some(wake)),
+            Err(DesktopError::InvalidArgument)
+        );
+        core.set_file_drop(42, Some(FileActions::CopyOrLink), Some(wake))
+            .unwrap();
+        assert_eq!(VIEW.load(Ordering::Acquire), 42);
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        for (file, action) in [("a,雪", FileAction::Copy), ("b", FileAction::Link)] {
+            assert_eq!(
+                core.read_file_drop(42).unwrap(),
+                FileDrop {
+                    path: PathBuf::from(root).join(file),
+                    x: 7.25,
+                    y: 0.5,
+                    action,
+                }
+            );
+        }
+        assert_eq!(core.read_file_drop(42), Err(DesktopError::WouldBlock));
+        core.set_file_drop(42, Some(FileActions::Link), None)
+            .unwrap();
+        assert_eq!(core.read_file_drop(42), Err(DesktopError::InvalidResponse));
+        core.set_file_drop(42, None, None).unwrap();
+        assert_eq!(core.read_file_drop(42), Err(DesktopError::InvalidHandle));
+        core.set_file_drop(42, Some(FileActions::Link), Some(wake))
+            .unwrap();
+        assert_eq!(
+            core.set_file_drop(42, Some(FileActions::Copy), None),
+            Err(DesktopError::WouldBlock)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "detach\ndetach\nunload\n");
+    }
+
+    #[test]
+    fn drag_files_forwards_gesture_errors_and_releases_each_observation_once() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    EB_EXPORT uint32_t electrobunDragFiles(uint32_t id, const char *const *paths, uint32_t n,
+                                          uint32_t actions, void (*wake)(uint64_t), uint64_t *token) {
+        if (n != 2 || strcmp(paths[0], ROOT "a b") || strcmp(paths[1], ROOT "x,y") || actions != 1) return 5;
+        if (id == 1) return 2;
+        *token = ((uint64_t)1 << 48) + id;
+        if (wake) wake(*token);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadDragFiles(uint32_t id, uint64_t token, uint32_t *action) {
+        if (token != ((uint64_t)1 << 48) + id) return 6;
+        if (id == 2) return 8;
+        if (id == 3) return 3;
+        *action = id == 4 ? 2 : 1;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseDragFiles(uint32_t id, uint64_t token) {
+        if (token != ((uint64_t)1 << 48) + id) return 6;
+        record("release\n");
+        return 0;
+    }
+    "#,
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let paths = if cfg!(windows) {
+            ["C:/a b", "C:/x,y"]
+        } else {
+            ["/a b", "/x,y"]
+        };
+        let start = |id| core.drag_files(id, &paths, FileActions::Copy, Some(wake));
+        assert!(matches!(start(1), Err(DesktopError::Denied)));
+        assert_eq!(WAKE.load(Ordering::Acquire), 0);
+        assert_eq!(start(2).unwrap().read(), Err(DesktopError::WouldBlock));
+        assert_eq!(start(3).unwrap().read(), Err(DesktopError::Cancelled));
+        assert_eq!(start(4).unwrap().read(), Err(DesktopError::InvalidResponse));
+        let drag = start(5).unwrap();
+        assert_eq!(drag.token(), (1 << 48) + 5);
+        assert_eq!(WAKE.load(Ordering::Acquire), drag.token());
+        assert_eq!(drag.read(), Ok(FileAction::Copy));
+        assert_eq!(drag.read(), Ok(FileAction::Copy));
+        drag.release().unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "release\nrelease\nrelease\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn file_transfer_requires_all_symbols_and_valid_paths_before_start() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunDragFiles(uint32_t id, const char *const *paths, uint32_t n,
+                                          uint32_t actions, void (*wake)(uint64_t), uint64_t *token) {
+        record("started\n");
+        return 4;
+    }
+    EB_EXPORT uint32_t electrobunSetFileDrop(uint32_t id, uint32_t actions, void (*wake)(uint32_t)) {
+        record("attached\n");
+        return 4;
+    }
+    "#,
+        );
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let path = format!("{root}{}", "a".repeat(131072 - root.len()));
+        let drag = |paths: &[&str]| core.drag_files(42, paths, FileActions::Link, None);
+        assert!(matches!(
+            drag(&[path.as_str(); 8]),
+            Err(DesktopError::Unavailable)
+        ));
+        for invalid in [
+            &[][..],
+            &["relative"],
+            &[&format!("{root}\0")],
+            &[&format!("{path}a")],
+            &[root; 65],
+            &[path.as_str(); 9],
+        ] {
+            assert!(matches!(drag(invalid), Err(DesktopError::InvalidArgument)));
+        }
+        assert_eq!(
+            core.set_file_drop(42, Some(FileActions::Copy), None),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn download_mock_defers_until_explicit_accept_and_preserves_control_status() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static void (*notify_download)(uint32_t);
+    static int pending,stage;
+    EB_EXPORT uint32_t electrobunConfigureWebviewDownloads(uint32_t view,void (*wake)(uint32_t)) {
+        if (view!=70 || !wake) return 6;
+        if (notify_download) return 2;
+        pending=1;
+        notify_download=wake;
+        wake(view);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewDownload(uint32_t view,uint8_t *dst,uint32_t cap,uint32_t *len) {
+        if (view!=70) return 6;
+        if (!pending) return 8;
+        const char *phases[]={"requested","started","paused","progress","cancelled"};
+        const char *path=stage==0?"":ROOT "approved";
+        const char *format="{\"webviewId\":70,\"downloadId\":4294967295,\"phase\":\"%s\",\"canPause\":%s,"
+          "\"canResume\":%s,\"receivedBytes\":%s,\"totalBytes\":-1,\"url\":\"https://example.invalid\","
+          "\"filename\":\"../untrusted\",\"destinationPath\":\"%s\",\"errorMessage\":\"\"}";
+        *len=stage?1024:70000;
+        if (cap<*len) return 7;
+        memset(dst,' ',*len);
+        int n=snprintf((char*)dst,cap,format,phases[stage],stage==1?"true":"false",
+                       stage==2?"true":"false",stage==3?"9007199254740993":"0",path);
+        if (n<0 || (uint32_t)n>=*len) return 4;
+        dst[n]=' ';pending=0;return 0;
+    }
+    EB_EXPORT uint32_t electrobunControlWebviewDownload(uint32_t view,uint32_t id,uint32_t action,const char *path) {
+        if (view!=70 || id!=UINT32_MAX) return 6;
+        if (stage==4) return 9;
+        if (action==1 && (!path || strcmp(path,ROOT "approved"))) return 2;
+        if (action!=1 && path) return 5;
+        const uint32_t actions[]={1,3,4,2};
+        if (action!=actions[stage]) return 1;
+        stage++;pending=1;
+        notify_download(view);
+        return 0;
+    }
+    "#,
+        );
+        use WebviewDownloadAction::*;
+        use WebviewDownloadPhase::*;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(id: u32) {
+            if id == 70 {
+                WAKES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut downloads = core.configure_webview_downloads(70, wake).unwrap();
+        assert!(matches!(
+            core.configure_webview_downloads(70, wake),
+            Err(DesktopError::Denied)
+        ));
+        let request = downloads.read().unwrap();
+        assert_eq!(request.phase, Requested);
+        assert_eq!(request.filename, "../untrusted");
+        assert_eq!(request.total_bytes, None);
+        assert_eq!(request.destination_path, None);
+        assert_eq!(request.download_id, u32::MAX);
+        let id = request.download_id;
+        assert_eq!(downloads.read(), Err(DesktopError::WouldBlock));
+        assert_eq!(downloads.control(id, Pause), Err(DesktopError::Unavailable));
+        assert_eq!(
+            downloads.control(id, Accept(&request.filename)),
+            Err(DesktopError::InvalidArgument)
+        );
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        assert_eq!(
+            downloads.control(id, Accept(&format!("{root}exists"))),
+            Err(DesktopError::Denied)
+        );
+        let approved = format!("{root}approved");
+        downloads.control(id, Accept(&approved)).unwrap();
+        let start = downloads.read().unwrap();
+        assert_eq!(start.destination_path, Some(PathBuf::from(approved)));
+        assert_eq!(start.phase, Started);
+        assert!(start.can_pause);
+        downloads.control(id, Pause).unwrap();
+        let paused = downloads.read().unwrap();
+        assert_eq!(paused.phase, Paused);
+        assert!(paused.can_resume);
+        downloads.control(id, Resume).unwrap();
+        let progress = downloads.read().unwrap();
+        assert_eq!(progress.phase, Progress);
+        assert_eq!(progress.received_bytes, 9007199254740993);
+        downloads.control(id, Cancel).unwrap();
+        assert_eq!(downloads.read().unwrap().phase, Cancelled);
+        assert_eq!(downloads.control(id, Cancel), Err(DesktopError::Closed));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 5);
+        core.remove_webview(70).unwrap();
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "remove-view\nunload\n");
+    }
+
+    #[test]
+    fn download_record_checks_view_id_size_and_actual_destination() {
+        let path = if cfg!(windows) { "C:/final" } else { "/final" };
+        let record=r#"{"webviewId":1,"downloadId":2,"phase":"completed","canPause":false,"canResume":false,"receivedBytes":4,"totalBytes":4,"url":"","filename":"","destinationPath":"DEST","errorMessage":""}"#.replace("DEST",path);
+        let decode = |json: &str| WebviewDownloadEvent::decode(1, json.as_bytes());
+        let completed = decode(&record).unwrap();
+        assert_eq!(completed.phase, WebviewDownloadPhase::Completed);
+        assert_eq!(completed.destination_path, Some(PathBuf::from(path)));
+        assert_eq!(completed.total_bytes, Some(4));
+        let failed = record.replace("completed", "failed").replace(path, "");
+        assert_eq!(decode(&failed).unwrap().phase, WebviewDownloadPhase::Failed);
+        for bad in [
+            record.replace(path, ""),
+            record.replace(path, "relative"),
+            record.replace("completed", "requested"),
+            record.replace("completed", "other"),
+            record.replace("Id\":1", "Id\":2"),
+            record.replace("Id\":2", "Id\":0"),
+            record.replace("false", "0"),
+            record.replace("Bytes\":4", "Bytes\":-2"),
+        ] {
+            assert_eq!(decode(&bad), Err(DesktopError::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn download_opt_in_verifies_all_operations_before_install() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunConfigureWebviewDownloads(uint32_t id,void (*wake)(uint32_t)) {
+        record("unexpected install\n");return 4;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        assert!(matches!(
+            core.configure_webview_downloads(3, wake),
+            Err(DesktopError::Unavailable)
+        ));
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    const LETTER: PageSettings = PageSettings {
+        width: 612.,
+        height: 792.,
+        margin_top: 36.,
+        margin_right: 36.,
+        margin_bottom: 36.,
+        margin_left: 36.,
+    };
+
+    const GUARDED_OUTPUT: &str = r#"
+    static uint64_t document=UINT64_C(9007199254740993);
+    EB_EXPORT void reloadSameURL(void) { ++document; }
+    EB_EXPORT uint32_t electrobunGetWebviewOutputDocument(uint32_t id,uint64_t *out) {
+        if(id==1) return 8;
+        if(id==2) return 0;
+        if(id!=4) return 6;
+        *out=document;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunStartWebviewOutputForDocument(uint32_t id,uint64_t expected,
+            uint32_t kind,const char *path,const char *settings,void (*wake)(uint64_t),uint64_t *token) {
+        if(id!=4) return 6;
+        if(expected!=document) return 3;
+        if(!path || !wake) return 5;
+        if(kind==2 && strstr(path,"doc.pdf") && settings) record("pdf\n");
+        else if(kind==4 && strstr(path,"doc.png") && !settings) record("png\n");
+        else return 5;
+        *token=document+kind;
+        wake(*token);
+        return 0;
+    }
+    "#;
+
+    #[test]
+    fn webview_output_keeps_document_identity_across_a_prompt() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            &[
+                GUARDED_OUTPUT,
+                r#"
+    EB_EXPORT uint32_t electrobunReadWebviewOutput(uint32_t id,uint64_t t) {
+        return id==4 && (t==document+2 || t==document+4) ? 0 : 6;
+    }
+    EB_EXPORT uint32_t electrobunCancelWebviewOutput(uint32_t id,uint64_t t) {
+        record("cancel\n"); return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseWebviewOutput(uint32_t id,uint64_t t) {
+        record("release\n"); return electrobunReadWebviewOutput(id,t);
+    }
+    "#,
+            ]
+            .concat(),
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let pdf = format!("{root}doc.pdf");
+        let png = format!("{root}doc.png");
+        use WebviewOutput::*;
+        assert_eq!(
+            core.webview_output_document(1),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(
+            core.webview_output_document(2),
+            Err(DesktopError::InvalidResponse)
+        );
+        assert_eq!(
+            core.webview_output_document(3),
+            Err(DesktopError::InvalidHandle)
+        );
+        assert_eq!(
+            core.webview_output_document(0),
+            Err(DesktopError::InvalidHandle)
+        );
+        assert!(matches!(
+            core.start_webview_output_for_document(0, 1, PngSnapshot { path: &png }, Some(wake)),
+            Err(DesktopError::InvalidHandle)
+        ));
+        let original = core.webview_output_document(4).unwrap();
+        assert_eq!(original, (1 << 53) + 1);
+        let reload: unsafe extern "C" fn() = core.desktop_symbol("reloadSameURL").unwrap();
+        unsafe { reload() };
+        for (document, error) in [
+            (0, DesktopError::InvalidArgument),
+            (original, DesktopError::Cancelled),
+        ] {
+            assert!(matches!(
+                core.start_webview_output_for_document(4, document, PngSnapshot { path: &png }, Some(wake)),
+                Err(e) if e == error
+            ));
+        }
+        assert_eq!(WAKE.load(Ordering::Acquire), 0);
+        let current = core.webview_output_document(4).unwrap();
+        assert_eq!(current, original + 1);
+        for output in [
+            Pdf {
+                path: &pdf,
+                settings: Some(LETTER),
+            },
+            PngSnapshot { path: &png },
+        ] {
+            let mut request = core
+                .start_webview_output_for_document(4, current, output, Some(wake))
+                .unwrap();
+            assert_eq!(request.token(), WAKE.swap(0, Ordering::AcqRel));
+            request.read().unwrap();
+            request.release().unwrap();
+        }
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "pdf\nrelease\npng\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_output_document_requires_complete_lifecycle() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(GUARDED_OUTPUT);
+        assert_eq!(
+            core.webview_output_document(4),
+            Err(DesktopError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_webview_output_for_document(
+                4,
+                1,
+                WebviewOutput::PrintDialog { settings: None },
+                None
+            ),
+            Err(DesktopError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn webview_output_mock_checks_capabilities_settings_inline_wake_and_release() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static uint32_t result;
+    static uint64_t current;
+    EB_EXPORT uint32_t electrobunWebviewOutputCapabilities(uint32_t id,uint32_t *flags) {
+        *flags=1|2|4|16|32;
+        return id==4?0:6;
+    }
+    EB_EXPORT uint32_t electrobunStartWebviewOutput(uint32_t id,uint32_t kind,const char *path,
+                                                     const char *options,void (*wake)(uint64_t),uint64_t *token) {
+        if (current) return 8;
+        if (id!=4) return 6;
+        if (kind==1) {
+            if (path) return 5;
+            if (options) return 1;
+        } else if (kind==2) {
+            if (!path || strcmp(path,ROOT "doc.PDF") || !options ||
+                strcmp(options,"{\"width\":612.0,\"height\":792.0,\"marginTop\":36.0,\"marginRight\":36.0,\"marginBottom\":36.0,\"marginLeft\":36.0}")) return 5;
+        } else if (kind==4) {
+            if (!path || options) return 5;
+            if (!strcmp(path,ROOT "exists.png")) return 2;
+        } else return 5;
+        *token=current=UINT64_C(8589934592)+kind;
+        result=kind==2?0:8;
+        if (!result && wake) wake(*token);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewOutput(uint32_t id,uint64_t t) {
+        return id==4 && current==t ? result : 6;
+    }
+    EB_EXPORT uint32_t electrobunCancelWebviewOutput(uint32_t id,uint64_t t) {
+        if (id!=4 || current!=t) return 6;
+        if (result==8) {result=3;record("cancel\n");}
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseWebviewOutput(uint32_t id,uint64_t t) {
+        if (id!=4 || current!=t) return 6;
+        if (result==8) return 8;
+        current=0;record("release\n");return 0;
+    }
+    "#,
+        );
+        use WebviewOutput::*;
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        assert_eq!(
+            core.webview_output_capabilities(4).unwrap(),
+            WebviewOutputCapabilities {
+                print_dialog: true,
+                pdf: true,
+                png_snapshot: true,
+                print_page_settings: false,
+                pdf_page_settings: true,
+                print_dialog_launch_only: true,
+            }
+        );
+        assert_eq!(
+            core.webview_output_capabilities(5),
+            Err(DesktopError::InvalidHandle)
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        // Older Core supports immediate output. A guarded request must fail closed.
+        assert_eq!(
+            core.webview_output_document(4),
+            Err(DesktopError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_webview_output_for_document(
+                4,
+                1,
+                PngSnapshot {
+                    path: &format!("{root}doc.png")
+                },
+                None,
+            ),
+            Err(DesktopError::Unavailable)
+        ));
+        let mut pdf = core
+            .start_webview_output(
+                4,
+                Pdf {
+                    path: &format!("{root}doc.PDF"),
+                    settings: Some(LETTER),
+                },
+                Some(wake),
+            )
+            .unwrap();
+        assert_eq!(WAKE.load(Ordering::Acquire), pdf.token());
+        assert_eq!(pdf.read(), Ok(()));
+        assert!(matches!(
+            core.start_webview_output(4, PrintDialog { settings: None }, None),
+            Err(DesktopError::WouldBlock)
+        ));
+        pdf.cancel().unwrap();
+        assert_eq!(pdf.read(), Ok(()));
+        pdf.release().unwrap();
+        assert_eq!(pdf.read(), Err(DesktopError::InvalidHandle));
+        drop(pdf);
+        assert!(matches!(
+            core.start_webview_output(
+                4,
+                PrintDialog {
+                    settings: Some(LETTER)
+                },
+                None
+            ),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.start_webview_output(
+                4,
+                PngSnapshot {
+                    path: &format!("{root}exists.png")
+                },
+                None
+            ),
+            Err(DesktopError::Denied)
+        ));
+        let mut png = core
+            .start_webview_output(
+                4,
+                PngSnapshot {
+                    path: &format!("{root}snapshot.png"),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(png.read(), Err(DesktopError::WouldBlock));
+        assert_eq!(png.release(), Err(DesktopError::WouldBlock));
+        png.cancel().unwrap();
+        assert_eq!(png.read(), Err(DesktopError::Cancelled));
+        drop(png);
+        drop(
+            core.start_webview_output(4, PrintDialog { settings: None }, None)
+                .unwrap(),
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "release\ncancel\nrelease\ncancel\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_output_validates_options_and_requires_all_symbols() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunStartWebviewOutput(uint32_t id,uint32_t kind,const char *path,
+                                                     const char *options,void (*wake)(uint64_t),uint64_t *token) {
+        record("unexpected start\n");return 4;
+    }
+    "#,
+        );
+        for settings in [
+            PageSettings {
+                width: f64::NAN,
+                ..LETTER
+            },
+            PageSettings {
+                height: 14401.,
+                ..LETTER
+            },
+            PageSettings {
+                margin_left: 576.,
+                ..LETTER
+            },
+            PageSettings {
+                margin_bottom: -1.,
+                ..LETTER
+            },
+        ] {
+            assert_eq!(settings.encode(), Err(DesktopError::InvalidArgument));
+        }
+        for path in ["relative.png", "/dir/doc.pdf", "C:/a\0b.png"] {
+            assert!(matches!(
+                core.start_webview_output(1, WebviewOutput::PngSnapshot { path }, None),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        assert_eq!(
+            core.webview_output_capabilities(1),
+            Err(DesktopError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_webview_output(1, WebviewOutput::PrintDialog { settings: None }, None),
+            Err(DesktopError::Unavailable)
+        ));
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn save_as_wakes_early_and_keeps_results_until_release() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static int open_dialog;
+    static const uint64_t token = ((uint64_t)1 << 48) + 9;
+    EB_EXPORT uint32_t electrobunSaveAs(uint32_t id, const char *folder, const char *name, const char *extensions, void (*wake)(uint64_t), uint64_t *out) {
+        if (open_dialog) return 8;
+        if (id != 8 || strcmp(folder, ROOT) || strcmp(name, "a b") || strcmp(extensions, "txt,tar.gz") || !wake) return 5;
+        open_dialog = 1;
+        *out = token;
+        wake(token);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadSaveAs(uint32_t id, uint64_t t, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (id != 8 || t != token || !open_dialog) return 6;
+        const char path[] = ROOT "a,\xe9\x9b\xaa.txt";
+        *len = sizeof(path) - 1;
+        if (!dst && !cap) return 7;
+        if (cap != *len || !dst) return 5;
+        memcpy(dst, path, *len);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunCancelSaveAs(uint32_t id, uint64_t t) {
+        record("cancel\n");
+        return id == 8 && t == token ? 0 : 6;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSaveAs(uint32_t id, uint64_t t) {
+        if (id != 8 || t != token || !open_dialog) return 6;
+        record("release\n");
+        open_dialog = 0;
+        return 0;
+    }
+    "#,
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let options = SaveAsOptions {
+            starting_folder: root,
+            filename: "a b",
+            extensions: &["txt", "tar.gz"],
+        };
+        let mut save = core.save_as(8, options, Some(wake)).unwrap();
+        assert_eq!(save.token(), (1 << 48) + 9);
+        assert_eq!(WAKE.load(Ordering::Acquire), save.token());
+        assert!(matches!(
+            core.save_as(8, options, Some(wake)),
+            Err(DesktopError::WouldBlock)
+        ));
+        let expected = PathBuf::from(root).join("a,雪.txt");
+        assert_eq!(save.read().unwrap(), expected);
+        save.cancel().unwrap();
+        assert_eq!(save.read().unwrap(), expected);
+        save.release().unwrap();
+        assert_eq!(save.token(), 0);
+        assert_eq!(save.read(), Err(DesktopError::InvalidHandle));
+        drop(save);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "cancel\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn save_as_pending_cancellation_and_drop_are_nonblocking() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static int cancelled;
+    EB_EXPORT uint32_t electrobunSaveAs(uint32_t id, const char *f, const char *n, const char *x, void (*wake)(uint64_t), uint64_t *out) {
+        if (*f || *n || *x || wake) return 5;
+        *out = id;
+        cancelled = 0;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadSaveAs(uint32_t id, uint64_t t, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (id == 2) return 6;
+        if (id == 3) { *len = 131073; return 7; }
+        if (id == 4) { *len = 2; if (!dst) return 7; dst[0] = '/'; dst[1] = 0; return 0; }
+        if (id == 5) { *len = 2; if (!dst) return 7; memcpy(dst, "..", 2); return 0; }
+        if (id == 6) { *len = 2; if (!dst) return 7; dst[0] = '/'; dst[1] = 0xff; return 0; }
+        if (id == 7) { *len = dst ? 3 : 2; return dst ? 0 : 7; }
+        return cancelled ? 3 : 8;
+    }
+    EB_EXPORT uint32_t electrobunCancelSaveAs(uint32_t id, uint64_t t) {
+        if (!cancelled && id == 1) record("cancel\n");
+        cancelled = 1;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSaveAs(uint32_t id, uint64_t t) {
+        if (id == 2) return 6;
+        if (!cancelled) return 8;
+        if (id == 1) record("release\n");
+        return 0;
+    }
+    "#,
+        );
+        let options = SaveAsOptions::default();
+        let mut save = core.save_as(1, options, None).unwrap();
+        assert_eq!(save.read(), Err(DesktopError::WouldBlock));
+        assert_eq!(save.release(), Err(DesktopError::WouldBlock));
+        save.cancel().unwrap();
+        save.cancel().unwrap();
+        assert_eq!(save.read(), Err(DesktopError::Cancelled));
+        save.release().unwrap();
+        drop(save);
+        drop(core.save_as(1, options, None).unwrap());
+        let mut stale = core.save_as(2, options, None).unwrap();
+        assert_eq!(stale.read(), Err(DesktopError::InvalidHandle));
+        assert_eq!(stale.release(), Err(DesktopError::InvalidHandle));
+        drop(stale);
+        for id in 3..=7 {
+            let save = core.save_as(id, options, None).unwrap();
+            assert_eq!(save.read(), Err(DesktopError::InvalidResponse));
+        }
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "cancel\nrelease\ncancel\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn save_as_validates_inputs_and_requires_cleanup_symbols_before_opening() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSaveAs(uint32_t id, const char *f, const char *n, const char *x, void (*wake)(uint64_t), uint64_t *out) {
+        record("opened\n");
+        return 4;
+    }
+    "#,
+        );
+        let defaults = SaveAsOptions::default();
+        assert!(matches!(
+            core.save_as(1, defaults, None),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.save_as(0, defaults, None),
+            Err(DesktopError::InvalidArgument)
+        ));
+        for filename in ["..", "x\0", "a/b", "a\\b", "x:y", &"雪".repeat(86)] {
+            assert!(matches!(
+                core.save_as(
+                    1,
+                    SaveAsOptions {
+                        filename,
+                        ..defaults
+                    },
+                    None
+                ),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        for ext in ["", ".rs", "x\0", "x,y", "a..b", "bad*", &"a".repeat(64)] {
+            assert!(matches!(
+                core.save_as(
+                    1,
+                    SaveAsOptions {
+                        extensions: &[ext],
+                        ..defaults
+                    },
+                    None
+                ),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn window_state_preserves_normal_geometry_across_transient_modes() {
+        let normal = Rect::new(-1010.5, -120., 900., 600.);
+        let area = Rect::new(-1440., -340., 1440., 900.);
+        let label = "editor/雪\"";
+        let mut state = WindowState::new(label, normal).unwrap();
+        for mode in [
+            WindowMode::Maximized,
+            WindowMode::Minimized,
+            WindowMode::Fullscreen,
+        ] {
+            state.observe(mode, Rect::default()).unwrap();
+        }
+        let invalid = Rect::new(f64::NAN, 0., 1., 1.);
+        assert!(state.observe(WindowMode::Normal, invalid).is_err());
+        let json = state.encode();
+        assert!(WindowState::decode("other", &json).is_err());
+        let mut saved = WindowState::decode(label, &json).unwrap();
+        let placed = saved.fit(area).unwrap();
+        assert_eq!(rect_values(placed.frame), rect_values(normal));
+        assert!(placed.maximized);
+        assert!(saved.fit(invalid).is_err());
+        let shifted = saved.fit(Rect::new(-1440., -320., 1200., 700.)).unwrap();
+        assert_eq!(rect_values(shifted.frame), [-1140., -220., 900., 600.]);
+        saved.observe(WindowMode::Normal, area).unwrap();
+        assert!(!saved.fit(area).unwrap().maximized);
+    }
+
+    #[test]
+    fn window_state_rejects_unknown_schema_missing_values_and_invalid_bounds() {
+        let json = r#"{"schemaVersion":1,"label":"a","normalBounds":{"x":0,"y":0,"width":1,"height":1},"maximized":false}"#;
+        for bad in [
+            json.replace(":1,", ":2,"),
+            json.replace("\"x\":0,", ""),
+            json.replace("\"x\":0,", "\"x\":0,\"x\":1,"),
+            json.replace("\"width\":1", "\"width\":0"),
+            json.replace("\"height\":1", "\"height\":1e999"),
+            json.replace("false", "\"false\""),
+            json.to_owned() + &" ".repeat(4096),
+        ] {
+            assert!(WindowState::decode("a", &bad).is_err());
+        }
+        for label in ["", "a\0b", &"雪".repeat(86)] {
+            assert!(WindowState::new(label, Rect::new(0., 0., 1., 1.)).is_err());
+        }
+    }
+
+    #[test]
+    fn window_state_restores_from_core_selected_logical_work_area() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunBestDisplay(const double *d, uint32_t n, const double *r, uint32_t *i) {
+    if (n != 2 || r[0] != -1010.5 || r[2] != 900) return 1;
+    *i = 1;
+    return 0;
+}
+"#,
+        );
+        let state = WindowState::decode("editor/雪", r#"{"schemaVersion":1,"label":"editor/\u96ea","normalBounds":{"x":-1010.5,"y":-120,"width":9e2,"height":600},"maximized":true,"future":1}"#).unwrap();
+        let displays = [
+            Display::default(),
+            Display {
+                work_area: Rect::new(0., 32., 800., 500.),
+                scale_factor: 2.,
+                ..Display::default()
+            },
+        ];
+        assert!(matches!(
+            state.restore(&core, &[]),
+            Err(DesktopError::Unavailable)
+        ));
+        let placement = state.restore(&core, &displays).unwrap();
+        assert_eq!(rect_values(placement.frame), [0., 32., 800., 500.]);
+        assert!(placement.maximized);
+    }
+
+    #[test]
+    fn login_item_distinguishes_approval_and_ignores_failed_outputs() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunGetLoginItem(uint32_t *out) {
+    static uint32_t n = 0;
+    *out = n++;
+    return n == 6 ? 4 : 0;
+}
+EB_EXPORT uint32_t electrobunSetLoginItem(bool enabled, uint32_t *out) {
+    static int denied = 0;
+    *out = enabled ? 2 : 0;
+    return enabled ? (denied++ ? 4 : 2) : 0;
+}
+"#,
+        );
+        use LoginItemState::*;
+        for state in [Disabled, Enabled, RequiresApproval, NotFound] {
+            assert_eq!(core.get_login_item(), Ok(state));
+        }
+        assert_eq!(core.get_login_item(), Err(DesktopError::InvalidResponse));
+        assert_eq!(core.get_login_item(), Err(DesktopError::Failed));
+        assert_eq!(
+            core.set_login_item(true),
+            Err(LoginItemError {
+                status: DesktopError::Denied,
+                state: Some(RequiresApproval),
+            })
+        );
+        assert_eq!(core.set_login_item(true), Err(DesktopError::Failed.into()));
+        assert_eq!(core.set_login_item(false), Ok(Disabled));
+    }
+
+    #[test]
+    fn relaunch_validates_arguments_before_approval_and_never_quits_on_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunRelaunchApproved(const uint8_t *req, uint32_t len) {
+    const char expected[] = "[\"\",\"--\",\"a b\",\"a b\",\"\\\"\"]";
+    record("launch\n");
+    if (len == 65536) return 0;
+    return len == sizeof(expected) - 1 && !memcmp(req, expected, len) ? 0 : 4;
+}
+"#,
+        );
+        for arg in ["a\0b".into(), "x".repeat(65533), "\n".repeat(32767)] {
+            assert_eq!(
+                core.relaunch(&[&arg], || unreachable!()),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            core.relaunch(&[""; 4097], || unreachable!()),
+            Err(DesktopError::InvalidArgument)
+        );
+        assert_eq!(core.relaunch(&[], || false), Err(DesktopError::Cancelled));
+        assert_eq!(core.relaunch(&[], || true), Err(DesktopError::Failed));
+        assert_eq!(
+            core.relaunch(&["", "--", "a b", "a b", "\""], || true),
+            Ok(())
+        );
+        assert_eq!(core.relaunch(&[&"x".repeat(65532)], || true), Ok(()));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "launch\nlaunch\nlaunch\nunload\n"
+        );
+    }
+
+    #[test]
+    fn lifecycle_extensions_are_optional() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        assert_eq!(core.get_login_item(), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.set_login_item(true),
+            Err(DesktopError::Unavailable.into())
+        );
+        assert_eq!(
+            core.relaunch(&[], || unreachable!()),
+            Err(DesktopError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn launch_wake_drains_duplicate_events_and_releases_primary_before_unload() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake() {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunClaimInstance(const uint8_t *req, uint32_t len, uint32_t *primary) {
+    *primary = 1; return 0;
+}
+EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("release\n"); return 0; }
+static uint32_t queued = 2;
+EB_EXPORT uint32_t electrobunSetLaunchWakeHandler(void (*wake)(void)) {
+    record(wake ? "attach\n" : "detach\n");
+    if (wake && queued) wake();
+    return 0;
+}
+EB_EXPORT uint32_t electrobunReadLaunchEvent(uint8_t *dst, uint32_t capacity, uint32_t *len) {
+    const char event[] = "{\"kind\":\"url\",\"url\":\"demo://a%20b\"}";
+    if (!queued) return 8;
+    if (capacity == 0 && dst != NULL) return 5;
+    *len = sizeof(event) - 1;
+    if (capacity < *len) return 7;
+    memcpy(dst, event, *len);
+    --queued;
+    return 0;
+}
+"#,
+        );
+        assert_eq!(
+            core.claim_instance(&launch_app(), Some("work"), &[], None),
+            Ok(InstanceRole::Primary)
+        );
+        core.set_launch_wake_handler(Some(wake)).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        let expected = br#"{"kind":"url","url":"demo://a%20b"}"#;
+        let mut buf = [0xcc; 128];
+        for len in [0, expected.len() - 1] {
+            assert_eq!(
+                core.read_launch_event(&mut buf[..len]),
+                Err(LaunchError::BufferTooSmall(expected.len()))
+            );
+            assert_eq!(buf, [0xcc; 128]);
+        }
+        for _ in 0..2 {
+            let n = core.read_launch_event(&mut buf).unwrap();
+            assert_eq!(&buf[..n], expected);
+            assert_eq!(buf[n], 0xcc);
+        }
+        assert_eq!(
+            core.read_launch_event(&mut buf),
+            Err(LaunchError::WouldBlock)
+        );
+        core.set_launch_wake_handler(None).unwrap();
+        core.set_launch_wake_handler(Some(wake)).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\ndetach\nattach\nrelease\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn core_drop_shuts_down_before_the_native_library_unloads() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture("");
+        // An older Core without the optional desktop ABI must remain loadable.
+        assert_eq!(
+            core.notification_capabilities(),
+            NotificationCapabilities::default()
+        );
+        assert_eq!(
+            core.claim_instance(&launch_app(), None, &[], None),
+            Err(LaunchError::Unavailable)
+        );
+        assert_eq!(
+            core.set_launch_wake_handler(None),
+            Err(LaunchError::Unavailable)
+        );
+        assert_eq!(
+            core.read_launch_event(&mut []),
+            Err(LaunchError::Unavailable)
+        );
+        assert!(matches!(
+            core.start_sidecar("worker", &[], &[]),
+            Err(SidecarError::Unavailable)
+        ));
+        assert!(core.list_window_ids().is_err());
+        assert!(core.clipboard_read_png().is_err());
+        assert!(core.set_notification_handler(None).is_err());
         assert!(
             !log.exists(),
             "loading the SDK called an updater entry point"

@@ -16,6 +16,7 @@ const baseUrl = requiredEnvironment("ELECTROBUN_UPDATER_E2E_BASE_URL");
 const managedAppId = process.env.ELECTROBUN_UPDATER_E2E_MANAGED_APP_ID;
 const managedApiUrl = process.env.ELECTROBUN_UPDATER_E2E_MANAGED_API_URL;
 const insightsEnabled = process.env.ELECTROBUN_UPDATER_E2E_INSIGHTS === "1";
+const witness = process.env.ELECTROBUN_UPDATER_E2E_WITNESS;
 if (Boolean(managedAppId) !== Boolean(managedApiUrl) || (insightsEnabled && !managedAppId)) {
 	throw new Error("Managed lifecycle requires both an app ID and an explicit test API URL");
 }
@@ -37,6 +38,7 @@ export default {
 	},
 	build: {
 		mainProcess,
+		...(witness ? { sidecars: { witness: { root: "src", binary: witness } } } : {}),
 		buildFolder: "build",
 		artifactFolder: "artifacts",
 		bun: {

@@ -12,6 +12,8 @@ import { desktopTemplateIds, mobileOnlyTemplateIds } from './desktop-catalog.mjs
 // Bunny uses a fixed size inside the original range. Launcher starts expanded.
 const referenceSizes = {
   "ui-kitchen-sink": [900,650], clouds: [980,600], all: [1180,820], 'bun-ui': [640,620], 'zig-ui': [640,620], bunny: [160,160],
+  'drift-belt': [960,616], 'moonfall': [1040,648], 'prism-break': [900,680],
+  'rally-club': [1000,664], 'cursor-bunny': [144,144], 'light-garden': [888,788],
   'go-maze-wgpu': [1120,740], 'hello-world': [800,800], 'multi-window': [700,600],
   'multitab-browser': [1400,900], 'notes-app': [900,650], 'odin-alchemy-wgpu': [1160,760],
   'odin-fluid-wgpu': [1180,760], 'odin-jelly-bunny-wgpu': [1100,760],
@@ -28,11 +30,20 @@ for (const name of ['angular','react-tailwind-vite','solid','svelte','tailwind-v
 // the bytes that reach the native ABI before handing them to a graphics driver.
 function checkNativeClouds(module, backend, expectedForm) {
   let guest, frames = 0, form
+  let waiting = false, requests = 0, keys = 0
   const programs = new Set()
   const bits = n => new Int32Array(new Float32Array([n]).buffer)[0]
   const hop = {
     window() {}, size() {}, signal() {}, text() {}, setValue() {}, readValue() { return 0 },
+    uiWindow(op, id) {
+      assert.equal(id, 0)
+      assert.ok(op === 7 || op === 8)
+      waiting = op === 7
+      if (!waiting) requests++
+      return 1
+    },
     input(channel) {
+      if (channel === 2) return keys
       const values = {3: 980, 4: 600, 6: 980, 7: 600, 10: backend}
       return bits(values[channel] ?? 0)
     },
@@ -63,7 +74,10 @@ function checkNativeClouds(module, backend, expectedForm) {
   }
   guest = new WebAssembly.Instance(module, { hop, env: { abort() { assert.fail('Clouds aborted') } } }).exports
   guest.start()
-  const tick = () => guest.frame(.04, 980 / 600, 0, 0, 0)
+  const tick = () => {
+    assert.equal(waiting, false, 'guest requested sleep before finishing its work')
+    guest.frame(.04, 980 / 600, 0, 0, 0)
+  }
   for (let i = 0; i < 32 && !frames; i++) tick()
   assert.equal(frames, 1)
   assert.equal(form, expectedForm)
@@ -71,6 +85,28 @@ function checkNativeClouds(module, backend, expectedForm) {
   tick()
   assert.equal(frames, 2)
   assert.deepEqual(programs, new Set(['0/0', '0/1', '0/2', '0/3', '0/4', '0/5', '6/4']))
+  guest.toggle()
+  for (let i = 0; i < 16; ++i) tick()
+  assert.equal(frames, 18)
+  assert.ok(waiting)
+  waiting = false // Hover wakes the frame without changing the picture.
+  tick()
+  assert.ok(waiting && frames === 18)
+  waiting = false
+  keys = 32 // Hold W. Keep moving without repeated input messages.
+  for (let i = 0; i < 18; ++i) tick()
+  assert.equal(frames, 36)
+  keys = 0
+  for (let i = 0; i < 15; ++i) tick()
+  assert.ok(waiting)
+  guest.composite()
+  assert.equal(requests, 1)
+  for (let i = 0; i < 16; ++i) tick()
+  assert.ok(waiting)
+  guest.toggle()
+  assert.equal(requests, 2)
+  tick()
+  assert.ok(!waiting && frames === 68)
 }
 
 // Exercise the desktop bindings in a harness. The browser sandbox must
@@ -147,11 +183,18 @@ const root = import.meta.dirname
 const read = (...path) => readFileSync(join(root, ...path), 'utf8')
 const sdk = Object.fromEntries(['index.ts','thunder.ts','thumper.ts'].map(file =>
   [file, read('../package/src/sdks/hop', file)]))
-const legacy = desktopTemplateIds(root).filter(name => !name.startsWith('spark-') && name !== "rust-bvh")
+// Exercise every Spark starter, including Spark-only projects. Keep the pairing
+// check for legacy starters so a missing port cannot silently drop out of CI.
+const ids = desktopTemplateIds(root)
+const legacy = ids.filter(name => !name.startsWith('spark-') && name !== 'rust-bvh')
+const desktop = ids.filter(name => name.startsWith('spark-')).map(name => name.slice(6))
+for (const slug of legacy) assert.ok(desktop.includes(slug), 'Missing Spark counterpart for ' + slug)
 const broken = []
 const mobileTemplates = portableTemplates.filter(t => mobileOnlyTemplateIds.includes(t.id)).map(t => t.id.slice(6))
 assert.deepEqual(mobileTemplates.slice().sort(), ['mobile', 'mobile-kitchen-sink', 'mobile-notes'])
-for (const slug of [...legacy, "bvh", "clouds", "ui-kitchen-sink", ...mobileTemplates]) {
+const slugs = [...desktop, ...mobileTemplates]
+for (const target of process.argv.slice(2)) assert.ok(slugs.includes(target), 'Unknown template ' + target)
+for (const slug of slugs) {
   const dir = 'spark-' + slug
   if (process.argv.length > 2 && !process.argv.slice(2).includes(slug)) continue
   try {
@@ -213,17 +256,28 @@ for (const slug of [...legacy, "bvh", "clouds", "ui-kitchen-sink", ...mobileTemp
     }
     const browser = slug === 'multitab-browser'
     if (browser) assert.throws(() => launch(module), /Unsupported import/)
-    const invoke = launch(module, browser ? {reader:true} : undefined)
+    const tasks = slug === 'bun-ui'
+    if (tasks) assert.throws(() => launch(module), /Unsupported import: hop.file/)
+    const companion = slug === 'cursor-bunny'
+    if (companion) assert.throws(() => launch(module), /Unsupported import/)
+    const invoke = launch(module, browser ? {reader:true} : tasks ? {files:new Map()} :
+      companion ? {assets:new Map(), supportsPointerPassthrough:true} : undefined)
     const startup = invoke('start')
     assert.deepEqual(startup.find(c => c.kind === 'size')?.value, referenceSizes[slug])
     if (browser) {
       const handles = {latest:0, windows:new Map([[0, {flags:3, frame:[30,20,1400,900]}]])}
       const views = name => invoke(name, [], new Map(), {handles}).filter(c => c.kind === 'browserView').map(c => c.value)
-      const ready = views('mounted')
+      assert.equal(views('mounted').length,0,'local New tab does not load a remote page')
+      const renderTab = () => invoke('frame',[.016,1.75,0,0,0,0,0,0,1400,800]).find(c => c.kind === 'frame')
+      for (let i = 0; i < 4; ++i) assert.ok(renderTab()?.value.draws.length, 'active New tab draws the sunset')
+      const ready = views('randomArticle')
+      assert.equal(renderTab(), undefined, 'remote page suspends the backdrop')
       assert.equal(ready.find(c => c.op === 1)?.text, '0,100,1400,800')
       assert.deepEqual(views('toggleMenu').find(c => c.op === 28)?.mask, [[0,0,228,208]])
       assert.deepEqual(views('toggleMenu').find(c => c.op === 28)?.mask, [])
-      assert.equal(views('second').find(c => c.op === 0)?.id, 2)
+      assert.ok(!views('add').some(c => c.op === 0))
+      assert.ok(renderTab()?.value.draws.length, 'adding a tab resumes the backdrop')
+      assert.equal(views('home').find(c => c.op === 0)?.id, 2)
       assert.ok(!views('first').some(c => c.op === 0), 'return to the same live tab')
     }
     if (slug === 'tray-app') {
@@ -305,7 +359,8 @@ for (const slug of [...legacy, "bvh", "clouds", "ui-kitchen-sink", ...mobileTemp
       assert.ok(frame.value.length || frame.value.draws?.length || frame.value.passes?.length)
       return frame
     }
-    const graphics = html.includes('<gpuview')
+    // Tab Browser's conditional surface is exercised above with its real bounds.
+    const graphics = !browser && html.includes('<gpuview')
     if (graphics) for (let i = 0; i < 4; i++) draw()
     for (const [, fn] of html.matchAll(/on(?:click|input)=\{(\w+)\}/g)) {
       invoke(fn)

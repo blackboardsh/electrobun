@@ -1,15 +1,41 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./updater-lifecycle-windows-blocker.ps1", import.meta.url));
 const outputLimit = 64 * 1024;
 const stopGraceMs = 5_000;
+
+// Called when the source app publishes its apply plan. Its downloads have
+// finished and the helper has yet to relaunch it. Keep the server's order
+// even if the app and server sample slightly different wall clocks.
+export function markWindowsRecoveryRequests(requests, metadataPath) {
+  const start = requests.length;
+  return () => {
+    const first = requests[start];
+    assert.ok(first, "recovery must use the real release host");
+    assert.equal(first.pathname, metadataPath, "recovery must start with fresh update metadata");
+    assert.equal(first.status, 200, "recovery metadata must have been served successfully");
+    return start;
+  };
+}
 const sleep = milliseconds => new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds));
+
+// The hosted ARM64 image can spend the entire acquisition deadline
+// starting Windows PowerShell and compiling Add-Type. Prefer the installed
+// native PowerShell 7 host, but keep the inbox host for other installations.
+export function blockerPowerShell(environment, installed = existsSync) {
+  const root = environment.ProgramW6432 || environment.ProgramFiles;
+  if (root && win32.isAbsolute(root)) {
+    const pwsh = win32.join(root, "PowerShell", "7", "pwsh.exe");
+    if (installed(pwsh)) return pwsh;
+  }
+  return "powershell.exe";
+}
 
 /** Resolve only after a separate process holds a real Windows sharing handle. */
 export async function startWindowsUpdateBlocker({
@@ -28,7 +54,7 @@ export async function startWindowsUpdateBlocker({
   const token = `${label.replace(/[^a-zA-Z0-9_-]/g, "-")}-${randomBytes(6).toString("hex")}`;
   const readyPath = join(signals, `${token}.ready.json`);
   const releasePath = join(signals, `${token}.release`);
-  const child = spawn("powershell.exe", [
+  const child = spawn(blockerPowerShell(environment), [
     "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
     "-TargetPath", target, "-ReadyPath", readyPath, "-ReleasePath", releasePath,
     "-LifetimeMilliseconds", String(timeoutMs),

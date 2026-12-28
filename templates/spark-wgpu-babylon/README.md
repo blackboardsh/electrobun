@@ -1,11 +1,15 @@
 # Sky Hop · Spark
 
-Collect twelve carrots, then land on the pink spring. Focus the scene and use the arrow keys to walk. Press Space or Up to jump. Steer in midair to land on the next island. The on-screen buttons work too.
+Run through Windmill Valley, collect 85 coins and bounce off mischievous sprouts.
 
-Run `hutch run dev` to play and `hutch run build` to package the app.
+Use **← →** or **A D** to steer and **Space**, **↑** or **W** to jump. Tap for a short hop or hold to clear a gap. Click and hold to leap toward either side of the scene. The buttons work too.
 
-This Spark version of the platformer uses Thumper and Thunder. The rabbit,
-carrots, floating platforms and layered mountain landscape are procedural
-meshes. All scene code lives in `main.ts`. Adjust the platform heights in
-`buildLevel()` or the jump arc in `frame()`. The controls and score use
-Electrobun GPU UI in `view.html` and `style.css`.
+Break bricks from below and hit the gold blocks for extra coins. The first flag saves your place for the round. The second ends the run. **R** starts over.
+
+## Make it yours
+
+- In a Remix, open `main.ts`, set `GRAVITY` to `360` and press Run. Hold Space to see how much higher the bunny jumps. For local development, run `hutch run dev`.
+- In `firstHill()`, change `"#*#"` to `"** **"` to add two pairs of gifts with a gap in the middle. Each character moves one 16-pixel tile to the right. A hash makes a brick, an asterisk hides a coin, and a space leaves a gap. The rest of the map is in `level()`.
+- `move()` integrates a fixed 120 Hz simulation with buffered input, a brief grace period off ledges and different collision rules for walls and grass.
+- Edit a few characters in `artwork.ts` to redraw the hero, or change the palette to set the whole valley at dusk. Thunder keeps the textures and draws the same quad at each sprite's position.
+- Run `hutch run build` to package the app.

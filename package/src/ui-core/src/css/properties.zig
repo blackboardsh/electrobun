@@ -316,6 +316,7 @@ pub const PropId = enum(u16) {
     grid_area,
     // custom property: name kept on the declaration
     custom,
+    animation_play_state,
 
     pub fn fromName(name: []const u8) ?PropId {
         var buf: [48]u8 = undefined;
@@ -396,6 +397,7 @@ pub const Value = union(enum) {
     scale2: struct { x: f32, y: f32 },
     filters: []const Filter,
     bg_size: *const BackgroundSize,
+    animation_play_states: *const []const AnimationPlayState,
 };
 
 pub const Declaration = struct {
@@ -728,6 +730,16 @@ const Parser = struct {
             },
             .transition => try p.transitionShorthand(),
             .animation => try p.emit(prop, .{ .animations = try p.animationList() }),
+            .animation_play_state => {
+                var list: std.ArrayList(AnimationPlayState) = .empty;
+                while (true) {
+                    try list.append(p.arena, try p.enumValue(AnimationPlayState));
+                    if (!s.eatComma()) break;
+                }
+                const states = try p.arena.create([]const AnimationPlayState);
+                states.* = list.items;
+                try p.emit(prop, .{ .animation_play_states = states });
+            },
             .background_image => try p.emit(prop, .{ .images = try p.imageList() }),
             .background_size => {
                 if (s.eatIdent("cover")) return p.emit(prop, .{ .bg_size = &.cover });

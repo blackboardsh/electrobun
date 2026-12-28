@@ -1,6 +1,10 @@
 //! Only built for tests. Production accepts no stall/failure injection modes.
 const std = @import("std");
 const http = @import("prepare_update_http.zig");
+
+// Both the smoke supervisor and its subprocess run this fixture. Production
+// extractor and installer roots omit the hook and all progress writes.
+pub const trace_update_http_worker = true;
 extern "kernel32" fn Sleep(milliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn GetProcessId(process: *anyopaque) callconv(.winapi) u32;
 

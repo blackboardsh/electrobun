@@ -11,6 +11,10 @@ positioned web content. In the native SDKs there is no view class:
 `createWebview` returns a `u32` id and every operation is a `Core` call keyed
 by that id.
 
+To expose selected methods to a verified main document, see
+[Restrict WebView requests](/electrobun/apis/desktop/#restrict-webview-requests)
+for renderer support and setup before the first navigation.
+
 <Tabs syncKey="runtime">
 <TabItem label="Cottontail">
 
@@ -307,6 +311,32 @@ win.webview.findInPage("Electrobun", {
 win.webview.stopFindInPage();
 ```
 
+### Let an editor handle Ctrl+F on Windows
+
+In a WebView2 editor, install a `keydown` listener in the document that
+owns the editing surface. Use the capture phase and cancel the default
+action synchronously, before opening your search UI or awaiting a result.
+The following example runs in the page. The search field belongs to the
+editor and has the ID `editor-find`.
+
+```ts
+window.addEventListener("keydown", (event) => {
+  if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+      event.key.toLowerCase() !== "f" || event.isComposing) return;
+  const search = document.querySelector<HTMLInputElement>("#editor-find");
+  if (!search) return;
+  event.preventDefault();
+  search.focus();
+  search.select();
+}, { capture: true });
+```
+
+If the editor lives in an iframe, run this code **inside the frame**.
+Keyboard events in the focused document do not bubble to the parent page.
+The same rule applies to a separate `BrowserView`. Check which document
+has focus and whether the app already assigns Ctrl+F to a menu or shortcut.
+This example leaves other WebView2 shortcuts, including Ctrl+A, alone.
+
 ## Events
 
 Instance events cover navigation, readiness, and downloads. Event payloads are
@@ -340,6 +370,42 @@ Supported instance event names are `will-navigate`, `did-navigate`,
 `did-navigate-in-page`, `did-commit-navigation`, `dom-ready`,
 `download-started`, `download-progress`, `download-completed`, and
 `download-failed`.
+
+### Track navigation and recover after missed events
+
+Call `BrowserView.onLifecycle` before creating windows. On Bun 1.4.4+
+and Cottontail, one subscription observes native main-document changes
+across views. It returns an unsubscribe function, or `null` when unsupported.
+
+```ts
+import { BrowserView, BrowserWindow } from "electrobun/main";
+
+const stop = BrowserView.onLifecycle((event) => {
+  const view = BrowserView.getById(event.webviewId);
+  if (!view) return;
+  const state = view.getLifecycleState();
+  if (state) console.log(state.committedURL, state.loading, state.rendererGone);
+});
+const win = new BrowserWindow({ url: "views://mainview/index.html" });
+// Call stop?.() when the app no longer needs lifecycle events.
+```
+
+`getLifecycleState()` reads the latest observation without removing events
+from the queue. Use it after a gap in a view's `sequence` numbers or when
+attaching UI to an already observed view. The snapshot can be newer than
+the callback. Its `navigationId` is zero when idle. A provisional navigation
+keeps the previous `committedURL` until the next commit, which increments
+`documentEpoch`. The URL can be empty when unavailable. Same-document
+history changes are outside this stream.
+
+The snapshot is `null` if Core lacks the query, the view has been removed,
+or there is no active observer with data. Subscribing late cannot recover
+events from before the first subscription. If `rendererGone` is true,
+remove the affected view and recreate it with a new ID.
+
+To choose a download destination before the transfer starts, configure
+[`onDownload` at creation](/electrobun/apis/desktop/#approve-downloads).
+The regular download events report progress after a transfer starts.
 
 ## Typed RPC
 
@@ -431,9 +497,14 @@ transport; repeated calls are safe.
 - Developer tools and find: `openDevTools`, `closeDevTools`, `toggleDevTools`,
   `findInPage`, `stopFindInPage`.
 - Display: `setPageZoom`, `getPageZoom`.
-- Lifecycle and events: `on`, `remove`, `ptr`.
+- History includes `canGoBack`, `canGoForward`, `goBack`, `goForward` and `reload`.
+- [Print and export](/electrobun/apis/desktop/#print-or-save-a-webview)
+  with `getOutputCapabilities`, `print`, `exportPDF` and `capturePNG`.
+- Manage downloads with `acceptDownload`, `saveDownloadAs`, `cancelDownload`,
+  `pauseDownload` and `resumeDownload` where supported.
+- Lifecycle and events include `on`, `getLifecycleState`, `focus`, `remove` and `ptr`.
 - Static ownership: `getById`, `getAll`, `ensureWrapped`, `adoptExisting`, `on`,
-  `off`, and `defineRPC`.
+  `off`, `onLifecycle` and `defineRPC`.
 
 ## Native SDKs
 
@@ -454,14 +525,11 @@ differs per language:
 | `view.setPageZoom` / `getPageZoom` | `setWebviewPageZoom` / `getWebviewPageZoom` | `set_webview_page_zoom` / `get_webview_page_zoom` | `SetWebviewPageZoom` / `GetWebviewPageZoom` |
 | `view.executeJavascript(js)` | `evaluateJavaScriptWithNoCompletion(id, js)` | `evaluate_javascript_with_no_completion(id, js)` | `EvaluateJavaScriptWithNoCompletion(id, js)` |
 | `view.remove()` | `removeWebview(id)` | `remove_webview(id)` | `RemoveWebview(id)` |
-| — (no TS history methods) | `canWebviewGoBack` / `canWebviewGoForward`, `webviewGoBack` / `webviewGoForward`, `reloadWebview` | `can_webview_go_back` / `can_webview_go_forward`, `webview_go_back` / `webview_go_forward`, `reload_webview` | `CanWebviewGoBack` / `CanWebviewGoForward`, `WebviewGoBack` / `WebviewGoForward`, `ReloadWebview` |
+| `view.canGoBack` / `canGoForward`, `goBack` / `goForward`, `reload` | `canWebviewGoBack` / `canWebviewGoForward`, `webviewGoBack` / `webviewGoForward`, `reloadWebview` | `can_webview_go_back` / `can_webview_go_forward`, `webview_go_back` / `webview_go_forward`, `reload_webview` | `CanWebviewGoBack` / `CanWebviewGoForward`, `WebviewGoBack` / `WebviewGoForward`, `ReloadWebview` |
+| `view.getLifecycleState()` | `getWebviewLifecycleState` | `get_webview_lifecycle_state` | `GetWebviewLifecycleState` |
 
-Not available natively: the typed RPC layer (`defineRPC`) — the native SDKs
-provide only the raw JSON bridge primitives, and apps implement the
-request/response envelope themselves; the `.on()` event emitter — native
-webview events arrive through the C callbacks fixed at creation
-(`decide_navigation`, `event`, and the bridge handlers); JavaScript
-evaluation with a returned result — only the fire-and-forget
-`evaluateJavaScriptWithNoCompletion` exists; and the download event stream
-(`download-started` through `download-failed`), which has no native
-equivalent.
+The native SDKs expose the raw JSON bridge. Apps implement the request
+and response envelope themselves. Register navigation, event and bridge
+callbacks at creation. JavaScript evaluation is fire-and-forget. For
+native download approval, progress and cancellation, see the
+[desktop SDK entry points](/electrobun/apis/desktop/#native-sdk-names).

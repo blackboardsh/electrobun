@@ -1,0 +1,218 @@
+---
+title: "Sidecar"
+description: "Start declared helpers and exchange bounded binary data from Bun or Cottontail."
+---
+
+Use `Sidecar` from the trusted Bun or Cottontail main process of an app
+packaged with the sidecar supervisor and a sidecar manifest. The manifest
+selects the executable and allowed launch options. Pass a declared name.
+Arguments are passed individually without a shell. Keep process control
+out of remote webviews and their RPC handlers.
+
+## Declare helpers
+
+Add `build.sidecars` to `electrobun.config.ts`. Each key is the name passed
+to `Sidecar.start`. Choose a source runtime with `mainProcess` or supply a
+prebuilt executable with `binary`. The helper runtime can differ from the
+app's main process.
+
+```ts
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+  app: { name: "Catalog", identifier: "com.example.catalog", version: "1.0.0" },
+  build: {
+    mainProcess: "bun",
+    sidecars: {
+      indexer: {
+        root: "workers/indexer",
+        mainProcess: "bun",
+        bun: { entrypoint: "index.ts" },
+        launch: { allowArgs: true },
+      },
+    },
+  },
+} satisfies ElectrobunConfig;
+```
+
+For a quick smoke test, put this in `workers/indexer/index.ts`.
+
+```ts
+if (process.argv.includes("--summary")) {
+  process.stdout.write(JSON.stringify({ count: 42 }) + "\n");
+}
+```
+
+The helper's `root` defaults to the project directory. Use paths relative
+to that root for the entrypoint, binary and any companion `files`.
+By default the caller cannot pass arguments or environment overrides.
+Enable only what you need with `launch.allowArgs` and `launch.env`, an
+array of permitted environment variable names.
+
+On Windows, Electrobun sets `SystemRoot` to the Windows directory for
+Cottontail helpers so their runtime can start. An explicit value allowed by
+`launch.env` takes precedence. Other helpers receive only the requested
+variables.
+
+Hutch can build Bun, Cottontail, Spark, Zig, Rust, Go and Odin helpers.
+The default entrypoints are `src/bun/index.ts` for Bun, `src/main.ts` for
+Cottontail and `main.ts` for Spark. JavaScript helpers must bundle to one
+file. Use inline source maps if needed and leave Cottontail bytecode off.
+On Windows the current Cottontail runtime requires an ASCII installation
+path, including the directories above the application. Spaces are supported.
+Test the installed path on the machines where you plan to use this runtime.
+
+Headless Spark helpers ship Wasm (`releaseSmall`) without a view.
+For a Go helper, place `go.mod` in the helper root and set `go.package`
+to `.` or a relative package directory such as `./cmd/indexer`.
+
+For a prebuilt helper, provide one executable path or a map covering
+each target you ship. This example covers two targets. Windows requires
+an `.exe` file. Verify that Unix binaries are executable.
+
+```ts
+import type { ElectrobunConfig } from "electrobun";
+
+export const build = {
+  sidecars: {
+    reader: {
+      root: "vendor/reader",
+      binary: {
+        "macos-arm64": "macos/reader",
+        "win-x64": "windows/reader.exe",
+      },
+      files: ["data/schema.json"],
+    },
+  },
+} satisfies NonNullable<ElectrobunConfig["build"]>;
+```
+
+## Check the packaged app
+
+Use the paired tools from Electrobun `2.0.9-beta.58` and Hutch
+`0.32.0-canary.9` or later.
+Older toolchains may omit helpers even when the config type-checks.
+
+Check the staged app before signing it. The
+optional supervisor library belongs beside the executable. Look for
+`libElectrobunSidecars.dylib` on macOS, `ElectrobunSidecars.dll` on Windows
+or `libElectrobunSidecars.so` on Linux. The executable directory must have
+a sibling `Resources` directory containing `sidecars/sidecars.json` and the
+declared helpers. Verify the helper architecture and any required runtime
+on each target. Keep this directory outside the app's JavaScript archive.
+
+Test the installed app by launching a declared name and checking its exit
+status. If the supervisor or manifest is missing, handle `unavailable`.
+Do not fall back to launching an executable found on the user's PATH.
+
+## Run a helper
+
+This example assumes a declared helper named `indexer` that accepts a
+`--summary` argument and writes output without needing input. Each call
+to `start` owns a separate instance. The launch request, including
+the name, arguments and optional environment, must fit in 64 KiB of UTF-8 JSON.
+
+```ts
+import { Sidecar } from "electrobun/main";
+
+async function summarize(onChunk: (stream: "stdout" | "stderr", chunk: Uint8Array) => void) {
+  const helper = Sidecar.start("indexer", { args: ["--summary"] });
+  try {
+    helper.closeInput();
+    const buffer = new Uint8Array(16 * 1024);
+    const open = new Set(["stdout", "stderr"] as const);
+    const deadline = Date.now() + 30_000;
+    let exit = helper.wait();
+    while (open.size || !exit) {
+      if (Date.now() >= deadline) {
+        helper.cancel();
+        throw new Error("Indexer timed out");
+      }
+      for (const stream of open) {
+        const n = helper.read(stream, buffer);
+        if (n === 0) open.delete(stream);
+        else if (n !== null) onChunk(stream, buffer.slice(0, n));
+      }
+      exit ??= helper.wait();
+      if (open.size || !exit) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return exit;
+  } finally {
+    helper.release();
+  }
+}
+```
+
+## I/O and lifetime
+
+- `write(bytes)` accepts a nonempty `Uint8Array` and returns the number
+  accepted or `null` when stdin is full. Keep the unwritten suffix
+  (`bytes.subarray(n)`) and retry later while draining both output streams.
+  Call `closeInput()` once all input is accepted.
+- `read("stdout" | "stderr", buffer)` fills a nonempty `Uint8Array` and
+  returns the byte count, `null` for no data yet, or `0` for end of stream.
+  Only the returned prefix is valid. Copy it if retaining it across reads.
+- `wait()` returns `null` while running or a result containing `kind`
+  (`exited`, `signal`, `stopped`, or `unknown`) and numeric `code`.
+  Drain both streams through EOF even after exit. A full output pipe can
+  stall a helper that needs to finish writing before it exits.
+- `start`, `release`, and `wait(timeoutMs)` with a positive timeout run
+  synchronously on the application worker. Positive waits block that worker
+  and are appropriate only when output is drained concurrently or bounded.
+  The default timeout is zero.
+- `cancel()` requests forced termination and discards pending bytes.
+  Always call `release()` in a `finally` block. It terminates any live
+  instance and reclaims its resources. Repeating `release()` is safe.
+- Failures throw `SidecarError`. Its `status` distinguishes `unavailable`
+  (including older Core builds), `denied` (launch policy), `cancelled`,
+  `closed`, `invalid_argument`, `invalid_handle`, and other Core failures.
+  A normal nonzero child exit is reported by `wait()`.
+
+## Typed requests and binary frames
+
+For helpers that speak the EB v1 protocol, import `SidecarRPC` by name.
+Define the JSON params and result of each method. The types describe
+the contract at compile time. Validate application-specific data at
+runtime when crossing a trust boundary.
+
+```ts
+import { Sidecar, SidecarRPC } from "electrobun/main";
+
+type Methods = {
+  echo: { params: { text: string }; result: { text: string } };
+};
+
+async function echo(text: string, signal?: AbortSignal) {
+  const child = Sidecar.start("reader");
+  const rpc = new SidecarRPC<Methods>(child);
+  try {
+    const reply = await rpc.request("echo", { text }, { timeoutMs: 5000, signal });
+    return reply.text;
+  } finally {
+    rpc.close();
+    child.release();
+  }
+}
+```
+
+Reuse a client across calls to keep the helper warm. Give the client
+exclusive access to all three pipes. It polls only while calls or writes
+are outstanding. Helpers should send output in response to requests.
+Pass `{ onStderr, onBytes }` as the second constructor argument to receive
+diagnostic chunks and binary frames as `Uint8Array` values.
+
+The default request timeout is 30 seconds. Timeouts and aborts reject
+the local request and ask the helper to cancel work already sent. The
+helper may still finish that work. `SidecarRPCError.code` carries the
+remote error code or a client error such as `timeout`, `cancelled`,
+`closed` or `would_block`. At most 32 calls can be pending. The request
+write queue holds up to one maximum-sized frame in total. Wait for
+outstanding calls to complete before retrying a full queue.
+
+For a binary-only helper, write the output of
+`encodeSidecarFrame({ kind: 0, id: 0, data })` using the partial-write
+loop described above. Use one `new SidecarFrameDecoder()` per input
+stream, call `decoder.push(chunk, onFrame)` on each read and call
+`decoder.finish()` at EOF to detect truncation. Each frame has a
+12-byte header and at most 1 MiB of payload. Reserve stdout for frames
+and send diagnostics to stderr.
