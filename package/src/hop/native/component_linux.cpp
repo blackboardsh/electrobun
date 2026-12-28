@@ -3,6 +3,7 @@
 // the drawing window only and never consumes or selects X events.
 #include <dlfcn.h>
 #include <stddef.h>
+#include <strings.h>
 #include "software.h"
 using Display = struct _XDisplay;
 using Window = unsigned long;
@@ -42,7 +43,13 @@ extern "C" void *componentNativeCreate(unsigned slot, void *view) {
         ui = {};
         return nullptr;
     }
-    bool driverless = forceSoftware();
+    // The X11 presenter rejects Mesa's software rasterizers. If the caller
+    // requested one, skip loading EGL and LLVM just to discard the context.
+    // Keep this local to UI presentation. A scene can still use Vulkan.
+    // Builds without shaders never probe EGL or adjust WebKit for this path.
+    const char *softwareGL = vs_main_glsl && fs_main_glsl ? getenv("LIBGL_ALWAYS_SOFTWARE") : nullptr;
+    bool driverless = forceSoftware() ||
+        (softwareGL && (!strcmp(softwareGL, "1") || !strcasecmp(softwareGL, "true")));
     if (!driverless && !ui.gpu.open(ui.display, (Window)ui.window, driverless)) ui.gpu.close();
 #ifdef HOP_SPARK_RUNNER
     // Only the root slot precedes WebKit initialization. A child that cannot
