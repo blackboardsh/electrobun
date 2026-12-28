@@ -5,6 +5,7 @@
 #include <cassert>
 
 #pragma comment(lib, "windowsapp.lib")
+#pragma comment(lib, "user32.lib")
 using namespace electrobun;
 
 static unsigned modifications = 0, clicks = 0;
@@ -30,6 +31,13 @@ static void dispatch(StatusItemHandler fn, uint32_t id, const char* payload) {
 }
 
 int main() {
+    // Missing icon paths can exceed a fixed-size log line on installed apps.
+    const auto fallback = LoadIcon(nullptr, IDI_APPLICATION);
+    assert(fallback);
+    const auto missing = std::string(320, 'x') + "/icon.ico";
+    assert(WindowsTray::loadIconFile(missing, 22, 22, 0) == fallback);
+    assert(WindowsTray::loadIconFile("", 0, 0, LR_DEFAULTSIZE) == fallback);
+    assert(WindowsTray::loadIconFile("\xff", 0, 0, LR_DEFAULTSIZE) == fallback);
     WindowsTrayParser parser;
     WindowsTray tray;
     NOTIFYICONDATAW icon{};

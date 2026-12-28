@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "../shared/menu_callbacks.h"
 #include "../shared/windows_dpi.h"
@@ -39,6 +40,17 @@ struct WindowsTray {
     UINT alignment = TPM_BOTTOMALIGN;
 
     bool busy() const { return queued || tracking; }
+
+    // A missing optional icon is normal for a Spark tray. A caller owns
+    // file icons only. IDI_APPLICATION is shared and must not be destroyed.
+    static HICON loadIconFile(std::string_view path, int width, int height, UINT flags) {
+        std::wstring wide;
+        if (!path.empty() && utf8ToWide(path, wide)) {
+            if (auto image = LoadImageW(nullptr, wide.c_str(), IMAGE_ICON, width, height, LR_LOADFROMFILE | flags))
+                return static_cast<HICON>(image);
+        }
+        return LoadIcon(nullptr, IDI_APPLICATION);
+    }
 
     uint32_t tooltip(NOTIFYICONDATAW& icon, const char* text, Notify notify) {
         std::wstring wide;
