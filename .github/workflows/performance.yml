@@ -260,6 +260,8 @@ jobs:
           version: 0.17.0
       - name: Test app measurements and Metal timing parser
         run: python3 -B -m unittest discover -s package/scripts/perf/app
+      - name: Test packaged WebView measurement contracts
+        run: python3 -B -m unittest discover -s package/scripts/perf/webview
       - name: Test report tools
         run: node --test package/scripts/test-impact*.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
       - name: Restore advisory benchmark history
