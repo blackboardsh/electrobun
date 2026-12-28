@@ -89,6 +89,10 @@ var dirty = false;
 var failed = false;
 var smoke = false;
 var kitchen_test = false;
+var skip_observer = false;
+fn checkpoint(comptime key: []const u8) void {
+    if (kitchen_test) std.debug.print("checkpoint " ++ key ++ "\n", .{});
+}
 fn eq(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
@@ -1355,24 +1359,34 @@ fn installTray() !void {
 }
 
 fn launch() !void {
+    checkpoint("launch");
     try core.setExitOnLastWindowClosed(true);
-    if (uses_scene_input and animated) appearance.watchMotion();
+    if (uses_scene_input and animated and !skip_observer) {
+        checkpoint("observe");
+        appearance.watchMotion();
+        checkpoint("observed");
+    }
     surfaces.init(&core);
     windows.init(&core, windowEvent, windowCleanup, if (@import("hop_options").thunder) presenter.blurSceneInput else null);
     views.init(&core, handleDispatch);
+    checkpoint("start");
     try invoke("start");
     if (quit_posted and launches.forwarded) return; // Secondary callers can exit before creating a primary window.
     const tray_app = show.len != 0 or trays.hasTrays();
     if (title.len == 0 and (tray_app or windows.hasChildren())) {
         if (tray_app and last_window_override == null) try core.setExitOnLastWindowClosed(false);
+        checkpoint("tray");
         try installTray();
+        checkpoint("notify");
         desktop.didMount();
         std.debug.print("Hop {s} ready\n", .{if (tray_app) "tray" else "windows"});
         if (smoke) onTray(0, "@quit");
         return;
     }
     const frame = window_frame;
+    checkpoint("window");
     window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .hidden = pointer_passthrough, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
+    checkpoint("primary");
     windows.attachPrimary(window_id);
     if (pointer_passthrough) {
         // Never show a click-blocking overlay if a platform lacks support.
@@ -1385,14 +1399,18 @@ fn launch() !void {
     // The Win32 passthrough path sets the level without activating the overlay.
     if (topmost and !(pointer_passthrough and @import("builtin").os.tag == .windows))
         try core.setWindowAlwaysOnTop(window_id, true);
+    checkpoint("view");
     view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
+    checkpoint("pointer");
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
     // NativeWrapper queues CAMetalLayer creation on the main queue.
     // Enqueue attachment behind it instead of racing it on this turn.
+    checkpoint("enqueue");
     loop.post(0, view, attach);
 }
 
 fn attach(view: ?*anyopaque) callconv(.c) void {
+    checkpoint("attach");
     mountView(view.?) catch |e| fatal(e);
 }
 
@@ -1406,10 +1424,13 @@ fn mountView(view: *anyopaque) !void {
     {
         // Compilation uses a private document. Do both reads and compile
         // before taking the shared UI lock or installing frame callbacks.
+        checkpoint("html");
         const tpl = try view_sources.compileOwned(a, try read("view.html"));
         errdefer tpl.destroy(); // Live reactive bindings retain this template.
         const css = try read("style.css");
+        checkpoint("create");
         const id = ui.capi.ebui_create();
+        checkpoint("presenter");
         if (id == 0 or !presenter.attach(id, view)) {
             a.free(css);
             return error.AttachFailed;
@@ -1417,14 +1438,20 @@ fn mountView(view: *anyopaque) !void {
         if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
         ui.capi.lock();
         defer ui.capi.unlock();
+        checkpoint("style");
         const engine = try view_sources.styleOwned(a, css, ui.capi.engine(id));
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
+        checkpoint("mount");
         const instance = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
         errdefer instance.destroy();
+        checkpoint("surface");
         try surfaces.watch(&core, window_id, view_id, id, smoke);
+        checkpoint("mounted");
         mounted = true;
     }
+    checkpoint("tray");
     try installTray();
+    checkpoint("notify");
     desktop.didMount();
     // On macOS the default Quit action must exist before adding Updates.
     // A transparent app with a tray uses that command. Keep Linux F10
@@ -1517,10 +1544,13 @@ pub fn main(init: std.process.Init) !void {
     const first: usize = if (launched) 2 else 1;
     smoke = args.len > first and eq(args[first], "--smoke");
     kitchen_test = !launched and args.len > first and eq(args[first], "--kitchen-test");
+    skip_observer = kitchen_test and args.len > 2 and eq(args[2], "--no-observer");
+    checkpoint("load");
     core = try eb.Core.load(a);
     // Core.load already configures from validated local bundle metadata.
     updates_ready = launched and core.updater_configured;
     defer if (core.updater_configured) core.updaterShutdown();
+    checkpoint("paths");
     paths = try eb.resolveBundlePaths(a);
     if (!launched) try std.process.setCurrentPath(eb.defaultIo(), paths.exe_dir);
     rt = Runtime.init(a);
@@ -1530,8 +1560,10 @@ pub fn main(init: std.process.Init) !void {
     // Launcher arguments are only checked for consistency.
     const module_path = if (aot) try std.fs.path.join(a, &.{ paths.exe_dir, guest_file }) else try resource("main.wasm");
     if (launched and !eq(try std.fs.path.resolve(a, &.{args[1]}), try std.fs.path.resolve(a, &.{module_path}))) return error.UnexpectedModule;
+    checkpoint("compile");
     var mod = try engine.compile(if (aot) module_path else try read("main.wasm"));
     defer if (aot) mod.deinit();
+    checkpoint("imports");
     var imports = try mod.imports(a);
     defer imports.deinit();
 
@@ -1673,9 +1705,11 @@ pub fn main(init: std.process.Init) !void {
     }) |spec| {
         try bind(&linker, spec[0], spec[1], spec[2]);
     }
+    checkpoint("instantiate");
     guest = try linker.instantiate(&mod, .{ .engine = if (@import("hop_options").jit) .jit else .interp, .max_memory_pages = .{ .limited = 256 }, .fuel = .{ .limited = 50000000 } });
     defer if (aot) guest.deinit();
     if (smoke) std.debug.print("engine {s}\n", .{@tagName(guest.engine())});
+    checkpoint("exports");
     animated = guest.exportFuncSig("frame") != null;
     const exports = try mod.exports(a);
     for (exports.items) |*item| {
@@ -1684,6 +1718,7 @@ pub fn main(init: std.process.Init) !void {
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
     managed_controls = update_menu_supported and !app_owns_updates and wantsUpdates();
+    checkpoint("post");
     loop.post(0, null, begin);
     // Keep decoded identity and version from one bounded read alive through
     // the event loop. In particular, escaped strings belong to the parser.
@@ -1721,5 +1756,6 @@ pub fn main(init: std.process.Init) !void {
     desktop_running = true;
     defer sidecars.shutdown();
     defer desktop_running = false;
+    checkpoint("run");
     try core.runMainThread(app_info);
 }

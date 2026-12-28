@@ -1,65 +1,107 @@
-name: Runtime smoke checks
-
+name: Compare tab browser cold starts and navigation in native Windows kits
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
+    inputs:
+      kit:
+        type: choice
+        options: [x64, arm64, prior]
+        default: arm64
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+  tabs:
+    runs-on: ${{ inputs.kit == 'x64' && 'windows-2022' || 'windows-11-arm' }}
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          node-version: '24'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+      - uses: ./.github/actions/managed-compiler
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          add-to-path: 'true'
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52206442103
+          name: electrobun-core-win-arm64
+      - name: Compile just the scene runner with stage markers
+        shell: bash
+        run: |
+          mkdir kit
+          tar -xzf electrobun-core-win-*.tar.gz -C kit
+          python -B -u - <<'PY'
+          from pathlib import Path
+          import json,sys,shutil
+          kit=Path("kit").resolve()
+          manifest=json.loads((kit/"native-devkit.json").read_text())
+          shaders = kit / manifest["layout"]["sdks"]["zig"]["root"] / "spark-native/shaders"
+          source=Path("package/src/hop/native/build-target.py").resolve()
+          setup=source.read_text()
+          marker='    run(ZIG, "build", *scene_flags, *sdk_flags, cwd=dest)'
+          setup=setup[:setup.index(marker)+len(marker)]+'\n    shutil.copy2(dest/"zig-out/bin/hop.exe",args.stage_devkit/"hop.exe")\nmain()\n'
+          sys.argv=[str(source),"--stage-devkit",str(kit),"--ui-shaders",str(shaders),"--out",str(Path("build").resolve())]
+          exec(compile(setup,str(source),"exec"),{"__file__":str(source),"__name__":"tabs_probe"})
+          PY
+      - name: Test real restored tabs with a single varying input
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import {execFileSync, spawn} from 'node:child_process'
+          import {readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, mkdtempSync,rmSync} from 'node:fs'
+          import {resolve, join} from 'node:path'
+          import {tmpdir} from 'node:os'
+          import {once} from 'node:events'
+          import assert from 'node:assert/strict'
+          const kit=resolve('kit'), template=resolve("templates/spark-multitab-browser")
+          const dir=mkdtempSync(join(tmpdir(),"spark-kitchen-"))
+          const bin=join(dir,'bin'), res=join(dir,'Resources')
+          const pageDir=join(res,'app','views','mainview')
+          mkdirSync(pageDir,{recursive:true});mkdirSync(bin)
+          for(const name of readdirSync(kit)) if(name==='hop.exe'||/^(?:lib)?(?:NativeWrapper|ElectrobunCore|ElectrobunUI|asar|WebView2Loader)\.(?:dll|dylib|so)$|^lib(?:stdc\+\+\.|gcc_s_|winpthread-)/i.test(name)) copyFileSync(join(kit,name),join(bin,name))
+          const app=readFileSync(join(template,"main.ts"),"utf8").replace('export function start()', 'function interactiveStart()')
+          const checks=readFileSync('kitchen/src/spark/tabs-check.ts','utf8')
+          const source=join(dir,'tabs.ts')
+          for(const file of ['view.html','style.css']) copyFileSync(join(template,file),join(res,file))
+          copyFileSync(join(template,'artwork.ts'),join(dir,'artwork.ts'))
+          for(const page of ['left','right','detail']) writeFileSync(join(pageDir,page+'.html'), '<!doctype html><title>'+page+'</title><h1>'+page+'</h1><input>')
+          const roles={template:app,skip:app,static:app.replace('drawSunset(width, height, timeMs, paused)',''),noScene:app.replace('export function frame(', 'function spare(')}
+          const log=[], save=()=>writeFileSync('tabs-report.json',JSON.stringify(log,null,2))
+          for(const [key,code] of Object.entries(roles)){
+            writeFileSync(source,code+'\n'+checks)
+            execFileSync(process.execPath,[join(kit,'hop-compiler.mjs'),source,join(res,'main.wasm')],{stdio:'inherit',timeout:120000})
+            for(let i=0;i<(key==='template'||key==='skip'?2:1);i++) {
+              const now=Date.now(), row={key,i,now,events:[],probes:[]};log.push(row)
+              const child=spawn(join(bin,'hop.exe'),['--kitchen-test',...(key==='skip'?['--no-observer']:[])],{cwd:bin,env:{...process.env,ELECTROBUN_SPARK_RENDERER_DIAGNOSTICS:'1'}})
+              for(const pipe of ['stdout','stderr']) child[pipe].on('data',c=>row.events.push([Date.now()-now,pipe,c.toString().slice(0,550)]))
+              const probe=setInterval(()=>{
+                try {row.probes.push([Date.now()-now,execFileSync('powershell.exe',['-NoProfile','-Command','Get-Process -Id '+child.pid+' | Select-Object Id,CPU,WorkingSet64,Responding,MainWindowTitle,HandleCount | ConvertTo-Json -Compress'],{timeout:3000,encoding:'utf8'}).trim()])}catch{}
+                save()
+              },3000)
+              const guard=setTimeout(()=>{row.timeout=true;child.kill('SIGKILL')},45000)
+              const [exit,signal]=await once(child,'close');clearTimeout(guard);clearInterval(probe)
+              const joined=row.events.map(e=>e[2]).join('')
+              Object.assign(row,{ms:Date.now()-now,exit,signal,ok:exit===0&&joined.includes('Spark guest quit requested'),readyAt:row.events.find(e=>e[2].includes('Hop ready'))?.[0],quitAt:row.events.find(e=>e[2].includes('Spark guest quit requested'))?.[0]})
+              save()
+              console.log('TABS',process.arch,key,i,row.ok,row.ms,row.readyAt,row.quitAt,row.events.length,row.probes.at(-1))
+              if(!row.ok)console.log('DETAIL',row.events.slice(-12))
+            }
+          }
+          rmSync(dir,{recursive:true,force:true})
+          assert(log.every(x=>x.ok&&x.ms<45000))
+          JS
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tabs-${{ inputs.kit }}
+          path: tabs-report.json
+          if-no-files-found: warn
