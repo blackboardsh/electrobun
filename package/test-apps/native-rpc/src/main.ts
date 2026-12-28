@@ -6,6 +6,7 @@ import { BURST_COUNT, LARGE_PAYLOAD, type NativeRPC } from "./schema";
 
 const resultPath = process.env.ELECTROBUN_NATIVE_RPC_RESULT!;
 const finishPath = `${resultPath}.finish`;
+const pdfPath = process.env.ELECTROBUN_NATIVE_RPC_CEF_PDF;
 const renderer = process.env.ELECTROBUN_NATIVE_RPC_RENDERER as "native" | "cef";
 const core = dlopen(join(process.cwd(), process.platform === "win32" ? "ElectrobunCore.dll" : `libElectrobunCore.${suffix}`), {
   getHostTransportDebugJSON: { args: [], returns: "ptr" },
@@ -53,6 +54,28 @@ async function expectFailure(action: () => Promise<unknown>, expected: string) {
   }
   throw new Error("RPC error resolved successfully");
 }
+
+async function exportRecreatedPage(path: string) {
+  const view = win.webview;
+  check(renderer === "cef" && view.renderer === "cef" && BuildConfig.getSync().availableRenderers.includes("cef"),
+    "Expected a bundled CEF view");
+  // The Linux backend offers PDF only on a mapped, windowed CEF child.
+  // RPC readiness can precede the X11 map event on a cold desktop.
+  let caps = view.getOutputCapabilities();
+  const deadline = Date.now() + 3000;
+  while (caps === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    caps = view.getOutputCapabilities();
+  }
+  check(caps?.pdf && caps.pdfPageSettings, `Missing CEF PDF capabilities: ${JSON.stringify(caps)}`);
+  const output = await view.exportPDF({
+    path,
+    page: { width: 360, height: 504, marginTop: 18, marginRight: 18, marginBottom: 18, marginLeft: 18 },
+  });
+  check(output.status === "ok" && output.path === path, `Unexpected exportPDF result: ${JSON.stringify(output)}`);
+  check(existsSync(path), "exportPDF resolved before publication");
+}
+
 function createRPC() {
 const rpc = BrowserView.defineRPC<NativeRPC>({
   maxRequestTime: 20_000,
@@ -74,7 +97,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
       complete: ({ generation: current, queued, socketAttempts }) => {
         check(current === generation && queued === 1 && socketAttempts === 0, "Page lifecycle/native queue assertions failed");
         completed.push(current);
-        setTimeout(() => {
+        setTimeout(async () => {
           try {
             if (current === 0) {
               generation = 1;
@@ -86,6 +109,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
               received = [];
               createWindow();
             } else {
+              if (pdfPath) await exportRecreatedPage(pdfPath);
               const debug = assertNativeOnly();
               writeResult({ ok: true, pid: process.pid, renderer, completed, debug });
               const finish = setInterval(() => {
@@ -121,7 +145,7 @@ function createWindow() {
     // RPC transports belong to one view. Closing an earlier view retires its
     // transport asynchronously, so a recreated view needs a fresh RPC object.
     title: "Native RPC regression", renderer, rpc: createRPC(),
-    url: `views://main/index.html?generation=${generation}`,
+    url: `views://main/index.html?generation=${generation}${pdfPath && generation === 2 ? "&sdkpdf=1" : ""}`,
     frame: { x: 100, y: 100, width: 400, height: 240 },
   });
 }

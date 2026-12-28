@@ -1,7 +1,21 @@
 import { Electroview } from "electrobun/view";
 import { BURST_COUNT, LARGE_PAYLOAD, type NativeRPC } from "./schema";
 
-const generation = Number(new URL(location.href).searchParams.get("generation"));
+const params = new URL(location.href).searchParams;
+const generation = Number(params.get("generation"));
+// Only the recreated document gets these two print-only link annotations.
+if (generation === 2 && params.get("sdkpdf") === "1") {
+  document.body.insertAdjacentHTML("beforeend", `
+    <style>
+      @media screen { .sdk-page { display: none } }
+      @media print {
+        body > :not(.sdk-page) { display: none }
+        .sdk-page + .sdk-page { break-before: page }
+      }
+    </style>
+    <section class="sdk-page"><a href="views://fixture/sdk-final-one">SDK final one</a></section>
+    <section class="sdk-page"><a href="views://fixture/sdk-final-two">SDK final two</a></section>`);
+}
 let socketAttempts = 0;
 const OriginalWebSocket = window.WebSocket;
 window.WebSocket = class extends OriginalWebSocket {
