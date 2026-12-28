@@ -77,12 +77,69 @@ def summarize(before, after, elapsed, hz, launcher, bun):
     return values, None
 
 
+def task_snapshot(root):
+    # Linux's process status file contains only its leader's switch counters.
+    # Bracket each per-thread status read with stat to detect recycled TIDs.
+    def stamp(task):
+        fields = (task / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+        if fields[0] in ("X", "Z"):
+            raise ProcessLookupError()
+        return int(fields[19])
+
+    start = time.monotonic()
+    tasks = root / "task"
+    rows = {}
+    try:
+        for task in tasks.iterdir():
+            birth = stamp(task)
+            text = (task / "status").read_text(errors="replace")
+            count = re.search(r"^voluntary_ctxt_switches:\s*(\d+)$", text, re.M)
+            if not count:
+                return start, {}, "missing voluntary context switch counter"
+            if birth != stamp(task):
+                return start, {}, "thread ID reused during snapshot"
+            rows[task.name] = dict(startTicks=birth, voluntary=int(count[1]))
+        if root.name not in rows or rows.keys() != {task.name for task in tasks.iterdir()}:
+            return start, {}, "thread membership changed during snapshot"
+    except PermissionError:
+        return start, {}, "permission denied reading Bun threads"
+    except (FileNotFoundError, ProcessLookupError):
+        return start, {}, "Bun thread disappeared during snapshot"
+    except (OSError, ValueError, IndexError) as error:
+        return start, {}, f"invalid Bun thread data: {error}"
+    return (start + time.monotonic()) / 2, rows, None
+
+
+def voluntary_rate(before, after, elapsed):
+    if not before or before.keys() != after.keys():
+        return None, "thread membership changed across idle"
+    if elapsed <= 0:
+        return None, "invalid thread sampling interval"
+    total = 0
+    for tid, row in before.items():
+        if row["startTicks"] != after[tid]["startTicks"]:
+            return None, "thread ID reused across idle"
+        diff = after[tid]["voluntary"] - row["voluntary"]
+        if diff < 0:
+            return None, "voluntary switch counter decreased"
+        total += diff
+    return total / elapsed, None
+
+
 def sample(launcher, bun, seconds):
+    root = Path("/proc") / str(bun)
     start, before = snapshot(launcher)
+    t0, threads, first_error = task_snapshot(root)
     time.sleep(seconds)
+    t1, current, last_error = task_snapshot(root)
     end, after = snapshot(launcher)
     end_memory(after)
     hz = os.sysconf("SC_CLK_TCK")
     values, reason = summarize(before, after, end - start, hz, launcher, bun)
+    rate, issue = None, first_error or last_error
+    if not issue:
+        rate, issue = voluntary_rate(threads, current, t1 - t0)
+    values["bun_voluntary_switches_per_s"] = rate
     return values, dict(start=before, end=after, elapsedSeconds=end - start,
+                        bunThreads=dict(start=threads, end=current, elapsedSeconds=t1 - t0, limitation=issue),
                         clockTicksPerSecond=hz, limitation=reason)

@@ -109,32 +109,35 @@ def target(display, pid):
     check(root.query_pointer().child == window, "Button window does not own the target point")
 
 
-def measure_clicks(display, receipts, pid, start, ready, gaps):
+def click(display, receipts, pid, start, ready, prior, gap=None):
     from Xlib import X
     from Xlib.ext import xtest
-    raw = []
-    previous = ready
-    for n, gap in enumerate((None, *gaps), 1):
-        if gap is not None:
-            time.sleep(gap / 1000)
-        sent = time.monotonic()
-        xtest.fake_input(display, X.ButtonPress, 1)
-        xtest.fake_input(display, X.ButtonRelease, 1)
-        display.flush()
-        received, message = receipts.read(10)
-        validate(message, n, pid)
-        host = message["host"]
-        check(all(valid_time(stamp) for stamp in (start, previous, sent, received))
-              and start <= previous <= sent <= received,
-              "Invalid driver clock order")
-        check(not raw or host["advanceMs"] >= raw[-1]["bunReportMs"], "Overlapping Bun receipts")
-        check(not raw or message["packet"]["eventAtMs"] >= raw[-1]["domAtMs"], "Overlapping page receipts")
-        raw.append(dict(requestedGapMs=gap, actualGapMs=(sent - previous) * 1000,
-                        dispatchAtMs=(sent - start) * 1000, receiptAtMs=(received - start) * 1000,
-                        dispatchToReceiptMs=(received - sent) * 1000, receiptIntervalMs=(received - previous) * 1000,
-                        bunAdvanceMs=host["advanceMs"], bunReportMs=host["reportMs"],
-                        bunAdvanceToReportMs=host["reportMs"] - host["advanceMs"], **message["packet"]))
-        previous = received
+    previous = start + prior["receiptAtMs"] / 1000 if prior else ready
+    if gap is not None:
+        time.sleep(gap / 1000)
+    sent = time.monotonic()
+    xtest.fake_input(display, X.ButtonPress, 1)
+    xtest.fake_input(display, X.ButtonRelease, 1)
+    display.flush()
+    received, message = receipts.read(10)
+    validate(message, prior["id"] + 1 if prior else 1, pid)
+    host = message["host"]
+    check(all(valid_time(stamp) for stamp in (start, previous, sent, received))
+          and start <= previous <= sent <= received,
+          "Invalid driver clock order")
+    check(not prior or host["advanceMs"] >= prior["bunReportMs"], "Overlapping Bun receipts")
+    check(not prior or message["packet"]["eventAtMs"] >= prior["domAtMs"], "Overlapping page receipts")
+    return dict(requestedGapMs=gap, actualGapMs=(sent - previous) * 1000,
+                dispatchAtMs=(sent - start) * 1000, receiptAtMs=(received - start) * 1000,
+                dispatchToReceiptMs=(received - sent) * 1000, receiptIntervalMs=(received - previous) * 1000,
+                bunAdvanceMs=host["advanceMs"], bunReportMs=host["reportMs"],
+                bunAdvanceToReportMs=host["reportMs"] - host["advanceMs"], **message["packet"])
+
+
+def measure_clicks(display, receipts, pid, start, ready, gaps):
+    raw = [click(display, receipts, pid, start, ready, None)]
+    for gap in gaps:
+        raw.append(click(display, receipts, pid, start, ready, raw[-1], gap))
     values = {"launch_to_first_receipt_ms": raw[0]["receiptAtMs"],
               "first_dispatch_to_receipt_ms": raw[0]["dispatchToReceiptMs"]}
     if len(set(gaps)) == 1:
@@ -164,14 +167,19 @@ def run(desktop, app, home, seconds, gaps):
         target(desktop.display, pid)
         values, clicks = measure_clicks(desktop.display, receipts, pid, start, ready, gaps)
         values["launch_to_ready_message_ms"] = (ready - start) * 1000
-        idle = None
+        idle = after_idle = None
         if seconds:
             time.sleep(studio.SETTLE_SECONDS)
             metrics, idle = tree.sample(process.pid, pid, seconds)
             values.update(metrics)
+            # No intervening pointer motion or RPC to wake the app first.
+            after_idle = click(desktop.display, receipts, pid, start, ready, clicks[-1])
+            values.update(after_idle_dispatch_to_receipt_ms=after_idle["dispatchToReceiptMs"],
+                          after_idle_event_to_dom_ms=after_idle["eventToDomMs"],
+                          after_idle_bun_advance_to_report_ms=after_idle["bunAdvanceToReportMs"])
         check(linux.verify_child(process, pid, folder / "bun") == stamp and desktop.server.poll() is None,
               "Lost Bun or display identity")
-        return dict(mode=MODE, values=values, clicks=clicks, idle=idle,
+        return dict(mode=MODE, values=values, clicks=clicks, idle=idle, afterIdleClick=after_idle,
                     userAgent=message["packet"]["userAgent"], launcherPid=process.pid, bunPid=pid)
     finally:
         studio.stop_group(process)
