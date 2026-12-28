@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { createConnection, createServer } from "node:net";
-import { runInNewContext } from "node:vm";
+import { EventEmitter } from "node:events";
+import { watchHostMessages } from "../src/sdks/main/proc/hostMessageWake.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test, { after, before } from "node:test";
@@ -27,50 +28,101 @@ test("core validates initial navigation policies before creating a view", () => 
   assert.equal(result.status, 0, `Core navigation policy regressions failed:\n${result.stdout}\n${result.stderr}`);
 });
 
-async function initializeSdkWakeup(versions, fd = 42) {
-  // Exercise the actual SDK initialization without loading the desktop GUI or
-  // its FFI library. A compatibility version must not select a polling loop.
-  const source = (await readFile(join(packageRoot, "src", "sdks", "main", "proc", "native.ts"), "utf8")).replace(/\r\n/g, "\n");
-  const start = source.indexOf("if (core) {\n\tconst wakeupReadFd");
-  const end = source.indexOf("\nconst _ffiImpl =", start);
-  assert.ok(start >= 0 && end > start, "SDK host message initialization must be present");
-  const state = { polling: 0, drains: 0, destroyed: false, streamOptions: null, duplicated: 0, listeners: new Map() };
-  const stream = {
-    on(event, callback) { state.listeners.set(event, callback); return stream; },
-    destroy() { state.destroyed = true; },
-  };
-  runInNewContext(source.slice(start, end).replace(": Socket | undefined", ""), {
-    core: true,
-    core_: { symbols: { getHostMessageWakeupReadFD: () => fd, duplicateHostMessageWakeupReadFD: () => { state.duplicated++; return fd + 1; } } },
-    process: { versions },
-    Socket: class { constructor(options) { state.streamOptions = { ...options }; return stream; } },
-    closeSync() { throw new Error("unexpected raw descriptor close"); },
-    startHostMessagePolling() { state.polling++; },
-    drainQueuedHostMessages() { state.drains++; },
+function initializeSdkWakeup(t, versions, { fd = 42, supported = true } = {}) {
+  const socket = new EventEmitter();
+  const state = { socket, drains: 0, intervals: 0, timers: 0, attempts: 0, detached: 0, lookups: 0, duplicated: 0 };
+  socket.destroy = () => { state.destroyed = true; };
+  t.mock.method(globalThis, "setInterval", (tick, ms) => {
+    state.intervals++;
+    state.timers++;
+    state.tick = tick;
+    assert.equal(ms, 16);
+    return 123;
   });
+  t.mock.method(globalThis, "clearInterval", id => {
+    assert.equal(id, 123);
+    state.timers--;
+  });
+  state.stop = watchHostMessages(versions, {
+    getHostMessageWakeupReadFD() { state.lookups++; return fd; },
+    duplicateHostMessageWakeupReadFD() { state.duplicated++; return fd + 1; },
+  }, () => { state.drains++; state.onDrain?.(); }, wake => {
+    state.attempts++;
+    if (!supported) return;
+    state.wake = wake;
+    return () => { state.detached++; };
+  }, options => { state.options = options; return socket; });
   return state;
 }
 
-test("Cottontail uses readiness notifications even when it exposes a Bun compatibility version", async () => {
-  const state = await initializeSdkWakeup({ cottontail: "0.7.0-canary.13", bun: "1.3.10" });
-  assert.equal(state.polling, 0, "An idle Cottontail host must not install the 16 ms polling fallback");
-  assert.deepEqual(state.streamOptions, { fd: 43, readable: true, writable: false });
+test("Cottontail uses its own readiness stream despite a Bun compatibility version", t => {
+  const state = initializeSdkWakeup(t, { cottontail: "0.7.9", bun: "1.4.4" });
+  t.after(state.stop);
+  assert.equal(state.attempts, 0);
+  assert.equal(state.intervals, 0);
+  assert.deepEqual(state.options, { fd: 43, readable: true, writable: false });
   assert.equal(state.duplicated, 1, "The stream must own a duplicate, not the core descriptor");
-  assert.equal(state.drains, 1, "Drain messages already queued before the readiness listener attached");
-  state.listeners.get("data")();
-  assert.equal(state.drains, 2, "Readiness must deliver subsequent messages without a timer");
-  state.listeners.get("error")(new Error("readiness stream unavailable"));
+  assert.equal(state.drains, 1, "Drain messages queued before the readiness listener attached");
+  state.socket.emit("data");
+  assert.equal(state.drains, 2);
+  state.socket.emit("error", { code: "EAGAIN" });
+  state.socket.emit("close");
+  state.socket.emit("data"); // A late stream event must not race the fallback.
   assert.equal(state.destroyed, true);
-  assert.equal(state.polling, 1, "A failed readiness stream must retain the existing polling fallback");
+  assert.equal(state.intervals, 1, "A failed stream must start exactly one fallback");
+  state.tick();
+  assert.equal(state.drains, 4);
+  state.stop();
+  assert.equal(state.timers, 0);
 });
 
-test("Bun and hosts without a readiness descriptor retain the polling fallback", async () => {
-  for (const [versions, fd] of [[{ bun: "1.3.10" }, 42], [{ cottontail: "0.7.0-canary.13", bun: "1.3.10" }, -1]]) {
-    const state = await initializeSdkWakeup(versions, fd);
-    assert.equal(state.polling, 1);
-    assert.equal(state.streamOptions, null);
+for (const [label, versions, options, attempts] of [
+  ["older Bun", { bun: "1.3.10" }, {}, 0],
+  ["Bun on an older Core", { bun: "1.4.4" }, { supported: false }, 1],
+  ["Cottontail without a descriptor", { cottontail: "0.7.9", bun: "1.3.10" }, { fd: -1 }, 0],
+]) {
+  test(label + " retains the polling fallback", t => {
+    const state = initializeSdkWakeup(t, versions, options);
+    t.after(state.stop);
+    assert.equal(state.attempts, attempts);
+    assert.equal(state.intervals, 1);
+    assert.equal(state.timers, 1);
     assert.equal(state.duplicated, 0);
-  }
+    assert.equal(state.options, undefined);
+    assert.equal(state.drains, 1);
+    state.tick();
+    assert.equal(state.drains, 2);
+    state.stop();
+    state.stop();
+    assert.equal(state.timers, 0);
+  });
+}
+
+test("current Bun defers and coalesces host wakes, ignoring pending and late delivery after stop", { timeout: 5000 }, async t => {
+  const state = initializeSdkWakeup(t, { bun: "1.4.4" });
+  t.after(state.stop);
+  assert.equal(state.lookups, 0);
+  assert.equal(state.intervals, 0);
+  assert.equal(state.attempts, 1);
+  assert.equal(state.drains, 1);
+  const nextDrain = () => new Promise(resolve => { state.onDrain = resolve; });
+  const initial = nextDrain();
+  for (let i = 0; i < 1025; i++) state.wake();
+  assert.equal(state.drains, 1, "Never enter Core synchronously from a wake callback");
+  await initial;
+  await delay(10);
+  assert.equal(state.drains, 2);
+  const next = nextDrain();
+  state.wake();
+  await next;
+  state.wake();
+  state.stop();
+  state.stop();
+  state.wake();
+  await delay(10);
+  assert.equal(state.drains, 3);
+  assert.equal(state.detached, 1);
+  assert.equal(state.intervals, 0);
 });
 
 const nativeFixture = `
@@ -105,6 +157,22 @@ export fn testHostTransportPreload(webview_id: u32) ?[*:0]u8 {
 }
 export fn testNativeHostMessage(webview_id: u32, message: [*:0]const u8) void {
     hostBridgeQueueTrampoline(webview_id, message);
+}
+// Hold the Bun thread in this call while the producer fills the queue. This
+// guarantees a burst larger than one turn even on a fast runtime.
+export fn testNativeHostBurst(count: u32) bool {
+    const Producer = struct {
+        fn run(n: u32) void {
+            var buffer: [16]u8 = undefined;
+            for (0..n) |id| {
+                const message = std.fmt.bufPrintSentinel(&buffer, "{d}", .{id}, 0) catch unreachable;
+                hostBridgeQueueTrampoline(2, message.ptr);
+            }
+        }
+    };
+    const worker = std.Thread.spawn(.{}, Producer.run, .{count}) catch return false;
+    worker.join();
+    return true;
 }
 `;
 
@@ -190,11 +258,12 @@ after(async () => {
   }
 });
 
-function startPeer(binary, library, keyByte, port = 0, readiness = false, transport = "websocket") {
-  const child = spawn(binary, [join(packageRoot, "scripts", "fixtures", "core-host-transport-peer.ts"), library, String(keyByte), String(port), readiness ? "readiness" : "poll", transport], { stdio: ["pipe", "pipe", "pipe"] });
+function startPeer(binary, library, keyByte, port = 0, mode = "poll", transport = "websocket") {
+  const child = spawn(binary, [join(packageRoot, "scripts", "fixtures", "core-host-transport-peer.ts"), library, String(keyByte), String(port), mode, transport], { stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   let nextId = 0;
   const pending = new Map();
+  const notifications = [];
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   let readyResolve;
   let readyReject;
@@ -210,6 +279,7 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false, transp
       } else {
         const request = pending.get(message.id);
         if (request) { pending.delete(message.id); clearTimeout(request.timer); request.resolve(message); }
+        else if (message.id === "wake") notifications.push(message);
       }
     } catch (error) { readyReject(error); }
   });
@@ -227,19 +297,27 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false, transp
     child.once("exit", (code, signal) => settle(new Error(`Core peer exited (${code ?? signal}): ${stderr}`)));
     child.once("error", settle);
   });
+  function receive(id, command) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Core peer ${command?.type ?? "wake"} timed out: ${stderr}`));
+      }, 3_000);
+      pending.set(id, { resolve, reject, timer });
+      if (command) child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+    });
+  }
   return {
     ready,
-    drain(closeWatcher = false, nativeMessages = []) {
-      const id = ++nextId;
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { pending.delete(id); reject(new Error("Core peer drain timed out")); }, 3_000);
-        pending.set(id, { resolve, reject, timer });
-        child.stdin.write(`${JSON.stringify({ type: "drain", id, closeWatcher, nativeMessages })}\n`);
-      });
-    },
+    drain: (closeWatcher = false, nativeMessages = []) => receive(++nextId, { type: "drain", closeWatcher, nativeMessages }),
+    burst: count => receive(++nextId, { type: "burst", count }),
+    detach: () => receive(++nextId, { type: "detach" }),
+    // Unsolicited callback delivery. Waiting here never sends a peer command.
+    nextWake: () => notifications.shift() ?? receive("wake"),
     async stop() {
       if (!finished) {
-        child.kill("SIGTERM");
+        if (mode === "callback") child.stdin.end('{"type":"stop"}\n');
+        else child.kill("SIGTERM");
         await Promise.race([exited, delay(1_000, undefined, { ref: false })]);
       }
       if (!finished) {
@@ -251,6 +329,7 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false, transp
       child.stdout.destroy();
       child.stderr.destroy();
       if (!finished) throw new Error("Core test peer did not exit after SIGKILL");
+      if (mode === "callback") assert.equal(child.exitCode, 0, `Callback peer teardown failed: ${stderr}`);
     },
   };
 }
@@ -309,7 +388,7 @@ test(`${runtime}: native-only RPC initializes without binding a listener and ret
   let peer;
   try {
     const { binary, library } = runtimeFixtures.get(runtime);
-    peer = startPeer(binary, library, 17, occupiedPort.address().port, false, "native");
+    peer = startPeer(binary, library, 17, occupiedPort.address().port, "poll", "native");
     const ready = await peer.ready;
     assert.equal(ready.started, true, "Native mode must not depend on binding the requested port");
     assert.equal(ready.port, 0);
@@ -392,12 +471,68 @@ test(`${runtime}: oversized frame lengths are rejected before allocating or rece
 });
 }
 
+test("Bun: background queue wakes survive idle, yield during bursts and detach cleanly", { timeout: 90_000 }, async () => {
+  const { binary, library } = runtimeFixtures.get("Bun");
+  const peer = startPeer(binary, library, 17, 0, "callback");
+  let socket;
+  try {
+    const ready = await peer.ready;
+    assert.equal(ready.started, true);
+    socket = await connect(ready.port, ready.token);
+    async function separatedRequest(id, continuations) {
+      await delay(100);
+      socket.send(encryptedRequest(17, id, "background"));
+      const result = await peer.nextWake();
+      assert.equal(result.wakeups, id, "each separated enqueue must wake Bun exactly once");
+      assert.equal(result.continuations, continuations, "idle periods must not schedule additional drains");
+      assert.deepEqual(result.messages, [{
+        webviewId: 2, message: { type: "request", id, method: "identity", params: { owner: "background" } },
+      }]);
+    }
+    await separatedRequest(1, 0);
+    await separatedRequest(2, 0);
+
+    const count = 4 * 256 + 1;
+    await peer.burst(count);
+    const burst = await peer.nextWake();
+    assert.equal(burst.wakeups, 3, "a nonempty queue should coalesce a whole producer burst");
+    assert.equal(burst.continuations, 1, "the final message needs a second turn without another edge");
+    assert.deepEqual(burst.messages, Array.from({ length: count }, (_, message) => ({ webviewId: 2, message })));
+    await separatedRequest(4, 1);
+
+    const detached = await peer.detach();
+    assert.equal(detached.wakeups, 4);
+    await peer.burst(2);
+    await delay(100); // Allow any incorrectly retained callback to arrive before checking the fallback.
+    const fallback = await peer.drain();
+    assert.equal(fallback.wakeups, detached.wakeups, "no callbacks should be posted after detaching");
+    assert.deepEqual(fallback.messages, [{ webviewId: 2, message: 0 }, { webviewId: 2, message: 1 }]);
+    assert.deepEqual((await peer.drain()).messages, [], "fallback must consume each message once");
+  } finally {
+    socket?.close();
+    await peer.stop();
+  }
+});
+
+for (const mode of ["detach", "exit-attached"]) {
+  test(`Bun: the host wake keeps an idle SDK worker alive and retires on ${mode}`, () => {
+    const { binary, library } = runtimeFixtures.get("Bun");
+    const fixture = join(packageRoot, "scripts", "fixtures", "core-host-wake-lifetime.ts");
+    const result = spawnSync(binary, [fixture, library, mode], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, killSignal: "SIGKILL",
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `Bun wake worker failed (${result.signal}): ${result.stderr}`);
+    assert.equal(result.stdout.trim(), "delivered twice; detached and exited");
+  });
+}
+
 if (runtimeNames.includes("Cottontail")) {
 test("readiness survives idle periods and closing its stream preserves core draining", { timeout: 90_000, skip: process.platform === "win32" }, async () => {
   let peer, socket;
   try {
     const { binary, library } = runtimeFixtures.get("Cottontail");
-    peer = startPeer(binary, library, 17, 0, true);
+    peer = startPeer(binary, library, 17, 0, "readiness");
     const ready = await peer.ready;
     socket = await connect(ready.port, ready.token);
     for (let id = 1; id <= 3; id++) {

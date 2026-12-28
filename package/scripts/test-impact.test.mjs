@@ -1435,6 +1435,61 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 		assert.equal(match.revision, inputs.base);
 		assert.ok(inputs.fallback.includes("Unknown, build or policy input: " + asset));
 	}
+
+	// Exercise the Git snapshot path for a workflow the planner has never seen.
+	const contract = "package/scripts/release-publication-contract.test.mjs";
+	const registry = [contract, "package/hutch.config.ts", "package/scripts/check-release.ts", "package/scripts/test-vm.ts"];
+	for (const file of registry) writeFileSync(join(root, file), readFileSync(new URL("../../" + file, import.meta.url)));
+	git("add", "--", ...registry);
+	git("commit", "-qm", "register publication checks");
+	const entry = ".github/workflows/new.diagnostic.yml";
+	writeFileSync(join(root, entry), "on: workflow_dispatch\n");
+	for (const action of ["add", "delete"]) {
+		if (action === "delete") rmSync(join(root, entry));
+		git("add", "--", entry);
+		git("commit", "-qm", action + " new workflow");
+		const change = plan(root, "HEAD^");
+		assert.deepEqual(change.changed, [entry]);
+		for (const suite of ["test:version-bump", "test:vm"]) {
+			assert.deepEqual(targets(change, suite), ["linux", "macos", "win"]);
+			const hit = change.recommendations.find(r => r.suite === suite);
+			assert.deepEqual(hit.chain, [entry, contract]);
+			assert.equal(hit.revision, action === "add" ? change.head : change.base);
+		}
+		assert.deepEqual(targets(change, "architecture-checks"), []);
+		assert.ok(change.testFiles.includes(contract));
+		assert.ok(change.fallback.includes("Unknown, build or policy input: " + entry));
+		assert.ok(change.advisoryOnly);
+		assert.equal(change.requiredCoverage, "full");
+	}
+});
+
+test("the publication scan supplements workflow jobs only for registered top-level .yml reads", () => {
+	const contract = "package/scripts/release-publication-contract.test.mjs";
+	const config = "package/hutch.config.ts";
+	const workflow = ".github/workflows/webview-performance.yml";
+	const driver = "package/scripts/perf/webview/paired.py";
+	const current = trackedFiles(contract, config, workflow, driver, "package/scripts/check-release.ts", "package/scripts/test-vm.ts");
+	const result = analyze(current, current, [workflow]);
+	assert.deepEqual(targets(result, "webview-performance"), ["linux"]);
+	assert.deepEqual(targets(result, "test:version-bump"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(result, "test:vm"), ["linux", "macos", "win"]);
+	assert.ok(result.testFiles.includes(driver) && result.testFiles.includes(contract));
+	assert.deepEqual(targets(analyze(current, current, [driver]), "test:version-bump"), []);
+	current.inputPaths = new Set([".github/workflows/nested/probe.yml", ".github/workflows/probe.yaml",
+		".github/workflows/probe.yml.bak", ".github/workflows/probe.YML", ".github/actions/probe.yml"]);
+	for (const input of current.inputPaths) {
+		assert.deepEqual(targets(analyze(current, current, [input]), "test:version-bump"), [], input);
+	}
+	const removed = { revision: "unregistered", files: new Map(current.files).set(config,
+		current.files.get(config).replace("scripts/release-publication-contract.test.mjs", "scripts/other.test.mjs")) };
+	const disabled = { revision: "no-scan", files: new Map(current.files).set(contract,
+		current.files.get(contract).replace("readdirSync(directory)", "[]")) };
+	const disconnected = analyze(removed, disabled, [workflow]);
+	assert.ok(!disconnected.testFiles.includes(contract));
+	assert.deepEqual(targets(disconnected, "test:version-bump"), []);
+	assert.deepEqual(targets(disconnected, "test:vm"), []);
+	assert.deepEqual(targets(disconnected, "webview-performance"), ["linux"]);
 });
 
 test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {
@@ -1566,6 +1621,67 @@ test("lifecycle and Save As changes reach SDKs and native platform checks", () =
 	assert.ok(native.testFiles.includes(src + "native/macos/save_as.test.mm"));
 	assert.deepEqual(targets(native, "test:vm"), ["macos"]);
 	assert.ok(native.fallback.length);
+});
+
+test("Core host transport follows its spawned peers and the primary VM task, independently of secondary synchronization", () => {
+	const scripts = "package/scripts/";
+	const host = scripts + "core-host-transport.test.mjs";
+	const peer = scripts + "fixtures/core-host-transport-peer.ts";
+	const wake = scripts + "fixtures/core-host-wake-lifetime.ts";
+	const config = "package/hutch.config.ts";
+	const release = scripts + "check-release.ts";
+	const vm = scripts + "test-vm.ts";
+	const task = "test:core-host-transport";
+	const platforms = ["linux", "macos", "win"];
+	const active = trackedFiles(host, peer, wake, config, release, vm);
+	const without = (file, pattern) => ({ revision: "removed", files: new Map(active.files)
+		.set(file, active.files.get(file).replace(pattern, "// $&")) });
+	const disabled = without(config, /^.*"test:core-host-transport":.*$/m);
+	const unlisted = without(release, /^.*"test:core-host-transport"\].*$/m);
+	const local = without(vm, /^.*\["scripts\/check-release\.ts", "release-vm"\].*$/m);
+	for (const input of [host, peer, wake]) {
+		const r = analyze(active, active, [input]);
+		assert.deepEqual(targets(r, task), platforms);
+		assert.deepEqual(targets(r, "test:vm"), platforms);
+		// check-release.ts has an architecture list, but the secondary job
+		// calls createArchitectureTestCommands and runs synchronization only.
+		assert.deepEqual(targets(r, "architecture-checks"), []);
+		assert.deepEqual(r.recommendations.find(s => s.suite === "test:vm").chain, input === host ? [host] : [input, host]);
+		assert.ok(r.fallback.length && r.advisoryOnly);
+		assert.equal(r.requiredCoverage, "full");
+		assert.deepEqual(analyze(disabled, disabled, [input]).recommendations, []);
+		for (const tree of [unlisted, local]) {
+			const direct = analyze(tree, tree, [input]);
+			assert.deepEqual(targets(direct, task), platforms);
+			assert.deepEqual(targets(direct, "test:vm"), []);
+		}
+		for (const [base, head] of [[active, disabled], [disabled, active]]) {
+			const result = analyze(base, head, [input]);
+			assert.equal(result.recommendations.find(r => r.suite === task).revision, active.revision);
+		}
+	}
+	const retired = without(host, /^.*"core-host-wake-lifetime\.ts".*$/m);
+	assert.deepEqual(targets(analyze(retired, retired, [wake]), task), []);
+	assert.deepEqual(targets(analyze(retired, retired, [peer]), task), platforms);
+});
+
+test("the transport helper library follows Core sources and SDK imports without matching unrelated Zig entry points", () => {
+	const scripts = "package/scripts/";
+	const host = scripts + "core-host-transport.test.mjs";
+	const peer = scripts + "fixtures/core-host-transport-peer.ts";
+	const core = src + "core/main.zig";
+	const message = src + "core/host_message.zig";
+	const lifecycle = src + "sdks/main/proc/webviewLifecycle.ts";
+	const wake = src + "sdks/main/proc/hostMessageWake.ts";
+	const tree = trackedFiles("package/hutch.config.ts", host, peer, core, message, lifecycle, wake);
+	for (const chain of [[message, core, host], [lifecycle, peer, host], [wake, host]]) {
+		const result = analyze(tree, tree, [chain[0]]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === "test:core-host-transport").chain, chain);
+	}
+	for (const file of [src + "launcher/main.zig", "unrelated/core-host-transport-peer.ts"]) {
+		tree.files.set(file, "");
+		assert.deepEqual(targets(analyze(tree, tree, [file]), "test:core-host-transport"), []);
+	}
 });
 
 test("Hutch script contracts follow their registered task and the primary VM command independently", () => {

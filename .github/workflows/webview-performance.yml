@@ -21,9 +21,9 @@ on:
 permissions:
   contents: read
 env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
   HUTCH_NO_UPDATE_CHECK: '1'
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   BASELINE: ${{ inputs.baseline }}
   CANDIDATE: ${{ inputs.candidate }}
 jobs:

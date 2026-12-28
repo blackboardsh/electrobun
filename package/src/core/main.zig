@@ -130,13 +130,6 @@ const websocket_protocol_prefix = "electrobun-rpc.";
 const WebviewSocketToken = [64]u8;
 const websocket_port_range_start: u16 = 50000;
 const websocket_port_range_end: u16 = 65535;
-// Amortize runtime FFI and string decoding without allowing an unbounded batch.
-const host_message_batch_count_limit: usize = 256;
-const host_message_batch_raw_byte_limit: usize = 1024 * 1024;
-// A null pointer with length zero means the queue is empty. This sentinel lets
-// polling runtimes distinguish an actual error without decoding last_error on
-// every idle tick.
-const host_message_batch_error_length: u32 = std.math.maxInt(u32);
 
 const tray_ops = @import("tray.zig");
 const TrayState = struct {
@@ -173,6 +166,7 @@ const WebviewRendererKind = enum {
 };
 
 const PendingHostMessage = @import("host_message.zig");
+const HostQueue = @import("host_queue.zig");
 
 const PendingHostTransportSend = struct {
     webview_id: u32,
@@ -366,22 +360,12 @@ const DefaultWebviewCallbacks = struct {
     event_bridge_handler: ?WebviewPostMessageHandler = null,
 };
 
-const HostMessageWakeupState = struct {
-    initialized: bool = false,
-    read_fd: ?std.posix.fd_t = null,
-    write_fd: ?std.posix.fd_t = null,
-    signaled: bool = false,
-};
-
 const HostTransportDebugState = struct {
     connections: u64 = 0,
     frames_read: u64 = 0,
     frames_dispatched: u64 = 0,
     decrypt_ok: u64 = 0,
     decrypt_errors: u64 = 0,
-    enqueued: u64 = 0,
-    wakeup_signals: u64 = 0,
-    wakeup_write_errors: u64 = 0,
     socket_write_queued: u64 = 0,
     socket_write_frames: u64 = 0,
     socket_write_errors: u64 = 0,
@@ -412,9 +396,7 @@ var webview_registry = std.AutoHashMap(u32, WebviewState).init(allocator);
 var webview_registry_mutex: synchronization.Mutex = .init;
 var wgpu_view_registry = std.AutoHashMap(u32, WgpuViewState).init(allocator);
 var wgpu_view_registry_mutex: synchronization.Mutex = .init;
-var pending_host_messages: std.ArrayList(PendingHostMessage) = .empty;
-var pending_host_messages_head: usize = 0;
-var pending_host_messages_mutex: synchronization.Mutex = .init;
+var host_queue: HostQueue = .{ .allocator = allocator };
 var pending_host_transport_sends: std.ArrayList(PendingHostTransportSend) = .empty;
 var pending_host_transport_sends_head: usize = 0;
 // Includes the worker's in-flight write until its payload is released.
@@ -432,8 +414,6 @@ var host_transport_debug_mutex: synchronization.Mutex = .init;
 var default_webview_callbacks = DefaultWebviewCallbacks{};
 var managed_quit_requested_handler: ?QuitRequestedHandler = null;
 var exit_on_last_window_closed: bool = true;
-var host_message_wakeup_state = HostMessageWakeupState{};
-var host_message_wakeup_mutex: synchronization.Mutex = .init;
 var runtime_callbacks_async = false;
 var pending_runtime_callback_payloads = std.AutoHashMap(usize, [:0]u8).init(allocator);
 var pending_runtime_callback_payloads_mutex: synchronization.Mutex = .init;
@@ -441,36 +421,6 @@ var notification_handler: ?WebviewPostMessageHandler = null;
 var notification_handler_mutex: synchronization.Mutex = .init;
 
 const empty_rect_json: [*:0]const u8 = "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}";
-
-fn setNonblocking(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .windows) return;
-
-    const flags_bits = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-    if (flags_bits < 0) return;
-    var flags: std.c.O = @bitCast(@as(u32, @bitCast(flags_bits)));
-    flags.NONBLOCK = true;
-    _ = std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(@as(u32, @bitCast(flags)))));
-}
-
-fn drainHostMessageWakeupLocked() void {
-    if (builtin.os.tag == .windows) {
-        host_message_wakeup_state.signaled = false;
-        return;
-    }
-
-    const read_fd = host_message_wakeup_state.read_fd orelse {
-        host_message_wakeup_state.signaled = false;
-        return;
-    };
-    var buffer: [64]u8 = undefined;
-    while (true) {
-        const read_count = std.c.read(read_fd, &buffer, buffer.len);
-        if (read_count <= 0 or @as(usize, @intCast(read_count)) < buffer.len) {
-            break;
-        }
-    }
-    host_message_wakeup_state.signaled = false;
-}
 
 fn incrementHostTransportDebug(comptime field: []const u8) void {
     host_transport_debug_mutex.lockUncancelable(coreIo());
@@ -581,96 +531,13 @@ const NativeWebviewCallbacks = struct {
     fn ignoreEvent(_: u32, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {}
 };
 
-fn ensureHostMessageWakeupInitialized() bool {
-    if (builtin.os.tag == .windows) {
-        return false;
-    }
-
-    host_message_wakeup_mutex.lockUncancelable(coreIo());
-    defer host_message_wakeup_mutex.unlock(coreIo());
-
-    if (host_message_wakeup_state.initialized) {
-        return true;
-    }
-
-    var fds: [2]std.c.fd_t = undefined;
-    if (std.c.pipe(&fds) != 0) return false;
-    setNonblocking(fds[0]);
-    setNonblocking(fds[1]);
-    host_message_wakeup_state.read_fd = fds[0];
-    host_message_wakeup_state.write_fd = fds[1];
-    host_message_wakeup_state.initialized = true;
-    host_message_wakeup_state.signaled = false;
-    return true;
-}
-
-fn signalHostMessageWakeup() void {
-    if (builtin.os.tag == .windows) {
-        return;
-    }
-
-    if (!ensureHostMessageWakeupInitialized()) {
-        return;
-    }
-
-    host_message_wakeup_mutex.lockUncancelable(coreIo());
-    defer host_message_wakeup_mutex.unlock(coreIo());
-
-    if (host_message_wakeup_state.signaled) {
-        return;
-    }
-
-    const byte: [1]u8 = .{1};
-    const write_fd = host_message_wakeup_state.write_fd orelse return;
-    if (std.c.write(write_fd, &byte, byte.len) != byte.len) {
-        incrementHostTransportDebug("wakeup_write_errors");
-        return;
-    }
-    incrementHostTransportDebug("wakeup_signals");
-    host_message_wakeup_state.signaled = true;
-}
-
-fn enqueuePendingHostMessage(entry: PendingHostMessage) void {
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    defer pending_host_messages_mutex.unlock(coreIo());
-
-    pending_host_messages.append(allocator, entry) catch {
-        allocator.free(entry.message);
-        return;
-    };
-    incrementHostTransportDebug("enqueued");
-
-    signalHostMessageWakeup();
+export fn setHostMessageWakeHandler(handler: operation_wake.Plain, enabled: bool) api.Status {
+    return host_queue.setWake(coreIo(), handler, enabled);
 }
 
 fn hostBridgeQueueTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.c) void {
-    enqueuePendingHostMessage(PendingHostMessage.copy(allocator, webview_id, std.mem.span(message)) catch return);
-}
-
-fn compactPendingHostMessagesLocked() void {
-    if (pending_host_messages_head == 0) {
-        return;
-    }
-
-    const len = pending_host_messages.items.len;
-    if (pending_host_messages_head >= len) {
-        pending_host_messages.clearRetainingCapacity();
-        pending_host_messages_head = 0;
-        return;
-    }
-
-    if (pending_host_messages_head < 1024 and pending_host_messages_head * 2 < len) {
-        return;
-    }
-
-    const remaining = len - pending_host_messages_head;
-    std.mem.copyForwards(
-        PendingHostMessage,
-        pending_host_messages.items[0..remaining],
-        pending_host_messages.items[pending_host_messages_head..len],
-    );
-    pending_host_messages.shrinkRetainingCapacity(remaining);
-    pending_host_messages_head = 0;
+    const entry = PendingHostMessage.copy(allocator, webview_id, std.mem.span(message)) catch return;
+    host_queue.enqueue(coreIo(), entry);
 }
 
 fn prepareRuntimeCallbackPayload(message: []const u8, asynchronous: bool) ?[:0]u8 {
@@ -732,23 +599,7 @@ fn clearPendingRuntimeCallbackPayloads() void {
 
 export fn popNextQueuedHostMessage(out_webview_id: *u32) ?[*:0]u8 {
     clearLastError();
-
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    defer pending_host_messages_mutex.unlock(coreIo());
-
-    if (pending_host_messages_head >= pending_host_messages.items.len) {
-        return null;
-    }
-
-    const entry = pending_host_messages.items[pending_host_messages_head];
-    pending_host_messages_head += 1;
-    const queue_is_empty = pending_host_messages_head >= pending_host_messages.items.len;
-    if (queue_is_empty) {
-        host_message_wakeup_mutex.lockUncancelable(coreIo());
-        drainHostMessageWakeupLocked();
-        host_message_wakeup_mutex.unlock(coreIo());
-    }
-    compactPendingHostMessagesLocked();
+    const entry = host_queue.pop(coreIo()) orelse return null;
     out_webview_id.* = entry.webviewId;
     return entry.message.ptr;
 }
@@ -756,77 +607,28 @@ export fn popNextQueuedHostMessage(out_webview_id: *u32) ?[*:0]u8 {
 export fn popQueuedHostMessageBatch(max_count: u32, out_length: *u32) ?[*:0]u8 {
     clearLastError();
     out_length.* = 0;
-
-    if (max_count == 0) {
-        return null;
-    }
-
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    defer pending_host_messages_mutex.unlock(coreIo());
-
-    const available = pending_host_messages.items.len - pending_host_messages_head;
-    if (available == 0) {
-        return null;
-    }
-
-    const count_limit = @min(
-        @min(@as(usize, max_count), host_message_batch_count_limit),
-        available,
-    );
-    var count: usize = 0;
-    var raw_bytes: usize = 0;
-    while (count < count_limit) : (count += 1) {
-        const message_len = pending_host_messages.items[pending_host_messages_head + count].message.len;
-        // Preserve the existing large-message behavior: the byte limit bounds
-        // aggregate work after the first entry, while one entry always makes
-        // progress even when it exceeds that limit on its own.
-        if (count > 0 and message_len > host_message_batch_raw_byte_limit - @min(raw_bytes, host_message_batch_raw_byte_limit)) {
-            break;
+    if (max_count == 0) return null;
+    const result = host_queue.popBatch(coreIo(), max_count) catch |err| {
+        out_length.* = HostQueue.batch_error_length;
+        switch (err) {
+            error.BatchTooLarge => setLastError("Queued host message batch exceeds the ABI length limit", .{}),
+            else => setLastError("Failed to serialize queued host message batch: {s}", .{@errorName(err)}),
         }
-        raw_bytes += message_len;
-    }
-
-    const entries = pending_host_messages.items[pending_host_messages_head..][0..count];
-    const batch_json = PendingHostMessage.encodeBatch(allocator, entries, raw_bytes) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to serialize queued host message batch: {s}", .{@errorName(err)});
         return null;
     };
-    if (batch_json.len >= host_message_batch_error_length) {
-        allocator.free(batch_json);
-        out_length.* = host_message_batch_error_length;
-        setLastError("Queued host message batch exceeds the ABI length limit", .{});
-        return null;
-    }
-
-    for (entries) |entry| {
-        allocator.free(entry.message);
-    }
-    pending_host_messages_head += count;
-    const queue_is_empty = pending_host_messages_head >= pending_host_messages.items.len;
-    if (queue_is_empty) {
-        host_message_wakeup_mutex.lockUncancelable(coreIo());
-        drainHostMessageWakeupLocked();
-        host_message_wakeup_mutex.unlock(coreIo());
-    }
-    compactPendingHostMessagesLocked();
-
-    out_length.* = @intCast(batch_json.len);
-    return batch_json.ptr;
+    const batch = result orelse return null;
+    out_length.* = @intCast(batch.len);
+    return batch.ptr;
 }
 
 test "host queue keeps ownership and FIFO across cancelled, batch and single FFI reads" {
     const t = std.testing;
-    try t.expectEqual(0, pending_host_messages.items.len);
-    const previous_wakeup = host_message_wakeup_state;
-    const previous_debug = host_transport_debug_state;
-    host_message_wakeup_state = .{ .initialized = true }; // No OS pipe in this test.
+    try t.expectEqual(0, host_queue.stats(coreIo()).pending);
+    const previous = host_queue;
+    host_queue = .{ .allocator = allocator };
     defer {
-        host_message_wakeup_state = previous_wakeup;
-        host_transport_debug_state = previous_debug;
-        for (pending_host_messages.items[pending_host_messages_head..]) |entry| allocator.free(entry.message);
-        pending_host_messages.clearAndFree(allocator);
-        pending_host_messages_head = 0;
+        host_queue.deinit();
+        host_queue = previous;
     }
     const context: WebviewTransportContext = .{
         .secret_key = @splat(0),
@@ -839,11 +641,37 @@ test "host queue keeps ownership and FIFO across cancelled, batch and single FFI
     @memset(&frame, '?');
     enqueueHostTransportPlaintext(9, context, .{ .owned = try allocator.dupeSentinel(u8, "second", 0) });
     hostBridgeQueueTrampoline(8, "final");
+    const debug = getHostTransportDebugJSON() orelse return error.NoDebugJSON;
+    defer freeCoreString(debug);
+    const snapshot = try std.json.parseFromSlice(struct {
+        enqueued: u64,
+        pendingHostMessages: usize,
+        wakeupInitialized: bool,
+        wakeupSignaled: bool,
+        wakeupSignals: u64,
+        wakeupWriteErrors: u64,
+    }, t.allocator, std.mem.span(debug), .{ .ignore_unknown_fields = true });
+    defer snapshot.deinit();
+    try t.expectEqual(3, snapshot.value.enqueued);
+    try t.expectEqual(3, snapshot.value.pendingHostMessages);
+    try t.expect(!snapshot.value.wakeupInitialized and !snapshot.value.wakeupSignaled);
+    try t.expectEqual(0, snapshot.value.wakeupSignals);
+    try t.expectEqual(0, snapshot.value.wakeupWriteErrors);
     var len: u32 = 1;
     try t.expect(popQueuedHostMessageBatch(0, &len) == null);
     try t.expectEqual(0, len);
+    {
+        // Fail just the output allocation, then retry the same entries via FFI.
+        var failing = t.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        host_queue.allocator = failing.allocator();
+        defer host_queue.allocator = allocator;
+        try t.expect(popQueuedHostMessageBatch(2, &len) == null);
+        try t.expectEqual(std.math.maxInt(u32), len);
+        try t.expectEqualStrings("Failed to serialize queued host message batch: OutOfMemory", std.mem.span(electrobun_core_last_error()));
+    }
     const batch = popQueuedHostMessageBatch(2, &len) orelse return error.EmptyBatch;
     defer freeCoreString(batch);
+    try t.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
     try t.expectEqualStrings(
         \\[{"webviewId":7,"message":"first"},{"webviewId":9,"message":"second"}]
     , batch[0..len]);
@@ -1226,19 +1054,12 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
     const debug = host_transport_debug_state;
     host_transport_debug_mutex.unlock(coreIo());
 
-    pending_host_messages_mutex.lockUncancelable(coreIo());
-    const pending_count = pending_host_messages.items.len - pending_host_messages_head;
-    pending_host_messages_mutex.unlock(coreIo());
+    const queue = host_queue.stats(coreIo());
 
     pending_host_transport_sends_mutex.lockUncancelable(coreIo());
     const pending_socket_write_count = pending_host_transport_sends.items.len - pending_host_transport_sends_head;
     const socket_write_worker_started = pending_host_transport_send_worker_started;
     pending_host_transport_sends_mutex.unlock(coreIo());
-
-    host_message_wakeup_mutex.lockUncancelable(coreIo());
-    const wakeup_initialized = host_message_wakeup_state.initialized;
-    const wakeup_signaled = host_message_wakeup_state.signaled;
-    host_message_wakeup_mutex.unlock(coreIo());
 
     host_transport_mutex.lockUncancelable(coreIo());
     const socket_listener_started = host_transport_state.started;
@@ -1253,12 +1074,12 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
         .framesDispatched = debug.frames_dispatched,
         .decryptOk = debug.decrypt_ok,
         .decryptErrors = debug.decrypt_errors,
-        .enqueued = debug.enqueued,
-        .pendingHostMessages = pending_count,
-        .wakeupInitialized = wakeup_initialized,
-        .wakeupSignaled = wakeup_signaled,
-        .wakeupSignals = debug.wakeup_signals,
-        .wakeupWriteErrors = debug.wakeup_write_errors,
+        .enqueued = queue.enqueued,
+        .pendingHostMessages = queue.pending,
+        .wakeupInitialized = queue.wakeup_initialized,
+        .wakeupSignaled = queue.wakeup_signaled,
+        .wakeupSignals = queue.wakeup_signals,
+        .wakeupWriteErrors = queue.wakeup_write_errors,
         .socketWriteQueued = debug.socket_write_queued,
         .pendingSocketWrites = pending_socket_write_count,
         .socketWriteWorkerStarted = socket_write_worker_started,
@@ -1278,22 +1099,14 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
 
 export fn getHostMessageWakeupReadFD() c_int {
     clearLastError();
-    if (!ensureHostMessageWakeupInitialized()) {
-        return -1;
-    }
-    if (builtin.os.tag == .windows) {
-        return -1;
-    }
-    return @intCast(host_message_wakeup_state.read_fd orelse return -1);
+    if (builtin.os.tag == .windows) return -1;
+    return host_queue.readFD(coreIo());
 }
 
-// The runtime stream owns this duplicate. It may close it on error or EOF
-// without invalidating the descriptor used to drain the core's wakeup pipe.
 export fn duplicateHostMessageWakeupReadFD() c_int {
     if (builtin.os.tag == .windows) return -1;
-    const fd = getHostMessageWakeupReadFD();
-    if (fd < 0) return -1;
-    return std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    clearLastError();
+    return host_queue.duplicateReadFD(coreIo());
 }
 
 fn ensureWebviewRuntimeConfigured() bool {
@@ -1848,7 +1661,7 @@ fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportConte
     }
 
     const entry = PendingHostMessage.init(allocator, webview_id, plaintext) catch return;
-    enqueuePendingHostMessage(entry);
+    host_queue.enqueue(coreIo(), entry);
 }
 
 fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) void {
@@ -3249,6 +3062,7 @@ export fn electrobun_core_run_main_thread(
         if (install_root_name) |value| value.ptr else channel,
     );
     in_native_event_loop = false;
+    host_queue.shutdownWake(coreIo());
     shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
@@ -8452,6 +8266,7 @@ export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
         else => .invalid_argument,
     };
     if (stop != null) {
+        host_queue.shutdownWake(coreIo());
         shutdownPower();
         _ = setNotificationHandler(null);
         _ = electrobunSetSystemAppearanceChangeHandler(null);
@@ -8492,6 +8307,7 @@ test "desktop relaunch returns to the event loop with the reserved code and reje
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    host_queue.shutdownWake(coreIo());
     shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
@@ -8527,6 +8343,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 }
 
 export fn stopEventLoop() void {
+    host_queue.shutdownWake(coreIo());
     shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
@@ -8594,6 +8411,7 @@ test "forced exit joins sidecars before native termination and skips UI waits on
 export fn forceExit(code: c_int) void {
     const exit = if (native_wrapper_loaded.load(.acquire)) native_wrapper_state.force_exit else null;
     if (forceExitAfterSidecars(&sidecar_loader, code, exit)) return;
+    host_queue.shutdownWake(coreIo());
     shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
