@@ -1,4 +1,4 @@
-name: Locate the macOS Spark content and PNG stage
+name: Confirm SDK pixel checks in real release runners
 on:
   workflow_dispatch:
     inputs:
@@ -34,7 +34,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 40
       - uses: ./.github/actions/namespace-macos-keep-awake
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'
       - uses: actions/setup-node@v6
@@ -85,20 +84,53 @@ jobs:
         run: |
           hutch run install
           hutch electrobun prepare
+      - uses: actions/download-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52217994496'
+          name: spark-sdk-shaders
+          path: ${{ runner.temp }}/spark-sdk-shaders
+      - name: Use the matching ray fixture for the macOS kit
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          fixture="$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts"
+          test -s "$fixture"
+          echo "ELECTROBUN_SPARK_RAY_FIXTURE=$fixture" >> "$GITHUB_ENV"
       - name: Spark in both modes
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'spark') }}
         timeout-minutes: 12
         shell: node scripts/ci-desktop-shell.mjs {0} 680
-        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node scripts/test-spark-kitchen.mjs package/dist --release-fast
-      - name: Print guest checkpoint
-        if: always()
-        run: |
-          find "$HOME/Library/Application Support/Electrobun" "$RUNNER_TEMP" -name spark-probe-62.txt -type f -print -exec cat '{}' ';' || :
-      - name: Repeat original fixture with the same kit
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views
+      - name: Bun native Kitchen pixels
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'ts') }}
         timeout-minutes: 8
         shell: bash
-        run: |
-          git restore --source=HEAD kitchen/src/spark
-          git restore --source=1f8d901e -- kitchen/src/spark
-          node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views
+        working-directory: kitchen
+        env:
+          AUTO_RUN_TEST_NAME: clipboardWriteText and clipboardReadText
+          ELECTROBUN_KITCHEN_COVERAGE: full
+          HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}hutch scripts/kitchen-matrix.ts --with bun:native --timeout 120
+      - name: Bun native Kitchen frame
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'ts') }}
+        timeout-minutes: 8
+        shell: bash
+        working-directory: kitchen
+        env:
+          AUTO_RUN_TEST_NAME: Window setFrame
+          ELECTROBUN_KITCHEN_COVERAGE: full
+          HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}hutch scripts/kitchen-matrix.ts --launch-only --with bun:native --timeout 120
+      - name: Native ABI checks in both renderers
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'native') }}
+        timeout-minutes: 35
+        shell: node scripts/ci-desktop-shell.mjs {0} 2060
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-native-sdk-architecture.mjs --devkit package/dist
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/electrobun-native-sdk-architecture-*/**
+          if-no-files-found: warn
