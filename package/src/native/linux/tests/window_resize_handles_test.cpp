@@ -1,9 +1,11 @@
 #include <gtk/gtk.h>
 #include "../window_management.h"
 #include "../pointer_passthrough.h"
+#include "../ui_menu_input.h"
 #include <gdk/gdkx.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/shape.h>
+#include <X11/keysym.h>
 
 #include <algorithm>
 #include <array>
@@ -415,6 +417,51 @@ static void verifyDisplayChanges() {
     workOffset = 0;
 }
 
+static void verifyMenuKeyboard() {
+    Display* x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+    Window input = XCreateWindow(x, DefaultRootWindow(x), 0, 0, 80, 80, 0, 0, InputOnly, CopyFromParent, 0, nullptr);
+    auto route = [&](KeySym sym, int type = KeyPress, bool own = true) {
+        XEvent event{};
+        event.xkey.type = type;
+        event.xkey.display = x;
+        event.xkey.window = own ? input : DefaultRootWindow(x);
+        event.xkey.keycode = XKeysymToKeycode(x, sym);
+        require(event.xkey.keycode != 0, "Missing menu test key");
+        return electrobun::routeGtkMenuKeyPress(&event, [input](Window w) { return w == input; });
+    };
+    require(!route(XK_F10), "F10 must reach the app while the menu is closed");
+    GtkWidget* menu = gtk_menu_new();
+    g_object_ref_sink(menu);
+    gtk_widget_realize(menu);
+    // Observe the GTK binding signals without opening a popup or taking
+    // keyboard focus from anything running on the same display.
+    int moves = 0, activations = 0, cancels = 0;
+    g_signal_connect(menu, "move-current", G_CALLBACK(+[](GtkMenuShell* shell, GtkMenuDirectionType direction, gpointer data) {
+        if (direction == GTK_MENU_DIR_NEXT) ++*static_cast<int*>(data);
+        g_signal_stop_emission_by_name(shell, "move-current");
+    }), &moves);
+    g_signal_connect(menu, "activate-current", G_CALLBACK(+[](GtkMenuShell* shell, gboolean, gpointer data) {
+        ++*static_cast<int*>(data);
+        g_signal_stop_emission_by_name(shell, "activate-current");
+    }), &activations);
+    g_signal_connect(menu, "cancel", G_CALLBACK(+[](GtkMenuShell* shell, gpointer data) {
+        ++*static_cast<int*>(data);
+        g_signal_stop_emission_by_name(shell, "cancel");
+    }), &cancels);
+    gtk_grab_add(menu);
+    require(!route(XK_Down, KeyPress, false), "A foreign window's key reached the menu");
+    require(route(XK_Down) && moves == 1, "The UI consumed menu navigation");
+    require(!route(XK_w, KeyRelease), "A key held before opening the menu would stick");
+    require(!route(XK_Return, KeyRelease) && !activations, "A key release activated the menu");
+    require(route(XK_Return) && activations == 1, "Return must activate the selected item once");
+    require(route(XK_Escape) && cancels == 1, "Escape must reach the open menu");
+    gtk_grab_remove(menu);
+    require(!route(XK_Escape), "A closed menu swallowed Escape");
+    gtk_widget_destroy(menu);
+    g_object_unref(menu);
+    XDestroyWindow(x, input);
+}
+
 static void verifyPointerPassthrough() {
     Display* x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
     auto emptyInput = [x](Window window) {
@@ -456,6 +503,7 @@ int main(int argc, char** argv) {
     GtkWidget* content = gtk_drawing_area_new();
     gtk_container_add(GTK_CONTAINER(window), content);
     try {
+        verifyMenuKeyboard();
         verifyPointerPassthrough();
         verifyDisplayChanges();
         verifyWindowManagement();

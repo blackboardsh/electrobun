@@ -221,7 +221,17 @@ existing installation and updater APIs and leaves Insights settings alone.
 
 The fake Core tests in `managed_updates_test.zig` run in `test-linux.sh`.
 The Linux popup test exercises the real menu parser in
-`test-managed-updates-linux.sh`. The AppKit menu test runs in `test-macos-presenters.sh`. Before shipping,
+`test-managed-updates-linux.sh`. The AppKit menu test runs in
+`test-macos-presenters.sh`. Before shipping,
 exercise installed upgrades, modal dialogs and cancellation on each supported
 OS and architecture. Include closing the dialog, going offline, retrying
 and verifying that the next installed build still offers the action.
+
+On Linux, run `xvfb-run -a node package/scripts/test-linux-window-resize-native.js`
+from the repository root to check GTK menu key handling. For an installed app
+with managed controls enabled, focus the main Spark surface. Press F10 and
+then Escape to dismiss the menu. Reopen it with F10 and press Down then Enter
+to open a single **Updates…** dialog. Verify that menu navigation never
+triggers scene actions. In a game, hold a movement key, press F10 and release
+the key while the menu is open. After dismissal, movement should have stopped.
+Repeat on the shared GTK display and the standalone X11 path.

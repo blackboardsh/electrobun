@@ -43,6 +43,7 @@
 #include "../shared/pending_resize_queue.h"
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
+#include "ui_menu_input.h"
 #include "ui_frame.h"
 #include "x11_event_source.h"
 #include "x11_parent_connection.h"
@@ -9050,7 +9051,9 @@ static bool uiHostHandleXEvent(XEvent* event) {
 }
 
 static GdkFilterReturn uiGdkFilter(GdkXEvent* xevent, GdkEvent*, gpointer) {
-    return uiHostHandleXEvent((XEvent*)xevent) ? GDK_FILTER_REMOVE : GDK_FILTER_CONTINUE;
+    auto* event = static_cast<XEvent*>(xevent);
+    if (routeGtkMenuKeyPress(event, uiHostIsInputWindow)) return GDK_FILTER_REMOVE;
+    return uiHostHandleXEvent(event) ? GDK_FILTER_REMOVE : GDK_FILTER_CONTINUE;
 }
 
 // Select pointer/keyboard input on the view's input window and create its
