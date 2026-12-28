@@ -24,8 +24,12 @@ processes are excluded from the resource measurements.
 - `spawn_ms`, `mount_ms` and `bitmap_submit_ms` time receipt of the launcher
   PID, guest mount and first successful CPU bitmap submission markers. The
   harness sets `LIBGL_ALWAYS_SOFTWARE=1` and requires the `Thunder CPU UI`
-  marker even under `auto`. This exercises software fallback. `--cpu` forces
-  software directly. Each sample records the evidence under `evidence`.
+  marker even under `auto`. Automatic launches also set
+  `VK_DRIVER_FILES=/nonexistent` in the child environment. Older kits can
+  otherwise present through software Vulkan on Xvfb without reporting a
+  bitmap submission. This measures automatic fallback with no Vulkan driver
+  available. Compare samples with matching `evidence.vkDriverFiles` values.
+  The `--cpu` path forces software directly and leaves driver selection alone.
 - Idle sampling starts after 1.5 seconds of settling. `cpu_percent` uses
   the kernel process CPU clock relative to elapsed time, where 100% equals
   one logical core. `rss_bytes` and `pss_bytes` come from Linux

@@ -67,9 +67,13 @@ jobs:
           test "$(uname -m)" = "$expected_machine"
           test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
           node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+      - name: Restore x64 desktop Python on hosted Windows ARM64
+        if: matrix.runner == 'windows-11-arm' && runner.environment == 'github-hosted'
+        id: desktop-python
+        uses: ./.github/actions/windows-arm-desktop-python
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: ${{ steps.desktop-python.outputs.version || '3.12' }}
           architecture: ${{ matrix.python }}
       - name: Free disk space (Linux)
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
