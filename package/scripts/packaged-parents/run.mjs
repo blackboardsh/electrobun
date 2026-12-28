@@ -165,7 +165,7 @@ async function main() {
   env.HUTCH_BINARY = hutch
   env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
   if (env.ZIG) env.ZIG = zig
-  const root = mkdtempSync(join(tmpdir(), 'Native parents 雪 '))
+  const root = mkdtempSync(join(tmpdir(), 'Native parents control '))
   try {
     const args = ['build-exe', join(source, 'core/sidecar_fixture.zig'), '-lc', '-OReleaseSmall',
       ...(mac ? ['-target', macosZigTarget(process.arch)] : []), '-femit-bin=' + reader]

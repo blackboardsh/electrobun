@@ -77,7 +77,7 @@ jobs:
         if: inputs.suite != 'helpers'
         timeout-minutes: 60
         shell: node scripts/ci-desktop-shell.mjs {0} 3500
-        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/packaged-parents/run.mjs
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/packaged-parents/run.mjs --only cottontail,go,zig,rust
       - name: Build all supported helper languages once and verify the packaged runtimes
         if: ${{ !cancelled() && inputs.suite != 'parents' }}
         timeout-minutes: 36

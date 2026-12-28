@@ -60,7 +60,8 @@ async function exercise({ name, code, marker, echo, stderr }: Probe) {
       exit ??= child.wait()
       if (stdout || stderrOpen || !exit) await new Promise(resolve => setTimeout(resolve, 2))
     }
-    check(sent === payload.length && read === expected.length && errors === diagnostic.length, 'wrong transfer size')
+    check(sent === payload.length && read === expected.length && errors === diagnostic.length,
+      'wrong transfer size ' + JSON.stringify({sent, read, errors, exit, wantIn: payload.length, wantOut: expected.length, wantError: diagnostic.length}))
     check(exit.kind === 'exited' && exit.code === code, 'wrong exit ' + JSON.stringify(exit))
   } finally {
     child.release()

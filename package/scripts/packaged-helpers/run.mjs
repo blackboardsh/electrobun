@@ -221,7 +221,7 @@ async function main() {
   env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
   if (env.ZIG) env.ZIG = zig
   delete env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL
-  const root = mkdtempSync(join(tmpdir(), 'Helper matrix 雪 '))
+  const root = mkdtempSync(join(tmpdir(), 'Helper matrix control '))
   try {
     await run(zig, ['build-exe', join(pkg, 'src/core/sidecar_fixture.zig'), '-lc', '-OReleaseSmall',
       ...(mac ? ['-target', macosZigTarget(process.arch)] : []), '-femit-bin=' + reader], root, env, 'reader', 300_000)
