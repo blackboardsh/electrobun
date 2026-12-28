@@ -8,9 +8,9 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 const sdk = Object.fromEntries(['index.ts', 'thumper.ts', 'thunder.ts'].map(name =>
   [name, read('../package/src/sdks/hop/' + name)]))
 
-async function run(name, observe = '') {
+async function run(name, observe = '', edit = source => source) {
   const source = Object.fromEntries(['main.ts','artwork.ts'].map(file => [file, read('./spark-wgpu-' + name + '/' + file)]))
-  source['main.ts'] += observe
+  source['main.ts'] = edit(source['main.ts']) + observe
   const module = await WebAssembly.compile(await compile(source,sdk,undefined,{optimize:true}))
   const invoke = launch(module)
   invoke('start')
@@ -19,7 +19,7 @@ async function run(name, observe = '') {
 
 // Observe the actual game state from the test module. All gameplay transitions
 // below use the public buttons or the real Thunder key bits.
-const sky = await run('babylon', `
+const probe = `
   import { signal } from "electrobun"
   export function inspect():void {
     signal("x",x)
@@ -31,7 +31,16 @@ const sky = await run('babylon', `
     signal("firstBrick",bricks[0].kind)
     signal("gift",bricks[1].kind)
     signal("stomped",bugs[0].flat>0?1:0)
-  }`)
+  }
+  export function inspectMap():void {
+    signal("gifts",total-rings.length)
+    signal("blocks",bricks.length)
+    signal("thirdX",bricks[2].x)
+    signal("secondX",bricks[1].x)
+  }
+  export function collectExtra():void { coins=105 }
+`
+const sky = await run('babylon', probe)
 const state = () => Object.fromEntries(sky('inspect').map(c => [c.name,c.value]))
 const tick = (keys=0,down=0,px=0) => {
   const frame = sky('frame',[1/60,1.98,0,0,down,px,0,keys]).find(c => c.kind === 'frame')
@@ -48,7 +57,8 @@ assert.equal(tick().updates.length,0,'idle frame reuses art')
 tick(16)
 const short = ticks(15).y
 sky('reset')
-assert.ok(ticks(16,16).y < short-10,'press duration controls jump height')
+const heldY = ticks(16,16).y
+assert.ok(heldY < short-10,'press duration controls jump height')
 sky('reset')
 for(let i=0; i<20; i++) tick(0,1,.7)
 assert.ok(state().x > start.x + 20 && state().y < start.y - 35,'pointer jumps and steers')
@@ -95,6 +105,23 @@ assert.equal(ticks(70).y,start.y,'win finishes the leap at the flag')
 tick(32768)
 assert.deepEqual(state(),start)
 console.log('Sky Hop controls, bricks, single rewards, stomps, damage, checkpoint, finish and replay passed')
+
+// Recompile the two edits suggested at the top of main.ts. Exercise the
+// same key input and check the actual level data used for collisions.
+const lowGravity = await run('babylon', probe, source => source
+  .replace('GRAVITY: f32 = 605', 'GRAVITY: f32 = 360')
+  .replace('row(8,107,"#*#")','row(8,107,"** **")'))
+const map = game => Object.fromEntries(game('inspectMap').map(c => [c.name, c.value]))
+const original = map(sky), edited = map(lowGravity)
+assert.equal(edited.gifts,original.gifts+3)
+assert.equal(edited.blocks,original.blocks+1)
+assert.equal(edited.thirdX-edited.secondX,32)
+const editedTick = () => lowGravity('frame',[1/60,1.98,0,0,0,0,0,16]).find(c => c.kind === 'frame').value
+for(let i=0;i<16;i++) editedTick()
+assert.ok(lowGravity('inspect').find(c => c.name==='y').value < heldY-6)
+lowGravity('collectExtra')
+assert.ok(editedTick().draws.length>0,'extra coins fit in the scoreboard')
+console.log('Sky Hop recompiled level, gravity and extended coin counter passed')
 
 const playground = await run('threejs')
 const frame = (pressed=0, x=0, y=0) => playground('frame',[.016,1.6,0,0,pressed,x,y,0]).find(c => c.kind==='frame').value

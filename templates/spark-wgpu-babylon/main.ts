@@ -2,10 +2,30 @@ import { window, size as windowSize, text } from "electrobun"
 import { Key, keyDown, pointerX, IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
 import * as art from "./artwork"
 
-// World units are art pixels. X grows right, Y grows down. A character's
-// position is the point between its feet; a tile's is its top-left corner.
+// Try changing GRAVITY to 360 for a floaty jump, then press Run.
+const GRAVITY: f32 = 605
+const JUMP_SPEED: f32 = 288
+const RUN_SPEED: f32 = 142
+const SPROUT_SPEED: f32 = 32
+
+// Edit the first hill here. Each column is 16 pixels. Smaller heights
+// put things higher up. Try changing "#*#" to "** **" for two pairs of gifts.
+function firstHill(): void {
+  ground(0,20)          // first column, width
+  trail(5,3,147,7)      // first column, number of coins, base, arc height
+  row(8,107,"#*#")      // # brick, * gift, space for a gap
+  trail(8,3,88,8)
+  patrol(12,15)         // the sprout walks between these columns
+  ledge(16,3,125)       // first column, width, height
+  trail(18,5,108,22)
+}
+
+// The rest of the valley lives in level(). X grows right and Y grows down.
+// Characters stand on their coordinates. Tile coordinates mark their top left.
 const TILE = 16, FLOOR = 164, CHECKPOINT = 68*TILE, FINISH = 139*TILE
 const WORLD = FINISH+112
+// Thunder textures are up to 2048 pixels across. Split long islands at a tile seam.
+const ISLAND_COLUMNS = 2048 / TILE
 const H: f32 = 208
 const STEP: f32 = 1.0/120
 let width: f32 = 384, camera: f32 = 0
@@ -38,7 +58,7 @@ class Bug {
   v: f32 = 0
   flat: f32 = 0
   constructor(public left: i32, public right: i32, public floor: i32) {}
-  reset(): void { this.x=f32(this.right);this.v=-32;this.flat=0 }
+  reset(): void { this.x=f32(this.right);this.v=-SPROUT_SPEED;this.flat=0 }
 }
 class Particle {
   life: f32 = 0
@@ -57,24 +77,35 @@ const particles: Particle[] = []
 let nextParticle = 0
 
 function ground(column:i32, length:i32, top:i32=FLOOR):void {
-  islands.push(new Island(column*TILE,top,length*TILE,false))
+  platform(column,length,max(0,min(207,top)),false)
 }
 function ledge(column:i32, length:i32, top:i32):void {
-  islands.push(new Island(column*TILE,top,length*TILE,true))
+  platform(column,length,top,true)
+}
+function platform(column:i32, length:i32, top:i32, floating:bool):void {
+  length=min(length,WORLD/TILE-max(0,column))
+  while(length>0) {
+    const span=min(length,ISLAND_COLUMNS)
+    islands.push(new Island(column*TILE,top,span*TILE,floating))
+    column+=span
+    length-=span
+  }
 }
 function patrol(from:i32,to:i32,top:i32=FLOOR):void {
   bugs.push(new Bug(from*TILE+8,to*TILE+8,top))
 }
 function row(column:i32, height:i32, pattern:string):void {
-  for(let i=0; i<pattern.length; i++) {
+  const length=min(pattern.length,WORLD/TILE-max(0,column))
+  for(let i=0; i<length; i++) {
     const glyph=pattern.charAt(i)
-    if(glyph==" ") continue
+    if(glyph!="#" && glyph!="*") continue
     const gift=glyph=="*"
     bricks.push(new Brick((column+i)*TILE,height,gift?1:0))
     if(gift) total++
   }
 }
 function trail(column:i32,count:i32,base:i32,rise:i32=0):void {
+  count=min(count,WORLD/TILE-max(0,column))
   for(let i=0; i<count; i++) {
     const arc = count>1 ? i32(f32(rise)*Mathf.sin(Mathf.PI*f32(i)/f32(count-1))) : 0
     rings.push(new Coin((column+i)*TILE+8,base-arc))
@@ -85,13 +116,7 @@ function trail(column:i32,count:i32,base:i32,rise:i32=0):void {
 // Try changing the map! # is a breakable brick, * hides a coin. Grass
 // ledges are pass-through from below, so both high and low routes work.
 function level():void {
-  ground(0,20)
-  trail(5,3,147,7)
-  row(8,107,"#*#")
-  trail(8,3,88,8)
-  patrol(12,15)
-  ledge(16,3,125)
-  trail(18,5,108,22)
+  firstHill()
 
   ground(23,12)
   patrol(25,30)
@@ -250,14 +275,14 @@ function move(dt:f32,dir:i32,holding:bool):void {
   // before landing. Releasing jump early cuts the arc.
   grace=onGround?.10:grace-dt
   if(buffer>0 && grace>0) {
-    vy=-288
+    vy=-JUMP_SPEED
     onGround=false
     buffer=grace=0
     burst(x,y-2,4,0xffebbb)
   }
   buffer-=dt
   if(dir!=0) facing=dir
-  const target=f32(dir)*142
+  const target=f32(dir)*RUN_SPEED
   const delta=f32(onGround?(dir==0?1420:1100):780)*dt
   if(immunity<1.12) vx+=Mathf.max(-delta,Mathf.min(target-vx,delta))
   if(onGround) stride+=Mathf.abs(vx)*dt
@@ -272,7 +297,7 @@ function move(dt:f32,dir:i32,holding:bool):void {
     if(before-5>=f32(b.x+16) && x-5<f32(b.x+16)) {x=f32(b.x+21);vx=0}
   }
   const old=y
-  vy=Mathf.min(395,vy+(vy<0 && !holding?1530:605)*dt)
+  vy=Mathf.min(395,vy+(vy<0 && !holding?GRAVITY+925:GRAVITY)*dt)
   y+=vy*dt
   onGround=false
   for(let i=0;i<islands.length;i++) {
@@ -340,7 +365,7 @@ function tick(dt:f32,dir:i32,held:bool):void {
     move(dt,dir,held)
   } else if (won) {
     // Carry the leap through to a landing even if we crossed the flag in mid-air.
-    vy+=605*dt
+    vy+=GRAVITY*dt
     y+=vy*dt
     vx=0
     if (y>=f32(FLOOR)) {
@@ -437,9 +462,16 @@ function paint():void {
     draw(title,width*.5-96*scale,18+Mathf.sin(time*2)*2,false,0,0xffffff,192*scale,42*scale)
   }
   for(let i=0;i<3;i++) draw(heartsArt[hearts>i?1:0],11+f32(i)*16,11)
-  draw(gold[3],width-45,10)
-  draw(digits[coins/10],width-30,9)
-  draw(digits[coins%10],width-21,9)
+  // A longer coin trail can push an edited level beyond 99 coins.
+  let divisor=10
+  let px:f32=width-30
+  while(coins/divisor>=10) { divisor*=10; px-=9 }
+  draw(gold[3],px-15,10)
+  while(divisor>0) {
+    draw(digits[(coins/divisor)%10],px,9)
+    divisor/=10
+    px+=9
+  }
   pass.present()
 }
 
