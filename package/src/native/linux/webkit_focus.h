@@ -12,6 +12,46 @@ struct WebKitFocus {
     using Notify = void (*)(uint32_t, GtkWidget*, const char*);
     using Keyboard = bool (*)(GtkWidget*, bool request);
 
+    // The X11 input child no longer sees F10 after a click in WebKit.
+    // Only a host that provides a menu connects these toplevel handlers.
+    struct MenuKey {
+        using Handler = bool (*)(uint32_t, uint32_t, const char*);
+
+        void set(GtkWidget* top, Handler callback) {
+            if (handler) g_signal_handlers_disconnect_by_data(top, this);
+            handler = callback;
+            claimed = false;
+            if (!handler) return;
+            g_signal_connect(top, "key-press-event", G_CALLBACK(route), this);
+            g_signal_connect(top, "key-release-event", G_CALLBACK(route), this);
+        }
+
+    private:
+        Handler handler = nullptr;
+        bool claimed = false;
+
+        static gboolean route(GtkWidget* top, GdkEventKey* event, gpointer data) {
+            if (event->keyval != GDK_KEY_F10) return FALSE;
+            auto& menu = *static_cast<MenuKey*>(data);
+            const bool down = event->type == GDK_KEY_PRESS;
+            // Releasing Shift before F10 must still finish the page's shortcut.
+            if (!down && !menu.claimed) return FALSE;
+            menu.claimed = false;
+            // Include raw Super and level selectors. Lock keys are harmless.
+            constexpr guint modifiers = GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_MOD1_MASK |
+                GDK_MOD3_MASK | GDK_MOD4_MASK | GDK_MOD5_MASK | GDK_SUPER_MASK |
+                GDK_HYPER_MASK | GDK_META_MASK;
+            if ((event->state & modifiers) || gtk_grab_get_current()) return FALSE;
+            auto* page = gtk_window_get_focus(GTK_WINDOW(top));
+            auto* state = page ? stateOf(page) : nullptr;
+            if (!state || !gtk_widget_has_focus(page) || !gtk_widget_get_mapped(page) ||
+                !state->keyboard(page, false)) return FALSE;
+            const bool handled = menu.handler(0, down, "F10");
+            menu.claimed = down && handled;
+            return handled;
+        }
+    };
+
     static void watch(GtkWidget* page, uint32_t id, Notify notify, Keyboard keyboard) {
         auto* state = new WebKitFocus{id, notify, keyboard};
         g_object_set_data_full(G_OBJECT(page), key, state, [](gpointer p) {

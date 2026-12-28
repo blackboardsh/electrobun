@@ -23,7 +23,9 @@ schedule background checks.
 
 - **macOS** — Open the app menu and choose **Updates…**.
 - **Windows** — Press **Alt+Space** or right-click the title bar and choose **Updates…**.
-- **Linux** — Focus the Spark window and press **F10**.
+  For a frameless window without a tray, Spark adds a tray icon with the same command.
+- **Linux** — Focus the main Spark window and press **F10**. This also works
+  after clicking inside an embedded WebKit page.
 - **Tray-only or transparent apps** — Look above **Quit** in the built-in tray menu.
 
 Choose **Check for Updates** to contact the server. If a new version is
@@ -35,7 +37,8 @@ Share it only with the developer and clear your clipboard afterwards.
 
 Spark leaves updates to your app if the compiled guest imports the updater
 or `onQuitRequested`. On macOS and Linux this also applies to
-`setApplicationMenu`. Use the APIs below to build your own flow.
+`setApplicationMenu`. Spark leaves custom low-level trays alone. If a
+custom tray is your only menu, use the APIs below to build your own flow.
 
 ## Check for updates
 

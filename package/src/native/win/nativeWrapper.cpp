@@ -15043,27 +15043,8 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             }
         }
         
-        // Load icon
-        if (!statusItem->imagePath.empty()) {
-            std::wstring wImagePath;
-            if (electrobun::utf8ToWide(statusItem->imagePath, wImagePath)) {
-                statusItem->nid.hIcon = (HICON)LoadImageW(NULL, wImagePath.c_str(), IMAGE_ICON,
-                                                         width, height, LR_LOADFROMFILE);
-                
-                if (!statusItem->nid.hIcon) {
-                    char errorMsg[256];
-                    sprintf_s(errorMsg, "Failed to load icon from: %s", statusItem->imagePath.c_str());
-                    ::log(errorMsg);
-                }
-            }
-        }
-        
-        // Use default icon if loading failed
-        if (!statusItem->nid.hIcon) {
-            statusItem->nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-            ::log("Using default application icon");
-        }
-        
+        statusItem->nid.hIcon = electrobun::WindowsTray::loadIconFile(statusItem->imagePath, width, height, 0);
+
         // Add to system tray
         if (Shell_NotifyIconW(NIM_ADD, &statusItem->nid)) {
             // char successMsg[256];
@@ -15146,24 +15127,11 @@ ELECTROBUN_EXPORT void setTrayImage(NSStatusItem *statusItem, const char *image)
         
         HICON oldIcon = statusItem->nid.hIcon;
         
-        statusItem->nid.hIcon = nullptr;
-        if (image && strlen(image) > 0) {
-            statusItem->imagePath = std::string(image);
-            
-            std::wstring wImagePath;
-            if (electrobun::utf8ToWide(image, wImagePath)) {
-                statusItem->nid.hIcon = (HICON)LoadImageW(NULL, wImagePath.c_str(), IMAGE_ICON,
-                                                         0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-            }
-        }
-        
-        // Use default icon if loading failed
-        if (!statusItem->nid.hIcon) {
-            statusItem->nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-        }
-        
-        // Update the tray icon
+        std::string path = image ? image : "";
+        statusItem->nid.hIcon = electrobun::WindowsTray::loadIconFile(path, 0, 0, LR_DEFAULTSIZE);
+
         if (Shell_NotifyIconW(NIM_MODIFY, &statusItem->nid)) {
+            statusItem->imagePath = std::move(path);
             // Clean up old icon if it's not the default
             if (oldIcon && oldIcon != LoadIcon(NULL, IDI_APPLICATION)) {
                 DestroyIcon(oldIcon);

@@ -272,24 +272,78 @@ test "a changed selection before approval cannot silently replace the requested 
     try expect(!f.restarted and !f.posted and !f.launched);
 }
 
+test "only a managed borderless Windows app without another tray needs a host tray" {
+    try expect(same(u8, updates.trayLabel(.windows, true, true, "", false), "Show Window"));
+    try expect(same(u8, updates.trayLabel(.windows, true, true, "Open Pet", true), "Open Pet"));
+    try expect(updates.trayLabel(.windows, false, true, "", false).len == 0);
+    try expect(updates.trayLabel(.windows, true, false, "", false).len == 0);
+    try expect(updates.trayLabel(.windows, true, true, "", true).len == 0);
+    try expect(updates.trayLabel(.linux, true, true, "", false).len == 0);
+    try expect(updates.trayLabel(.macos, true, true, "", false).len == 0);
+}
+
+test "managed trays remain identifiable without a packaged icon" {
+    try expect(same(u8, updates.trayTitle(.macos, true, false, "Pet"), "Pet"));
+    try expect(same(u8, updates.trayTitle(.windows, true, false, "Pet"), "Pet"));
+    const long_name: [128]u8 = @splat('x');
+    try expect(same(u8, updates.trayTitle(.windows, true, true, &long_name), "Updates…"));
+    try expect(same(u8, updates.trayTitle(.macos, true, false, ""), "Updates…"));
+    try expect(updates.trayTitle(.macos, true, true, "Pet").len == 0);
+    try expect(updates.trayTitle(.linux, true, false, "Pet").len == 0);
+    try expect(updates.trayTitle(.windows, false, false, "Pet").len == 0);
+}
+
 test "tray command precedes Quit, preserves guest items, and yields to collisions" {
-    const Item = struct { action: []const u8, label: []const u8, checked: bool = false };
     const a = std.testing.allocator;
-    var items: std.ArrayList(Item) = .empty;
+    var items = [_]updates.TrayItem{.{ .action = "save", .label = "Save", .checked = true }};
+    const menu = try updates.trayMenu(a, &items, "", "Updates…");
+    defer a.free(menu.json);
+    const wire = try std.json.parseFromSlice([]updates.TrayItem, a, menu.json, .{});
+    defer wire.deinit();
+    try expect(menu.has_update and wire.value.len == 3 and wire.value[0].checked);
+    try expect(same(u8, wire.value[1].action, updates.tray_action));
+    try expect(same(u8, wire.value[2].action, "@quit"));
+    try expect(items[0].checked and same(u8, items[0].label, "Save"));
+    for ([_]updates.TrayItem{
+        .{ .action = "save", .label = "Updates…" },
+        .{ .action = "save", .label = "Cancel Update Check…" },
+        .{ .action = updates.tray_action, .label = "Guest command" },
+    }) |collision| {
+        items[0] = collision;
+        const hidden = try updates.trayMenu(a, &items, "Open", "Cancel Update Check…");
+        defer a.free(hidden.json);
+        try expect(!hidden.has_update);
+        const parsed = try std.json.parseFromSlice([]updates.TrayItem, a, hidden.json, .{});
+        defer parsed.deinit();
+        try expect(parsed.value.len == 3 and same(u8, parsed.value[1].label, collision.label));
+    }
+}
+
+test "replacing Show and Quit after a tray refresh leaves host strings out of guest storage" {
+    const a = std.testing.allocator;
+    const show = updates.trayLabel(.windows, true, true, "", false);
+    var items: std.ArrayList(updates.TrayItem) = .empty;
     defer items.deinit(a);
-    try items.append(a, .{ .action = "save", .label = "Save", .checked = true });
-    try items.append(a, .{ .action = "@quit", .label = "Quit" });
-    const at = (try updates.insertTrayCommand(a, &items, "Updates…")).?;
-    try expect(at == 1 and items.items.len == 3 and items.items[0].checked);
-    try expect(same(u8, items.items[at].action, updates.tray_action));
-    try expect(try updates.insertTrayCommand(a, &items, "Cancel Update Check…") == null);
-    _ = items.orderedRemove(at);
-    try expect(items.items.len == 2 and same(u8, items.items[1].action, "@quit"));
-    items.items[0].label = "Updates…";
-    try expect(try updates.insertTrayCommand(a, &items, "Updates…") == null);
-    items.items[0].label = "Guest command";
-    items.items[0].action = updates.tray_action;
-    try expect(try updates.insertTrayCommand(a, &items, "Updates…") == null);
+    const initial = try updates.trayMenu(a, items.items, show, "Updates…");
+    defer a.free(initial.json);
+    const defaults = try std.json.parseFromSlice([]updates.TrayItem, a, initial.json, .{});
+    defer defaults.deinit();
+    try expect(defaults.value.len == 3 and items.items.len == 0);
+    try expect(same(u8, defaults.value[0].label, "Show Window") and same(u8, defaults.value[2].label, "Quit"));
+    try items.append(a, .{ .label = "Exit", .action = "@quit" });
+    try items.append(a, .{ .label = "Restore", .action = "@show", .checked = true });
+    for ([_]?[]const u8{ "Updates…", null }) |label| {
+        const result = try updates.trayMenu(a, items.items, show, label);
+        defer a.free(result.json);
+        const wire = try std.json.parseFromSlice([]updates.TrayItem, a, result.json, .{});
+        defer wire.deinit();
+        const entries = wire.value;
+        try expect(result.has_update == (label != null));
+        try expect(entries.len == (if (label == null) @as(usize, 2) else 3));
+        try expect(same(u8, entries[0].label, "Restore") and entries[0].checked);
+        try expect(same(u8, entries[entries.len - 1].label, "Exit"));
+        try expect(items.items.len == 2 and same(u8, items.items[0].action, "@quit"));
+    }
 }
 
 test "dev and mismatched managed endpoints stay disabled even with opt-in" {

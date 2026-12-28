@@ -1,4 +1,4 @@
-// GTK and standalone X11 views both feed DOM key names to the Spark presenter.
+// The Spark presenter and focused GTK web views share one menu command.
 // Use the wrapper's transient GTK menu. A persistent menu bar would displace
 // guest content, and a tray is optional even on desktops with AppIndicator.
 #pragma once
@@ -6,9 +6,14 @@
 #include <stdio.h>
 #include <string.h>
 
+extern "C" bool hopLinuxUpdateKey(uint32_t mods, uint32_t down, const char *key);
+
 namespace spark_updates {
 using Popup = void (*)(const char *, void *);
+using SetMenuKey = void (*)(void *, decltype(&hopLinuxUpdateKey));
 static Popup popup;
+static SetMenuKey setMenuKey;
+static void *owner;
 static void (*activate)();
 static char label[96];
 static char action[32];
@@ -39,6 +44,10 @@ extern "C" bool hopInstallUpdates(void *view, void (*callback)()) {
     if (!popup) return false;
     strcpy(label, "Updates…");
     activate = callback;
+    // Older wrappers still deliver the primary presenter's X11 keys.
+    setMenuKey = (SetMenuKey)symbol("wgpuViewSetWebKitMenuKeyHandler");
+    owner = view;
+    if (setMenuKey) setMenuKey(owner, hopLinuxUpdateKey);
     return true;
 }
 
@@ -69,4 +78,6 @@ extern "C" void hopLinuxRemoveUpdates() {
     activate = nullptr;
     pending = 0;
     action[0] = 0;
+    if (setMenuKey && owner) setMenuKey(owner, nullptr);
+    owner = nullptr;
 }

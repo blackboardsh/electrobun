@@ -72,7 +72,7 @@ fn bind(linker: *zw.Linker, module: []const u8, name: []const u8, comptime callb
 }
 const a = std.heap.c_allocator;
 const Runtime = ui.reactive.Runtime;
-const Item = struct { label: []const u8, action: []const u8, checked: bool = false, enabled: bool = true };
+const Item = managed_updates.TrayItem;
 var core: eb.Core = undefined;
 var paths: eb.BundlePaths = undefined;
 var guest: zw.Instance = undefined;
@@ -81,6 +81,7 @@ var scope: u32 = 0;
 var mount: ui.template.Mounter = undefined;
 var title: []const u8 = "";
 var show: []const u8 = "";
+var tray_show: []const u8 = "";
 var items: std.ArrayList(Item) = .empty;
 var window_id: u32 = 0;
 var tray_id: u32 = 0;
@@ -285,7 +286,10 @@ fn menu(c: *Caller, p: i32, h: i32) void {
 
 fn checkbox(c: *Caller, p: i32, h: i32, v: i32) void {
     const label = string(c, p) catch return fail();
-    const action = string(c, h) catch return fail();
+    const action = string(c, h) catch {
+        a.free(label);
+        return fail();
+    };
     const item = Item{ .label = label, .action = action, .checked = v != 0 };
     dirty = true;
     for (items.items) |*old| if (eq(old.action, action)) {
@@ -294,7 +298,11 @@ fn checkbox(c: *Caller, p: i32, h: i32, v: i32) void {
         old.* = item;
         return;
     };
-    items.append(a, item) catch fail();
+    items.append(a, item) catch {
+        a.free(label);
+        a.free(action);
+        fail();
+    };
 }
 
 extern fn hopApplicationNames(dest: [*]u8, capacity: u32) i32;
@@ -1275,20 +1283,12 @@ fn abortGuest(_: *Caller, _: i32, _: i32, _: i32, _: i32) void {
 fn refresh() !void {
     if (tray_id == 0 or !dirty) return;
     const set = core.lib.lookup(*const fn (u32, [*:0]const u8) callconv(.c) void, "setTrayMenu") orelse return error.NoTrayMenu;
-    const command = if (managed_tray) try managed_updates.insertTrayCommand(a, &items, update_controller.label()) else null;
-    const json = blk: {
-        defer if (command) |index| {
-            _ = items.orderedRemove(index);
-        };
-        break :blk try std.json.Stringify.valueAlloc(a, items.items, .{});
-    };
-    defer a.free(json);
-    const z = try std.fmt.allocPrintSentinel(a, "{s}", .{json}, 0);
-    defer a.free(z);
-    tray_command_visible.store(command != null, .release);
-    set(tray_id, z.ptr);
+    const menu_data = try managed_updates.trayMenu(a, items.items, tray_show, if (managed_tray) update_controller.label() else null);
+    defer a.free(menu_data.json);
+    tray_command_visible.store(menu_data.has_update, .release);
+    set(tray_id, menu_data.json.ptr);
     dirty = false;
-    if (smoke) std.debug.print("menu {s}\n", .{json});
+    if (smoke) std.debug.print("menu {s}\n", .{menu_data.json});
 }
 
 fn invoke(name: []const u8) !void {
@@ -1342,11 +1342,21 @@ fn read(name: []const u8) ![]u8 {
 }
 
 fn installTray() !void {
-    if (show.len > 0) {
-        if (title.len > 0) try items.insert(a, 0, .{ .label = show, .action = "@show" });
-        try items.append(a, .{ .label = "Quit", .action = "@quit" });
-        const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
-        tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
+    const os = @import("builtin").os.tag;
+    const label = managed_updates.trayLabel(os, managed_controls, title.len != 0 and translucent, show, trays.hasTrays());
+    if (label.len > 0) {
+        if (title.len > 0) tray_show = label;
+        const icon = try resource(if (os == .windows) "icon.ico" else "icon.png");
+        defer a.free(icon);
+        var icon_present = true;
+        if (os == .macos and managed_controls) {
+            std.Io.Dir.cwd().access(eb.defaultIo(), icon, .{}) catch {
+                icon_present = false;
+            };
+        }
+        const tooltip = try a.dupeSentinel(u8, managed_updates.trayTitle(os, managed_controls, icon_present, app_info.name), 0);
+        defer a.free(tooltip);
+        tray_id = core.symbols.create_tray(tooltip.ptr, icon.ptr, false, 22, 22, onTray);
         if (tray_id == 0 and (title.len == 0 or @import("builtin").os.tag == .macos)) return error.NoTray;
         managed_tray = managed_controls and tray_id != 0 and (title.len == 0 or translucent);
         dirty = true;
@@ -1474,7 +1484,9 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
     ui.capi.lock();
     checkView("Sparks: 0", true) catch |e| fatal(e);
     ui.capi.unlock();
-    if (!items.items[1].checked) fatal(error.Unchecked);
+    for (items.items) |item| {
+        if (eq(item.action, "toggleDark") and item.checked) break;
+    } else fatal(error.Unchecked);
     original_width = surfaces.testPanes() catch |e| fatal(e);
     core.setWindowSize(window_id, 760, 520) catch |e| fatal(e);
     loop.post(1500, null, finish);
