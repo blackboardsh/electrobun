@@ -124,12 +124,13 @@ static void nativeEvent(uint32_t id, const char* name, const char* detail) {
 }
 static std::atomic<uint32_t> documentReplyId{0};
 static std::atomic<int> documentFocus{-1};
-static std::atomic<uint32_t> loadedId{}, selectedId{}, cancelledId{}, statusId{}, focusedId{};
+static std::atomic<uint32_t> loadedId{}, selectedId{}, cancelledId{}, statusId{}, focusedId{}, findUiId{};
 static void message(uint32_t id, const char* value) {
     std::string observation(value);
     if(observation=="probe ready")loadedId=id;
     if(observation=="probe selection 5")selectedId=id;
     if(observation.ends_with(" find true"))cancelledId=id;
+    if(observation=="probe search true")findUiId=id;
     if(observation=="probe afterFindFocus true")focusedId=id;
     if(observation.starts_with("probe afterFindFocus "))statusId=id;
     if (std::string(value).starts_with("probe")) std::printf("%u %s\n", id, value);
@@ -310,7 +311,13 @@ const send = value => chrome.webview.hostObjects.sync.eventBridge.postMessage('p
 const bind = (w, name) => w.addEventListener('keydown', e => {
     send(name+' keydown '+e.key+' '+e.ctrlKey+' '+e.isTrusted);
     if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.key.toLowerCase() !== 'f') return;
-    if (mode !== 0) e.preventDefault();
+    if (mode !== 0 && !e.isComposing) {
+        e.preventDefault();
+        const input = w.document.getElementById("editor-find");
+        input.hidden = false;
+        input.focus();
+        input.select();
+    }
     send(name+' find '+e.defaultPrevented);
 }, { capture: true });
 bind(window, 'top');
@@ -323,6 +330,12 @@ window.addEventListener('load', () => {
     }
     const editor = doc.querySelector('textarea');
     editor.focus();
+    const search = doc.createElement('input');
+    search.hidden = true;
+    search.id = 'editor-find';
+    search.value = 'hello';
+    doc.body.prepend(search);
+    window.reportSearch = () => send('search '+(doc.activeElement === search && doc.hasFocus() && !search.hidden && search.selectionStart === 0 && search.selectionEnd === search.value.length));
     window.reportSelection = () => send('selection '+editor.selectionEnd);
     send(navigator.userAgent);
     send('ready');
@@ -340,11 +353,12 @@ window.addEventListener('load', () => {
                     until([&]{ return selectedId==id; },"Ctrl+A must select all five characters");
                     press(host,'F');
                     Sleep(710);
-                    evaluate(view,"chrome.webview.hostObjects.sync.eventBridge.postMessage('probe afterFindFocus '+document.hasFocus())");
+                    evaluate(view,"reportSearch();chrome.webview.hostObjects.sync.eventBridge.postMessage('probe afterFindFocus '+document.hasFocus())");
                     until([&]{return statusId==id;},"Expected focus result");
                     if (mode==1 || mode==3 || mode==4) {
                         require(cancelledId==id,"Expected trusted Ctrl+F to be cancelled in editor");
                         require(focusedId==id,"Expected page to retain focus");
+                        require(findUiId==id,"Expected visible editor search box to be focused with its contents selected");
                     }
                 });
             }
