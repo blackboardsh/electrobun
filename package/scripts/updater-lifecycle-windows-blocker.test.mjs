@@ -3,7 +3,18 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { markWindowsRecoveryRequests, startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
+import { blockerPowerShell, markWindowsRecoveryRequests, startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
+
+test("Windows blocker prefers an installed native PowerShell and retains the inbox fallback", () => {
+  const root = String.raw`D:\Program Files`;
+  const native = String.raw`D:\Program Files\PowerShell\7\pwsh.exe`;
+  const installed = path => path === native;
+  assert.equal(blockerPowerShell({ ProgramW6432: root, ProgramFiles: "C:\\Other" }, installed), native);
+  assert.equal(blockerPowerShell({ ProgramFiles: root }, installed), native);
+  assert.equal(blockerPowerShell({ ProgramFiles: root }, () => false), "powershell.exe");
+  assert.equal(blockerPowerShell({}, () => true), "powershell.exe");
+  assert.equal(blockerPowerShell({ ProgramFiles: "relative" }, () => true), "powershell.exe");
+});
 
 test("recovery uses the server's handoff boundary across clock skew and repeated metadata URLs", () => {
   const pathname = "/stable-win-x64-update.json";
