@@ -1,4 +1,4 @@
-name: Verify final workflow inventory, command graph and regression tests
+name: Verify Odin SDK selection and newly registered Linux tests
 on:
   workflow_dispatch:
 permissions:
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          ref: 1cc4b63dfd52ec0231647de3078403e9947931d9
+          ref: bafecfa19869beb313d1bfb583078bad8566630b
       - uses: actions/setup-node@v6
         with:
           node-version: 24.22.1
@@ -28,6 +28,25 @@ jobs:
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Exercise native Spark units and offline package layouts
+        working-directory: package/src/hop/native
+        run: |
+          zig test network.zig -lc
+          zig test aot/component_vm.zig -lc
+          DASH_RELEASE_OFFLINE=1 SPARK_AOT_CROSS=0 node --test aot/compile.test.mjs test-sidecars.test.mjs
+      - name: Exercise the native resize fixture in the release X11 environment
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential libgtk-3-dev libx11-dev libxext-dev pkg-config xvfb xauth
+          xvfb-run -a node package/scripts/test-linux-window-resize-native.js
+      - name: Test stale devkit selection
+        if: ${{ !cancelled() }}
+        run: node --test package/scripts/odin-template-sdk.test.mjs
       - name: Install the pinned browser compiler
         run: npm ci --prefix package/src/browser/hop
       - name: Exercise the new WebView state and image operations
