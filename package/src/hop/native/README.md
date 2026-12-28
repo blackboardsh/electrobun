@@ -194,10 +194,13 @@ control. The Tab Browser starter pauses its sunset on a reduced-motion change.
 
 ## Optional managed desktop updates
 
-A packager can set `"managedUpdateControls": true` in the installed
-`Resources/build.json` before signing. The host default is off. A launched
-app needs direct update authority and matching managed app ID, API URL and
-Canary or Stable channel in the local Core configuration. These checks
+The host default is off. To opt in, set `build.spark.managedUpdateControls`
+in the project configuration and package a managed Canary or Stable app
+with direct update authority. Hutch 0.32.0-canary.13 writes
+`managedUpdateControls: true`, `managed.appId` and `managed.apiUrl` into
+`Resources/build.json`. The installed app must also have a version and
+hash. Its managed ID, API URL, channel and direct authority must agree
+with the local updater metadata in `Resources/version.json`. These checks
 select the UI. Package authenticity remains the responsibility of the
 packager, installer and Core updater.
 

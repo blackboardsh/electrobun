@@ -16,6 +16,11 @@ in `electrobun.config.ts`. To opt in from an existing project, add
 `managedUpdateControls: true` alongside your Spark entrypoint. Set it to
 `false` or remove it to provide your own controls.
 
+If you packaged a managed Spark app with Hutch `0.32.0-canary.12`, the
+**Updates…** command can be missing even when enabled. In the project
+directory, run `hutch self pin 0.32.0-canary.13`, then rebuild the package
+and install it again. You can keep Electrobun `2.0.9-beta.62`.
+
 The **Updates…** command appears in installed managed Canary and Stable apps
 with direct update authority. Development builds, Spark OS, mobile apps and
 sidecars don't get this command. The setting doesn't enable Insights or
