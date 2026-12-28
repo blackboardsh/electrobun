@@ -16,6 +16,27 @@ the callback drain, including startup and redraws between inputs.
   before comparing `p50`, `p95` or `max`. The latter three fields are
   absent when there are no usable intervals.
 
+## First command buffer
+
+Read `samples[].evidence.metalPacing.firstCommand` to inspect frame 1
+of each new presenter, even when it predates the first input. The first
+command can also fall inside an input interval. The two series may overlap.
+The harness never substitutes a later frame when callbacks arrive late
+or frame 1 is missing. `status` is `missing` without a completion,
+`invalid` for failed work or inconsistent CPU timestamps, and `observed`
+for a completed buffer with ordered CPU markers.
+
+An observed command records `drawable_wait_ms` and `encode_ms`. Valid GPU
+timestamps add `submit_to_gpu_start_ms`, `gpu_ms` and
+`acquire_to_gpu_end_ms`. That last duration begins just before drawable
+acquisition. It excludes process startup, earlier layout work and the wait
+for display. A valid presentation callback adds `submit_to_present_ms`
+as separate evidence. Only CPU and GPU phases enter the first-command
+comparisons. Missing values exclude the corresponding pairs. Repeated
+process launches can share system caches.
+
+## Whole-launch pacing
+
 The driver pauses 33 ms after each reply. Long intervals can include that
 pause or a period with no redraw. Use these figures to compare the same
 workload and display setup. The separate `inputFrames` series associates
