@@ -50,6 +50,7 @@ assert(
 
 const expectedReleaseTasks = [
 	"clean:templates",
+	"test:desktop-contracts",
 	"typecheck",
 	"typecheck:kitchen",
 	"test:kitchen-artifacts",
@@ -98,8 +99,8 @@ assertArray(
 const vmCommands = createCheckCommands(parseSuite("release-vm"), options);
 assertArray(
 	vmCommands.map((command) => command.args[0] ?? ""),
-	expectedReleaseTasks.filter((task) => task !== "test:updater-unit"),
-	"The full VM release checks must omit only the updater stage already run by test:vm",
+	expectedReleaseTasks.filter((task) => task !== "test:updater-unit" && task !== "test:desktop-contracts"),
+	"VM release checks omit only the tasks already covered by test:unit and test:updater-unit",
 );
 const architectureCommands = createCheckCommands(parseSuite("architecture"), options);
 assertArray(

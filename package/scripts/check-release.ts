@@ -8,6 +8,7 @@ import { createTestRunDiagnostics } from "./test-run-diagnostics.mjs";
 
 export const releaseCheckTasks = [
 	["Clean template artifacts", "clean:templates"],
+	["Headless desktop SDK contracts", "test:desktop-contracts"],
 	["Typecheck", "typecheck"],
 	["Kitchen typecheck", "typecheck:kitchen"],
 	["Kitchen artifact contract tests", "test:kitchen-artifacts"],
@@ -71,8 +72,10 @@ export function createReleaseCheckCommands({
 			tasks = releaseCheckTasks;
 			break;
 		case "release-vm":
-			// test:vm already runs this complete task as its own reported stage.
-			tasks = releaseCheckTasks.filter(([, task]) => task !== "test:updater-unit");
+			// test:vm runs the updater checks directly and includes every
+			// headless desktop contract in the full test:unit stage.
+			tasks = releaseCheckTasks.filter(([, task]) =>
+				task !== "test:updater-unit" && task !== "test:desktop-contracts");
 			break;
 		case "architecture":
 			tasks = releaseCheckTasks.filter(([, task]) => architectureCheckTaskNames.has(task));

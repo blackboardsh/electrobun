@@ -998,6 +998,22 @@ function scriptContracts(files, consumers) {
 		const tests = nodeTests(command.split("&&").join("\n"));
 		for (const file of paths) if (tests.has(file)) task(path.join("package", file), name);
 	}
+	// The push preflight exercises a headless subset. The VM executes it
+	// through the complete unit suite, never as a second preflight task.
+	const desktopFiles = config.match(/const desktopContractTests\s*=\s*\[([\s\S]*?)\];/)?.[1] ?? "";
+	if (/"test:desktop-contracts":\s*`node scripts\/run-bun-test\.js \$\{desktopContractTests\.join\(" "\)\}`/.test(config)) {
+		for (const file of ["package/hutch.config.ts", "package/scripts/run-bun-test.js", checkRelease]) {
+			register(file, "test:desktop-contracts");
+		}
+		const roots = config.match(/"test:unit":\s*`node scripts\/run-bun-test\.js ([^&`]+)/)?.[1]?.trim().split(/\s+/) ?? [];
+		for (const [, file] of desktopFiles.matchAll(/"(src\/[\w./-]+\.test\.ts)"/g)) {
+			register("package/" + file, "test:desktop-contracts");
+			if (roots.some(root => file === root || file.startsWith(root + "/"))) {
+				register("package/" + file, "test:unit");
+				if (/args:\s*\["test:unit"\]/.test(vm)) register("package/" + file, "test:vm");
+			}
+		}
+	}
 	const kitchen = files.get("kitchen/hutch.config.ts") ?? "";
 	const tooling = kitchen.match(/const tooling\s*=\s*\[([\s\S]*?)\]\.join/)?.[1] ?? "";
 	if (/^\s*"node --test [^"]*\bscripts\/zig-observations\.test\.mjs"/m.test(tooling)) {

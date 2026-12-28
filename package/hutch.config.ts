@@ -43,6 +43,22 @@ const nativeUnitTestFiles = [
 	"src/preload/encryption.test.ts",
 ];
 
+// Fast, headless checks for native SDK entry points. These run in a clean
+// checkout before any devkit, preload or native binary has been built.
+const desktopContractTests = [
+	"src/shared/linux-x11-geometry.test.ts",
+	"src/sdks/main/__tests__/ffi-contract.test.ts",
+	"src/sdks/main/__tests__/uiLifecycle.test.ts",
+	"src/sdks/main/core/Dock.test.ts",
+	"src/sdks/main/core/Lifecycle.test.ts",
+	"src/sdks/main/core/NativeImage.test.ts",
+	"src/sdks/main/core/Sidecar.test.ts",
+	"src/sdks/main/core/WebviewPolicy.test.ts",
+	"src/sdks/main/core/desktop.test.ts",
+	"src/sdks/main/core/menuOwners.test.ts",
+	"src/sdks/main/core/windowActivation.test.ts",
+];
+
 // Share the entire native-fixture tail so adding a platform regression to the
 // normal unit task also adds it to architecture validation.
 const nativeUnitFixtureCommands = [
@@ -119,6 +135,7 @@ export default {
 			"hutch scripts/test-windows-ui-native.js --require-native-wrapper",
 		"test:installer-ui":
 			"node scripts/run-bun-test.js src/shared/windows-installer-progress.test.ts",
+		"test:desktop-contracts": `node scripts/run-bun-test.js ${desktopContractTests.join(" ")}`,
 		"test:unit": `node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && ${nativeUnitFixtureCommands}`,
 		"test:unit-native": `node scripts/run-bun-test.js ${nativeUnitTestFiles.join(" ")} && ${nativeUnitFixtureCommands}`,
 		"test:warren": "node scripts/run-bun-test.js src/shared/warren/reactive.test.ts src/shared/warren/reactive-containment.test.ts src/shared/warren/reactive-scheduling.test.ts src/browser/ui/__tests__/dom.test.ts",

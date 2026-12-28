@@ -2970,3 +2970,21 @@ test("Spark inventory tracks SDK reads before and after the Core preflight was s
 	assert.deepEqual(targets(report, "test:vm"), ["linux", "macos", "win"]);
 	assert.deepEqual(targets(report, "spark-bindings"), ["linux"]);
 });
+
+test("the shared WebView mock reaches every subprocess and the live desktop preflight", () => {
+	const root = src + "sdks/main/";
+	const shared = root + "__tests__/webviewLifecycle.fixture.ts";
+	const cases = [["desktop", "core/desktop"], ["policy", "core/WebviewPolicy"], ["uiLifecycle", "__tests__/uiLifecycle"]];
+	const tests = cases.map(([, name]) => root + name + ".test.ts");
+	const config = "package/hutch.config.ts";
+	const tree = trackedFiles(config, "package/scripts/test-vm.ts", shared, ...tests,
+		...cases.map(([name]) => root + "__tests__/" + name + ".fixture.ts"));
+	const report = analyze(tree, tree, [shared]);
+	for (const test of tests) assert.ok(report.testFiles.includes(test), test);
+	for (const suite of ["test:desktop-contracts", "test:unit", "test:vm"]) {
+		assert.deepEqual(targets(report, suite), ["linux", "macos", "win"]);
+	}
+	const removed = { revision: "absent", files: new Map(tree.files) };
+	removed.files.delete(config);
+	assert.deepEqual(targets(analyze(removed, removed, [shared]), "test:desktop-contracts"), []);
+});

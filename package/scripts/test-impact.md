@@ -91,6 +91,10 @@ steps. They do not imply that a job already runs in release CI.
   records fallback. `spark-native-build` also records
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
+- `test:desktop-contracts` checks the SDK mocks and desktop entry points
+  without building native binaries. Preflight runs this subset before a
+  release. Each primary VM covers it within the regular `test:unit` command.
+  The recommendation reads the list from each revision of the Hutch config.
 - `linux/spark-bindings` includes the template catalog, 3D, tab and scene
   tests and the public SDK inventory. The isolated inventory step reads
   Zig Core and the Bun runtime exports. The Zig subset also runs during
