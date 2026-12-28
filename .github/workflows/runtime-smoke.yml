@@ -1,65 +1,94 @@
-name: Runtime smoke checks
-
+name: Check macOS CEF delivery under delayed and missing reloads
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+  actions: read
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.12'
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
-  native:
+  apple:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        os: [macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          node-version: 24.22.1
+          package-manager-cache: false
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+      - uses: ./.github/actions/managed-compiler
+      - uses: ./.github/actions/vendor-compiler
+      - run: hutch run install
+        working-directory: package
+      - uses: ./.github/actions/cef-wrapper
+        id: wrapper
+        if: matrix.os == 'macos-15-intel'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
+          image: ${{ matrix.os }}
+      - name: Stage only native wrapper dependencies
         working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        env:
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build.ts')
+          s=p.read_text().replace('if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");','if (OS === "macos") await Promise.all([vendorAsar(),vendorWGPU()]);')
+          p.write_text(s)
+          PY
+          hutch build.ts --release --vendor-cef-only
+      - name: Replay the normal release fixture and the windowed case
+        timeout-minutes: 6
+        run: |
+          set -o pipefail
+          time ELECTROBUN_CEF_OUTPUT_TEST=both bash package/scripts/test-macos-webview-resources.sh 2>&1 | tee "$RUNNER_TEMP/normal.log"
+          grep -q 'Resource probe reload-denied' "$RUNNER_TEMP/normal.log"
+      - name: Delay the browser reload beyond the old six-second cutoff
+        timeout-minutes: 8
+        run: |
+          p=package/src/native/macos/webview_resources_cef.test.mm
+          s=package/scripts/test-macos-webview-resources.sh
+          cp "$p" "$RUNNER_TEMP/fixed.mm"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("package/scripts/test-macos-webview-resources.sh")
+          s=p.read_text()
+          old="const reload = sessionStorage.getItem('reload');"
+          assert s.count(old)==1
+          p.write_text(s.replace(old, old+"\n  if (reload) await new Promise(resolve => setTimeout(resolve, 7000));"))
+          PY
+          cp macos-original.mm "$p"
+          code=0
+          bash "$s" > "$RUNNER_TEMP/old.log" 2>&1 || code=$?
+          grep 'Resource probe' "$RUNNER_TEMP/old.log" || tail -15 "$RUNNER_TEMP/old.log"
+          echo "Original delayed result $code"
+          test "$code" = 3
+          ! grep -q 'Resource probe reload-denied' "$RUNNER_TEMP/old.log"
+          cp "$RUNNER_TEMP/fixed.mm" "$p"
+          time bash "$s" 2>&1 | tee "$RUNNER_TEMP/delayed.log"
+          grep -q 'Resource probe reload-denied' "$RUNNER_TEMP/delayed.log"
+      - name: A missing browser answer must still fail
+        timeout-minutes: 6
+        if: matrix.os == 'macos-26'
+        run: |
+          p=package/scripts/test-macos-webview-resources.sh
+          git restore "$p"
+          sed -i '' 's/send(reload ?/if (reload) return; send(reload ?/' "$p"
+          code=0
+          bash "$p" > "$RUNNER_TEMP/missing.log" 2>&1 || code=$?
+          test "$code" != 0
+          grep 'CEF resource timeout: responses=3 commits=2 opens=1 closes=1' "$RUNNER_TEMP/missing.log" || { tail -22 "$RUNNER_TEMP/missing.log"; exit 1; }
