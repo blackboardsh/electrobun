@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GO_VERSION } from "../src/shared/go-version.ts";
 import { RUST_VERSION } from "../src/shared/rust-version.ts";
@@ -16,6 +16,7 @@ import { rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "../src/s
 import { selectHutchBinary } from "./hutch-launcher.mjs";
 import { createNativeSdkArchitecturePlan, validateNativeSdkArchitectureOutput } from "./native-sdk-architecture-policy.mjs";
 import { verifyArchitectureDevkit, verifyNativeBinaries } from "./verify-architecture-devkit.mjs";
+import { assertMachOArchitecture, inspectMachODeploymentTargets } from "./verify-macho-deployment-target.js";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -37,31 +38,36 @@ export function nativeSdkEnvironment(environment, devkit, testName) {
   return result;
 }
 
-// The Windows ARM64 release job already stages these compilers for callback
+// The Windows ARM64 and Intel Mac release jobs stage these compilers for callback
 // tests. Offer one verified bin directory to Hutch's normal version resolver
 // for this build only. Zig needs Hutch's own patched distribution.
 export function nativeSdkBuildEnvironment(environment, { platform, arch, manifest }, { root = packageRoot, run = spawnSync } = {}) {
   const sdk = environment.ELECTROBUN_KITCHEN_MAIN_PROCESS;
-  if (platform !== "win32" || arch !== "arm64" || environment.GITHUB_ACTIONS !== "true" ||
+  const windows = platform === "win32";
+  const paths = windows ? win32 : posix;
+  const supportedHost = windows ? arch === "arm64" : platform === "darwin" && arch === "x64";
+  if (!supportedHost || environment.GITHUB_ACTIONS !== "true" ||
     environment.ELECTROBUN_BUILD_ARCH !== arch || !["rust", "go"].includes(sdk) ||
-    !win32.isAbsolute(selectHutchBinary(environment))) return environment;
+    !paths.isAbsolute(selectHutchBinary(environment))) return environment;
 
   const keys = Object.keys(environment);
-  const paths = keys.filter(key => key.toUpperCase() === "PATH");
-  const override = sdk === "rust" ? /^(?:ELECTROBUN_)?(?:RUSTC|CARGO)$/i : /^ELECTROBUN_GO$/i;
-  if (keys.some(key => override.test(key)) || paths.length !== 1 || !environment[paths[0]]) return environment;
+  const keyName = key => windows ? key.toUpperCase() : key;
+  const pathKeys = keys.filter(key => keyName(key) === "PATH");
+  const override = sdk === "rust" ? /^(?:ELECTROBUN_)?(?:RUSTC|CARGO)$/ : /^ELECTROBUN_GO$/;
+  if (keys.some(key => override.test(keyName(key))) || pathKeys.length !== 1 || !environment[pathKeys[0]]) return environment;
   const version = sdk === "rust" ? RUST_VERSION : GO_VERSION;
   if (manifest.toolchains[sdk].defaultVersion !== version) return environment;
-  const host = { os: "win", arch };
+  const host = { os: windows ? "win" : "macos", arch };
   try {
     const directory = join(realpathSync(root), "vendors", sdk);
     const bin = join(directory, "bin");
-    if (bin.includes(";") || readFileSync(join(directory, `.${sdk}-version`), "utf8").trim() !== version) return environment;
-    const env = { ...environment, [paths[0]]: `${bin};${environment[paths[0]]}` };
+    if (bin.includes(paths.delimiter) || readFileSync(join(directory, `.${sdk}-version`), "utf8").trim() !== version) return environment;
+    const env = { ...environment, [pathKeys[0]]: bin + paths.delimiter + environment[pathKeys[0]] };
     const probe = (name, args) => {
-      const executable = join(bin, `${name}.exe`);
+      const executable = join(bin, windows ? `${name}.exe` : name);
       if (realpathSync(executable) !== executable) throw new Error("Unexpected compiler path");
-      assertWindowsBinaryArchitecture(executable, arch);
+      if (windows) assertWindowsBinaryArchitecture(executable, arch);
+      else assertMachOArchitecture(inspectMachODeploymentTargets(readFileSync(executable)), arch, executable);
       const result = run(executable, args, { cwd: kitchenRoot, env, encoding: "utf8", windowsHide: true, timeout: 10_000 });
       if (result.error || result.status !== 0) throw new Error("Compiler probe failed");
       return result.stdout;
@@ -74,7 +80,7 @@ export function nativeSdkBuildEnvironment(environment, { platform, arch, manifes
       // Keep the version probe on the selected Go installation. Hutch sets
       // the actual build target and CGO compiler when compiling the project.
       for (const key of keys) {
-        if (/^(?:GOROOT|GOTOOLDIR|GOFLAGS|GOOS|GOARCH|GOARM|GOARM64|GOAMD64|GOENV|GOWORK|GOTOOLCHAIN|GOEXPERIMENT|CGO_ENABLED)$/i.test(key)) delete env[key];
+        if (/^(?:GOROOT|GOTOOLDIR|GOFLAGS|GOOS|GOARCH|GOARM|GOARM64|GOAMD64|GOENV|GOWORK|GOTOOLCHAIN|GOEXPERIMENT|CGO_ENABLED)$/.test(keyName(key))) delete env[key];
       }
       Object.assign(env, { GOENV: "off", GOWORK: "off", GOTOOLCHAIN: "local" });
       verifyGoToolchain(probe("go", ["version"]), version, host);
