@@ -105,6 +105,11 @@ const wgpuInputs = [
 ];
 const updaterLifecycle = "package/scripts/test-updater-lifecycle.mjs";
 const updaterFixture = "package/scripts/updater-lifecycle-fixture.test.mjs";
+const updaterApp = "package/test-apps/updater-lifecycle/";
+const updaterConfig = updaterApp + "electrobun.config.ts";
+const blockerHelper = "package/scripts/updater-lifecycle-windows-blocker.mjs";
+const blockerScript = "package/scripts/updater-lifecycle-windows-blocker.ps1";
+const blockerTest = "package/scripts/updater-lifecycle-windows-blocker.test.mjs";
 const sdkArchitecture = "package/scripts/test-native-sdk-architecture.mjs";
 const sdkArchitectureTest = "package/scripts/test-native-sdk-architecture.test.mjs";
 const syncRunner = "package/scripts/core-synchronization-stress.mjs";
@@ -664,7 +669,7 @@ const fixtureTasks = new Map([
 	[updaterLifecycle, ["test:updater-lifecycle", "test:vm"]],
 	...[updaterFixture, "package/scripts/updater-lifecycle-host.test.mjs", "package/scripts/updater-lifecycle-target.test.mjs"]
 		.map(file => [file, ["test:updater-unit", "test:managed-services", "test:vm"]]),
-	["package/scripts/updater-lifecycle-windows-blocker.test.mjs", ["test:updater-unit", "test:vm"]],
+	[blockerTest, ["test:updater-unit", "test:vm"]],
 	["package/scripts/windows-release-validation.test.mjs", ["test:version-bump", "test:vm"]],
 	[sdkArchitectureTest, ["dev:test", "test:vm"]],
 ]);
@@ -682,7 +687,7 @@ const zigModules = {
 // Preserve the path of every explicit runtime input, including workflow
 // definitions, icons and markup. Only source and known text fixtures need
 // their blobs read to construct additional dependency edges.
-const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest, managedLock]);
+const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest, managedLock, blockerScript]);
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -1279,12 +1284,24 @@ function reverseGraph(files, inputPaths, includes) {
 				edge(candidate, file);
 				// The planner itself names other fixtures in its policy. Do not
 				// propagate those basename guesses as nested contract imports.
-				if (contracts.has(file)) {
+				if (contracts.has(file) || (file.startsWith(updaterApp) && candidate.startsWith(updaterApp))) {
 					if (!contractImports.has(candidate)) contractImports.set(candidate, new Set());
 					contractImports.get(candidate).add(file);
 				}
 				return candidate;
 			}
+		}
+		// The updater builds a copy of the selected fixture. Neither its entry
+		// point nor the witness compiled in the staged src directory is imported.
+		if (file === updaterLifecycle && /\bupdaterLifecycleFixturePath\(\s*packageRoot\s*,/.test(body) &&
+			/\bbun:\s*\{\s*directory:\s*["']updater-lifecycle["']/.test(files.get("package/scripts/updater-lifecycle-fixture.mjs") ?? "")) {
+			if (files.has(updaterConfig)) edge(updaterConfig, file);
+			const witness = updaterApp + "src/witness.c";
+			if (files.has(witness) && /["']witness\.c["']\s*,\s*["']-o["']/.test(body)) edge(witness, file);
+		}
+		if (file === updaterConfig && /\bentrypoint:\s*["']src\/bun\/index\.ts["']/.test(body)) local("src/bun/index.ts");
+		if (file === blockerHelper && /\bnew URL\(\s*["']\.\/updater-lifecycle-windows-blocker\.ps1["']/.test(body)) {
+			edge(blockerScript, file);
 		}
 		if ((file.startsWith(uiComponents) && file.endsWith(".test.mjs")) || browserProbes.has(file)) {
 			if (body.includes("ui.wasm") || body.includes("SPARK_BROWSER_OUT")) edge("@ui.wasm", file);
@@ -1533,7 +1550,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				function suggest(suite, targets = platforms, fixtureOnly = false, extra) {
 					// Primary and secondary jobs are distinct in release.yml. Keep
 					// every architecture and the existing ordered Kitchen categories.
-					if (suite === "test:vm") suggest("architecture-checks", targets, fixtureOnly);
+					if (suite === "test:vm") suggest("architecture-checks", targets, fixtureOnly, extra);
 					if (fixtureOnly) fixtureMatch = true;
 					else classified = true;
 					for (const platform of targets) {
@@ -1614,6 +1631,17 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				}
 				if (file.startsWith(uiData) || browserFonts.includes(file)) {
 					for (const next of consumers ?? []) if (!parents.has(next)) parents.set(next, file);
+					continue;
+				}
+				// Only the Windows handle tests execute the PowerShell payload.
+				// Other systems use the same JS helper for portable assertions.
+				if (input === blockerScript && file === blockerHelper) {
+					for (const runner of [blockerTest, updaterLifecycle]) {
+						if (!consumers?.has(runner) || !/\bstartWindowsUpdateBlocker\(/.test(tree.files.get(runner))) continue;
+						tests.add(runner);
+						for (const suite of fixtureTasks.get(runner)) suggest(suite, ["win"], true, runner);
+						if (runner === updaterLifecycle) suggest("test:windows-signing", ["win"], true, runner);
+					}
 					continue;
 				}
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
@@ -1751,7 +1779,9 @@ function analyzeTrees(base, head, changed, singleGraph) {
 								(file === linuxCefLifecycle && next === linuxCefUnit) ||
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
 								(file === sparkSidecars && next === sparkSidecarContract) ||
-								(file === coreSurface && next === sparkSurface) ||								(file === updaterLifecycle && next === updaterFixture) ||
+								(file === coreSurface && next === sparkSurface) ||
+								(file === updaterConfig && next === updaterLifecycle) ||
+								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === wgpuTemplates && (next === updaterBindings || next === wgpuTemplateTest)) ||
 								(file === sparkRays && next === sparkKitchen) ||
 								((file === sparkSockets || file === linuxRpc || file === sparkSidecarContract) && next === linuxSpark)) && !parents.has(next)) {

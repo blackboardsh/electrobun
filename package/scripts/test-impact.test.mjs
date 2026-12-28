@@ -959,6 +959,68 @@ test("Windows launcher identity and unattended installation track their compiled
 	for (const r of [launcher, headless]) assert.ok(r.fallback.length);
 });
 
+test("updater fixtures reach the staged app and its compiled witness only on the consuming revision", () => {
+	const runner = "package/scripts/test-updater-lifecycle.mjs";
+	const app = "package/test-apps/updater-lifecycle/";
+	const config = app + "electrobun.config.ts";
+	const entry = app + "src/bun/index.ts";
+	const live = app + "src/live-helper.ts";
+	const witness = app + "src/witness.c";
+	const other = src + "hop/native/fixture/sidecar/witness.c";
+	const active = trackedFiles("package/scripts/updater-lifecycle-fixture.mjs", config, app + "src/control.ts");
+	for (const file of [live, witness, other]) active.files.set(file, "");
+	const select = "const fixtureTemplate = updaterLifecycleFixturePath(packageRoot, backend);";
+	active.files.set(runner, select + '\nawait run(zig, ["cc", "-Os", "witness.c", "-o", output], { cwd: join(projectRoot, "src") });');
+	active.files.set(entry, 'import { control } from "../control";\nimport { checkLiveHelper } from "../live-helper";');
+	for (const chain of [[config, runner], [entry, config, runner], [app + "src/control.ts", entry, config, runner],
+		[live, entry, config, runner], [witness, runner]]) {
+		const report = analyze(active, active, [chain[0]]);
+		assert.deepEqual(targets(report, "test:updater-lifecycle"), ["linux", "macos", "win"]);
+		assert.deepEqual(targets(report, "test:windows-signing"), ["win"]);
+		assert.deepEqual(report.recommendations.find(r => r.suite === "test:updater-lifecycle").chain, chain);
+		assert.ok(report.fallback.length);
+	}
+	assert.deepEqual(targets(analyze(active, active, [other]), "test:updater-lifecycle"), []);
+	const retired = { revision: "retired", files: new Map(active.files) };
+	retired.files.set(runner, select);
+	retired.files.set(config, 'export default { entrypoint: "src/other.ts" };');
+	for (const input of [live, witness]) {
+		assert.deepEqual(targets(analyze(retired, retired, [input]), "test:updater-lifecycle"), []);
+		const removed = analyze(active, retired, [input]);
+		assert.equal(removed.recommendations.find(r => r.suite === "test:updater-lifecycle").revision, active.revision);
+	}
+});
+
+test("the Windows updater blocker payload reaches only the tests which open handles", () => {
+	const stem = "package/scripts/updater-lifecycle-windows-blocker";
+	const script = stem + ".ps1";
+	const helper = stem + ".mjs";
+	const unit = stem + ".test.mjs";
+	const runner = "package/scripts/test-updater-lifecycle.mjs";
+	const active = trackedFiles(helper, runner, unit, "package/scripts/updater-lifecycle-fixture.test.mjs");
+	active.inputPaths = new Set([script]);
+	const result = analyze(active, active, [script]);
+	for (const [suite, file] of [["test:updater-unit", unit], ["test:updater-lifecycle", runner], ["test:windows-signing", runner]]) {
+		assert.deepEqual(targets(result, suite), ["win"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === suite).chain, [script, helper, file]);
+	}
+	for (const suite of ["test:vm", "architecture-checks"]) {
+		assert.deepEqual(targets(result, suite), ["win"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === suite).chain, [script, helper, unit]);
+	}
+	assert.ok(result.recommendations.every(r => r.platform === "win"));
+	assert.deepEqual(result.testFiles, [runner, unit]);
+	assert.ok(result.fallback.length);
+	const portable = { ...active, revision: "portable", files: new Map(active.files) };
+	portable.files.set(runner, 'import { markWindowsRecoveryRequests } from "./updater-lifecycle-windows-blocker.mjs";');
+	const unitOnly = analyze(portable, portable, [script]);
+	assert.deepEqual(unitOnly.testFiles, [unit]);
+	assert.deepEqual(targets(unitOnly, "test:windows-signing"), []);
+	portable.files.set(helper, "export function markWindowsRecoveryRequests() {}");
+	assert.deepEqual(analyze(portable, portable, [script]).recommendations, []);
+	assert.deepEqual(targets(analyze(active, portable, [script]), "test:updater-unit"), ["win"]);
+});
+
 test("Windows signing helpers reach the signed updater and keep the opt-in certificate test separate", () => {
 	const scripts = "package/scripts/";
 	const helper = scripts + "windows-signing-test.mjs";
