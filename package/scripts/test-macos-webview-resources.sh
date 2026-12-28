@@ -36,15 +36,7 @@ PLIST
 done
 
 # ELECTROBUN_CEF_OUTPUT_TEST=1 or both requires a disposable logged-in GUI session.
-# The page changes color on a same-URL reload underneath an opaque green cover.
-if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 || "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
-  cat >"$D/viewport.html" <<'HTML'
-<!doctype html><html><head><script>
-document.documentElement.style.background = sessionStorage.painted ? 'blue' : 'red';
-sessionStorage.painted = 'yes';
-</script></head><body></body></html>
-HTML
-fi
+# The viewport probe writes its screen and print fixture into this bundle.
 
 # After initWebview, switch only the fixture process to another package.
 # Its deferred custom preload and renderer must both use the original tree.

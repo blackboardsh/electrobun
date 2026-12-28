@@ -42,8 +42,14 @@ if (process.platform !== "win32") {
     const views = join(fixture, "Resources", "app", "views", "resource");
     mkdirSync(join(views, "__electrobun_resource"), { recursive: true });
     writeFileSync(join(views, "__electrobun_resource", "sample"), "unexpected bundle fallback");
-    writeFileSync(join(views, "output.html"),
-      "<!doctype html><style>html{background:#98231e}body{height:2000px}</style>");
+    // Keep a tall, solid viewport on screen. The print layout exposes both
+    // page links checked by cef_output_pdf_fixture.h.
+    writeFileSync(join(views, "output.html"), `<!doctype html><style>
+        @media screen { html{background:#98231e} body{height:2000px} section{display:none} }
+        @media print { section + section{break-before:page} }
+      </style>
+      <section><a href="views://fixture/first-sheet">First sheet</a></section>
+      <section><a href="views://fixture/second-sheet">Second sheet</a></section>`);
     writeFileSync(join(views, "child.html"), `<!DOCTYPE html><script>
         fetch("/__electrobun_resource/sample")
           .then(r => parent.postMessage(r.ok, "*"))
@@ -96,6 +102,7 @@ if (process.platform !== "win32") {
     assert.match(output, /PASS: delayed real CEF creation preserves queued geometry, masks, and logical sibling order/);
     assert.match(output, /PASS: real OSR creation and resize preserve the owner region and non-client frame/);
     assert.match(output, /PASS: covered CEF viewport PNG, same-URL tickets and cancellation/);
+    assert.match(output, /PASS: CEF two-page PDF, page settings and cancellation/);
     assert.match(output, /CefShutdown complete/);
     assert.doesNotMatch(output, /Timed out waiting/);
     assert.doesNotMatch(output, /Failed to load .*\.pak|Failed to parse extension manifest|Unable to load bitmap/);

@@ -10244,8 +10244,6 @@ static uint32_t startViewOutput(uint32_t id, uint64_t document, uint32_t kind,
     const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
     return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef, int width, int height) -> uint32_t {
         if (view) return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done, document);
-        if (!token || !done) return 5;
-        if (kind != CefWebviewOutput::capabilities || settings) return 1;
         return cef->client->output.start(cef->browser, kind, settings, token, done, document,
                                          width, height);
     });
