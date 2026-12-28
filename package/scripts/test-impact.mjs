@@ -88,6 +88,7 @@ const windowsLauncher = src + "launcher/windows_process_identity.integration.tes
 const updaterBindings = "package/scripts/test-updater-bindings.mjs";
 const wgpuTemplates = "package/scripts/test-wgpu-templates.mjs";
 const wgpuTemplateTest = "package/scripts/test-wgpu-templates.test.mjs";
+const odinTemplates = "package/scripts/test-odin-templates.mjs";
 // These inputs are copied into scratch projects. In particular, a main.zig
 // in an unrelated template must not select the native SDK tests.
 const wgpuInputs = [
@@ -333,6 +334,8 @@ for (const [language, ext, fullscreen] of [
 // import edge. Only connect them in revisions containing the actual runner.
 featureEdges.push(
 	...wgpuInputs.map(input => [input, wgpuTemplates]),
+	[src + "sdks/odin/electrobun.odin", odinTemplates],
+	["package/scripts/odin-template-sdk.test.mjs", odinTemplates],
 	// The producer imports the native harness's flags and links the same
 	// Core and adapter sources. Native execution stays on Windows ARM.
 	[src + "core/main.zig", syncRunner],
@@ -551,6 +554,7 @@ const taskConsumers = new Map([
 	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
 	["package/scripts/run-bun-test.js", bunHarness],
 	[vmRunner, ["test:vm"]],
+	[odinTemplates, ["test:odin-templates", "test:vm"]],
 	[updaterBindings, ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
@@ -778,6 +782,9 @@ function reverseGraph(files, inputPaths, includes) {
 		}
 		if (files.has(wgpuTemplates) && /^package\/src\/sdks\/go\/[^/]+\.go$/.test(file) &&
 			!file.endsWith("_test.go")) edge(file, wgpuTemplates);
+		if (files.has(odinTemplates) && /^(?:kitchen|templates\/odin-[^/]+)\/src\/odin\/.+\.odin$/.test(file)) {
+			edge(file, odinTemplates);
+		}
 		// Request the wake/idle diagnostic only in a revision containing
 		// that fixture. It exercises the contract with a synthetic guest.
 		if (file === sceneSource && body.includes("THUNDER_SCENE_WAIT")) {

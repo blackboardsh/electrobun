@@ -23,6 +23,21 @@ function trackedFiles(...paths) {
 		[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
 }
 
+test("Odin release checks follow the template collection, Kitchen and staged SDK", () => {
+	const runner = "package/scripts/test-odin-templates.mjs";
+	const helper = "package/scripts/odin-template-sdk.mjs";
+	const inputs = [helper, "package/scripts/odin-template-sdk.test.mjs", src + "sdks/odin/electrobun.odin",
+		"kitchen/src/odin/main.odin", "templates/odin-example/src/odin/motion_test.odin"];
+	const tree = { revision: "current", files: new Map(inputs.map(file => [file, ""])) };
+	tree.files.set(runner, 'import { odinTemplateSdk } from "./odin-template-sdk.mjs";');
+	for (const input of inputs) {
+		const report = analyze(tree, tree, [input]);
+		for (const suite of ["test:odin-templates", "test:vm"]) {
+			assert.deepEqual(targets(report, suite), ["linux", "macos", "win"], input);
+		}
+	}
+});
+
 test("Kitchen callback tasks follow their own fixtures, compiler pins and lockfile on both trees", () => {
 	const languages = {
 		rust: ["kitchen/src/rust/window_size_observation.rs", "kitchen/src/rust/fullscreen_observation.rs",
