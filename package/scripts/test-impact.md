@@ -98,6 +98,19 @@ steps. They do not imply that a job already runs in release CI.
   without building native binaries. Preflight runs this subset before a
   release. Each primary VM covers it within the regular `test:unit` command.
   The recommendation reads the list from each revision of the Hutch config.
+- `test:unit` expands the package's configured Bun test paths. Directory
+  arguments exclude Node fixtures. Named files and the explicit Node commands
+  chained to the unit task are tracked separately. A primary `test:vm` job
+  gets a recommendation when its runner invokes the task and the change
+  reaches a registered fixture directly or through imports. Secondary jobs
+  run a different schedule. The planner checks their explicit test commands
+  separately. A matching basename is insufficient evidence of execution.
+- `test:managed-services` follows its own configured Bun command, including
+  its SDK consumer test. Changing a focused entry point can affect that
+  consumer through the package export map even without a direct relative
+  import. Inspect the recorded revision and dependency chain before relying
+  on a match. Dynamic registrations and unfamiliar platform guards still
+  require full validation.
 - `linux/spark-bindings` includes the template catalog, 3D, tab and scene
   tests and the public SDK inventory. The isolated inventory step reads
   Zig Core and the Bun runtime exports. The Zig subset also runs during

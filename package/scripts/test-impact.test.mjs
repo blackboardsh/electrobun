@@ -3249,6 +3249,153 @@ test("Spark inventory tracks SDK reads before and after the Core preflight was s
 	assert.deepEqual(targets(report, "spark-bindings"), ["linux"]);
 });
 
+test("Bun unit roots select the primary VM for the overlay regression and imported Vite aliases", () => {
+	const config = "package/hutch.config.ts";
+	const vm = "package/scripts/test-vm.ts";
+	const overlay = src + "shared/windows-window-shell.test.ts";
+	const vite = src + "config/electrobun-vite.ts";
+	const aliases = src + "shared/electrobun-vite.test.ts";
+	const socket = src + "browser/hostSocketLimits.test.ts";
+	const ffi = src + "sdks/main/proc/ffiCString.test.ts";
+	const all = ["linux", "macos", "win"];
+	const tree = trackedFiles(config, vm, overlay, aliases, vite, socket, ffi);
+	const old = { revision: "removed", files: new Map(tree.files).set(config,
+		tree.files.get(config).replace("src/shared src/browser/hostSocketLimits.test.ts", "src/shared/warren")) };
+	for (const [input, chain] of [[overlay, [overlay]], [vite, [vite, aliases]], [socket, [socket]]]) {
+		for (const [base, head] of [[old, tree], [tree, old]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "test:vm"), all, input);
+			const hit = result.recommendations.find(r => r.suite === "test:vm");
+			assert.deepEqual(hit.chain, chain);
+			assert.equal(hit.revision, tree.revision);
+			assert.deepEqual(targets(result, "architecture-checks"), []);
+			assert.equal(result.requiredCoverage, "full");
+		}
+		assert.deepEqual(targets(analyze(old, old, [input]), "test:vm"), []);
+	}
+	assert.deepEqual(targets(analyze(tree, tree, [ffi]), "architecture-checks"), all);
+	const noSecondary = { revision: "primary-only", files: new Map(tree.files).set(vm,
+		tree.files.get(vm).replace("scripts/run-bun-test.js", "scripts/other.js")) };
+	assert.deepEqual(targets(analyze(noSecondary, noSecondary, [ffi]), "architecture-checks"), []);
+	const off = { revision: "off", files: new Map(tree.files).set(vm,
+		tree.files.get(vm).replace('args: ["test:unit"]', 'args: ["test:unit-native"] // args: ["test:unit"]')) };
+	for (const file of [overlay, aliases, socket]) {
+		const report = analyze(off, off, [file]);
+		assert.deepEqual(targets(report, "test:unit"), all);
+		assert.deepEqual(targets(report, "test:vm"), []);
+	}
+});
+
+test("unit selection follows directory expansion and explicit Node commands without crediting filename guesses", () => {
+	const config = "package/hutch.config.ts";
+	const node = src + "shared/spell-check.test.js";
+	const webkit = "package/scripts/webkit-bridge-auth.test.mjs";
+	const msvc = "package/scripts/windows-msvc-environment.test.mjs";
+	const tree = trackedFiles(config, "package/scripts/test-vm.ts", node, webkit, msvc);
+	const all = ["linux", "macos", "win"];
+	const nested = src + "shared/nested/example.spec.ts";
+	const other = src + "shared-extra/example.test.ts";
+	const unlisted = src + "shared/unlisted.test.mjs";
+	const source = src + "native/linux/nativeWrapper.cpp";
+	const sourceReader = src + "shared/reader.test.ts";
+	const utility = src + "shared/helper.ts";
+	const leaf = src + "shared/leaf.ts";
+	tree.files.set(sourceReader, 'read("nativeWrapper.cpp")');
+	tree.files.set(nested, 'import { test } from "bun:test"; import "../helper"');
+	tree.files.set(utility, 'import "./leaf"');
+	tree.files.set(leaf, "");
+	tree.files.set(other, "");
+	tree.files.set(unlisted, "import { test } from 'node:test'");
+	tree.files.set(source, "");
+	for (const file of [other, unlisted]) {
+		const report = analyze(tree, tree, [file]);
+		assert.deepEqual(targets(report, "test:unit"), []);
+		assert.deepEqual(targets(report, "test:vm"), []);
+	}
+	assert.deepEqual(targets(analyze(tree, tree, [nested]), "test:vm"), all);
+	const viaHelper = analyze(tree, tree, [leaf]);
+	assert.deepEqual(viaHelper.recommendations.find(r => r.suite === "test:vm").chain, [leaf, utility, nested]);
+	const viaName = analyze(tree, tree, [source]);
+	assert.ok(viaName.testFiles.includes(sourceReader));
+	assert.deepEqual(targets(viaName, "test:vm"), ["linux"]);
+	const withoutTail = { revision: "bun-only", files: new Map(tree.files).set(config,
+		tree.files.get(config).replace(" && ${nativeUnitFixtureCommands}", "")) };
+	for (const file of [node, webkit, msvc]) {
+		assert.deepEqual(targets(analyze(tree, tree, [file]), "test:vm"), all, file);
+		assert.deepEqual(targets(analyze(withoutTail, withoutTail, [file]), "test:vm"), [], file);
+	}
+});
+
+test("whole-file platform guards constrain unit VMs while portable assertions still run everywhere", () => {
+	const cases = [
+		["shared/linux-global-shortcuts.test.ts", ["linux"]],
+		["shared/windows-power.test.ts", ["win"]],
+		["sdks/main/core/UtilsLinuxPaths.test.ts", ["linux"]],
+		["sdks/main/__tests__/ffi-contract.test.ts", ["linux", "macos"]],
+		["sdks/main/__tests__/native-text-bitmap.test.ts", ["macos"]],
+		["shared/linux-native-file-dialog.test.ts", ["linux", "macos", "win"]],
+		["config/stage-sidecars.test.ts", ["linux", "macos", "win"]],
+	];
+	const tree = trackedFiles("package/hutch.config.ts", "package/scripts/test-vm.ts", ...cases.map(([f]) => src + f));
+	for (const [file, hosts] of cases) {
+		const report = analyze(tree, tree, [src + file]);
+		for (const suite of ["test:unit", "test:vm"]) assert.deepEqual(targets(report, suite), hosts, file);
+	}
+});
+
+test("managed checks follow their own chained Bun command independently from the full VM and updater lists", () => {
+	const config = "package/hutch.config.ts";
+	const core = src + "sdks/main/core/";
+	const pairs = [
+		[src + "shared/naming.ts", src + "shared/naming.test.ts"],
+		[core + "InstallationConfig.ts", core + "InstallationConfig.test.ts"],
+		[core + "InsightsConfig.ts", core + "InsightsConfig.test.ts"],
+		[core + "UpdaterClient.ts", core + "UpdaterFacade.test.ts"],
+	];
+	const exportsTest = src + "shared/devkit-sdk-exports.test.ts";
+	const updaterOnly = core + "UtilsInstalledRoot.test.ts";
+	const all = ["linux", "macos", "win"];
+	const tree = trackedFiles(config, "package/scripts/test-vm.ts", ...pairs.flat(), exportsTest, updaterOnly);
+	const removed = { revision: "removed", files: new Map(tree.files).set(config,
+		tree.files.get(config).replace(/("test:managed-services":\s*"[^"]*?)node scripts\/run-bun-test\.js/, "$1echo")) };
+	for (const input of [...pairs.flat(), exportsTest]) {
+		assert.deepEqual(targets(analyze(removed, removed, [input]), "test:managed-services"), [], input);
+		for (const [base, head] of [[removed, tree], [tree, removed]]) {
+			const report = analyze(base, head, [input]);
+			assert.deepEqual(targets(report, "test:managed-services"), all, input);
+			const hit = report.recommendations.find(r => r.suite === "test:managed-services");
+			assert.equal(hit.revision, tree.revision);
+			assert.deepEqual(hit.chain, pairs.find(([source]) => source === input) ?? [input]);
+			assert.equal(report.requiredCoverage, "full");
+		}
+	}
+	const report = analyze(tree, tree, [updaterOnly]);
+	assert.deepEqual(targets(report, "test:vm"), all);
+	assert.deepEqual(targets(report, "test:managed-services"), []);
+});
+
+test("managed devkit exports resolve focused entries against the manifest of each revision", () => {
+	const manifest = "package/package.json";
+	const fixture = src + "shared/devkit-sdk-exports.test.ts";
+	const tray = src + "sdks/main/entries/tray.ts";
+	const other = src + "sdks/main/entries/insights.ts";
+	const tree = trackedFiles("package/hutch.config.ts", "package/scripts/test-vm.ts", manifest, fixture, tray, other);
+	const metadata = JSON.parse(tree.files.get(manifest));
+	metadata.exports["./main/tray"] = metadata.exports["./main/insights"];
+	const moved = { revision: "moved", files: new Map(tree.files).set(manifest, JSON.stringify(metadata)) };
+	for (const [current, active, unused] of [[tree, tray, other], [moved, other, tray]]) {
+		assert.deepEqual(targets(analyze(current, current, [unused]), "test:managed-services"), []);
+		for (const input of [manifest, active]) {
+			const report = analyze(current, current, [input]);
+			assert.deepEqual(report.recommendations.find(r => r.suite === "test:managed-services").chain, [input, fixture]);
+			if (input === manifest) {
+				assert.deepEqual(report.recommendations.find(r => r.suite === "test:vm").chain, [manifest, fixture]);
+				assert.ok(report.fallback.some(reason => reason.includes(manifest)));
+			}
+		}
+	}
+});
+
 test("the shared WebView mock reaches every subprocess and the live desktop preflight", () => {
 	const root = src + "sdks/main/";
 	const shared = root + "__tests__/webviewLifecycle.fixture.ts";

@@ -10,8 +10,11 @@ const platforms = ["linux", "macos", "win"];
 const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|py|sh)$/;
 // Load only known shared fixtures, without exempting them from policy fallback.
 const resourceRoutes = src + "sdks/zig/resource-routes.txt";
+const packageManifest = "package/package.json";
 const dataFixtures = new Set([src + "sdks/zig/sidecar-protocol-v1.json", src + "config/fixtures/sidecars.json", resourceRoutes]);
 const fixture = /(?:[._]test\.|\/test[-.])/;
+const unitFixture = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const unitTask = /^\s*["']test:unit["']\s*:\s*([`"'])([^\r\n]+?)\1/m;
 const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|global_shortcuts|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
 const abi = /^(?:core\/(?:main|api|sidecar_abi|webview_lifecycle|file_drag|operation_wake)\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
 
@@ -322,7 +325,7 @@ const featureEdges = [];
 // Synthetic projects compile the SDK sources through Hutch. They have no
 // package.json import graph pointing back at the runtime or staged devkit.
 for (const runner of packagedSidecars.keys()) {
-	for (const input of ["package/hutch.config.ts", "package/package.json", "package/build.ts",
+	for (const input of ["package/hutch.config.ts", packageManifest, "package/build.ts",
 		".github/actions/install-hutch/action.yml", "scripts/ci-desktop-shell.mjs", sdkArchitecture,
 		...["launcher/main.zig", "core/sidecar_abi.zig", "core/sidecar_fixture.zig",
 			"sdks/main/core/Sidecar.ts", "sdks/hop/starter/icon.png", "sdks/hop/starter/icon.ico",
@@ -711,7 +714,7 @@ function snapshot(cwd, commit) {
 		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/") ||
 			file.startsWith(uiData)) inputPaths.add(file);
 		return { file, mode, oid };
-	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
+	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
 		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction ||
 		file === namespaceAction || file === managedAction || file === warmWorkflow) && mode.startsWith("100"));
@@ -1016,6 +1019,21 @@ function fuelTemplates(body) {
 	return null;
 }
 
+// Only narrow a whole file for a single guarded top-level declaration. A
+// platform name in a filename or one conditional case in a mixed suite is
+// insufficient (many Windows source contracts run on all three hosts).
+function unitHosts(body) {
+	const declarations = body.match(/^(?:(?:it|test|describe)(?:\.\w+)?|\(.+ \? describe : describe\.skip\))\(.*/gm) ?? [];
+	if (declarations.length !== 1) return platforms;
+	const [line] = declarations;
+	const only = /^(?:it|test|describe)\.skipIf\(process\.platform !== "(linux|darwin|win32)"\)/.exec(line)?.[1];
+	if (only) return [{ linux: "linux", darwin: "macos", win32: "win" }[only]];
+	if (/^(?:it|test|describe)\.skipIf\(!hasXvfb\)/.test(line) && /const hasXvfb = process\.platform === "linux" &&/.test(body)) return ["linux"];
+	if (line.startsWith("(isUnix ? describe : describe.skip)") &&
+		/const isUnix =\s*process\.platform === "darwin" \|\| process\.platform === "linux";/.test(body)) return ["linux", "macos"];
+	return platforms;
+}
+
 // A Node fixture can be checked in before its task, or outlive the command
 // that ran it. Resolve these registrations independently in each Git tree.
 function scriptContracts(files, consumers) {
@@ -1073,6 +1091,7 @@ function scriptContracts(files, consumers) {
 	const config = files.get("package/hutch.config.ts") ?? "";
 	const checks = files.get(checkRelease) ?? "";
 	const vm = files.get(vmRunner) ?? "";
+	const commandFor = name => config.match(new RegExp('^\\s*"' + name + '":\\s*"([^"]+)"', "m"))?.[1] ?? "";
 	const release = checks.match(/const releaseCheckTasks\s*=\s*\[([\s\S]*?)\]\s*as const/)?.[1] ?? "";
 	const runsRelease = /\[\s*"scripts\/check-release\.ts"\s*,\s*"release-vm"\s*\]/.test(vm);
 	function task(file, name) {
@@ -1091,9 +1110,43 @@ function scriptContracts(files, consumers) {
 		["test:version-bump", ["scripts/version-config.test.mjs", "scripts/release-publication-contract.test.mjs", "scripts/verify-release-toolchain.test.mjs"]],
 		["test:updater-unit", ["scripts/test-wgpu-templates.test.mjs"]],
 	]) {
-		const command = config.match(new RegExp('^\\s*"' + name + '":\\s*"([^"]+)"', "m"))?.[1] ?? "";
-		const tests = nodeTests(command.split("&&").join("\n"));
+		const tests = nodeTests(commandFor(name).replaceAll("&&", "\n"));
 		for (const file of paths) if (tests.has(file)) task(path.join("package", file), name);
+	}
+	// Mirror run-bun-test.js and resolveTestArgs in run-cottontail-test.js.
+	// Directory expansion excludes node:test. Explicit paths pass through.
+	function bunFiles(command, visit) {
+		const roots = command.split("&&")
+			.flatMap(step => step.trim().match(/^node scripts\/run-bun-test\.js\s+(.+)$/)?.[1].split(/\s+/) ?? [])
+			.filter(root => /^[\w./-]+$/.test(root)).map(root => path.join("package", root).replace(/\/$/, ""));
+		if (!roots.length) return;
+		for (const [file, body] of files) {
+			if (!unitFixture.test(file) || !roots.some(root => root === file ||
+				(file.startsWith(root + "/") && !/\bfrom\s+["']node:test["']/.test(body)))) continue;
+			visit(file, file === textBitmap ? ["macos"] : unitHosts(body));
+		}
+	}
+	const unit = config.match(unitTask)?.[2] ?? "";
+	const activeVm = vm.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
+	const runsUnit = /\bcommand:\s*hutchBinary,\s*args:\s*\[\s*["']test:unit["']\s*\]/.test(activeVm);
+	function unitFile(file, hosts = platforms) {
+		register(file, "test:unit", hosts);
+		if (runsUnit) register(file, "test:vm", hosts);
+	}
+	bunFiles(unit, unitFile);
+	bunFiles(commandFor("test:managed-services"), (file, hosts) => register(file, "test:managed-services", hosts));
+	// Some Node fixtures excluded by directory expansion are explicitly
+	// invoked by the chained native tasks, before any platform-specific code.
+	if (/&&\s*\$\{nativeUnitFixtureCommands\}/.test(unit)) {
+		const tail = config.match(/const nativeUnitFixtureCommands\s*=\s*\[([\s\S]*?)\]\.map\(\(task\) => `hutch \$\{task\}`\)\.join\(" && "\)/)?.[1] ?? "";
+		for (const [, name] of tail.matchAll(/"(test:[\w-]+)"/g)) {
+			for (const file of nodeTests(commandFor(name).replaceAll("&&", "\n"))) unitFile(path.join("package", file));
+		}
+	}
+	// Secondary jobs run selected files explicitly, never the full unit task.
+	const architecture = activeVm.match(/function createArchitectureTestCommands\b[\s\S]*?^\}$/m)?.[0] ?? "";
+	for (const [, file] of architecture.matchAll(/args:\s*\["scripts\/run-bun-test\.js",\s*"(src\/[\w./-]+)"\]/g)) {
+		register("package/" + file, "architecture-checks");
 	}
 	// The push preflight exercises a headless subset. The VM executes it
 	// through the complete unit suite, never as a second preflight task.
@@ -1102,13 +1155,8 @@ function scriptContracts(files, consumers) {
 		for (const file of ["package/hutch.config.ts", "package/scripts/run-bun-test.js", checkRelease]) {
 			register(file, "test:desktop-contracts");
 		}
-		const roots = config.match(/"test:unit":\s*`node scripts\/run-bun-test\.js ([^&`]+)/)?.[1]?.trim().split(/\s+/) ?? [];
 		for (const [, file] of desktopFiles.matchAll(/"(src\/[\w./-]+\.test\.ts)"/g)) {
 			register("package/" + file, "test:desktop-contracts");
-			if (roots.some(root => file === root || file.startsWith(root + "/"))) {
-				register("package/" + file, "test:unit");
-				if (/args:\s*\["test:unit"\]/.test(vm)) register("package/" + file, "test:vm");
-			}
 		}
 	}
 	const kitchen = files.get("kitchen/hutch.config.ts") ?? "";
@@ -1307,6 +1355,23 @@ function reverseGraph(files, inputPaths, includes) {
 				return candidate;
 			}
 		}
+		// The managed export fixture bundles a temporary consumer. Resolve
+		// only the public specifiers used by the fixture, through this tree's
+		// export map, back to the sources it stages under dist/api.
+		if (file === src + "shared/devkit-sdk-exports.test.ts" && files.has(packageManifest) &&
+			body.includes('join(packageRoot, "package.json")') && body.includes("manifest.exports")) {
+			local("../../package.json");
+			let exports;
+			try { exports = JSON.parse(files.get(packageManifest))?.exports; } catch {
+				// The manifest itself still reaches this fixture and policy fallback.
+			}
+			for (const [, subpath = ""] of body.matchAll(/["']electrobun(\/[\w/-]+)?["']/g)) {
+				const target = exports?.["." + subpath];
+				if (typeof target === "string" && /^\.\/dist\/api\/sdks\/main\/[\w/-]+\.ts$/.test(target)) {
+					local(target.replace("./dist/api/", "../"));
+				}
+			}
+		}
 		// The portable compiler is installed by npm ci before the Linux kit.
 		if (file === browserHop + "compiler.js" && body.includes("assemblyscript/asc")) {
 			for (const input of browserPackages) edge(input, file);
@@ -1487,6 +1552,9 @@ function reverseGraph(files, inputPaths, includes) {
 				// Their explicit edges above avoid selecting unrelated projects.
 				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl|sh)\b/g)) {
 					if (skipBasenames.get(file)?.includes(name)) continue;
+					// Parse explicit VM test commands above. A filename alone does
+					// not establish which of the two release schedules executes it.
+					if (file === vmRunner && unitFixture.test(name)) continue;
 					for (const input of byName.get(name) ?? []) edge(input, file);
 				}
 			}
@@ -1556,6 +1624,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 	// repeated walks. Discard partial evidence if either tree exceeds a cap.
 	let remainingWork = 1_000_000;
 	for (const tree of singleGraph ? [head] : [base, head]) {
+		const hasUnitTask = unitTask.test(tree.files.get("package/hutch.config.ts") ?? "");
 		const studioHosts = platforms.filter(os => os === "macos" || tree.files.has(appBench + (os === "win" ? "windows" : os) + ".py"));
 		let graph;
 		try {
@@ -1602,7 +1671,10 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				function suggest(suite, targets = platforms, fixtureOnly = false, extra) {
 					// Primary and secondary jobs are distinct in release.yml. Keep
 					// every architecture and the existing ordered Kitchen categories.
-					if (suite === "test:vm") suggest("architecture-checks", targets, fixtureOnly, extra);
+					if (suite === "test:vm") record("architecture-checks", targets, fixtureOnly, extra);
+					record(suite, targets, fixtureOnly, extra);
+				}
+				function record(suite, targets, fixtureOnly, extra) {
 					if (fixtureOnly) fixtureMatch = true;
 					else classified = true;
 					for (const platform of targets) {
@@ -1656,7 +1728,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					probe("spark-native-build", ["macos"]);
 					continue;
 				}
-				if (file === textBitmap) {
+				if (file === textBitmap && !hasUnitTask) {
 					tests.add(file);
 					for (const suite of ["test:unit", "test:vm"]) probe(suite, ["macos"]);
 					continue;
@@ -1697,7 +1769,17 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					continue;
 				}
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
-				for (const [suite, targets] of graph.contracts.get(file) ?? []) probe(suite, targets);
+				const contracts = graph.contracts.get(file);
+				for (const [suite, targets] of contracts ?? []) {
+					const imported = input === file || graph.contractImports.get(parents.get(file))?.has(file);
+					if (suite === "test:managed-services" && !imported) continue;
+					if (suite === "test:vm" && contracts.has("test:unit")) {
+						// A basename in a source-reading fixture is only unit evidence.
+						// Follow real imports into primary VMs without inferring a
+						// secondary architecture run of the same file.
+						if (imported || file === textBitmap) record(suite, targets, true);
+					} else probe(suite, targets);
+				}
 				if (file === syncBuilder || (syncContracts.includes(file) && tree.files.has(syncBuilder))) {
 					probe("windows-core-fixtures", ["linux"]);
 				}
@@ -1776,7 +1858,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				// Local template validation and acceptance of a published archive
 				// are different commands. Include the former even for test-only edits.
 				if (file.startsWith("templates/")) probe("test:templates", platforms);
-				if (file.startsWith(src + "shared/") && file.endsWith(".test.ts")) probe("test:unit");
+				if (!hasUnitTask && file.startsWith(src + "shared/") && file.endsWith(".test.ts")) probe("test:unit");
 				if (winDllTasks.has(file)) probe(winDllTasks.get(file), ["win"]);
 				if (file === macLaunch && graph.consumers.get(releaseWorkflow)?.has(file)) probe("macos-launch-events", ["macos"]);
 				if (file === macResources) probe("macos-cef-resources", ["macos"]);
@@ -1819,11 +1901,15 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					suggest("core-sidecars");
 					suggest("sdk-architecture");
 				}
-				if ((fixture.test(file) && !desktopWorkflows.has(file)) || linuxHarness.test(file) || cefFixtures.has(file)) {
+				const unitTest = hasUnitTask && unitFixture.test(file);
+				if (unitTest || (fixture.test(file) && !desktopWorkflows.has(file)) || linuxHarness.test(file) || cefFixtures.has(file)) {
 					if (tree.files.has(file)) tests.add(file);
 					// A source-read test can run on another OS without requiring
 					// that OS's entire VM. Never treat it as a production import.
-					if (file !== input && /\.[mc]?[jt]sx?$/.test(file)) {
+					// A filename in a cross-platform inventory does not widen a
+					// skipped fixture's own platform guard.
+					const guardedUnit = contracts?.get("test:unit")?.length < platforms.length;
+					if ((file !== input || guardedUnit) && /\.[mc]?[jt]sx?$/.test(file)) {
 						// Follow explicit aggregate test commands, never production code.
 						for (const next of consumers ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === sparkComponentTests || next === macRunner ||
@@ -1860,7 +1946,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					suggest("sdk-architecture");
 					suggest("test:updater-unit");
 				}
-				if (relative.startsWith("config/")) suggest("test:unit");
+				if (!unitTest && relative.startsWith("config/")) suggest("test:unit");
 				if (/^(?:launcher|extractor)\//.test(relative)) {
 					suggest("test:updater-lifecycle");
 					suggest("test:vm");
@@ -1883,7 +1969,12 @@ function analyzeTrees(base, head, changed, singleGraph) {
 						"test:native-symbol-contract", "spark-kitchen", "desktop-smoke"]) suggest(suite);
 				}
 				if (/^(sdks\/|browser\/|preload\/)/.test(relative)) {
-					for (const suite of ["test:unit", "test:vm", "desktop-smoke", "test:native-symbol-contract"]) suggest(suite);
+					if (!unitTest) {
+						suggest("test:unit");
+						suggest("test:vm");
+					}
+					suggest("desktop-smoke");
+					suggest("test:native-symbol-contract");
 				}
 				if (/^(sdks\/(hop|zig)\/|ui-core\/|hop\/|browser\/(gpu-ui|hop)\/)/.test(relative)) {
 					for (const suite of ["spark-kitchen", "spark-cross-bundle", "ui-core", "desktop-smoke", "test:vm"]) suggest(suite);
