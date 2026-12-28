@@ -34,6 +34,20 @@ def check(condition, message):
 
 
 def release(kit, version, arch):
+    if os.environ.get("EB_PRIVATE_TRIAL") == "yes":
+        check(version == "2.0.9-beta.62" and kit.name in ["baseline", "candidate"], "Private kit label")
+        manifest_path = kit / "native-devkit.json"
+        manifest = json_at(manifest_path)
+        check(manifest["target"] == {"os": "linux", "arch": arch} and
+              manifest["product"] == {"name": "electrobun", "version": version}, "Unexpected .62 kit")
+        runtime = manifest["layout"]["runtime"]
+        sdk = kit / "api/sdks/main/proc"
+        archive, = (kit.parent / "archive").glob("electrobun-core-linux-*.tar.gz")
+        return dict(version=version, role=kit.name, privateTrial=True,
+                    sourceRun=52228777483, sourceReleaseSha="2f4a96395af59a530a86f173bc5895f80b59bbb6",
+                    baseArchiveSha256=digest(archive), manifestSha256=digest(manifest_path),
+                    sdkSha256={p.name: digest(p) for p in [sdk / "native.ts", sdk / "hostMessageWake.ts"] if p.exists()},
+                    nativeSha256={name: digest(kit / runtime[key]) for key, name in BINARIES.items()})
     # stage() has already verified and extracted the exact public archive.
     # Recheck its retained receipt instead of trusting a directory name.
     index_path = kit.parent / "electrobun-artifacts.json"
