@@ -121,6 +121,20 @@ on the fonts installed on the system.
 
 ## Motion
 
+Native GPU UI views follow the system’s reduced motion preference on macOS,
+Windows and Linux. Turning it on finishes active CSS transitions on the next
+update and skips new transitions. Explicit keyframe animations and springs
+remain under app control. Use a media query for decorative animations.
+
+```css
+@media (prefers-reduced-motion: no-preference) {
+  .loading { animation: spin 1s linear infinite; }
+}
+```
+
+Setting an animation to `paused` holds its current position without keeping
+the view awake. Resuming continues from that position.
+
 | Feature | Support |
 | --- | --- |
 | `transition` (property, duration, delay, timing) — interruptible, reversals shorten like browsers | ✓ |

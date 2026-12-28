@@ -37,18 +37,28 @@ static void checkInputReplacement(HMODULE module, void* view, HWND child) {
     using Frame = void(*)(void*, double);
     using Set = void(*)(void*, void*, Pointer, Key, Text, Frame);
     using After = bool(*)(void*, uint32_t);
+    using Motion = void(*)(void*, void*, void(*)(void*, bool));
     auto run = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
     struct Probe {
         void* view;
         HWND child;
         Set set;
         After after;
+        Motion motion;
+        unsigned samples = 0;
+        bool reduced = false, initial = false, replaced = false;
+        bool stale = false;
         std::string text;
         unsigned marked = 0;
         bool isolated = false;
         bool held = false, released = false, arm = false, armed = false;
         std::atomic<bool> woke{false};
 
+        static void changed(void* ctx, bool value) {
+            auto& p = *static_cast<Probe*>(ctx);
+            ++p.samples;
+            p.reduced = value;
+        }
         static void insert(void* ctx, uint32_t kind, const char* text, uint32_t) {
             auto& p = *static_cast<Probe*>(ctx);
             if (kind) ++p.marked;
@@ -64,10 +74,20 @@ static void checkInputReplacement(HMODULE module, void* view, HWND child) {
     };
     // Keep callback storage alive even if a timeout unwinds the worker.
     static Probe probe{view, child, symbol<Set>(module, "wgpuViewSetUIHandlers"),
-                       symbol<After>(module, "wgpuViewRequestFrameAfter")};
+                       symbol<After>(module, "wgpuViewRequestFrameAfter"),
+                       symbol<Motion>(module, "wgpuViewSetUIMotionHandler")};
     probe.set(view, &probe, nullptr, nullptr, Probe::insert, nullptr);
     run([](void* ctx) {
         auto& p = *static_cast<Probe*>(ctx);
+        // Never write the runner's settings. The real broadcast should
+        // deduplicate an unchanged value, even on a hidden WGPU child.
+        BOOL animate = FALSE;
+        const bool known = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+        const auto broadcast = GetAncestor(p.child, GA_ROOT);
+        p.motion(p.view, &p, Probe::changed);
+        p.motion(p.view, &p.stale, [](void*, bool) { probe.stale = true; });
+        SendMessageW(broadcast, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0);
+        p.initial = known && broadcast && p.samples == 1 && p.reduced == !animate;
         SendMessageW(p.child, WM_CHAR, L'A', 0);
         SendMessageW(p.child, WM_IME_STARTCOMPOSITION, 0, 0);
         SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
@@ -77,6 +97,9 @@ static void checkInputReplacement(HMODULE module, void* view, HWND child) {
         // low surrogate cannot complete the previous UI's character.
         p.set(p.view, nullptr, nullptr, nullptr, nullptr, nullptr);
         p.set(p.view, &p, nullptr, nullptr, Probe::insert, Probe::draw);
+        p.motion(p.view, &p, Probe::changed);
+        SendMessageW(broadcast, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0);
+        p.replaced = p.samples == 2 && p.reduced == !animate;
         SendMessageW(p.child, WM_CHAR, 0xde00, 0);
         SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
         // A live resize can already arm the new UI's next frame before the
@@ -98,6 +121,7 @@ static void checkInputReplacement(HMODULE module, void* view, HWND child) {
     until([&] { return probe.woke.load(); }, "Reattaching input cancelled the replacement frame");
     probe.set(view, nullptr, nullptr, nullptr, nullptr, nullptr);
     run([](void*) {}, nullptr);
+    require(probe.initial && probe.replaced && !probe.stale, "Wrong motion preference or attachment");
     require(probe.held, "Could not seed mouse capture on the WGPU child");
     require(probe.released, "Replacement inherited mouse capture");
     require(probe.marked == 0, "Replacement inherited active IME composition");
