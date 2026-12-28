@@ -1,4 +1,4 @@
-name: Check publication inventory, Spark guests and actual SDK documentation
+name: Verify final workflow inventory, command graph and regression tests
 on:
   workflow_dispatch:
 permissions:
@@ -13,14 +13,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [namespace-profile-linux-x64, namespace-profile-linux-arm]
+        runner: [namespace-profile-linux-x64]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          ref: 0d354f4d95459b8c85359930da185cebafba34d5
+          ref: 1cc4b63dfd52ec0231647de3078403e9947931d9
       - uses: actions/setup-node@v6
         with:
           node-version: 24.22.1
@@ -47,13 +47,10 @@ jobs:
           hutch run install
           hutch typecheck
           hutch test:version-bump
-      - name: Compile published SDK examples
-        if: ${{ !cancelled() && runner.arch == 'X64' }}
-        working-directory: docs
+      - name: Run the configured VM plan and reporting contracts
+        working-directory: package
         run: |
-          hutch run install
-          hutch check:examples
-      - name: Build the documentation site
-        if: ${{ !cancelled() && runner.arch == 'X64' }}
-        working-directory: docs
-        run: hutch run build
+          hutch scripts/dev.test.ts
+          node --test scripts/dev-output.test.mjs scripts/perf/*.test.mjs scripts/perf/*/*.test.mjs
+          cd scripts/perf/app
+          python3 -B -m unittest test_metal test_studio test_linux windows_test
