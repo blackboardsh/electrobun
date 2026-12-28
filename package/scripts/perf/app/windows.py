@@ -11,7 +11,7 @@ import studio
 def parse(output, fixture, cpu, idle, input_ms, evidence):
     """Validate the private probe protocol before adding a sample to comparisons."""
     values, replies, renderer = {}, [], None
-    method = None
+    method = mount_method = None
     required = {"spawn_ms", "mount_ms", "mounted_view_ms"}
     if cpu:
         required.add("bitmap_submit_ms")
@@ -33,6 +33,8 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
             replies.append((int(sequence), number(duration), number(timestamp)))
         elif key == "ack_method" and method is None:
             method, = fields
+        elif key == "mount_method" and mount_method is None:
+            mount_method, = fields
         elif key == "renderer" and renderer is None:
             renderer, = fields
         elif key in required | {"bitmap_submit_ms", "d3d12_submit_ms"} and key not in values:
@@ -44,17 +46,24 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
         raise ValueError(f"Missing Windows measurements {required.difference(values)}")
     if renderer not in ("cpu", "d3d12", "mixed", "unknown") or (cpu and renderer != "cpu"):
         raise ValueError("Unexpected Windows renderer")
+    if mount_method != (None if cpu else "visible-hwnd-v1"):
+        raise ValueError("Unexpected Windows mount method")
     if max(values["spawn_ms"], values["mount_ms"]) > values["mounted_view_ms"]:
         raise ValueError("Windows view observed before launch markers")
     # Auto may fall back mid-run. Preserve actual observations without
     # comparing a changing set of metrics across kits, modes or samples.
-    markers = {}
-    for name, allowed in (("bitmap_submit_ms", ("cpu", "mixed")), ("d3d12_submit_ms", ("d3d12", "mixed"))):
+    markers, late = {}, []
+    for name, backend in (("bitmap_submit_ms", "cpu"), ("d3d12_submit_ms", "d3d12")):
+        observed = renderer in (backend, "mixed")
         if name in values:
-            if renderer not in allowed or values[name] > values["mounted_view_ms"]:
+            if not observed or values[name] > values["mounted_view_ms"]:
                 raise ValueError("Inconsistent Windows submission marker")
             if not cpu:
                 markers[name] = values.pop(name)
+        elif observed:
+            # The final pipe drain updates the renderer but cannot provide
+            # a submission timestamp for evidence first read after mount.
+            late.append(backend)
     if idle:
         if not values["idle_ms"] or not values["rss_bytes"]:
             raise ValueError("Invalid idle observation")
@@ -77,6 +86,8 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
         evidence["ackMethod"] = method
         evidence["ackSinceLaunchMs"] = [timestamp for _, _, timestamp in replies]
     evidence.update(renderer=renderer, startupMarkers=markers)
+    if not cpu:
+        evidence.update(mountMethod=mount_method, lateRenderers=late)
     return values
 
 
