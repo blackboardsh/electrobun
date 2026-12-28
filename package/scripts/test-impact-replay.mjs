@@ -39,6 +39,7 @@ const mappings = [
 	["build (", "spark-sidecars", /^Test packaged Spark sidecars on legacy macOS tags$/, ["macos"]],
 	["build (", "posix-sidecar-owner", /^Test POSIX sidecar ownership with the release devkit$/, ["linux", "macos"]],
 	["build (", "spark-sockets", /^Verify Spark socket delivery on Windows and macOS$/, ["macos", "win"]],
+	["build (", "spark-bindings", /^Check the Spark API inventory$/, ["linux"]],
 	["build (", "spark-sdk", /^Verify portable Spark SDK and projected Zig host$/, ["linux"]],
 	["build (", "spark-metal-presenters", /^Verify Spark bitmap and Metal presenter pixels$/, ["macos"]],
 	["build (", "wgpu-cube", /^Verify shared WebGPU resource ownership$/],

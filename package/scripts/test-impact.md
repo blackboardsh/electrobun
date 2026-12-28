@@ -92,7 +92,10 @@ steps. They do not imply that a job already runs in release CI.
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
 - `linux/spark-bindings` includes the template catalog, 3D, tab and scene
-  tests. Individual Remix tests recompile edits from the original main and
+  tests and the public SDK inventory. The isolated inventory step reads
+  Zig Core and the Bun runtime exports. The Zig subset also runs during
+  `dev:test` and release preflight without the browser compiler.
+  Individual Remix tests recompile edits from the original main and
   artwork modules. Tab Browser also supplies the Kitchen tabs fixture.
   The browser kit build includes compilation and archiving, so a failure
   of the enclosing step cannot identify a particular test.

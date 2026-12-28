@@ -2945,3 +2945,28 @@ test("the Windows Spark dispatch compiles the native Updates menu fixture and it
 	previous.files.set(driver, tree.files.get(driver).replace(fixture, "unrelated.cpp"));
 	assert.deepEqual(targets(analyze(previous, previous, [header]), "spark-host"), []);
 });
+
+test("Spark inventory tracks SDK reads before and after the Core preflight was split out", () => {
+	const core = src + "browser/hop/test-core-surface.mjs";
+	const surface = src + "browser/hop/test-surface.mjs";
+	const zig = src + "sdks/zig/electrobun.zig";
+	const runtime = ["sdks/main/index.ts", "sdks/main/core/Utils.ts", "browser/hop/package-lock.json",
+		"browser/hop/package.json"].map(file => src + file);
+	const current = trackedFiles(core, surface, "package/hutch.config.ts", "package/scripts/test-vm.ts", "package/scripts/check-release.ts");
+	for (const input of [zig, ...runtime]) current.files.set(input, "");
+	const old = { revision: "old", files: new Map(current.files) };
+	old.files.delete(core);
+	old.files.set(surface, "// Combined public surface inventory");
+	for (const tree of [old, current]) {
+		for (const input of [zig, ...runtime]) {
+			const report = analyze(tree, tree, [input]);
+			assert.deepEqual(targets(report, "spark-bindings"), ["linux"], input);
+			const chain = report.recommendations.find(r => r.suite === "spark-bindings").chain;
+			assert.deepEqual(chain, tree === current && input === zig ? [zig, core, surface] : [input, surface], input);
+			assert.deepEqual(targets(report, "dev:test"), tree === current && input === zig ? ["linux", "macos", "win"] : [], input);
+		}
+	}
+	const report = analyze(current, current, [core]);
+	assert.deepEqual(targets(report, "test:vm"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(report, "spark-bindings"), ["linux"]);
+});

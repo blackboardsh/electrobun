@@ -55,6 +55,10 @@ function matrix() {
 test("maps by job and step together and leaves infrastructure failures unmapped", () => {
 	assert.equal(groupFor("build (windows-11-arm, win32, arm64, win, win)", "Test secondary desktop architecture against release devkit"), "win/architecture-checks");
 	assert.equal(groupFor("build (ubuntu-24.04-arm, linux, arm64, linux, linux)", "Test secondary Linux architecture against release devkit"), "linux/architecture-checks");
+	const linuxBuild = "build (ubuntu-24.04, linux, x64, linux, linux)";
+	assert.equal(groupFor(linuxBuild, "Check the Spark API inventory"), "linux/spark-bindings");
+	assert.equal(groupFor(linuxBuild, "Build portable Spark browser kit"), null);
+	assert.equal(groupFor("build (macos-26, darwin, arm64, darwin, macos)", "Check the Spark API inventory"), null);
 	assert.equal(groupFor("ui-core / macos-arm64", "Test"), "macos/ui-core");
 	assert.equal(groupFor("warren / browser", "Test browser selection and interaction state"), "linux/test:warren:browser");
 	assert.equal(groupFor("desktop-smoke / smoke (macos-x64)", "Upload screenshots and logs"), null);

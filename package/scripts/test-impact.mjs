@@ -20,6 +20,8 @@ const abi = /^(?:core\/(?:main|api|sidecar_abi|webview_lifecycle|file_drag|opera
 const preload = src + "preload/.generated/compiled.ts";
 const installerTest = src + "extractor/normal-installer.integration.test.mjs";
 const deltaTest = src + "extractor/headless-installer.integration.test.mjs";
+const sparkSurface = src + "browser/hop/test-surface.mjs";
+const coreSurface = src + "browser/hop/test-core-surface.mjs";
 const sparkSidecars = src + "hop/native/test-sidecars.mjs";
 const sparkSidecarContract = src + "hop/native/test-sidecars.test.mjs";
 const sparkLinger = src + "hop/native/fixture/sidecar/linger.ts";
@@ -576,7 +578,7 @@ const externalEdges = [
 	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
 	[src + "core/file_drag.zig", src + "hop/native/file_drag.zig"],
 	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-bindings.mjs"],
-	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-surface.mjs"],
+	[src + "sdks/hop/file-drag.ts", sparkSurface],
 	[src + "hop/native/file_drag.zig", src + "browser/hop/test-bindings.mjs"],
 	[src + "hop/native/file_drag.zig", linuxSpark],
 	[src + "native/linux/tests/native_file_drag_test.cpp", src + "native/linux/tests/run_native_file_drag.sh"],
@@ -983,7 +985,7 @@ function scriptContracts(files, consumers) {
 	}
 	if (/"dev:test":\s*\["hutch",\s*"scripts\/check-release\.ts",\s*"dev"\]/.test(config)) {
 		const dev = checks.match(/function createDevTestCommands\b[\s\S]*?^\}$/m)?.[0] ?? "";
-		for (const file of ["scripts/dev.test.ts", "scripts/dev-output.test.mjs"]) {
+		for (const file of ["scripts/dev.test.ts", "scripts/dev-output.test.mjs", "src/browser/hop/test-core-surface.mjs"]) {
 			if (dev.includes('"' + file + '"')) task("package/" + file, "dev:test");
 		}
 	}
@@ -1023,6 +1025,15 @@ function reverseGraph(files, inputPaths, includes) {
 	const knownWrappers = wrapperEdges(files, edge);
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
+	// The surface checks read SDK text relative to import.meta.url. The Core
+	// inventory used to live in the combined browser check alone.
+	if (files.has(sparkSurface)) {
+		for (const file of ["main/index.ts", "main/core/Utils.ts"]) edge(src + "sdks/" + file, sparkSurface);
+		for (const file of ["package.json", "package-lock.json"]) edge(src + "browser/hop/" + file, sparkSurface);
+	}
+	if (files.has(coreSurface) || files.has(sparkSurface)) {
+		edge(src + "sdks/zig/electrobun.zig", files.has(coreSurface) ? coreSurface : sparkSurface);
+	}
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
 	// The component guest is checked in, but generated from the sibling
 	// AssemblyScript fixture. Track its path without parsing the Wasm blob.
@@ -1609,7 +1620,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				}
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner || file === sparkTemplates ||
 					(sceneTemplates.has(file) && file !== cursorBunny) ||
-					file === src + "browser/hop/test-surface.mjs") probe("spark-bindings", ["linux"]);
+					file === sparkSurface) probe("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", portableSidecars(tree.files) ? platforms : ["macos"]);
 				if (file === sparkSidecarContract) probe("spark-sidecars");
 				if (file === ownerProbe) {
@@ -1643,7 +1654,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 								(file === linuxCefLifecycle && next === linuxCefUnit) ||
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
 								(file === sparkSidecars && next === sparkSidecarContract) ||
-								(file === updaterLifecycle && next === updaterFixture) ||
+								(file === coreSurface && next === sparkSurface) ||								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === wgpuTemplates && (next === updaterBindings || next === wgpuTemplateTest)) ||
 								(file === sparkRays && next === sparkKitchen) ||
 								((file === sparkSockets || file === linuxRpc || file === sparkSidecarContract) && next === linuxSpark)) && !parents.has(next)) {
