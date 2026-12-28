@@ -145,7 +145,8 @@ export function verifyHelpers(root, paths, kitManifest, diagnostics, probes) {
   assert.deepEqual(readdirSync(paths.sidecars).sort(), contents.sort())
   if (sidecars.custom) {
     assert.equal(readFileSync(join(paths.sidecars, 'custom/description.txt'), 'utf8'), 'Bundled helper companion\n')
-    if (!mac) assert.equal(hash(join(paths.sidecars, sidecars.custom.executable)), hash(join(root, reader)))
+    assert.equal(hash(join(paths.sidecars, sidecars.custom.executable)), hash(join(root, reader)),
+      'Dev package changed the custom binary')
   }
   return { expected, sidecars }
 }
