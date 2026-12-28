@@ -133,6 +133,7 @@ try {
       env.DYLD_INSERT_LIBRARIES = dylib
     }
     const executable = webOnly ? join(bin, 'hop-ui' + suffix) : runner
+    console.log('Spark Kitchen starting', fixture)
     const { stderr } = await promisify(execFile)(executable, ['--kitchen-test'], {
       cwd: bin, env,
       timeout: 45000, killSignal: 'SIGKILL',
