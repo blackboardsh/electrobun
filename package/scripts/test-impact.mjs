@@ -245,6 +245,7 @@ const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
 const linuxKitchenCef = "kitchen/src/tests/macos-cef.test.ts";
 const vmRunner = "package/scripts/test-vm.ts";
 const checkRelease = "package/scripts/check-release.ts";
+const coreHostTransport = "package/scripts/core-host-transport.test.mjs";
 const macFocus = "package/scripts/test-macos-webview-focus.mjs";
 const macLaunch = "package/scripts/test-macos-launch-events.sh";
 const macResources = "package/scripts/test-macos-webview-resources.sh";
@@ -1147,8 +1148,10 @@ function scriptContracts(files, consumers) {
 	const checks = files.get(checkRelease) ?? "";
 	const vm = files.get(vmRunner) ?? "";
 	const commandFor = name => config.match(new RegExp('^\\s*"' + name + '":\\s*"([^"]+)"', "m"))?.[1] ?? "";
-	const release = checks.match(/const releaseCheckTasks\s*=\s*\[([\s\S]*?)\]\s*as const/)?.[1] ?? "";
-	const runsRelease = /\[\s*"scripts\/check-release\.ts"\s*,\s*"release-vm"\s*\]/.test(vm);
+	const activeVm = vm.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
+	const release = checks.match(/const releaseCheckTasks\s*=\s*\[([\s\S]*?)\]\s*as const/)?.[1]
+		.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "") ?? "";
+	const runsRelease = /\[\s*"scripts\/check-release\.ts"\s*,\s*"release-vm"\s*\]/.test(activeVm);
 	function task(file, name) {
 		register(file, name);
 		if (name === "test:updater-unit" ? /args:\s*\["test:updater-unit"\]/.test(vm) :
@@ -1161,6 +1164,7 @@ function scriptContracts(files, consumers) {
 		}
 	}
 	for (const [name, paths] of [
+		["test:core-host-transport", [path.relative("package", coreHostTransport)]],
 		["test:template-publisher", ["../scripts/publish-templates.test.mjs"]],
 		["test:version-bump", ["scripts/version-config.test.mjs", "scripts/release-publication-contract.test.mjs", "scripts/verify-release-toolchain.test.mjs"]],
 		["test:updater-unit", ["scripts/test-wgpu-templates.test.mjs"]],
@@ -1182,7 +1186,6 @@ function scriptContracts(files, consumers) {
 		}
 	}
 	const unit = config.match(unitTask)?.[2] ?? "";
-	const activeVm = vm.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
 	const runsUnit = /\bcommand:\s*hutchBinary,\s*args:\s*\[\s*["']test:unit["']\s*\]/.test(activeVm);
 	function unitFile(file, hosts = platforms) {
 		register(file, "test:unit", hosts);
@@ -1618,7 +1621,18 @@ function reverseGraph(files, inputPaths, includes) {
 					local(stem + "/index" + ext);
 				}
 			}
-			if (file === winWrapperTest) {
+			if (file === coreHostTransport) {
+				// The runner spawns these programs by path and builds a temporary
+				// library from Core. Other projects also contain a main.zig.
+				const code = body.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
+				for (const [, name] of code.matchAll(/\bjoin\(\s*packageRoot,\s*["']scripts["'],\s*["']fixtures["'],\s*["']([\w-]+\.ts)["']/g)) {
+					local("fixtures/" + name);
+				}
+				if (/\bjoin\(\s*core,\s*["']main\.zig["']/.test(code)) local("../src/core/main.zig");
+				for (const [, name] of code.matchAll(/["'](?:src\/core\/)?(navigation_rules\.zig|updater_spawn\.[ch])["']/g)) {
+					local("../src/core/" + name);
+				}
+			} else if (file === winWrapperTest) {
 				// The test traverses the real DLL sources and creates a separate
 				// scratch tree. Its synthetic filenames have no other consumers.
 				if (files.has(winDll)) edge(winDll, file);
@@ -1853,7 +1867,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				for (const [suite, targets] of contracts ?? []) {
 					const imported = input === file || graph.contractImports.get(parents.get(file))?.has(file);
 					if (suite === "test:managed-services" && !imported) continue;
-					if (suite === "test:vm" && contracts.has("test:unit")) {
+					if (suite === "test:vm" && (contracts.has("test:unit") || file === coreHostTransport)) {
 						// A basename in a source-reading fixture is only unit evidence.
 						// Follow real imports into primary VMs without inferring a
 						// secondary architecture run of the same file.
