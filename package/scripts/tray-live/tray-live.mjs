@@ -116,7 +116,7 @@ async function main() {
     assert.equal(build.managedUpdateControls, true)
     assert.equal(build.buildEnvironment, 'canary')
     assert.equal(info.channel, 'canary')
-    assert.equal(info.identifier, id)
+    assert.equal(info.identifier, id + '.canary')
     assert.ok(info.hash && info.version)
     for (const metadata of [build, info]) {
       assert.equal(metadata.updateAuthority ?? 'direct', 'direct')
