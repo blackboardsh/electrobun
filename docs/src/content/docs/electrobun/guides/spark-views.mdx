@@ -146,7 +146,7 @@ The constructor takes a window ID, URL, optional event handler, partition name a
 | Reading | `setPageZoom`, `getPageZoom`, `findInPage`, `stopFind`, `setSpellCheck` |
 | Inspect | `openDevTools`, `toggleDevTools`, `closeDevTools` |
 | Native output | `outputCapabilities`, `print`, `savePDF`, `saveSnapshot`, `cancelOutput` |
-| Lifetime | `onEvent`, `onLifecycle`, `exists`, `remove` |
+| Lifetime | `onEvent`, `onLifecycle`, `getLifecycleState`, `exists`, `remove` |
 
 Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
 

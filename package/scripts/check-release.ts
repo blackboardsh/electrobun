@@ -127,6 +127,7 @@ export function createDevTestCommands({
 				"scripts/native-sdk-architecture-policy.test.mjs",
 				"scripts/test-native-sdk-architecture.test.mjs",
 				"scripts/verify-architecture-devkit.test.mjs",
+				"src/browser/hop/test-core-surface.mjs",
 			],
 			cwd: packageDir,
 		},

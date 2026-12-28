@@ -449,6 +449,10 @@ jobs:
       - name: Install the Spark compiler dependencies
         run: npm ci --prefix package/src/browser/hop
 
+      - name: Check the Spark API inventory
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: node package/src/browser/hop/test-surface.mjs
+
       - name: Fetch GPU UI SDK shaders
         uses: actions/download-artifact@v7
         with:
@@ -698,7 +702,6 @@ jobs:
           package/src/ui-core/build-browser.sh
           node package/src/browser/hop/test-compiler.mjs
           node package/src/browser/hop/test-bindings.mjs
-          node package/src/browser/hop/test-surface.mjs
           ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-linux.sh
           node package/src/browser/hop/test-network.mjs
           node package/src/browser/hop/test-insights.mjs

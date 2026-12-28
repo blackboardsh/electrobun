@@ -132,6 +132,11 @@ for (const value of ["", "release_vm", "architecture-extra", "--architecture"]) 
 }
 
 const devCommands = createDevTestCommands(options);
+assert(
+	devCommands.some(({ args }) => args.includes("--test") && args.includes("scripts/verify-architecture-devkit.test.mjs") &&
+		args.includes("src/browser/hop/test-core-surface.mjs")),
+	"The release preflight must exercise both the devkit and public Core inventories",
+);
 assert(devCommands.length === 5, "dev:test should expose five independent checks");
 assertArray(
 	devCommands.map((command) => command.args.at(-1) ?? ""),
@@ -139,7 +144,7 @@ assertArray(
 		"scripts/dev.test.ts",
 		"scripts/dev-template.test.ts",
 		"scripts/clean-template-artifacts.test.mjs",
-		"scripts/verify-architecture-devkit.test.mjs",
+		"src/browser/hop/test-core-surface.mjs",
 		"scripts/check-release.test.ts",
 	],
 	"Development test command order",
