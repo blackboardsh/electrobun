@@ -765,24 +765,28 @@ fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_r
     const m = mods(mods_raw);
     const fx: f32 = @floatCast(x);
     const fy: f32 = @floatCast(y);
-    if (inputFor(hv)) |filter| {
-        if (kind == 3 and filter.send(filter.context, .{ .wheel = .{
+    if (kind == 3) if (inputFor(hv)) |filter| {
+        const result = filter.send(filter.context, .{ .wheel = .{
             .x = fx,
             .y = fy,
             .dx = @floatCast(-a),
             .dy = @floatCast(-b),
-        } }) == .handled) {
+        } });
+        if (liveView(ctx) != hv or uiOf(hv) != ui) return;
+        if (result == .handled) {
             if (native) |n| hv.request(n);
             return;
         }
-    }
-    if (hv.presenter) |p| if (p.scene_pointer) |send| send(ui, kind, fx, fy, a, b);
+    };
+    if (hv.presenter) |p| if (p.scene_pointer) |send| {
+        send(ui, kind, fx, fy, a, b);
+        if (liveView(ctx) != hv or uiOf(hv) != ui) return;
+    };
+    const saved = if (kind == 1 and inputFor(hv) != null) ui.ix.host.begin_window_drag else null;
     switch (kind) {
         0 => ui.ix.pointerMove(fx, fy, m),
         1 => {
-            const saved = ui.ix.host.begin_window_drag;
-            if (inputFor(hv) != null and saved != null) ui.ix.host.begin_window_drag = requestWindowDrag;
-            defer ui.ix.host.begin_window_drag = saved;
+            if (saved != null) ui.ix.host.begin_window_drag = requestWindowDrag;
             ui.ix.pointerDown(fx, fy, domButton(a), m);
         },
         2 => ui.ix.pointerUp(fx, fy, domButton(a), m),
@@ -790,6 +794,10 @@ fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_r
         5 => if (ui.ix.host.drag_text == null or !ui.ix.canDragText()) ui.ix.pointerLeaveWindow(),
         else => {},
     }
+    // Event handlers can close or reattach the UI. Do not restore the old
+    // host's drag hook or schedule work on a retired attachment.
+    if (liveView(ctx) != hv or uiOf(hv) != ui) return;
+    if (saved != null) ui.ix.host.begin_window_drag = saved;
     hv.force = hv.force or ui.doc.needs_paint;
     const drag = hv.drag_requested;
     hv.drag_requested = false;
@@ -1481,6 +1489,59 @@ test "retirement from autofocus cancels the triggering input and reentrant frame
     onText(ctx, 0, "x", 1);
     try t.expect(liveView(ctx) == null and hv.frames == 0);
     try t.expectEqualStrings("", ui.ix.value(field));
+}
+
+test "retirement during pointer dispatch leaves the host detached and requests no more frames" {
+    const t = std.testing;
+    const Probe = struct {
+        id: u32,
+        host: *TestCaretHost,
+        requests: ?usize = null,
+
+        fn retire(self: *@This()) void {
+            _ = retireView(self.id);
+            self.requests = self.host.immediate;
+        }
+        fn listener(raw: ?*anyopaque, _: *events.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.retire();
+        }
+        fn filter(raw: *anyopaque, _: capi.NativeInput.Event) capi.NativeInput.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.retire();
+            return .handled;
+        }
+    };
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    for ([_]?events.EventType{ .pointerdown, .click, .wheel, null }) |event| {
+        const id = capi.ebui_create();
+        try t.expect(id != 0);
+        defer capi.ebui_destroy(id);
+        const ui = capi.engine(id).?;
+        try ui.setHtml("<body style='margin:0'><button id='go' style='width:120px;height:60px'>Go</button></body>");
+        var h = TestCaretHost{ .extent = 320 };
+        var hv = h.view(id);
+        hv.start = now();
+        _ = try register(&hv, ui, native.?);
+        defer _ = retireView(id);
+        var probe = Probe{ .id = id, .host = &h };
+        const inst = capi.instance(id).?;
+        defer inst.native_input = null;
+        if (event) |kind| _ = try ui.ix.addListener(ui.doc.elementById("go"), kind, Probe.listener, &probe);
+        // A filter also makes pointer-down install the deferred drag hook.
+        if (event == null or event == .pointerdown) inst.native_input = .{ .context = &probe, .send = Probe.filter };
+        const ctx = callbackContext(&hv);
+        if (event == .pointerdown or event == .click) {
+            onPointer(ctx, 1, 20, 20, 0, 0, 0);
+            if (event == .click) onPointer(ctx, 2, 20, 20, 0, 0, 0);
+        } else {
+            onPointer(ctx, 3, 20, 20, 0, 1, 0);
+        }
+        try t.expect(liveView(ctx) == null and ui.ix.host.begin_window_drag == null);
+        try t.expectEqual(probe.requests.?, h.immediate);
+    }
 }
 
 test "Dawn attachments release their own resources on failure, retry and detach" {
