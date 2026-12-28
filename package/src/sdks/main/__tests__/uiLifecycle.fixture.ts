@@ -1,5 +1,6 @@
 import type { NativeEvent } from "../ui/document";
 import { mock } from "bun:test";
+import { noWebviewLifecycle } from "./webviewLifecycle.fixture";
 import { cleanup } from "../../../shared/warren/reactive";
 import assert from "node:assert/strict";
 
@@ -9,7 +10,7 @@ let unmounts = 0;
 let attach = true;
 const destroyed: number[] = [];
 mock.module("../proc/native", () => ({
-	onWebviewLifecycle: () => null,
+	...noWebviewLifecycle,
 	ffi: { request: {
 		createWindow: () => 5,
 		createWGPUView: () => ++nextView,

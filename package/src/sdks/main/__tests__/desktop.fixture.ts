@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mock } from "bun:test";
+import type { WebviewLifecycleState } from "../proc/webviewLifecycle";
+import { noWebviewLifecycle } from "./webviewLifecycle.fixture";
 
 const ops: unknown[][] = [];
 const calls: [string, number][] = [];
@@ -7,9 +9,17 @@ const record = (name: string, result = false) => ({ id }: { id: number }) => {
 	calls.push([name, id]);
 	return result;
 };
+const snapshot: WebviewLifecycleState = {
+	webviewId: 46, sequence: 9, documentEpoch: 2, navigationId: 5,
+	loading: true, rendererGone: false, committedURL: "https://example.org/",
+};
 let width = 512.5;
 mock.module("../proc/native", () => ({
-	onWebviewLifecycle: () => null,
+	...noWebviewLifecycle,
+	getWebviewLifecycleState(id: number) {
+		calls.push(["state", id]);
+		return snapshot;
+	},
 	native: null,
 	hasNotificationCallbacks: false,
 	ffi: {
@@ -66,13 +76,15 @@ assert.deepEqual(calls, ["canGoBack", "canGoForward", "goBack", "goForward", "re
 for (const renderer of ["cef", "native"] as const) {
 	calls.length = 0;
 	const page = BrowserView.adoptExisting(46, { renderer })!;
+	assert.deepEqual(page.getLifecycleState(), snapshot);
 	page.loadHTML("live");
 	const late = Promise.resolve().then(() => page.loadHTML("late"));
 	page.remove();
+	assert.equal(page.getLifecycleState(), null);
 	await late;
 	assert.equal(page.html, "live");
 	const expected = renderer === "cef" ? ["setHTML", "loadURL", "remove"] : ["nativeHTML", "remove"];
-	assert.deepEqual(calls, expected.map(name => [name, 46]));
+	assert.deepEqual(calls, ["state", ...expected].map(name => [name, 46]));
 }
 assert.deepEqual(listWindowIds(), [27, 28]);
 for (const Window of [BrowserWindow, GpuWindow]) {
