@@ -6,6 +6,7 @@
 #include "include/wrapper/cef_stream_resource_handler.h"
 #include "cef_output_fixture.h"
 #include <cstdlib>
+#include <string>
 
 namespace {
 using namespace fixture;
@@ -19,10 +20,11 @@ bool aborted = false;
 void pdfDone(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t length) {
     std::fprintf(stderr, "CEF PDF token %llu, status %u, bytes %u\n",
                  (unsigned long long)token, status, length);
-    assert(token == pdfReplies + 101 && token <= 103);
-    if (token == 101) {
+    assert(token == pdfReplies + 101 && token <= 104);
+    if (token == 101 || token == 102) {
         assert(!status && std::this_thread::get_id() != ui);
-        assert(cef_pdf_fixture::check(bytes, length));
+        assert(cef_pdf_fixture::check(bytes, length, token == 101 ?
+            "/MediaBox [0 0 432 576]" : "/MediaBox [0 0 360 504]"));
     } else {
         assert(status == 3 && !bytes && !length);
     }
@@ -44,8 +46,11 @@ class Bundle final : public CefSchemeHandlerFactory {
         // uses the same URL and cannot inherit the outstanding PDF job.
         static char reloadOnPrint[] =
             "<!doctype html><body onbeforeprint='location.reload()'>" EB_CEF_TEST_PRINT_PAGES;
+        // The same page must use caller-supplied 6×8 paper when specified,
+        // then the stylesheet's 5×7 paper when exported without settings.
+        static std::string sized = std::string(cef_pdf_fixture::blue) + "<style>@page{size:5in 7in}</style>";
         const auto load = ++pages;
-        auto* html = load == 1 ? red : load == 3 ? reloadOnPrint : cef_pdf_fixture::blue;
+        auto* html = load == 1 ? red : load == 3 ? reloadOnPrint : sized.data();
         return new CefStreamResourceHandler("text/html", CefStreamReader::CreateForData(html, std::strlen(html)));
     }
     IMPLEMENT_REFCOUNTING(Bundle);
@@ -140,20 +145,24 @@ class Step final : public CefTask {
             stage = 5;
         } else if (stage == 5 && pdfReplies == 1) {
             assert(!output.document(browser, &ticket) && ticket == printable);
-            browser->ReloadIgnoreCache();
+            assert(!pdf(102, printable, nullptr));
             stage = 6;
-        } else if (stage == 6 && !output.document(browser, &ticket) && ticket != printable) {
+        } else if (stage == 6 && pdfReplies == 2) {
+            assert(!output.document(browser, &ticket) && ticket == printable);
+            browser->ReloadIgnoreCache();
+            stage = 7;
+        } else if (stage == 7 && !output.document(browser, &ticket) && ticket != printable) {
             assert(ticket && pages == 3);
             reloadSource = ticket;
-            assert(!pdf(102, reloadSource, nullptr));
-            stage = 7;
-        } else if (stage == 7 && pdfReplies == 2 && !output.document(browser, &ticket) &&
+            assert(!pdf(103, reloadSource, nullptr));
+            stage = 8;
+        } else if (stage == 8 && pdfReplies == 3 && !output.document(browser, &ticket) &&
                    ticket != reloadSource) {
             assert(ticket && pages == 4 && pdf(9, reloadSource, nullptr) == 3);
-            assert(!pdf(103, 0, nullptr));
-            std::thread cancel([] { Output::cancel(103); Output::cancel(103); });
+            assert(!pdf(104, 0, nullptr));
+            std::thread cancel([] { Output::cancel(104); Output::cancel(104); });
             cancel.join();
-            assert(pdfReplies == 3);
+            assert(pdfReplies == 4);
             assert(capture(5, 0) == 0);
             std::thread teardown([] { output.retire(); });
             teardown.join();
@@ -243,7 +252,7 @@ int main(int argc, char** argv) {
     assert(CefBrowserHost::CreateBrowser(info, new Client, fixture::url, CefBrowserSettings(), nullptr, nullptr));
     CefRunMessageLoop();
     CefShutdown();
-    assert(aborted && fixture::deliveries == 5 && pages == 4 && pdfReplies == 3);
+    assert(aborted && fixture::deliveries == 5 && pages == 4 && pdfReplies == 4);
     XCloseDisplay(fixture::display);
-    std::puts("PASS CEF compositor PNG, two-page PDF, beforeprint reload, cancellation and retirement");
+    std::puts("PASS CEF compositor PNG, two-page PDF, CSS and explicit paper sizes, beforeprint reload, cancellation and retirement");
 }
