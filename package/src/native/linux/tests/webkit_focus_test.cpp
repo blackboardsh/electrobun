@@ -1,9 +1,11 @@
 #include <webkit2/webkit2.h>
 #include "../webkit_focus.h"
 
+#include <X11/keysym.h>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,78 @@ static Window focused() {
     int revert = 0;
     XGetInputFocus(display, &owner, &revert);
     return owner;
+}
+
+static void menuKeys(GtkWidget* top, GtkWidget* page) {
+    // Use the XTest runtime on the private Xvfb display. Real GDK key
+    // dispatch must reach the host before WebKit can consume the key.
+    static auto* xtst = dlopen("libXtst.so.6", RTLD_NOW);
+    assert(xtst);
+    using Fake = int (*)(Display*, unsigned, Bool, unsigned long);
+    auto key = reinterpret_cast<Fake>(dlsym(xtst, "XTestFakeKeyEvent"));
+    auto button = reinterpret_cast<Fake>(dlsym(xtst, "XTestFakeButtonEvent"));
+    assert(key && button);
+    auto press = [key](KeySym symbol, KeySym modifier = NoSymbol, bool releaseModifierFirst = false) {
+        if (modifier) key(display, XKeysymToKeycode(display, modifier), True, 0);
+        key(display, XKeysymToKeycode(display, symbol), True, 0);
+        if (releaseModifierFirst) key(display, XKeysymToKeycode(display, modifier), False, 0);
+        key(display, XKeysymToKeycode(display, symbol), False, 0);
+        if (modifier && !releaseModifierFirst) key(display, XKeysymToKeycode(display, modifier), False, 0);
+        settle();
+    };
+
+    wantsFocus = true;
+    WebKitFocus::focusGPU(display, parent);
+    XSetInputFocus(display, input, RevertToParent, CurrentTime);
+    expect({"2:webview-blur"});
+    XWarpPointer(display, None, parent, 0, 0, 0, 0, 60, 60);
+    button(display, 1, True, 0);
+    button(display, 1, False, 0);
+    expect({"1:webview-focus"});
+    assert(!wantsFocus && focused() != input);
+
+    static unsigned guest, down, up;
+    auto observe = +[](GtkWidget*, GdkEventKey* event, gpointer) -> gboolean {
+        if (event->keyval == GDK_KEY_F10 || event->keyval == GDK_KEY_F9) ++guest;
+        return TRUE;
+    };
+    g_signal_connect(page, "key-press-event", G_CALLBACK(observe), nullptr);
+    g_signal_connect(page, "key-release-event", G_CALLBACK(observe), nullptr);
+    press(XK_F10);
+    assert(guest == 2);
+    WebKitFocus::MenuKey menu;
+    menu.set(top, +[](uint32_t mods, uint32_t pressed, const char* name) {
+        assert(!mods && std::string(name) == "F10");
+        if (pressed) ++down;
+        else ++up;
+        return true;
+    });
+    press(XK_F10);
+    assert(guest == 2 && down == 1 && up == 1);
+    for (auto modifier : {XK_Shift_L, XK_Control_L, XK_Alt_L, XK_Super_L}) press(XK_F10, modifier);
+    press(XK_F10, XK_Shift_L, true);
+    press(XK_F9);
+    assert(guest == 14 && down == 1 && up == 1);
+
+    auto* other = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    auto* child = webkit_web_view_new();
+    gtk_container_add(GTK_CONTAINER(other), child);
+    WebKitFocus::watch(child, 3, nullptr, keyboard);
+    g_signal_connect(child, "key-press-event", G_CALLBACK(observe), nullptr);
+    g_signal_connect(child, "key-release-event", G_CALLBACK(observe), nullptr);
+    gtk_widget_show_all(other);
+    gtk_widget_grab_focus(child);
+    XSetInputFocus(display, GDK_WINDOW_XID(gtk_widget_get_window(other)), RevertToParent, CurrentTime);
+    expect({"1:webview-blur"});
+    press(XK_F10);
+    assert(guest == 16 && down == 1 && up == 1);
+    gtk_widget_destroy(other);
+    XSetInputFocus(display, parent, RevertToParent, CurrentTime);
+    expect({"1:webview-focus"});
+
+    menu.set(top, nullptr);
+    press(XK_F10);
+    assert(guest == 18 && down == 1 && up == 1);
 }
 
 int main(int argc, char** argv) {
@@ -100,12 +174,13 @@ int main(int argc, char** argv) {
     assert(focused() == other);
     XSetInputFocus(display, parent, RevertToParent, CurrentTime);
     expect({"2:webview-focus"});
+    XDestroyWindow(display, other);
+    menuKeys(top, first);
 
     // No delayed notifications from teardown, even when a focus change was
     // queued immediately before destruction.
-    WebKitFocus::focusPage(first);
+    WebKitFocus::focusPage(second);
     gtk_widget_destroy(top);
     expect({});
-    XDestroyWindow(display, other);
-    std::puts("PASS WebKitGTK sibling, GPU, activation and destruction focus");
+    std::puts("PASS WebKitGTK sibling, GPU, activation, menu keys and destruction focus");
 }

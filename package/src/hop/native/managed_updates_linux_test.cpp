@@ -7,9 +7,12 @@
 
 using Task = void (*)(void *);
 using Command = void (*)(uint32_t, const char *);
+using MenuKey = bool (*)(uint32_t, uint32_t, const char *);
 static Task scheduled;
 static void *context;
-static bool canPost = true, hasPopup = true;
+static bool canPost = true, hasPopup = true, hasWebKitHook = true;
+static void *menuView;
+static MenuKey webKitKey;
 static unsigned popups, activations;
 static electrobun::MenuItemJson item;
 static Command command;
@@ -23,7 +26,15 @@ static void menu(const char *json, void *handler) {
     ++popups;
 }
 
+static void bindMenu(void *view, MenuKey key) {
+    assert(view && (key ? !menuView : view == menuView));
+    menuView = key ? view : nullptr;
+    webKitKey = key;
+}
+
 static void *symbol(const char *name) {
+    if (!strcmp(name, "wgpuViewSetWebKitMenuKeyHandler"))
+        return hasWebKitHook ? (void *)bindMenu : nullptr;
     assert(!strcmp(name, "showContextMenu"));
     return hasPopup ? (void *)menu : nullptr;
 }
@@ -63,9 +74,10 @@ int main() {
     assert(!hopInstallUpdates(&view, nullptr));
     hasPopup = false;
     assert(!hopInstallUpdates(&view, trigger));
-    assert(!hopLinuxUpdateKey(0, 1, "F10"));
+    assert(!webKitKey && !hopLinuxUpdateKey(0, 1, "F10"));
     hasPopup = true;
     assert(hopInstallUpdates(&view, trigger));
+    assert(menuView == &view && webKitKey == hopLinuxUpdateKey);
     assert(!hopInstallUpdates(&view, trigger));
     for (unsigned mods = 1; mods < 16; ++mods)
         assert(!hopLinuxUpdateKey(mods, 1, "F10")); // Shift+F10 remains a context menu
@@ -103,15 +115,26 @@ int main() {
     assert(activations == 2);
 
     openMenu("Cancel Update Download…");
-    assert(hopLinuxUpdateKey(0, 1, "F10"));
+    assert(webKitKey(0, 1, "F10"));
+    assert(webKitKey(0, 0, "F10"));
     hopLinuxRemoveUpdates();
-    assert(!hopLinuxUpdateKey(0, 1, "F10"));
-    assert(hopInstallUpdates(&view, trigger));
+    assert(!menuView && !webKitKey && !hopLinuxUpdateKey(0, 1, "F10"));
+    int next;
+    assert(hopInstallUpdates(&next, trigger));
+    assert(menuView == &next && webKitKey);
     command(0, item.action.c_str());
     drain(); // delayed work belonging to the previous window
     assert(popups == 4 && activations == 2);
-    openMenu("Updates…");
+    assert(webKitKey(0, 1, "F10"));
+    drain();
+    assert(popups == 5 && item.label == "Updates…");
     hopLinuxRemoveUpdates();
     command(0, item.action.c_str());
     assert(activations == 2);
+
+    hasWebKitHook = false; // An older wrapper still supports the X11 presenter.
+    assert(hopInstallUpdates(&view, trigger));
+    assert(!webKitKey);
+    openMenu("Updates…");
+    hopLinuxRemoveUpdates();
 }
