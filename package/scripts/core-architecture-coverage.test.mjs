@@ -160,7 +160,7 @@ chmod +x "$5/$fixture"
   const runner = fileURLToPath(new URL("./core-synchronization-stress.mjs", import.meta.url));
   const invoke = (args = [], env = {}) => {
     const result = spawnSync(process.execPath, [runner, "--zig", zig, "--output-dir", directory, ...args], {
-      encoding: "utf8", timeout: 20_000, env: { ...process.env, DESTDIR: "/unused", ...env },
+      encoding: "utf8", timeout: 20_000, env: { ...process.env, CI: undefined, DESTDIR: "/unused", ...env },
     });
     assert.ifError(result.error);
     const report = JSON.parse(readFileSync(join(directory, "results.json"), "utf8"));
@@ -193,6 +193,7 @@ chmod +x "$5/$fixture"
   assert.equal(timeout.runs.length, 0);
   assert.deepEqual(readFileSync(join(directory, "executions"), "utf8").trim().split("\n"), executions);
   assert.ok(!(await readdir(directory)).some(name => name.startsWith(".sync-build-")));
+  assert.match(invoke([], { CI: "true" }).builds[0].stderr, /^build-exe .*\/src\/core\/synchronization\.zig/);
   assert.match(invoke(["--architecture"]).builds[0].stderr, /^build-exe .*\/src\/core\/synchronization\.zig/);
   assert.match(invoke(["--negative-control"]).builds[0].stderr, /^build-exe .*original-synchronization\.zig/);
 });
@@ -235,7 +236,7 @@ if (role === "worker") {
     const receipts = join(directory, signal);
     const result = spawnSync(process.execPath, [runner, "--zig", zig, "--output-dir", directory], {
       encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
-      env: { ...process.env, TEST_SIGNAL: signal, RECEIPTS: receipts },
+      env: { ...process.env, CI: undefined, TEST_SIGNAL: signal, RECEIPTS: receipts },
     });
     assert.ifError(result.error);
     assert.equal(result.signal, signal, result.stderr);

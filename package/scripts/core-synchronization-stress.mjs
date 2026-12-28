@@ -143,7 +143,10 @@ export function synchronizationBuildArgs({ target, optimize, fixture }, director
 }
 
 async function compileFixture(zig, item, directory, executable, coreFilters, implementation, options) {
-  if (item.target !== "native" || options.architecture || options.negativeControl) {
+  // Compiling Zig's build runner costs more on a fresh machine than it
+  // saves on a single run. Use the incremental path for local repetitions.
+  // CI keeps direct compilation until cross-job reuse is demonstrated.
+  if (process.env.CI || item.target !== "native" || options.architecture || options.negativeControl) {
     const args = synchronizationBuildArgs(item, directory, executable, coreFilters, implementation);
     return runSynchronizationProcess(zig, args, directory, options.compileTimeoutMs);
   }
