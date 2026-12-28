@@ -33,14 +33,12 @@ jobs:
           run-id: 52154198817
           name: electrobun-core-${{ env.HOST }}-${{ env.ARCH }}
           path: kit
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52154198817
-          name: spark-sdk-shaders
-          path: ${{ runner.temp }}/spark-sdk-shaders
-      - name: Use the same ray program as the release
-        run: echo "ELECTROBUN_SPARK_RAY_FIXTURE=$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts" >> "$GITHUB_ENV"
+      - name: Use the original beta.59 shader compiler and stage the shared ray fixture
+        run: |
+          cargo install naga-cli --version 30.0.2 --locked
+          node package/scripts/stage-spark-shaders.mjs "$RUNNER_TEMP/spark-sdk-shaders"
+          test -s "$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts"
+          echo "ELECTROBUN_SPARK_RAY_FIXTURE=$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts" >> "$GITHUB_ENV"
       - name: Prepare native beta.59 devkit
         shell: bash
         run: |
