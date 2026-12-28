@@ -117,19 +117,23 @@ export function displayObserver(
 	snapshot: () => Display[],
 ) {
 	const listeners = new Set<Listener>();
-	let scheduled = false;
+	let pending: (() => void) | undefined;
 	let closed = false;
 	const wake = () => {
-		if (scheduled || !listeners.size) return;
-		scheduled = true;
-		queueMicrotask(() => {
-			scheduled = false;
-			if (!listeners.size) return;
+		if (pending || !listeners.size) return;
+		// The FFI callback is reused across attachments. A stale JS task
+		// must leave any newer attachment's pending task untouched.
+		const dispatch = () => {
+			if (pending !== dispatch) return;
+			pending = undefined;
+			const recipients = [...listeners];
 			const displays = snapshot();
-			for (const listener of [...listeners]) {
+			for (const listener of recipients) {
 				if (listeners.has(listener)) listener(displays);
 			}
-		});
+		};
+		pending = dispatch;
+		queueMicrotask(dispatch);
 	};
 	return {
 		subscribe(listener: Listener) {
@@ -140,13 +144,17 @@ export function displayObserver(
 			listeners.add(entry);
 			return () => {
 				if (!listeners.has(entry)) return;
-				if (listeners.size === 1) check(setHandler(null));
+				if (listeners.size === 1) {
+					check(setHandler(null));
+					pending = undefined;
+				}
 				listeners.delete(entry);
 			};
 		},
 		stop() {
 			closed = true;
 			if (listeners.size) setHandler(null);
+			pending = undefined;
 			listeners.clear();
 		},
 	};
