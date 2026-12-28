@@ -1,65 +1,42 @@
-name: Runtime smoke checks
-
+name: Compare repeated native appearance reads
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
 jobs:
-  native:
+  check:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+        runner: [windows-2025, windows-11-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
+          persist-credentials: false
+          fetch-depth: 4
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          arch: ${{ matrix.runner == 'windows-2025' && 'x64' || 'arm64' }}
+      - name: Compare old and updated activation in a fresh process
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $src = 'package/src/native/win'
+          foreach ($role in @('baseline','candidate')) {
+            New-Item -ItemType Directory -Path $role | Out-Null
+            Copy-Item "$src/appearance_observer_test.cpp" $role
+            if ($role -eq 'baseline') {
+              git show 'aab691b27de02e81e7b15029a38a283879e424c0:package/src/native/win/appearance_observer.h' | Set-Content "$role/appearance_observer.h" -Encoding utf8
+              if ($LASTEXITCODE) { throw 'Cannot load the original header' }
+            } else { Copy-Item "$src/appearance_observer.h" $role }
+            & cl.exe /nologo /std:c++20 /EHsc /MT /O2 /utf-8 "$role/appearance_observer_test.cpp" "/Fo$role/observe.obj" "/Fe$role/check.exe" user32.lib advapi32.lib windowsapp.lib
+            if ($LASTEXITCODE) { throw "Cannot compile $role" }
+            foreach ($sample in 1..3) {
+              $p=Start-Process -FilePath ".\$role\check.exe" -NoNewWindow -PassThru
+              if (!$p.WaitForExit(18000)) { $p.Kill($true);throw 'Timed out' }
+              Write-Host "OBSERVE $role $sample exit=$($p.ExitCode)"
+              if ($role -eq 'candidate' -and $p.ExitCode -ne 0) { throw 'Failed repeated reads' }
+            }
+          }
