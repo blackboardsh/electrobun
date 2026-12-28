@@ -306,6 +306,8 @@ jobs:
       - name: Fetch GPU UI SDK shaders
         uses: actions/download-artifact@v7
         with:
+          github-token: ${{ github.token }}
+          run-id: '52217994496'
           name: spark-sdk-shaders
           path: ${{ runner.temp }}/spark-sdk-shaders
 
