@@ -1,65 +1,82 @@
-name: Runtime smoke checks
-
+name: Compare paused CSS keyframes in packaged Spark
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
+    inputs:
+      baseline:
+        description: Published baseline Electrobun beta
+        type: string
+        default: 2.0.9-beta.59
+        required: true
+      version:
+        description: Published candidate Electrobun beta
+        type: string
+        required: true
+      seconds:
+        description: Seconds per launch
+        type: choice
+        options: ['60', '15', '5']
+        default: '60'
 permissions:
   contents: read
-
 jobs:
-  native:
+  compare:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {runner: namespace-profile-linux-x64, arch: x64}
+          - {runner: namespace-profile-macos-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: runner.os == 'Linux'
+        with:
+          python-version: '3.12'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Install the Studio X11 runner on Linux
+        if: runner.os == 'Linux'
         run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth
+          python3 -m venv "$RUNNER_TEMP/studio-python"
+          "$RUNNER_TEMP/studio-python/bin/python" -m pip install python-xlib==0.33
+          echo "$RUNNER_TEMP/studio-python/bin" >> "$GITHUB_PATH"
+      - name: Check process inventory, no-helper bundle and startup on pre-sidecar and current Spark
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 -B bare.py --baseline-version 2.0.9-beta.55 --version "$VERSION" --samples 8 --output bare.json
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
+          name: bare-${{ runner.os }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: bare.json
+          if-no-files-found: error
+      - name: Measure both modes and record host counters in separate launches
         if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          VERSION: ${{ inputs.version }}
+          SECONDS_PER_APP: ${{ inputs.seconds }}
+        run: |
+          python3 -B paused.py --baseline-version "$BASELINE" --version "$VERSION" \
+            --samples 4 --idle-seconds "$SECONDS_PER_APP" --output paused.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: paused-${{ runner.os }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: paused.json
+          if-no-files-found: error
