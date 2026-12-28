@@ -296,3 +296,7 @@ deltas. Single-build history excludes frame diagnostics. Paired runs add
 have all 20 steady intervals for that metric. For example, a missing GPU
 timestamp can exclude a GPU block while leaving CPU submission intact.
 Missing presentation evidence never becomes a zero latency.
+
+For pacing across the full launch, read the [Metal presentation
+intervals](macos.md) under each sample's `evidence.metalPacing`. These
+include redraws between inputs and the pauses introduced by the driver.

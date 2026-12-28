@@ -42,7 +42,6 @@ def frames(lines):
         elapsed("encode_ms", "acquired_s", "submit_s")
         if row.get("completed") == 1:
             elapsed("gpu_ms", "gpu_start_s", "gpu_end_s")
-            elapsed("submit_to_present_ms", "submit_s", "presented_s")
         # A known skip leaves the previous drawable on screen. A missing
         # callback or an impossible timestamp breaks the interval instead.
         if previous != (stream, frame - 1):
@@ -60,6 +59,8 @@ def frames(lines):
             last_shown = 0
         else:
             row["presentation"] = "shown"
+            if row.get("completed") == 1:
+                elapsed("submit_to_present_ms", "submit_s", "presented_s")
             if last_shown:
                 row["present_interval_ms"] = round((shown - last_shown) * 1000, 6)
             last_shown = shown
@@ -113,14 +114,10 @@ def input_frames(lines, boundaries, *, pacing=None):
         gpu_end = frame.get("gpu_end_s", 0)
         if submit <= frame.get("gpu_start_s", 0) < gpu_end and isfinite(gpu_end):
             sample["gpu_ms"] = frame["gpu_ms"]
-        presented = frame.get("presented_s")
-        if presented is None:
-            sample["presentation"] = "missing"
-        elif presented == 0:
-            sample["presentation"] = "skipped"
-        elif not isfinite(presented) or presented <= submit or ("gpu_ms" in sample and presented < gpu_end):
-            sample["presentation"] = "invalid"
+        if frame["presentation"] != "shown":
+            sample["presentation"] = frame["presentation"]
         else:
+            presented = frame["presented_s"]
             sample["presentation"] = "reported"
             sample["presented_s"] = presented
             sample["dispatch_to_present_ms"] = round((presented - start) * 1000, 6)

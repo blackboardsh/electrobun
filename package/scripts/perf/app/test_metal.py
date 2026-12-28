@@ -82,6 +82,20 @@ class MetalTraceTest(unittest.TestCase):
 
 
 class InputFrameTest(unittest.TestCase):
+    def test_nonmonotonic_presentation_is_excluded_from_both_latency_and_pacing(self):
+        lines = [
+            "[hop-metal] stream=1 frame=1 presented_s=1.5",
+            "[hop-metal] stream=1 frame=2 acquire_s=1.1 acquired_s=1.2 submit_s=1.3 completed=1",
+            "[hop-metal] stream=1 frame=2 presented_s=1.4",
+        ]
+        self.assertNotIn("submit_to_present_ms", list(frames(lines))[1])
+        pacing = {}
+        row, = input_frames(lines, [1, 2], pacing=pacing)
+        self.assertEqual(pacing["presentation"]["invalid"], 1)
+        self.assertEqual(row["presentation"], "invalid")
+        self.assertEqual(row["dispatch_to_submit_ms"], 300)
+        self.assertNotIn("dispatch_to_present_ms", row)
+
     def test_uses_frame_times_across_out_of_order_callbacks(self):
         rows = list(input_frames([
             "[hop-metal] stream=1 frame=3 presented_s=3.01",
