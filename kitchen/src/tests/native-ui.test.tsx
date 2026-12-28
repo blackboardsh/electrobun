@@ -5,7 +5,7 @@
 
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { waitForWindowObservation } from "../test-framework/window-observation";
-import { GpuWindow, WGPUView } from "electrobun/main";
+import { GpuWindow, WGPUView, SystemAppearance } from "electrobun/main";
 import { createUI, createUIWindow, isUIAvailable, live, signal, store, For, type UI } from "electrobun/main/ui";
 
 async function withUI(
@@ -580,17 +580,23 @@ export const nativeUiTests = [
 			// even when frames are slow (software rendering takes ~200 ms)
 			await withUI(
 				"native-ui-transition",
-				`${base} #t { height: 20px; width: 100px; background: #000; transition: width 1.2s linear } #t.wide { width: 300px }`,
+				`${base} #t { height: 20px; width: 100px; background: #000; transition: width 1.2s linear } #t.wide { width: 300px } @media (prefers-reduced-motion: reduce) { #t { height: 21px } }`,
 				() => <div id="t" class={live(() => (wide() ? "wide" : ""))} />,
 				async (ui) => {
 					const el = ui.querySelector("#t")!;
+					const start = performance.now();
+					const probe = (stage: string) => console.log("NATIVE_TRANSITION_TRACE", JSON.stringify({ stage, elapsed: performance.now() - start, reduced: SystemAppearance.get()?.reducedMotion, rect: el.getBoundingClientRect() }));
+					probe("initial");
 					setWide(true);
 					await ui.nextFrame();
+					probe("first");
 					await realSleep(200);
 					await ui.nextFrame();
+					probe("mid");
 					const mid = el.getBoundingClientRect().width;
 					await realSleep(1200);
 					await ui.nextFrame();
+					probe("end");
 					const end = el.getBoundingClientRect().width;
 					expect(mid).toBeGreaterThan(110);
 					expect(mid).toBeLessThan(290);
