@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -15,6 +16,12 @@ const rpc = join(sdk, 'main/__tests__')
 const json = path => JSON.parse(readFileSync(path, 'utf8'))
 const host = { darwin: 'macos', win32: 'win', linux: 'linux' }[process.platform]
 const suffix = host === 'win' ? '.exe' : ''
+
+// On Node 24.12 for Windows ARM64, rmSync can silently leave Unicode
+// paths in place. Await removal before the next launch or fixture.
+export function removeFixture(path) {
+  return rm(path, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
+}
 
 export function bundlePaths(root, { os, arch }) {
   const mac = os === 'macos'
@@ -166,8 +173,7 @@ async function buildAndRun(root, devkit, hutch, runtime, optimize) {
     if (optimize) verifySparkResults(storage, optimize)
     else assert.match(output, /PASS framed sidecar binary, RPC, stderr, cancellation and recovery/)
   } finally {
-    rmSync(storage, { recursive: true, force: true, maxRetries: 4 })
-    rmSync(cwd, { recursive: true, force: true, maxRetries: 4 })
+    try { await removeFixture(storage) } finally { await removeFixture(cwd) }
   }
 }
 
@@ -196,6 +202,6 @@ if (import.meta.main) {
     }
     await buildAndRun(root, devkit, hutch, values.cottontail ? 'cottontail' : 'bun')
   } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 4 })
+    await removeFixture(root)
   }
 }

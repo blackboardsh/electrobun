@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { removeFixture as cleanup } from '../../src/hop/native/test-sidecars.mjs'
 import { selectHutchBinary } from '../hutch-launcher.mjs'
 import { macosZigTarget } from '../macos-release.js'
 import { nativeSdkEnvironment, runNativeSdkCommand } from '../test-native-sdk-architecture.mjs'
@@ -21,7 +22,7 @@ export const exe = win ? '.exe' : ''
 export const reader = 'reader' + exe
 export const json = file => JSON.parse(readFileSync(file, 'utf8'))
 export const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex')
-export const cleanup = path => rmSync(path, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
+export { cleanup }
 
 export function excludeCottontail(env) {
   return env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === '1'
@@ -151,6 +152,6 @@ export async function runMatrix(role, details, exercise) {
     throw error
   } finally {
     summary.finishedAt = new Date().toISOString()
-    try { save() } finally { if (root) cleanup(root) }
+    try { save() } finally { if (root) await cleanup(root) }
   }
 }

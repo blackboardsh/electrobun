@@ -2,7 +2,7 @@
 // pass --only zig,rust,go,odin,bun,cottontail,sparkSmall,sparkFast.
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -137,7 +137,7 @@ async function exercise({ root, manifest, version, goDirective, hutch, run, summ
           if (existsSync(failure)) throw Error(sdk + ' failed: ' + readFileSync(failure, 'utf8'))
           const resultFile = join(storage, 'result')
           assert.equal(readFileSync(resultFile, 'utf8'), marker)
-          rmSync(resultFile)
+          unlinkSync(resultFile)
         } else {
           assert.equal(runResult.output.split(marker).length, 2, sdk + ' ' + phase + ' must emit exactly one ' + marker)
         }
@@ -151,8 +151,11 @@ async function exercise({ root, manifest, version, goDirective, hutch, run, summ
       console.error(sdk, result.error)
     } finally {
       save()
-      if (storage) cleanup(storage)
-      if (cwd) cleanup(cwd)
+      try {
+        if (storage) await cleanup(storage)
+      } finally {
+        if (cwd) await cleanup(cwd)
+      }
     }
   }
   const failed = summary.cases.filter(c => c.status !== 'passed').map(c => c.sdk)

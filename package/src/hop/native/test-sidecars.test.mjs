@@ -1,14 +1,27 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { bundlePaths, verifyBundle } from './test-sidecars.mjs'
+import { bundlePaths, removeFixture, verifyBundle } from './test-sidecars.mjs'
 
 function write(path, text = 'fixture') {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, text)
 }
+
+test('cleaning a Unicode project removes its tree and preserves siblings', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'sidecar-test-'))
+  t.after(() => removeFixture(root))
+  const project = join(root, 'App 雪')
+  const other = join(root, 'App 雪 sibling', 'main.wasm')
+  write(join(project, 'Resources', 'main.wasm'))
+  write(other)
+  await removeFixture(project)
+  assert.equal(existsSync(project), false)
+  assert.equal(existsSync(other), true)
+  await removeFixture(project)
+})
 
 for (const [os, bin, ext, supervisor, exe] of [
   ['macos', 'MacOS', 'dylib', 'libElectrobunSidecars.dylib', ''],
@@ -17,7 +30,7 @@ for (const [os, bin, ext, supervisor, exe] of [
 ]) {
   test(os + ' checks both Spark modes, target-specific workers and a separate RPC bundle', t => {
     const root = mkdtempSync(join(tmpdir(), 'sidecars 雪 '))
-    t.after(() => rmSync(root, { recursive: true, force: true }))
+    t.after(() => removeFixture(root))
     const target = { os, arch: 'arm64' }
     const paths = bundlePaths(root, target)
     const base = join(root, 'build', 'dev-' + os + '-arm64',
@@ -51,12 +64,12 @@ for (const [os, bin, ext, supervisor, exe] of [
     assert.throws(() => verifyBundle(paths, target, 'releaseFast'))
     write(join(base, bin, 'spark-guest.' + ext))
     assert.throws(() => verifyBundle(paths, target, 'releaseSmall'))
-    rmSync(join(resources, 'main.wasm'))
+    unlinkSync(join(resources, 'main.wasm'))
     verifyBundle(paths, target, 'releaseFast')
     manifest(entries, os + '-x64')
     assert.throws(() => verifyBundle(paths, target, 'releaseFast'))
     manifest(entries)
-    rmSync(join(sidecars, entries.echo.executable))
+    unlinkSync(join(sidecars, entries.echo.executable))
     assert.throws(() => verifyBundle(paths, target, 'releaseFast'), /Missing _runtimes/)
     const reader = { runtime: 'binary', executable: 'reader/reader' + exe }
     manifest({ reader })
