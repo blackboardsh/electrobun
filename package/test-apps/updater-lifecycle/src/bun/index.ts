@@ -8,10 +8,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { app, Insights, Updater, Utils, type UpdateStatusEntry } from "electrobun/bun";
+import Electrobun, { app, Insights, Updater, Utils, type UpdateStatusEntry } from "electrobun/bun";
 import { control } from "../control";
 import { assertLifecycleRuntime } from "../runtime";
 import { holdRequestedInstance } from "../held-instance";
+import { checkLiveHelper } from "../live-helper";
 
 type FixtureEvent = {
 	time: string;
@@ -21,9 +22,12 @@ type FixtureEvent = {
 	details?: unknown;
 };
 
-type BlockedRecovery = { transactionId: string; sourceHash: string; targetHash: string };
+type BlockedRecovery = { transactionId: string; sourceHash: string; targetHash: string; phase?: "swapping" | "integrating" };
 let expectedBlockedRecovery: BlockedRecovery | undefined;
 let expectedPreviousFailure: BlockedRecovery | undefined;
+
+const expectedBlockerError = (expected: BlockedRecovery, message: string) =>
+	expected.phase === "integrating" ? message === "WindowsManagerCopyFailed" : /\bAccessDenied\b/.test(message);
 
 const normalizePath = (path: string) => {
 	const normalized = (process.platform === "win32" ? realpathSync.native(path) : resolve(path)).replaceAll("\\", "/");
@@ -60,10 +64,10 @@ const fail = (error: unknown, version?: string) => {
 	Utils.quit(1);
 };
 
-let resolveReconciledComplete: ((entry: UpdateStatusEntry) => void) | undefined;
+let resolveReconciledResult: ((entry: UpdateStatusEntry) => void) | undefined;
 let runningVersion = control.builtVersion;
-const reconciledComplete = new Promise<UpdateStatusEntry>((resolvePromise) => {
-	resolveReconciledComplete = resolvePromise;
+const reconciledResult = new Promise<UpdateStatusEntry>((resolvePromise) => {
+	resolveReconciledResult = resolvePromise;
 });
 
 const recordStatus = (entry: UpdateStatusEntry) => {
@@ -73,22 +77,23 @@ const recordStatus = (entry: UpdateStatusEntry) => {
 		if (expected && runningVersion === control.patchTargetVersion &&
 			entry.details?.currentHash === expected.sourceHash &&
 			entry.details?.latestHash === expected.targetHash &&
-			entry.message.startsWith(`Update to ${control.fallbackTargetVersion} failed during swapping: `) &&
-			/\bAccessDenied\b/.test(entry.details?.errorMessage || "")) {
+			entry.message.startsWith(`Update to ${control.fallbackTargetVersion} failed during ${expected.phase ?? "swapping"}: `) &&
+			expectedBlockerError(expected, entry.details?.errorMessage || "")) {
 			appendEvent("expected-update-failure", runningVersion, { transactionId: expected.transactionId, status: entry });
+			resolveReconciledResult?.(entry);
 			return;
 		}
 		fail(new Error(`Updater reported failure: ${entry.message}`), runningVersion);
 		return;
 	}
-	if (entry.status === "complete") resolveReconciledComplete?.(entry);
+	if (entry.status === "complete") resolveReconciledResult?.(entry);
 };
 
-const waitForReconciledComplete = async (): Promise<UpdateStatusEntry> => {
+const waitForReconciledResult = async (status: "complete" | "error"): Promise<UpdateStatusEntry> => {
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
-		return await Promise.race([
-			reconciledComplete,
+		const result = await Promise.race([
+			reconciledResult,
 			new Promise<never>((_resolve, reject) => {
 				timeout = setTimeout(
 					() => reject(new Error("timed out waiting for reconciled update result")),
@@ -96,6 +101,8 @@ const waitForReconciledComplete = async (): Promise<UpdateStatusEntry> => {
 				);
 			}),
 		]);
+		if (result.status !== status) throw new Error(`Expected ${status} result, got ${JSON.stringify(result)}`);
+		return result;
 	} finally {
 		if (timeout) clearTimeout(timeout);
 	}
@@ -109,6 +116,7 @@ const run = async () => {
 		if (activation.blockedRecovery || activation.expectedPreviousFailure) {
 			const recovery = (activation.blockedRecovery || activation.expectedPreviousFailure) as BlockedRecovery;
 			if (activation.runToken !== control.runToken || activation.targetVersion !== control.fallbackTargetVersion ||
+				(recovery.phase !== undefined && recovery.phase !== "swapping" && recovery.phase !== "integrating") ||
 				!/^\w+$/.test(recovery.sourceHash) || !/^\w+$/.test(recovery.targetHash) || !/^[0-9a-f]{32}$/.test(recovery.transactionId)) {
 				throw new Error("Invalid blocked-update recovery activation");
 			}
@@ -308,8 +316,11 @@ const run = async () => {
 			...preservedUserData,
 			visitedVersions: [...expectedVisits, localInfo.version],
 		});
-		const reconciledStatus = await waitForReconciledComplete();
+		const reconciledStatus = await waitForReconciledResult("complete");
 		appendEvent("update-result-reconciled", localInfo.version, reconciledStatus);
+		if (control.liveHelper) {
+			appendEvent("target-helper-ready", localInfo.version, await checkLiveHelper(Electrobun, localInfo.version));
+		}
 		const relaunchSentinelPath =
 			localInfo.version === control.patchTargetVersion
 				? control.patchRelaunchSentinelPath
@@ -404,7 +415,8 @@ const run = async () => {
 		const { transactionId, sourceHash, targetHash } = expectedBlockedRecovery;
 		const result = JSON.parse(readFileSync(join(control.channelRoot, `.electrobun-update-${transactionId}.result.json`), "utf8"));
 		if (localInfo.hash !== sourceHash || result.transaction_id !== transactionId || result.success !== false ||
-			result.phase !== "swapping" || !/\bAccessDenied\b/.test(result.message) || result.hash !== targetHash ||
+			result.phase !== (expectedBlockedRecovery.phase ?? "swapping") ||
+			!expectedBlockerError(expectedBlockedRecovery, result.message) || result.hash !== targetHash ||
 			result.identifier !== control.identifier || result.channel !== control.channel) {
 			throw new Error(`The blocked apply did not recover its original application: ${JSON.stringify(result)}`);
 		}
@@ -413,6 +425,17 @@ const run = async () => {
 			throw new Error("Failed apply left a prepared pointer or stage before recovery");
 		}
 		appendEvent("failed-update-recovery-started", localInfo.version, expectedBlockedRecovery);
+		if (expectedBlockedRecovery.phase === "integrating") {
+			// Prove that the automatically restored app can start its old binary
+			// before the next, independent blocked-directory/retry scenario.
+			await waitForReconciledResult("error");
+			const restored = await checkLiveHelper(Electrobun, localInfo.version);
+			appendEvent("rollback-helper-ready", localInfo.version, {
+				...restored, transactionId, launcherPid: Number(process.env.ELECTROBUN_LAUNCHER_PID),
+			});
+			Utils.quit(0);
+			return;
+		}
 	}
 	// Recovery deliberately starts preparation immediately. Waiting for the
 	// harness first would conceal a helper that relaunched us while still locked.
@@ -450,6 +473,10 @@ const run = async () => {
 		}
 	}
 
+	if (control.liveHelper) {
+		const witness = await checkLiveHelper(Electrobun, localInfo.version, prepared.hash);
+		appendEvent("source-helper-survived-veto", localInfo.version, witness);
+	}
 	await Updater.applyUpdate();
 	appendEvent("apply-returned", localInfo.version);
 };
