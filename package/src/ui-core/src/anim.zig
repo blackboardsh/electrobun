@@ -532,6 +532,7 @@ pub const Animator = struct {
     fn styleChanged(a: *Animator, id: NodeId, old: ?*const Style, new: *const Style) !void {
         // keyframe animations: (re)start when the animation-name list changes
         try a.syncKeyframes(id, old, new);
+        if (a.reduced_motion) return;
         const o = old orelse return;
         if (new.transitions.len == 0 and !a.hasAny(id)) return;
         for (animatable) |p| {
@@ -560,7 +561,6 @@ pub const Animator = struct {
                 if (std.meta.activeTag(ov) != std.meta.activeTag(end)) continue;
                 start = ov;
             }
-            if (a.reduced_motion) continue;
             try a.running.append(a.gpa, .{
                 .kind = .transition,
                 .node = id,
@@ -779,7 +779,9 @@ pub const Animator = struct {
         while (i < a.running.items.len) {
             const r = &a.running.items[i];
             const node = a.doc.get(r.node);
-            if (r.done or node == null or style_mod.get(node.?) == null) {
+            // A motion preference change just restored the cascaded style.
+            // Don't overwrite it with a previous frame's transition.
+            if (r.done or (r.kind == .transition and a.reduced_motion) or node == null or style_mod.get(node.?) == null) {
                 a.freeRunning(r.*);
                 _ = a.running.swapRemove(i);
                 continue;
