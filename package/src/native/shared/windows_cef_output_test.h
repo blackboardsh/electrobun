@@ -1,8 +1,10 @@
 #pragma once
 
 #include "webview_output.h"
+#include "cef_output_pdf_fixture.h"
 #include <wincodec.h>
 #include <wrl.h>
+#include <limits>
 #include <memory>
 #include <new>
 
@@ -11,7 +13,7 @@ namespace outputTest {
 using Microsoft::WRL::ComPtr;
 constexpr uint32_t id = 73;
 constexpr char url[] = "views://resource/output.html";
-constexpr unsigned expectedCalls = 6;
+constexpr unsigned expectedCalls = 8;
 static std::atomic<unsigned> starts{0}, loads{0}, calls{0};
 static void navigation(uint32_t view, uint32_t phase, const char* page, int32_t, const char*) {
     if (view != id || !page || std::strcmp(page, url)) return;
@@ -48,17 +50,24 @@ static void done(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t
     result.ready = true;
 }
 
-// Decode on the harness worker. The native callback only borrows its bytes.
-static void verify(unsigned token, bool cancelled, RECT bounds, DWORD ui) {
+static const Reply& completion(unsigned token) {
     auto& reply = replies[token - 1];
     until([&] { return reply.ready.load(); }, "CEF output did not complete");
     std::fprintf(stderr, "CEF output token=%llu status=%u bytes=%u\n",
                  reply.token, reply.status, reply.length);
     require(reply.token == token && calls == token, "Unexpected CEF output callback");
-    if (cancelled) {
-        require(reply.status == 3 && !reply.hasPayload && !reply.length, "Cancelled capture exposed bytes");
-        return;
-    }
+    return reply;
+}
+
+static void cancelled(unsigned token, DWORD caller) {
+    const auto& reply = completion(token);
+    require(reply.status == 3 && !reply.hasPayload && !reply.length, "Cancelled output exposed bytes");
+    require(reply.thread == caller, "CEF cancellation did not complete on caller");
+}
+
+// Decode on the harness worker. The native callback only borrows its bytes.
+static void verifyPng(unsigned token, RECT bounds, DWORD ui) {
+    const auto& reply = completion(token);
     require(!reply.status && reply.data && reply.thread != ui, "Expected CEF PNG completion off UI");
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICStream> stream;
@@ -98,6 +107,7 @@ static void unavailable(HMODULE module, uint32_t view) {
     require(caps(view, &flags) == 1 && !flags, "Hidden or OSR view advertised output");
     auto start = symbol<Start>(module, "electrobunNativeStartWebviewOutput");
     require(start(view, 4, nullptr, 9, done) == 1 && !calls, "Hidden or OSR view accepted a capture");
+    require(start(view, 2, &cef_pdf_fixture::paper, 9, done) == 1 && !calls, "Hidden or OSR view accepted PDF");
 }
 
 using Document = uint32_t(*)(uint32_t, uint64_t*);
@@ -118,11 +128,17 @@ static uint64_t check(HMODULE module, void* view, HWND child) {
     uint32_t flags = 0;
     uint64_t first = 0, second = 0;
     until([&] { return loads >= 1 && !document(id, &first) && first; }, "No stable CEF document");
-    require(!caps(id, &flags) && flags == 4, "Expected viewport PNG only");
-    EBPageSettings settings{612, 792, 36, 36, 36, 36};
-    require(start(id, 1, nullptr, 9, done) == 1 && start(id, 2, nullptr, 9, done) == 1 &&
-            start(id, 4, &settings, 9, done) == 1 && guarded(id, 0, 4, nullptr, 9, done) == 5,
-            "CEF accepted unsupported settings, print, PDF or zero ticket");
+    require(!caps(id, &flags) && flags == 22, "Expected viewport PNG and PDF with page settings");
+    using cef_pdf_fixture::paper;
+    require(start(id, 1, nullptr, 9, done) == 1 && start(id, 4, &paper, 9, done) == 1 &&
+            guarded(id, 0, 4, nullptr, 9, done) == 5 && guarded(id, 0, 2, &paper, 9, done) == 5,
+            "CEF accepted PNG settings, direct print or zero ticket");
+    for (const EBPageSettings invalid : {
+            EBPageSettings{35, 576}, EBPageSettings{432, 14401},
+            EBPageSettings{432, 576, -1}, EBPageSettings{432, 576, 0, 216, 0, 215.5},
+            EBPageSettings{432, 576, std::numeric_limits<double>::quiet_NaN()}}) {
+        require(start(id, 2, &invalid, 9, done) == 5 && !calls, "Invalid CEF PDF settings accepted");
+    }
 
     HWND cover = nullptr;
     DWORD ui = 0;
@@ -138,29 +154,40 @@ static uint64_t check(HMODULE module, void* view, HWND child) {
         }
     });
     require(cover && IsWindowVisible(cover) && GetTopWindow(GetParent(child)) == cover, "Cover CEF with a real sibling");
-    uint32_t firstStart = 9, busy = 9;
+    uint32_t firstStart = 9, busy = 9, pdfBusy = 9;
     onUI(module, [&] {
         firstStart = guarded(id, first, 4, nullptr, 1, done);
         busy = start(id, 4, nullptr, 9, done);
+        pdfBusy = start(id, 2, &paper, 9, done);
     });
-    require(!firstStart && busy == 8, "Expected one in-flight CEF capture");
-    verify(1, false, bounds, ui);
+    require(!firstStart && busy == 8 && pdfBusy == 8, "Expected one in-flight CEF capture");
+    verifyPng(1, bounds, ui);
 
-    uint32_t cancelStart = 9;
-    onUI(module, [&] {
-        cancelStart = start(id, 4, nullptr, 2, done);
-        std::thread caller([&] { cancel(2); });
-        caller.join();
-    });
-    require(!cancelStart, "Start cancellable CEF capture");
-    verify(2, true, bounds, ui);
-    cancel(2);
+    // Hold the UI turn until the SDK thread cancels, so a fast renderer
+    // cannot win the race by delivering its DevTools result first.
+    const auto checkCancellation = [&](uint32_t kind, unsigned token) {
+        uint32_t status = 9;
+        DWORD caller = 0;
+        onUI(module, [&] {
+            status = start(id, kind, nullptr, token, done);
+            std::thread sdk([&] {
+                caller = GetCurrentThreadId();
+                cancel(token);
+            });
+            sdk.join();
+        });
+        require(!status, "Start cancellable CEF output with default settings");
+        cancelled(token, caller);
+        cancel(token);
+    };
+    checkCancellation(4, 2);
     reload(view);
     until([&] { return loads >= 2 && !document(id, &second) && second && second != first; },
           "Same-URL CEF reload did not replace the ticket");
-    require(guarded(id, first, 4, nullptr, 9, done) == 3 && calls == 2, "Stale CEF ticket accepted");
+    require(guarded(id, first, 4, nullptr, 9, done) == 3 && guarded(id, first, 2, &paper, 9, done) == 3 &&
+            calls == 2, "Stale CEF ticket accepted");
     require(!guarded(id, second, 4, nullptr, 3, done), "Capture replacement document");
-    verify(3, false, bounds, ui);
+    verifyPng(3, bounds, ui);
     // Keep start and reload in one UI turn. CEF may defer OnBeforeBrowse,
     // so record the actual navigation boundary instead of assuming reload()
     // is synchronous. A result delivered before navigation is not evidence
@@ -184,25 +211,38 @@ static uint64_t check(HMODULE module, void* view, HWND child) {
                  int(synchronous), before, reply.startsAtCompletion, reply.status);
     if (reply.status == 3) {
         // The UI handler invalidates the old document before emitting started.
-        require(reply.thread == ui && reply.startsAtCompletion == before,
-                "CEF cancelled too late to protect the navigation boundary");
-        verify(4, true, bounds, ui);
+        require(reply.startsAtCompletion == before, "CEF cancelled too late to protect the navigation boundary");
+        cancelled(4, ui);
         std::puts("PASS: CEF navigation cancelled in-flight viewport capture");
     } else {
         require(reply.startsAtCompletion == before, "Old PNG published after navigation");
-        verify(4, false, bounds, ui);
+        verifyPng(4, bounds, ui);
         std::puts("DIAGNOSTIC: CEF completed capture before navigation started");
     }
     require(guarded(id, second, 4, nullptr, 9, done) == 3 && calls == 4, "Reload reused CEF document");
+
+    uint32_t pdfStart = 9, pngBusy = 9;
+    onUI(module, [&] {
+        pdfStart = guarded(id, third, 2, &paper, 5, done);
+        pngBusy = start(id, 4, nullptr, 9, done);
+    });
+    require(!pdfStart && pngBusy == 8, "Expected exclusive PDF output on replacement document");
+    const auto& pdf = completion(5);
+    require(!pdf.status && pdf.thread != ui && cef_pdf_fixture::check(pdf.data.get(), pdf.length),
+            "Expected off-UI PDF with two custom-size pages and both links");
+    checkCancellation(2, 6);
+    std::puts("PASS: CEF two-page PDF, page settings and cancellation");
+
     uint32_t removeStart = 9;
     onUI(module, [&] {
         DestroyWindow(cover);
-        removeStart = guarded(id, third, 4, nullptr, 5, done);
+        removeStart = guarded(id, third, 4, nullptr, 7, done);
         remove(view);
     });
     require(!removeStart, "Start capture before view removal");
-    verify(5, true, bounds, ui);
-    require(document(id, &second) == 6 && !second && guarded(id, third, 4, nullptr, 9, done) == 6,
+    cancelled(7, ui);
+    require(document(id, &second) == 6 && !second && guarded(id, third, 4, nullptr, 9, done) == 6 &&
+            guarded(id, third, 2, &paper, 9, done) == 6,
             "Removed CEF view still accepts output");
     return third;
 }
@@ -227,18 +267,21 @@ static void checkParentClose(HMODULE module, Init init, uint64_t retired) {
     uint64_t ticket = 0;
     until([&] { return loads > previousLoads && !document(id, &ticket) && ticket; },
           "No stable CEF document in replacement owner");
-    require(ticket != retired && guarded(id, retired, 4, nullptr, 9, done) == 3 && calls == 5,
+    require(ticket != retired && guarded(id, retired, 4, nullptr, 9, done) == 3 &&
+            guarded(id, retired, 2, &cef_pdf_fixture::paper, 9, done) == 3 && calls == 7,
             "Reused view id accepted old output ticket");
     uint32_t status = 9;
+    DWORD ui = 0;
     bool closed = false;
     onUI(module, [&] {
-        status = guarded(id, ticket, 4, nullptr, 6, done);
-        const bool pending = calls.load() == 5;
+        ui = GetCurrentThreadId();
+        status = guarded(id, ticket, 4, nullptr, 8, done);
+        const bool pending = calls.load() == 7;
         SendMessageW(parent, WM_CLOSE, 0, 0);
-        closed = pending && !IsWindow(parent) && replies[5].ready.load();
+        closed = pending && !IsWindow(parent) && replies[7].ready.load();
     });
     require(!status && closed, "Parent teardown did not settle pending CEF output synchronously");
-    verify(6, true, {}, 0);
+    cancelled(8, ui);
     require(guarded(id, ticket, 4, nullptr, 9, done) == 6 && document(id, &ticket) == 6 && !ticket,
             "Closed parent retained CEF output handle");
     std::puts("PASS: CEF parent close cancelled pending viewport capture");
