@@ -30,6 +30,8 @@ jobs:
           version: 0.17.0
       - name: Check Spark host without a desktop
         run: sh package/src/hop/native/test-linux.sh
+      - name: Run the compiled guest through the native AOT bridge
+        run: node package/src/hop/native/aot/test-bridge.mjs
       - name: Measure Spark overlay composition
         uses: ./.github/actions/spark-scene
         with:

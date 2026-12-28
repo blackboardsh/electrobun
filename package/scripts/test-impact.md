@@ -127,7 +127,9 @@ steps. They do not imply that a job already runs in release CI.
   change reaches both. The Linux-only `spark-x11-exposure` runs the staged
   app on a private Xvfb display and checks the pixels after two kinds of
   exposure in automatic and forced CPU modes. The `spark-host` suite also tests retained
-  frame recovery after a lost submission.
+  frame recovery after a lost submission. Its manual Linux job runs the
+  compiled AOT bridge with pinned WABT, independently of the offline compiler
+  checks. The planner follows the guest, bridge, compiler and workflow inputs.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
   fixture and its ray checks, which translate a query shader on macOS.

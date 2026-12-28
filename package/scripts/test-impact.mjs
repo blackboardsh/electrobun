@@ -114,6 +114,7 @@ const windowsContracts = new Set(["windows-release-validation", "windows-signing
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const linuxSpark = src + "hop/native/test-linux.sh";
 const aotTest = src + "hop/native/aot/compile.test.mjs";
+const aotBridge = src + "hop/native/aot/test-bridge.mjs";
 const rayBatchTest = src + "hop/native/ray/test_batch.cpp";
 const linuxApplications = src + "hop/native/test-applications.sh";
 const linuxRpc = src + "hop/native/test-rpc.mjs";
@@ -159,6 +160,7 @@ const skipBasenames = new Map([
 	[linuxAutomation, ["main.zig", "automation.zig", "nativeWrapper.cpp", "view_asset_test.cpp"]],
 	[linuxRpc, ["rpc.js"]],
 	[aotTest, ["compile.mjs"]],
+	[aotBridge, ["compile.mjs", "bridge-test.zig"]],
 	[browserHop + "test-window.mjs", ["surface.js"]],
 	[browserHop + "test-accessibility.mjs", ["runtime.js"]],
 	[browserHop + "test-accessibility-stream.mjs", ["accessibility.js"]],
@@ -718,7 +720,7 @@ function workflowProbeEdges(files, edge) {
 	for (const line of files.get(sparkHostWorkflow)?.split("\n") ?? []) {
 		const runner = /(?:^|\s)(?:bash|sh|node)\s+(package\/[\w./-]+)/.exec(line.split("#", 1)[0])?.[1];
 		if (runner && files.has(runner) &&
-			([linuxSpark, sparkSockets, webkitPartitions, webkitLifecycle].includes(runner) || linuxHarness.test(runner))) {
+			([linuxSpark, sparkSockets, webkitPartitions, webkitLifecycle, aotBridge].includes(runner) || linuxHarness.test(runner))) {
 			edge(sparkHostWorkflow, runner);
 		}
 	}
@@ -941,6 +943,8 @@ function reverseGraph(files, inputPaths, includes) {
 			}
 		}
 		if (file === aotTest && body.includes("fixture/component-vm/fixture.wasm")) edge(vmGuest, file);
+		if (file === aotBridge && body.includes("./bridge-test.zig")) local("./bridge-test.zig");
+		if (file === src + "hop/native/aot/compile.mjs" && body.includes("'bridge.c'")) local("./bridge.c");
 		if (file === retentionTest && /^import cef_output_retention\b/m.test(body)) local("cef_output_retention.py");
 		if (file === cefIsolated && /\bpython3 -B -m unittest -q test_cef_output_retention\b/.test(body.replace(/#.*/g, ""))) {
 			local("test_cef_output_retention.py");
@@ -1157,6 +1161,10 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (file === aotBridge && tree.files.has(file)) {
+					tests.add(file);
+					if (graph.consumers.get(sparkHostWorkflow)?.has(file)) probe("spark-host", ["linux"]);
+				}
 				if (file === aotTest || file === rayBatchTest) {
 					tests.add(file);
 					if (consumers?.has(linuxSpark)) {

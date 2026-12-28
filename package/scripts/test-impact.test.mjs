@@ -514,6 +514,26 @@ test("Linux Spark follows native HTTP, AOT string and sidecar contract checks on
 	}
 });
 
+test("the Spark Host dispatch selects the real compiled AOT bridge only where registered", () => {
+	const aot = src + "hop/native/aot/";
+	const runner = aot + "test-bridge.mjs";
+	const workflow = ".github/workflows/spark-host.yml";
+	const inputs = ["compile.mjs", "bridge.c", "guest.zig", "bridge-test.zig", "component_vm.zig"].map(name => aot + name);
+	const current = trackedFiles(workflow, runner, ...inputs);
+	current.files.set("other/compile.mjs", "");
+	const old = { ...current, revision: "before-bridge", files: new Map(current.files).set(workflow, "# run: node " + runner) };
+	for (const input of inputs) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "spark-host"), [], input);
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "spark-host"), ["linux"], input);
+			assert.equal(result.recommendations.find(item => item.suite === "spark-host").chain.at(-1), runner);
+			assert.ok(result.testFiles.includes(runner));
+		}
+	}
+	assert.deepEqual(targets(analyze(old, current, ["other/compile.mjs"]), "spark-host"), []);
+});
+
 test("Linux CPU ray and offline compiler checks follow actual host commands on either revision", () => {
 	const native = src + "hop/native/";
 	const host = native + "test-linux.sh";
