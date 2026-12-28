@@ -186,6 +186,9 @@ const View = struct {
     force: bool = true,
     render_failed: bool = false,
     in_frame: bool = false,
+    /// A display list may already exist from an accessibility query, a
+    /// detached update, or a previous attachment with a different viewport.
+    input_layout_ready: bool = false,
     preparing_input: bool = false,
     zero_sized: bool = false,
     /// Set only while this Dawn attachment owns the caret deadline.
@@ -718,9 +721,16 @@ fn onFileDrop(ctx: ?*anyopaque, x: f64, y: f64, name: ?[*:0]const u8) callconv(.
 // regions and autofocus both come from Ui.update. Build the initial display
 // list on demand, leaving surface configuration and submission to onFrame.
 fn prepareFirstInput(hv: *View, ui: *ui_mod.Ui) bool {
-    if (ui.dl.generation != 0) return true;
+    if (hv.input_layout_ready) return true;
     if (hv.in_frame) return false;
     const n = native orelse return true;
+    // An empty host can already accept scene controls. Keep preparation
+    // pending for the first input after the application mounts its content.
+    const root = ui.doc.documentElement();
+    if (root == 0) return true;
+    const body = ui.doc.node(root).last_child;
+    if (body != 0 and ui.doc.node(body).tag == ui.doc.atoms.body and
+        ui.doc.node(body).first_child == 0 and ui.pending_autofocus == 0) return true;
     const ctx = callbackContext(hv);
     hv.preparing_input = true;
     defer if (liveView(ctx)) |current| {
@@ -736,7 +746,9 @@ fn prepareFirstInput(hv: *View, ui: *ui_mod.Ui) bool {
     ui.tick(now() - hv.start);
     _ = ui.update() catch return false;
     // Autofocus can call application code and retire the attachment.
-    return liveView(ctx) == hv and uiOf(hv) == ui;
+    if (liveView(ctx) != hv or uiOf(hv) != ui) return false;
+    hv.input_layout_ready = true;
+    return true;
 }
 
 fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_raw: u32) callconv(.c) void {
@@ -824,17 +836,20 @@ fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, cha
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return 0;
-    if (hv.preparing_input) return 0;
     const ui = uiOf(hv) orelse return 0;
     // Standalone Shift belongs only to a scene. Preserve the modifier on
     // ordinary keys, and let a held scene key release even during composition.
     if (std.mem.eql(u8, std.mem.span(raw), "Shift")) {
         const send = (hv.presenter orelse return 0).scene_key orelse return 0;
-        if (down != 0 and (repeat != 0 or mods_raw & 14 != 0 or hv.composition_input.active(&ui.ix))) return 0;
+        if (down != 0) {
+            if (hv.preparing_input or repeat != 0 or mods_raw & 14 != 0 or hv.composition_input.active(&ui.ix)) return 0;
+            if (!prepareFirstInput(hv, ui)) return 0;
+        }
         if (!send(ui, code, mods_raw, down, raw)) return 0;
         if (liveView(ctx)) |view| if (native) |n| view.request(n);
         return 1;
     }
+    if (hv.preparing_input) return 0;
     hv.input();
     if (down != 0 and !prepareFirstInput(hv, ui)) return 0;
     const m = mods(mods_raw);
@@ -969,6 +984,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     if (!hv.configured) {
         if (hv.presenter == null) configurePresent(hv, ui, n);
         hv.configured = true;
+        hv.input_layout_ready = true;
     }
     const update_start = now();
     ui.tick(update_start - hv.start);
@@ -1265,6 +1281,7 @@ const TestCaretHost = struct {
         defer hv.in_frame = false;
         ui.tick(time);
         _ = try ui.update();
+        hv.input_layout_ready = true;
         hv.scheduleNext(ui, native.?, false);
     }
 };
@@ -1311,6 +1328,80 @@ test "a press before the first frame hits the mounted button without presenting"
     onPointer(ctx, 2, 20, 20, 0, 0, 0);
     try t.expectEqual(2, clicks);
     try t.expectEqual(3, h.metric_reads);
+}
+
+test "first press uses attachment metrics despite a detached layout at a different size" {
+    const t = std.testing;
+    const Probe = struct {
+        fn click(raw: ?*anyopaque, _: *events.Event) void {
+            const count: *usize = @ptrCast(@alignCast(raw.?));
+            count.* += 1;
+        }
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<body style='margin:0'><button id='go' style='position:absolute;right:0;top:0;width:120px;height:60px'></button></body>");
+    const button = ui.doc.elementById("go");
+    var clicks: usize = 0;
+    _ = try ui.ix.addListener(button, .click, Probe.click, &clicks);
+    ui.resize(800, 600, 1);
+    _ = try ui.update();
+    try t.expect(ui.dl.generation != 0 and ui.ix.hitTest(290, 20) != button);
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 320 };
+    var hv = h.view(id);
+    hv.start = now();
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    onPointer(ctx, 1, 290, 20, 0, 0, 0);
+    onPointer(ctx, 2, 290, 20, 0, 0, 0);
+    try t.expectEqual(1, clicks);
+    try t.expect(h.metric_reads == 1 and ui.width == 320 and hv.force and hv.frames == 0);
+}
+
+test "pre-frame Shift controls an empty scene but respects a newly mounted autofocus editor" {
+    const t = std.testing;
+    const Probe = struct {
+        var edges: usize = 0;
+        fn scene(ui: *ui_mod.Ui, _: u32, _: u32, down: u32, _: [*:0]const u8) bool {
+            if (down != 0 and ui.ix.edits.contains(ui.doc.focused)) return false;
+            edges += 1;
+            return true;
+        }
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 320 };
+    var hv = h.view(id);
+    hv.start = now();
+    hv.presenter = .{ .scene_key = Probe.scene, .draw = undefined, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    Probe.edges = 0;
+    try t.expectEqual(1, onKey(ctx, 56, 1, 1, 0, "", "Shift"));
+    try t.expectEqual(1, onKey(ctx, 56, 0, 0, 0, "", "Shift"));
+    try t.expect(h.metric_reads == 0 and ui.dl.generation == 0);
+    try ui.setHtml("<input id='editor' autofocus>");
+    try t.expectEqual(0, onKey(ctx, 56, 3, 1, 0, "", "Shift"));
+    try t.expectEqual(0, onKey(ctx, 56, 1, 1, 1, "", "Shift"));
+    try t.expectEqual(0, h.metric_reads);
+    try t.expectEqual(0, onKey(ctx, 56, 1, 1, 0, "", "Shift"));
+    try t.expectEqual(ui.doc.elementById("editor"), ui.doc.focused);
+    try t.expect(h.metric_reads == 1 and hv.frames == 0);
+    try t.expectEqual(2, Probe.edges);
+    try t.expectEqual(1, onKey(ctx, 56, 0, 0, 0, "", "Shift"));
+    try t.expectEqual(3, Probe.edges);
 }
 
 test "autofocus accepts the first key, text or composition before presentation" {
@@ -2260,6 +2351,7 @@ test "native text drag hands off once outside the view and invalidates canceled 
     fixture.textDrag = Harness.transfer;
     native = fixture;
     var hv = View{ .callback_id = std.math.maxInt(usize) - 7, .ui_id = id, .view = &h, .renderer = undefined, .surface = undefined };
+    hv.input_layout_ready = true; // The harness laid out its 160 × 100 viewport above.
     try views.append(gpa, &hv);
     defer _ = retireView(id);
     const ctx = callbackContext(&hv);
