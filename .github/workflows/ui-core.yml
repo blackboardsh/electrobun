@@ -109,7 +109,7 @@ jobs:
           export SPARK_BROWSER_OUT="$PWD/zig-out/browser"
           export ELECTROBUN_TEST_PLAYWRIGHT="$deps/node_modules/playwright"
           export SPARK_ESBUILD="$deps/node_modules/esbuild"
-          node --test --test-concurrency=2 ../browser/gpu-ui/components/*.test.mjs
+          node --test --test-concurrency=2 ../browser/gpu-ui/*.test.mjs ../browser/gpu-ui/components/*.test.mjs
           cd ../browser/hop
           node test-accessibility-stream.mjs
           node test-accessibility.mjs

@@ -1,4 +1,4 @@
-// Local browser fixtures only. SPARK_BROWSER_OUT is a staged browser kit.
+// Set SPARK_BROWSER_OUT and ELECTROBUN_TEST_PLAYWRIGHT to require both engines.
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {existsSync, readFileSync} from 'node:fs'
@@ -7,7 +7,8 @@ import {resolve} from 'node:path'
 import {systemGlyphs} from './system-glyphs.js'
 
 const require = createRequire(import.meta.url)
-const {SPARK_BROWSER_OUT:kit,DASH_BROWSER_SMOKE_PLAYWRIGHT:playwright,SPARK_ESBUILD} = process.env
+const {SPARK_BROWSER_OUT:kit,SPARK_ESBUILD} = process.env
+const playwright = process.env.ELECTROBUN_TEST_PLAYWRIGHT || process.env.DASH_BROWSER_SMOKE_PLAYWRIGHT
 
 test('glyph conversion uses current Wasm memory and keeps grayscale text tintable', t => {
   const memory = new WebAssembly.Memory({initial:1})
@@ -38,7 +39,7 @@ test('glyph conversion uses current Wasm memory and keeps grayscale text tintabl
 
 for (const name of ['webkit','chromium']) test(name+' platform glyphs in code and visual Markdown', {skip:!kit || !playwright}, async t=>{
   const engine = require(playwright)[name]
-  if (!existsSync(engine.executablePath())) return t.skip('Browser missing')
+  if (!existsSync(engine.executablePath()) && !process.env.ELECTROBUN_TEST_PLAYWRIGHT) return t.skip('Browser missing')
   const script = require(SPARK_ESBUILD || 'esbuild').buildSync({
     entryPoints:[resolve(import.meta.dirname,'surface.js')],
     bundle:true,platform:'browser',format:'iife',globalName:'adapter',write:false,
