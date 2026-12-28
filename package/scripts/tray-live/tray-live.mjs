@@ -12,7 +12,6 @@ import { pathToFileURL } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
 
 const version = '2.0.9-beta.62'
-const pin = '0.32.0-canary.12'
 const source = '2f4a96395af59a530a86f173bc5895f80b59bbb6'
 const text = path => readFileSync(path, 'utf8')
 const json = path => JSON.parse(text(path))
@@ -59,13 +58,18 @@ function stageInstalledBundle(scratch, bundle, info) {
   return installed
 }
 
-async function main() {
+async function main(scenario) {
+  assert.ok(['prior', 'simulated', 'fixed', 'disabled'].includes(scenario))
+  const legacy = scenario === 'prior' || scenario === 'simulated'
+  const wantTray = scenario === 'simulated' || scenario === 'fixed'
+  const optIn = scenario !== 'disabled'
+  const pin = '0.32.0-canary.' + (legacy ? '12' : '13')
   assert.equal(process.platform, 'win32')
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Only run on a disposable hosted CI desktop')
   assert.ok(['x64', 'arm64'].includes(process.arch))
   assert.ok(+process.versions.node.split('.')[0] >= 24)
   const cli = process.argv[2] || process.env.HUTCH_BINARY
-  assert.ok(cli && isAbsolute(cli) && existsSync(cli), 'Pass an absolute path to the staged Hutch .12 engine')
+  assert.ok(cli && isAbsolute(cli) && existsSync(cli), 'Pass an absolute path to the staged Hutch engine')
   const kit = resolve(process.argv[3] || 'package/dist')
   const { verifyArchitectureDevkit } = await local('verify-architecture-devkit.mjs')
   const { nativeSdkEnvironment } = await local('test-native-sdk-architecture.mjs')
@@ -83,15 +87,15 @@ async function main() {
   const temp = process.env.RUNNER_TEMP
   assert.ok(temp && isAbsolute(temp))
   const scratch = mkdtempSync(join(temp, 'spark-tray-'))
-  const report = join(temp, 'spark-tray-live-' + process.arch + '.json')
+  const report = join(temp, 'spark-tray-live-' + process.arch + '-' + scenario + '.json')
   const observation = join(scratch, 'shell.json')
-  const evidence = { source, head, version, hutch: pin, arch: process.arch, mode: 'releaseSmall',
+  const evidence = { source, head, version, hutch: pin, scenario, arch: process.arch, mode: 'releaseSmall',
     session: null, endpointConnections: 0, status: 'failed' }
   // Never serve an update. Observe and reject any attempt to contact the
   // configured endpoint, including one made during a build or on startup.
   const endpoint = createServer(socket => { ++evidence.endpointConnections; socket.destroy() })
   try {
-    // Hutch .12 resolves Bun 1.4.4 for build configuration as well as scripts.
+    // Hutch resolves Bun 1.4.4 for build configuration as well as scripts.
     // Verify the exact offline environment before preparing the app.
     evidence.bun = line(cli, ['-e', 'console.log(process.versions.bun)'], env)
     assert.equal(evidence.bun, '1.4.4', 'Unexpected Hutch build runtime')
@@ -113,7 +117,7 @@ async function main() {
     writeFileSync(guest, fixture(text(guest)))
     const config = join(app, 'electrobun.config.ts')
     const configSource = text(config).replace('dev.electrobun.spark.hello-world', id)
-      .replace('managedUpdateControls: true', 'optimize: "releaseSmall", managedUpdateControls: true')
+      .replace('managedUpdateControls: true', 'optimize: "releaseSmall", managedUpdateControls: ' + optIn)
       .replace('build: {', 'release: ' + JSON.stringify(release) + ', build: {')
     assert.ok(configSource.includes(id) && configSource.includes(managed.apiUrl) && configSource.includes('optimize: "releaseSmall"'))
     writeFileSync(config, configSource)
@@ -136,16 +140,24 @@ async function main() {
     const info = json(join(resources, 'version.json'))
     assert.equal(build.mainProcess, 'spark')
     if (build.electrobunVersion !== undefined) assert.equal(build.electrobunVersion, version)
-    assert.equal(build.managedUpdateControls, true)
+    assert.equal(build.managedUpdateControls, optIn ? true : undefined)
     assert.equal(build.buildEnvironment, 'canary')
     assert.equal(info.channel, 'canary')
     assert.equal(info.identifier, id + '.canary')
     assert.ok(info.hash && info.version)
-    // The build enables the control. Version metadata owns the update route.
+    // Probe the complete pair of records, not merely the opt-in flag.
     assert.equal(build.updateAuthority, 'direct')
     assert.equal(info.updateAuthority, 'direct')
     assert.equal(info.managed.appId, managed.appId)
     assert.equal(info.managed.apiUrl, managed.apiUrl)
+    if (legacy || !optIn) assert.equal(build.managed, undefined)
+    else assert.deepEqual(build.managed, managed)
+    // A development-only positive control simulates the two missing fields.
+    // Never touch the public-kit binaries or the actual fixed package.
+    if (scenario === 'simulated') {
+      save(join(resources, 'build.json'), { ...build, managed })
+      evidence.modifiedFixture = true
+    }
     assert.ok(!existsSync(join(bundle, 'bin', 'spark-guest.dll')))
     const wasm = new WebAssembly.Module(readFileSync(join(resources, 'main.wasm')))
     const imports = WebAssembly.Module.imports(wasm).filter(i => i.module === 'hop').map(i => i.name)
@@ -156,10 +168,13 @@ async function main() {
     const installed = stageInstalledBundle(scratch, bundle, info)
     assert.equal(evidence.endpointConnections, 0)
     await run('pwsh.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', join(import.meta.dirname, 'observe.ps1'),
-      '-Bundle', installed, '-Scratch', scratch, '-Report', observation], scratch, env, 100000)
+      '-Bundle', installed, '-Scratch', scratch, '-Report', observation, ...(wantTray ? [] : ['-ExpectAbsent'])], scratch, env, 100000)
     const observed = json(observation)
     assert.equal(observed.status, 'passed')
-    assert.ok(observed.frameless && observed.samples === 3 && observed.exitCode === 0)
+    assert.ok(observed.frameless && observed.exitCode === 0 && observed.sparkExitCode === 0)
+    assert.ok(observed.probes >= 3)
+    assert.equal(observed.samples, wantTray ? 3 : 0)
+    assert.equal(observed.trayWindow !== null, wantTray)
     assert.equal(evidence.endpointConnections, 0, 'Unexpected request to the managed endpoint')
     evidence.status = 'passed'
   } finally {
@@ -175,4 +190,5 @@ async function main() {
   }
   assert.equal(evidence.status, 'passed')
 }
-await main()
+const scenarios = process.env.CHECK_CANDIDATE ? ['fixed', 'disabled'] : ['prior', 'simulated']
+for (const scenario of scenarios) await main(scenario)

@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string] $Bundle,
     [Parameter(Mandatory)][string] $Scratch,
-    [Parameter(Mandatory)][string] $Report
+    [Parameter(Mandatory)][string] $Report,
+    [switch] $ExpectAbsent
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -98,6 +99,7 @@ $evidence = [ordered]@{
     frameless = $false
     trayWindow = $null
     trayId = 1
+    probes = 0
     samples = 0
     lastHresult = $null
     lastRect = $null
@@ -158,6 +160,7 @@ try {
             if ($spark.HasExited) { break }
             if ([SparkTrayProbe]::Frameless($spark.MainWindowHandle, $spark.Id)) {
                 $evidence.frameless = $true
+                $evidence.probes++
                 $icon = [SparkTrayProbe]::TrayWindow($spark.Id)
                 if ($icon -ne [IntPtr]::Zero) {
                     if ($null -ne $evidence.trayWindow -and $evidence.trayWindow -ne $icon.ToInt64()) { throw 'Tray owner changed' }
@@ -189,6 +192,13 @@ try {
     if ($launcher.ExitCode -ne 0) { throw "Launcher exited $($launcher.ExitCode)" }
     if ($evidence.sparkExitCode -ne 0) { throw "Spark exited $($evidence.sparkExitCode)" }
     if (!$evidence.frameless) { throw 'No visible frameless Hello Spark window' }
+    if ($ExpectAbsent) {
+        if ($null -ne $evidence.trayWindow -or $evidence.samples -ne 0 -or $evidence.probes -lt 3) {
+            throw 'Expected the control to have no tray in a visible, frameless app'
+        }
+        $evidence.status = 'passed'
+        return
+    }
     if ($null -eq $evidence.trayWindow) { throw 'No fallback tray window for this Spark PID' }
     if ($evidence.samples -lt 3) {
         $evidence.status = 'inconclusive-no-shell-rectangle'

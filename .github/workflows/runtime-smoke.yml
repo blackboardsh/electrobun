@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
           # Include the release commit beneath the diagnostic commits.
-          fetch-depth: 5
+          fetch-depth: 8
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
