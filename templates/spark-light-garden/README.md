@@ -10,6 +10,12 @@ Run `hutch run dev` to open the app locally and `hutch run build` to package it.
 4. **Undo** removes one stroke. **Reset** and changing scenes clear the drawing
    and its history. The app keeps the last twelve strokes in memory.
 
+## Make it yours
+
+At the top of `main.ts`, change `MOON_X` from `155` to `203` and `GLOW`
+from `1.0` to `1.5`. Run the app again. The crescent now hangs above
+the pavilion, its reflection moves with it, and every light casts a brighter halo.
+
 ## How it works
 
 `main.ts` paints a 256 × 256 material layer. Each group of 4 × 4 pixels

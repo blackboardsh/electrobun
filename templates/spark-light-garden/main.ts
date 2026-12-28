@@ -2,6 +2,10 @@ import { window, size, signal, text } from "electrobun"
 import { pointerX, pointerY, secondaryDown, RenderPass, IndexedGeometry, Texture } from "electrobun/thunder"
 import { SIZE, beginSolve, stepSolve, setCell, red, green, blue } from "./artwork"
 
+// Move the moon and its reflection together. Try 203 over the pavilion.
+const MOON_X: i32 = 155  // Pixels from the left edge of the 256-pixel pond
+const GLOW: f32 = 1.0    // Try 1.5 for brighter halos in every scene
+
 // Paint at four times the lighting resolution. Little details (stars, pond
 // ripples, lily petals) stay crisp while the GPU interpolates the light field.
 const S = SIZE*4
@@ -104,9 +108,9 @@ function lantern(x:i32,y:i32,t:i32):void {
 function nightPond():void {
   fireflies()
   // Crescent and a small pavilion on a moonlit bank.
-  oval(155,58,24,24,1)
-  oval(155,58,22,22,7)
-  oval(164,50,22,22,0)
+  oval(MOON_X,58,24,24,1)
+  oval(MOON_X,58,22,22,7)
+  oval(MOON_X+9,50,22,22,0)
   for(let x=0;x<S;x++) {
     const h=151+i32(10.0*Mathf.sin(f32(x)*.052)+6.0*Mathf.cos(f32(x)*.09))
     rect(x,h,1,6,9)
@@ -136,7 +140,7 @@ function nightPond():void {
     const x=rand(S),y=175+rand(77)
     rect(x,y,rand(16)+1,1,y%3==0?8:10)
   }
-  for(let i=0;i<16;i++)rect(143+rand(21),175+i*4,2+rand(9),1,i%4==0?1:13)
+  for(let i=0;i<16;i++)rect(MOON_X-12+rand(21),175+i*4,2+rand(9),1,i%4==0?1:13)
   // Silhouette of a curving tree with strings of lanterns.
   for(let i=0; i<151; i++) {
     const x = 33+i32(18.0*Mathf.sin(f32(i)*.039-1.2))-i/9
@@ -293,6 +297,7 @@ function photograph():void {
 // Downsample 4 x 4 pixels into one emitting and absorbing cell.
 // Coverage matters for beams shining around thin walls.
 function collect():void {
+  const lightPerPixel = Mathf.max(0,GLOW)/16
   for(let y=0;y<SIZE;y++)for(let x=0;x<SIZE;x++) {
     let r:f32=0,g:f32=0,b:f32=0,alpha:f32=0
     const first=(y*S+x)*4
@@ -308,7 +313,7 @@ function collect():void {
       if(k==17){r+=6;g+=1.4;b+=3.3}
       if(k==12){r+=.3;g+=.8;b+=.9}
     }
-    setCell(x,y,r/16,g/16,b/16,alpha/16)
+    setCell(x,y,r*lightPerPixel,g*lightPerPixel,b*lightPerPixel,alpha/16)
   }
   beginSolve()
   solving=true

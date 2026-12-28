@@ -9,8 +9,15 @@ const read = (root, files) => Object.fromEntries(files.map(file =>
 const source = read('./spark-light-garden/', ['main.ts','artwork.ts'])
 const sdk = read('../package/src/sdks/hop/', ['index.ts','thunder.ts','thumper.ts'])
 
-for (const native of [false, true]) {
-  const module = await WebAssembly.compile(await compile(source, sdk, undefined, { optimize:true, native }))
+const imports = new Set(['env.abort', 'hop.input', 'hop.resource', 'hop.indexed',
+  'hop.window', 'hop.size', 'hop.text', 'hop.signal'])
+async function exercise(main, moonX, native = false) {
+  const binary = await compile({ ...source, 'main.ts': main }, sdk, undefined, { optimize:true, native })
+  const module = await WebAssembly.compile(binary)
+  for (const entry of WebAssembly.Module.imports(module)) {
+    const name = entry.module + '.' + entry.name
+    assert.ok(entry.kind === 'function' && imports.has(name), 'Unexpected Remix import ' + name)
+  }
   const guest = launch(module)
   let pixels, field, ui = {}
   const run = (name, args) => {
@@ -41,6 +48,9 @@ for (const native of [false, true]) {
   settle()
   const pond = pixels
   assert.equal(ui.pond, 1)
+  assert.deepEqual(at(moonX-17,58),[255,240,186,255],'Crescent')
+  assert.deepEqual(at(moonX,175),[255,175,74,255],'Reflection below the crescent')
+  assert.ok(red((moonX-17)>>2,14) > .9,'Light field follows the moon')
   run('hall')
   settle()
   assert.ok(pixels.some((p,i) => p !== pond[i]))
@@ -87,5 +97,21 @@ for (const native of [false, true]) {
   run('reset')
   settle()
   assert.deepEqual(pixels,pond)
-  console.log('Light Garden light, occlusion, painting, scene changes, undo, reset and idle uploads passed',native?'desktop':'browser')
+  return { ambient, lit }
 }
+
+const main = source['main.ts']
+const original = await exercise(main, 155)
+assert.deepEqual(await exercise(main, 155, true), original)
+
+// Recompile the README edit. Compare the same honey brush on a blank canvas
+// to isolate the change in glow from the new position of the crescent.
+const edited = main
+  .replace('MOON_X: i32 = 155', 'MOON_X: i32 = 203')
+  .replace('GLOW: f32 = 1.0', 'GLOW: f32 = 1.5')
+const remix = await exercise(edited, 203)
+assert.equal(remix.ambient, original.ambient)
+const linear = value => value / (1 - value) // Undo expose() before comparing radiance.
+const halo = scene => linear(scene.lit) - linear(scene.ambient)
+assert.ok(Math.abs(halo(remix) / halo(original) - 1.5) < 1e-5, 'GLOW scales the painted light')
+console.log('Light Garden passed Remix edits, lighting, occlusion, painting, scenes, undo, reset and idle uploads')
