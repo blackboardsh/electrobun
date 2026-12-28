@@ -1,4 +1,4 @@
-// @hutch cli=0.32.0-canary.12 cottontail=0.7.3
+// @hutch cli=0.32.0-canary.13 cottontail=0.7.3
 
 // Kitchen tooling uses Hutch's Bun runner, except for the node:test suites.
 const tooling = [
