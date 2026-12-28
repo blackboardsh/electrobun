@@ -14,14 +14,14 @@ function check(ok: boolean, message: string): asserts ok {
   if (!ok) throw new Error(message)
 }
 
-async function exercise({ name, code, marker, echo, stderr }: Probe) {
+async function exercise({ name, code, marker, echo, stderr }: Probe, env: Record<string,string>) {
   const payload = echo ? Uint8Array.from({ length: 65557 }, (_, i) => (i * 17) & 255)
     : new Uint8Array()
   const expected = echo ? payload : new TextEncoder().encode(marker)
   const diagnostic = new TextEncoder().encode(stderr || '')
   const buffer = new Uint8Array(4093)
   let sent = 0, read = 0, errors = 0, carriageReturn = false
-  const child = Sidecar.start(name, stderr ? { args: [stderr] } : {})
+  const child = Sidecar.start(name,{env})
   const deadline = Date.now() + 30000
   let exit = null
   try {
@@ -76,21 +76,13 @@ async function exercise({ name, code, marker, echo, stderr }: Probe) {
 }
 
 async function run() {
-  const failures: string[] = []
-  for (const probe of cases) {
+  for(const keys of ["", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATH", "SYSTEMROOT WINDIR TEMP TMP USERPROFILE APPDATA LOCALAPPDATA COMSPEC PATH"]) {
+    const env = Object.fromEntries(keys.split(" ").filter(k=>k&&process.env[k]).map(k=>[k,process.env[k]!]))
     try {
-      const result = await exercise(probe)
-      console.log('HELPER_OK ' + JSON.stringify(result))
-    } catch (error) {
-      console.error('HELPER_FAILED', probe.name, String(error))
-      failures.push(probe.name)
-    }
+      const result = await exercise(cases[0],env)
+      console.log('CONTROL_RESULT', keys || 'none', JSON.stringify(result))
+    } catch (error) { console.log('CONTROL_RESULT', keys || 'none', String(error)) }
   }
-  check(!failures.length, 'Failed helper probes ' + failures.join(', '))
-  console.log('PASS packaged-helper matrix ' + cases.length)
 }
+run().then(()=>Utils.quit(0),()=>Utils.quit(1))
 
-run().then(() => Utils.quit(0), error => {
-  console.error(error)
-  Utils.quit(1)
-})

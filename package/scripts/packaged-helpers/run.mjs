@@ -66,6 +66,7 @@ function makeProject(root, version) {
     mkdirSync(folder, { recursive: true })
     const write = (path, text) => writeFileSync(join(folder, path), text + '\n')
     const entry = sidecars[name] = { root: relative }
+    if (runtime === "cottontail") entry.launch = {env:["SYSTEMROOT","WINDIR","TEMP","TMP","USERPROFILE","APPDATA","LOCALAPPDATA","COMSPEC","PATH"]}
     if (stderr) entry.launch = { allowArgs: true }
     if (runtime === 'binary') {
       copyFileSync(join(root, reader), join(folder, reader))
@@ -238,8 +239,10 @@ async function main() {
       const direct=spawnSync(tool,[guest],{cwd:dirname(guest),env:{},timeout:30000,encoding:'utf8'})
       const system=spawnSync(tool,[guest],{cwd:dirname(guest),env:process.env,timeout:30000,encoding:'utf8'})
       const parent=spawnSync(paths.launcher,[],{cwd:dirname(paths.launcher),env,timeout:45000,encoding:'utf8'})
-      function info(o) { return [o.status, o.signal,o.error?.message,(o.stdout||'').trim().slice(-480),(o.stderr||'').trim().slice(-560)] }
+      function info(o) { return [o.status, o.signal,o.error?.message,(o.stdout||'').trim().slice(-200),(o.stderr||'').trim().slice(-400)] }
       const test={name,hash:hash(tool),direct:info(direct),system:info(system),viaBun:info(parent)}
+      test.reports=[...(parent.stdout||'').split(/\r?\n/),...(parent.stderr||'').split(/\r?\n/)].filter(s=>s.includes("CONTROL_RESULT "))
+      for (const report of test.reports) console.log(name,report)
       results.push(test)
       console.log("CONTROL",JSON.stringify(test))
     }
