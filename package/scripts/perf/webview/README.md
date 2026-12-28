@@ -5,7 +5,31 @@ published Electrobun kits. It runs on x64 and arm64. The app requests native
 RPC and the system WebView. Use a separate report for default WebSocket RPC,
 CEF, Spark or a real display.
 
-## Run on a hosted Linux worker
+## GitHub Actions
+
+Use **Packaged Bun and WebKitGTK performance** with two exact published
+Electrobun beta versions. Start with the same version in both fields to
+measure ordinary variation. For example, to run the same-kit control on
+both Linux architectures, then the comparison, use
+
+```sh
+gh workflow run webview-performance.yml -f baseline=2.0.9-beta.59 -f candidate=2.0.9-beta.59
+gh workflow run webview-performance.yml -f baseline=2.0.9-beta.59 -f candidate=2.0.9-beta.62
+```
+
+The workflow uses three click intervals by default. Pass `-f multigap=false`
+to use only 50 ms, or `-f arch=x64` or `-f arch=arm64` to select one host.
+Each job pins the same installed Hutch executable for both builds. Check
+its version and hash in the JSON report before comparing separate jobs.
+
+Download `bun-webview-<arch>-<attempt>` from the run. Confirm `status` is
+`passed`, both app receipts match the intended versions, and each
+`balancedBlocks` entry has all four blocks. Keep the two architecture
+reports separate. For input, inspect `byGapMs` first. A 16 ms polling loop
+can place two clicks on different sides of a timer tick even when the
+requested intervals differ by only 8 ms.
+
+## Run manually on Linux
 
 Use a full checkout with Node 24, Python 3.9+, one pinned Hutch executable
 and its Bun runtime. Use the same Hutch for both kits. Install the Linux
@@ -14,7 +38,7 @@ Run in a clean, otherwise idle job, from the repository root.
 
 ```sh
 sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth zstd
+sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth zstd dbus-x11
 python3 -m venv "$RUNNER_TEMP/webview-python"
 export PATH="$RUNNER_TEMP/webview-python/bin:$PATH"
 python3 -m pip install python-xlib==0.33
@@ -28,9 +52,9 @@ for (const version of ['2.0.9-beta.59', '2.0.9-beta.62']) {
   await stage(process.env.ROOT, version, { target, platform, arch })
 }
 JS
-python3 -B package/scripts/perf/webview/paired.py \
+dbus-run-session -- python3 -B package/scripts/perf/webview/paired.py \
   --baseline-devkit "$ROOT/2.0.9-beta.59/kit" --devkit "$ROOT/2.0.9-beta.62/kit" \
-  --hutch "$(command -v hutch)" --output "$RUNNER_TEMP/bun-webview.json"
+  --hutch "$(hutch self path "$(hutch --version)")" --output "$RUNNER_TEMP/bun-webview.json"
 ```
 
 If CI has already called `stage()`, reuse its two kit roots with sibling
@@ -96,7 +120,7 @@ the app's process tree. Neither platform is covered by this Linux report.
 Run the same command with `--multigap` and a separate `--output` path. This
 diagnostic requires the same Hutch binary, Bun runtime and fixture source
 hashes for both kits. Try A/A first. The original 50 ms schedule remains
-the default. The added clock fields change the fixture hashes, so keep
+the default for the Python CLI. The added clock fields change the fixture hashes, so keep
 reports from different fixture revisions separate.
 
 After the initial click, each launch uses all six permutations of 42, 50
