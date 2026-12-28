@@ -7,18 +7,21 @@
 namespace osrDpiTest {
 constexpr int origin = 40;
 constexpr COLORREF matteColor = RGB(32, 64, 96);
-constexpr char url[] = "views://resource/osr-dpi.html";
+static const char* fixtureUrl(uint32_t id) {
+    return id == 81 ? "views://resource/osr-dpi-fixed.html" : "views://resource/osr-dpi-auto.html";
+}
 static std::atomic<int> navigationPhase[2]{};
 
 static void navigation(uint32_t id, uint32_t phase, const char* page, int32_t status, const char* reason) {
     if (id != 81 && id != 82) return;
-    if (phase != 7 && (!page || std::strcmp(page, url))) return;
+    std::fprintf(stderr, "OSR navigation view=%u phase=%u status=%d reason=%s url=%s\n",
+                 id, phase, status, reason ? reason : "", page ? page : "");
+    if (phase != 7 && (!page || std::strcmp(page, fixtureUrl(id)))) return;
     auto& current = navigationPhase[id - 81];
     const int previous = current.load();
-    std::fprintf(stderr, "OSR navigation view=%u phase=%u status=%d reason=%s\n",
-                 id, phase, status, reason ? reason : "");
-    // Require start, commit and successful main-document finish for this view.
-    if ((previous == 0 && phase == 1) || (previous == 1 && phase == 3) ||
+    // CEF can announce the same provisional URL again as the initial blank
+    // document settles. Still require its commit and successful finish.
+    if (((previous == 0 || previous == 1) && phase == 1) || (previous == 1 && phase == 3) ||
         (previous == 3 && phase == 4 && (status == 0 || (status >= 200 && status < 300))))
         current = static_cast<int>(phase);
     else
@@ -102,7 +105,7 @@ static void check(HMODULE module, Init init, State state, Drained drained) {
         // CEF already bootstraps about:blank. Request the fixture once through
         // the normal initial URL path and await its own navigation events.
         subscribe(navigation);
-        void* view = init(id, owner, "cef", url, 0, 0, 320, 192, full, "",
+        void* view = init(id, owner, "cef", fixtureUrl(id), 0, 0, 320, 192, full, "",
             nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", true, true);
         require(view != nullptr, "Create transparent test view");
         until([&] { return state(id).GetNamedBoolean(L"ready"); }, "OSR test browser never became ready");
