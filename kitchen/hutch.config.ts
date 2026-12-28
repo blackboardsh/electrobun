@@ -21,7 +21,7 @@ const tooling = [
 
 export default {
 	electrobun: {
-		version: "2.0.9-beta.60",
+		version: "2.0.9-beta.61",
 	},
 	packageManager: "npm",
 	scripts: {
