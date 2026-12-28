@@ -126,6 +126,7 @@ const uiPanels = uiComponents + "panels.test.mjs";
 const browserHop = src + "browser/hop/";
 const browserBuild = browserHop + "build.mjs";
 const portableCef = src + "shared/cef-find-session.test.ts";
+const cefFlags = "package/scripts/test-cef-remote-debugging.ts";
 const assetBenchmark = native + "shared/asset_read_bench.cpp";
 const linuxAutomation = src + "shared/linux-webkit-automation.test.ts";
 const viewAssetTest = native + "linux/tests/view_asset_test.cpp";
@@ -208,7 +209,7 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
-const nativeReleaseProbes = new Set([macResources, cefIsolated, cubeRunner, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
+const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -385,6 +386,11 @@ featureEdges.push(
 	[verifyDevkit, "package/scripts/verify-spark-devkit.test.mjs"],
 	[native + "macos/webview_focus.test.mm", macFocus],
 	[native + "macos/nativeWrapper.mm", macFocus],
+	// Only the standalone translation unit resolves this include through
+	// test_stubs. The production wrapper uses the vendor header.
+	[native + "shared/test_stubs/include/cef_command_line.h", native + "shared/chromium_flags.test.cpp"],
+	["package/hutch.config.ts", cefFlags],
+	[src + "shared/build-dependencies.ts", cefFlags],
 	// The subprocess executable and vendor libraries are copied or linked
 	// into a temporary app. Neither fixture imports the helper's source.
 	[native + "macos/cef_process_helper_mac.cc", macResources],
@@ -648,6 +654,7 @@ function workflowProbeEdges(files, edge) {
 		if (step === releaseSetup) prepared = true;
 		for (const line of step.split("\n")) {
 			const command = line.trim().replace(/^run:\s*/, "").replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
+			if (command === "hutch test:cef-debug" && files.has(cefFlags)) edge(releaseWorkflow, cefFlags);
 			const match = /^(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
 			if (!match) continue;
 			const runner = "package/" + match[1];
@@ -1137,6 +1144,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				if (file === cefIsolated) probe("cef-isolated", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
 				if (file === portableCef) probe("cef-find-session");
+				if (file === cefFlags) probe("test:cef-debug");
 				if (file === assetBenchmark) probe("asset-read-benchmark", ["linux", "win"]);
 				if (file === linuxAutomation && parents.get(file) === viewAssetTest) probe("test:vm", ["linux"]);
 				if (file === linuxCefLifecycle) {

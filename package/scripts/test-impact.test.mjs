@@ -214,6 +214,36 @@ test("Windows pump tickets reach the CEF lifecycle harness through nested native
 	assert.ok(r.testFiles.includes(runner));
 });
 
+test("CEF flags reach their standalone native fixture without linking its stub into the wrappers", () => {
+	const shared = src + "native/shared/";
+	const header = shared + "chromium_flags.h";
+	const stub = shared + "test_stubs/include/cef_command_line.h";
+	const fixture = shared + "chromium_flags.test.cpp";
+	const runner = "package/scripts/test-cef-remote-debugging.ts";
+	const config = "package/hutch.config.ts";
+	const workflow = ".github/workflows/release.yml";
+	const mac = "package/scripts/macos-release.js";
+	const win = "package/scripts/windows-binary-architecture.mjs";
+	const pin = src + "shared/build-dependencies.ts";
+	const tree = trackedFiles(header, stub, fixture, runner, mac, win, pin, config);
+	tree.files.set(workflow, "      - name: Test flags\n        run: hutch test:cef-debug");
+	tree.files.set(src + "native/macos/nativeWrapper.mm", '#include "../shared/chromium_flags.h"');
+	const old = { revision: "old", files: new Map(tree.files) };
+	old.files.delete(runner);
+	for (const input of [header, stub, fixture, runner, mac, win, pin, config, workflow]) {
+		for (const [before, after] of [[old, tree], [tree, old]]) {
+			const r = analyze(before, after, [input]);
+			assert.deepEqual(targets(r, "test:cef-debug"), ["linux", "macos", "win"], input);
+			const hit = r.recommendations.find(s => s.suite === "test:cef-debug");
+			assert.equal(hit.revision, tree.revision);
+			assert.ok(r.testFiles.includes(runner));
+			if (input === stub || input === header) assert.deepEqual(hit.chain, [input, fixture, runner]);
+			if (input === stub) assert.deepEqual(targets(r, "test:vm"), []);
+		}
+	}
+	assert.deepEqual(targets(analyze(old, old, [header]), "test:cef-debug"), []);
+});
+
 test("the shared HTML object reaches all three native wrappers and its behavioral tests", () => {
 	const native = src + "native/";
 	const object = native + "shared/webview_html.cpp";
