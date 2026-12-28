@@ -2,60 +2,72 @@ import { signal, size, text, window } from "electrobun"
 import { IndexedGeometry, Key, RenderPass, Texture, keyDown, pointerX, pointerY, prefersReducedMotion } from "electrobun/thunder"
 import * as art from "./artwork"
 
-// Change these maps to make your own prisms. Each row has 13 columns.
-// Digits 0–7 pick a glass color. A–H are stars in the same eight colors.
+// Draw the first stage here. A dot leaves a gap and * makes a gold star.
+// r red, o orange, y yellow, g green, c cyan, b blue, v violet, p pink.
+// Use capital letters for stars in those colors.
+const firstLevel: string[] = [
+  "...rrrrrrr...",
+  ".rooooooooor.",
+  "rooYyyyyyYoor",
+  "oyyggGgGggyyo",
+  ".ygcccccccgy.",
+  "..gcBbbbBcg..",
+  "....BvvvB....",
+  "......p......",
+]
+
+// Try "*************" instead of the bottom tip for a chain reaction.
+const PADDLE_WIDTH: f32 = 156  // Try 312 for an easier catch.
+const LAUNCH_SPEED: f32 = 448  // Try 224 for a slower first serve.
+
 const levels: string[][] = [
+  firstLevel,
   [
-    "   0000000   ",
-    " 01111111110 ",
-    "011C22222C110",
-    "12233D3D33221",
-    " 23444444432 ",
-    "  34F555F43  ",
-    "    F666F    ",
-    "      7      ",
-  ], [
-    "  44     44  ",
-    " 4E54   45E4 ",
-    "455654 456554",
-    "5566G545G6655",
-    " 66776567766 ",
-    "  77H767H77  ",
-    "   0077700   ",
-    "    11011    ",
-  ], [
-    "0    444    0",
-    "012  3D3  210",
-    "1B234323432B1",
-    " 2345F2F5432 ",
-    "   5671765   ",
-    "  6G77077G6  ",
-    " 677  A  776 ",
-    " 77   0   77 ",
-  ], [
-    "554433 334455",
-    " 5E43   34E5 ",
-    "  54  2  45  ",
-    "5  4 2C2 4  5",
-    "65  21B12  56",
-    "7G5  101  5G7",
-    " 765  0  567 ",
-    "  76G5 5G67  ",
-  ], [
-    "  66  7  66  ",
-    " 6G5770775G6 ",
-    " 65470107456 ",
-    "  43H121H34  ",
-    " 54321B12345 ",
-    "65E3C101C3E56",
-    " 54  707  45 ",
-    " 6   6G6   6 ",
+    "..cc.....cc..",
+    ".cCbc...cbCc.",
+    "cbbvbc.cbvbbc",
+    "bbvvVbcbVvvbb",
+    ".vvppvbvppvv.",
+    "..ppPpvpPpp..",
+    "...rrppprr...",
+    "....ooroo....",
+  ],
+  [
+    "r....ccc....r",
+    "roy..gGg..yor",
+    "oOygcgygcgyOo",
+    ".ygcbByBbcgy.",
+    "...bvpopvb...",
+    "..vVpprppVv..",
+    ".vpp..R..ppv.",
+    ".pp...r...pp.",
+  ],
+  [
+    "bbccgg.ggccbb",
+    ".bCcg...gcCb.",
+    "..bc..y..cb..",
+    "b..c.yYy.c..b",
+    "vb..yoOoy..bv",
+    "pVb..oro..bVp",
+    ".pvb..r..bvp.",
+    "..pvVb.bVvp..",
+  ],
+  [
+    "..vv..p..vv..",
+    ".vVbpprppbVv.",
+    ".vbcprorpcbv.",
+    "..cgPoyoPgc..",
+    ".bcgyoOoygcb.",
+    "vbCgYoroYgCbv",
+    ".bc..prp..cb.",
+    ".v...vVv...v.",
   ],
 ]
 
 const skies: u32[] = [0xffffff, 0x9dedff, 0xffc3d3, 0xb6bdff, 0xffdeaa]
 const W: f32 = 900
 const R: f32 = 9
+const halfPad = clamp(PADDLE_WIDTH, 60, 360) * .5
 const STEP: f32 = 1.0/120
 const READY = 0, PLAY = 1, PAUSED = 2, CLEAR = 3, OVER = 4, WON = 5
 let state = READY, level = 0, lives = 3, score = 0, combo = 0, remaining = 0
@@ -126,20 +138,29 @@ function catchBall(): void {
   trail=0
 }
 
-// Clear one more stage to recover a lost heart.
-function setup(index: i32): void {
-  level=index
-  text("stage", "0"+(level+1).toString()+" / 0"+levels.length.toString())
-  const rows=levels[level]
-  bricks.length=0
-  for (let j=0; j<rows.length; ++j) {
-    for (let i=0; i<rows[j].length; ++i) {
-      const tile=rows[j].charCodeAt(i)
-      if (tile==32) continue
-      const star=tile>=65
-      bricks.push(new Brick(i,j,tile-(star?65:48),star))
-    }
+// Keep each row on the board. Center shorter ones and ignore unknown marks.
+function addRow(row: string, y: i32): void {
+  const count = min(13, row.length)
+  const start = (13 - count) / 2
+  for (let x = 0; x < count; x++) {
+    const mark = row.charAt(x)
+    const tile = "roygcbvpROYGCBVP".indexOf(mark == "*" ? "Y" : mark)
+    if (tile >= 0) bricks.push(new Brick(start + x, y, tile % 8, tile >= 8))
   }
+}
+
+function stageNumber(n: i32): string { return (n < 10 ? "0" : "") + n.toString() }
+
+function setup(index: i32): void {
+  level = index
+  text("stage", stageNumber(level + 1) + " / " + stageNumber(max(1, levels.length)))
+  bricks.length = 0
+  if (level < levels.length) {
+    const rows = levels[level]
+    for (let j = 0; j < min(8, rows.length); ++j) addRow(rows[j], j)
+  }
+  // Even a blank map has a playable target while you're editing.
+  if (!bricks.length) addRow("*******", 3)
   remaining=bricks.length
   combo=0
   pad=target=450
@@ -165,7 +186,7 @@ export function action(): void {
     lives=min(3,lives+1)
     setup(level+1)
   } else if (state==READY) {
-    speed=448+f32(level)*22
+    speed=clamp(LAUNCH_SPEED+f32(level)*22,120,604)
     vx=speed*Mathf.sin(serveAngle())
     vy=-speed*Mathf.cos(serveAngle())
     setState(PLAY)
@@ -205,7 +226,7 @@ function shatter(b: Brick): void {
   }
   showScore()
   if (remaining==0) {
-    setState(level+1==levels.length ? WON : CLEAR)
+    setState(level+1>=levels.length ? WON : CLEAR)
     for (let i=0; i<7; i++) burst(120+f32(i)*110,height*(.24+f32(i%3)*.08),art.colors[i],19)
   } else hint()
 }
@@ -238,7 +259,7 @@ function strikeBrick(): void {
 }
 
 function rebound(): void {
-  const impact=clamp((x-pad)/78,-1,1)
+  const impact=clamp((x-pad)/halfPad,-1,1)
   let angle=impact*1.12
   if (Mathf.abs(angle)<.12) angle=vx<0 ? -.12 : .12
   // The last three tiles have a little magnetism. Reward aiming near one.
@@ -284,7 +305,7 @@ function moveBall(dt: f32): void {
     burst(x,y,0xacfaff,4)
   }
   const line=padY-9-R
-  if (vy>0 && oldY<=line && y>=line && Mathf.abs(x-pad)<78+R*.7) {
+  if (vy>0 && oldY<=line && y>=line && Mathf.abs(x-pad)<halfPad+R*.7) {
     y=2*line-y
     rebound()
   } else if (y>height+R) {
@@ -311,7 +332,7 @@ function tick(dir: i32): void {
     }
   }
   if (state!=READY && state!=PLAY) return
-  if (dir!=0) target=clamp(pad+f32(dir)*795*STEP,78,W-78)
+  if (dir!=0) target=clamp(pad+f32(dir)*795*STEP,halfPad,W-halfPad)
   pad+=clamp(target-pad,-2400*STEP,2400*STEP)
   if (state==PLAY) moveBall(STEP)
   else catchBall()
@@ -355,7 +376,7 @@ function scenery(): void {
   // On a wide display, mirror the forest beyond the two side rails.
   const w=clamp(height*18/11,W,1170)
   const h=w*11/18, cx: f32=450+(w-W)*.15
-  draw(sky,cx,height-h*.5,w,h,skies[level])
+  draw(sky,cx,height-h*.5,w,h,skies[level%skies.length])
   if (viewWidth>W+.01) {
     draw(sky,-450,height-h*.5,-w,h,0x63567c)
     draw(sky,1350,height-h*.5,-w,h,0x63567c)
@@ -397,8 +418,10 @@ function gems(): void {
 
 function player(): void {
   const dip=reduced || bounce<0 ? f32(0) : Mathf.sin(bounce*19.64)
-  draw(glow,pad,padY+3,280,83,0x4681ff,.51+dip*.4)
-  draw(paddle,pad,padY+dip*3,192+dip*11,48-dip*8)
+  // The glass is 156 units wide inside a 192-unit texture with a halo.
+  const scale=halfPad/78
+  draw(glow,pad,padY+3,280*scale,83,0x4681ff,.51+dip*.4)
+  draw(paddle,pad,padY+dip*3,192*scale+dip*11,48-dip*8)
   if (state==OVER || state==WON || state==CLEAR) return
   if (state==READY) {
     for (let i=0; i<9; ++i) {
@@ -493,7 +516,7 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   const dir=i32(keyDown(Key.Right))-i32(keyDown(Key.Left))
   // Moving the mouse takes control back from the keyboard.
   if (dir==0 && (held || (mouse!=lastMouse && Mathf.abs(pointerY())<=1 && Mathf.abs(mouse)<=1))) {
-    target=clamp(W*.5+mouse*viewWidth*.5,78,W-78)
+    target=clamp(W*.5+mouse*viewWidth*.5,halfPad,W-halfPad)
   }
   const click=held && !pointerHeld
   if (click && state==READY) {

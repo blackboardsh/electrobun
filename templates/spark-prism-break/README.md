@@ -17,14 +17,27 @@ Use the circular arrow to restart from stage one.
 
 ## Remix
 
-Change the maps at the top of `main.ts`. Each string is one row of 13 tiles.
-A space leaves a gap. Digits `0` through `7` choose a color and `A` through
-`H` make stars in the same order. For instance, `"   22C2222   "` places
-a gold star among six gold tiles.
+Open `main.ts` and change the last row of `firstLevel` from `"......p......"`
+to `"*************"`. Run the game again. The single pink tip becomes a
+full row of gold stars. Launch from the middle to set off a chain reaction.
 
-The simulation runs at 120 steps per second with a cap on elapsed time.
-Try tuning the launch speed in `action()`, return angles in `rebound()`,
-or blast radius in `shatter()`.
+Each string draws one row. Use a dot for a gap or `*` for a gold star.
+Lowercase letters make glass bricks. Uppercase letters make stars in the
+same colors.
+
+| Red | Orange | Yellow | Green | Cyan | Blue | Violet | Pink |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `r` | `o` | `y` | `g` | `c` | `b` | `v` | `p` |
+
+The board takes the first eight rows and the first 13 characters of each.
+Short rows are centered. Unknown marks leave gaps. A blank stage gets a
+line of seven stars so you can still play through it.
+
+Two settings just below the map change the physics.
+
+- Set `PADDLE_WIDTH` to `312` to double the size of the paddle and its catching area.
+- Set `LAUNCH_SPEED` to `224` to halve the first serve's speed. Each stage adds
+  22 units per second and each paddle hit adds six, up to 604.
 
 `artwork.ts` paints each texture once. The landscape, glass, paddle, particles
 and lettering all share one Thunder quad. The desktop interpreter spreads

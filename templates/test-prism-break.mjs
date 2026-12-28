@@ -9,9 +9,19 @@ const files = (dir, names) => Object.fromEntries(names.map(name =>
 const sdk = files('../package/src/sdks/hop/', ['index.ts', 'thunder.ts'])
 const game = files('./spark-prism-break/', ['main.ts', 'artwork.ts'])
 
-async function build(native) {
-  const bytes = await compile(game, sdk, undefined, { optimize: true, native })
-  return launch(await WebAssembly.compile(bytes))
+async function build(native, main = game['main.ts']) {
+  const source = { ...game, 'main.ts': main }
+  const bytes = await compile(source, sdk, undefined, { optimize: true, native })
+  const module = await WebAssembly.compile(bytes)
+  // Run with strict Remix imports, without a desktop snapshot or bindings.
+  if (!native) {
+    const imports = WebAssembly.Module.imports(module).map(i => i.module + '.' + i.name)
+    assert.deepEqual(imports.sort(), [
+      'env.abort', 'hop.indexed', 'hop.input', 'hop.resource',
+      'hop.signal', 'hop.size', 'hop.text', 'hop.window',
+    ])
+  }
+  return launch(module)
 }
 
 const invoke = await build(false)
@@ -36,7 +46,10 @@ function inspect({ draws }) {
   for (let i = 0; i < draws.length; i += 48) {
     const x = draws[i + 12], y = draws[i + 13], width = draws[i + 39]
     if (width === 72) view.ball = { x, y }
-    if (width === 384) view.pad = x
+    if (width === 384) {
+      view.pad = x
+      view.padWidth = draws[i]
+    }
     if (width === 160) view.bricks++
   }
   return view
@@ -53,7 +66,8 @@ assert.equal(ready.pad, 0)
 assert.equal(tick().updates.length, 0)
 assert.ok(inspect(tick(LEFT)).pad < 0)
 assert.equal(inspect(tick(RIGHT)).pad, 0)
-assert.ok(inspect(tick(SPACE)).ball.y > ready.ball.y)
+const serve = inspect(tick(SPACE))
+assert.ok(serve.ball.y > ready.ball.y)
 let view = inspect(tick(SPACE))
 assert.equal(ui.button, 'Pause')
 for (let i = 0; i < 22; i++) view = inspect(tick())
@@ -121,6 +135,34 @@ assert.equal(ui.points, '000000')
 assert.equal(ui.button, 'Launch')
 assert.equal(ui.stage, '01 / 05')
 
+// Compile the README edits in memory, observing the same public controls.
+const edit = await build(false, game['main.ts']
+  .replace('"......p......"', '"*************"')
+  .replace('PADDLE_WIDTH: f32 = 156', 'PADDLE_WIDTH: f32 = 312')
+  .replace('LAUNCH_SPEED: f32 = 448', 'LAUNCH_SPEED: f32 = 224'))
+const frame = guest => inspect(guest('frame', [1 / 30, 900 / 550, 0, 0, 0])
+  .find(c => c.kind === 'frame').value)
+edit('start')
+const gold = frame(edit)
+assert.equal(gold.bricks, ready.bricks + 12)
+assert.equal(gold.padWidth, ready.padWidth * 2)
+edit('action')
+assert.ok(Math.abs(frame(edit).ball.x * 2 - serve.ball.x) < 1e-5)
+for (let i = 1; i < 56; i++) view = frame(edit)
+assert.equal(gold.bricks - view.bricks, 30)
+
+// A blank map must be winnable. The next map mixes short rows, a typo,
+// an overlong row and a ninth row that would extend beyond the play area.
+const rough = await build(false, game['main.ts'].replace('  firstLevel,',
+  '  [], ["r", "g?c", "bbbbbbbbbbbbbbbb", "", "", "", "", "", "o"], firstLevel,'))
+rough('start')
+assert.equal(frame(rough).bricks, 7)
+rough('action')
+for (let i = 0; i < 50; i++) view = frame(rough)
+assert.equal(view.bricks, 0)
+rough('action')
+assert.equal(frame(rough).bricks, 1 + 2 + 13)
+
 // The desktop guest builds its landscape in slices. Its final retained
 // textures must match the browser's single-pass artwork byte for byte.
 const desktop = await build(true)
@@ -133,4 +175,4 @@ for (let i = 0; i < 32; i++) {
 assert.deepEqual(inspect(nativeFrame), ready)
 const textures = frame => frame.updates.filter(u => u.pixels).map(u => u.pixels)
 assert.deepEqual(textures(nativeFrame), textures(first))
-console.log('Prism Break controls, resizes, chain, replay, five stages and desktop textures passed')
+console.log('Prism Break controls, five stages, Remix edits, map bounds and desktop textures passed')
