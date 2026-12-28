@@ -1115,6 +1115,11 @@ test "a paused animation leaves its sibling running and stays asleep when the si
     try t.expectApproxEqAbs(@as(f32, 0.875), style_mod.of(ui.doc, b).opacity, 0.01);
     try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
     try t.expect(!ui.wantsFrames());
+    const epoch = ui.doc.layout_epoch;
+    ui.tick(3);
+    try t.expect(!try ui.update());
+    try t.expectEqual(epoch, ui.doc.layout_epoch);
+    try t.expectApproxEqAbs(@as(f32, 200), layout.boxOfNode(ui.doc.node(b)).?.w, 0.01);
     try t.expect(ui.setReducedMotion(false));
     ui.tick(10);
     _ = try ui.update();
@@ -1122,6 +1127,44 @@ test "a paused animation leaves its sibling running and stays asleep when the si
     ui.tick(10.5);
     _ = try ui.update();
     try t.expectApproxEqAbs(@as(f32, 0.75), style_mod.of(ui.doc, b).opacity, 0.01);
+}
+
+test "non-filling keyframes restore the cascade before a paused sibling lets the UI sleep" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+        \\ @keyframes grow {
+        \\   from { width: 100px; transform: translateX(0px) }
+        \\   to { width: 200px; transform: translateX(40px) }
+        \\ }
+        \\ div { width: 40px; height: 10px }
+        \\ #b { animation: fade 4s linear infinite paused, grow 2s linear }
+        \\ #c { animation: grow 2s linear backwards }</style>
+        \\<div id="b"></div><div id="c"></div>
+    );
+    defer ui.destroy();
+    const nodes = [_]dom.NodeId{ ui.doc.elementById("b"), ui.doc.elementById("c") };
+    ui.tick(1);
+    _ = try ui.update();
+    try t.expect(ui.wantsFrames());
+    for (nodes) |id| try t.expectApproxEqAbs(@as(f32, 150), layout.boxOfNode(ui.doc.node(id)).?.w, 0.01);
+    ui.tick(2);
+    _ = try ui.update();
+    // Follow the host's real scheduling decision. An unconditional extra
+    // update would hide the last frame getting stuck at the endpoint.
+    if (ui.wantsFrames()) {
+        ui.tick(2.01);
+        _ = try ui.update();
+    }
+    try t.expect(!ui.wantsFrames());
+    for (nodes) |id| {
+        try t.expectEqual(@as(f32, 40), layout.boxOfNode(ui.doc.node(id)).?.w);
+        try t.expectEqual(@as(usize, 0), style_mod.of(ui.doc, id).transform.len);
+    }
+    const epoch = ui.doc.layout_epoch;
+    ui.tick(3);
+    try t.expect(!try ui.update());
+    try t.expectEqual(epoch, ui.doc.layout_epoch);
 }
 
 test "an initially paused animation retains its delay and zero-duration runs never request frames" {

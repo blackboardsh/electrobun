@@ -490,7 +490,7 @@ const KeyframeRun = struct {
     frames: []const struct { offset: f32, style: Style, timing: ?props.Timing },
     props_used: []const PropId,
     arena: std.heap.ArenaAllocator,
-    finished: bool = false,
+    phase: enum { active, restore, finished } = .active,
 };
 
 pub const Animator = struct {
@@ -688,6 +688,7 @@ pub const Animator = struct {
                 exists = true;
                 k.anim = an; // duration/iteration changes apply live
                 k.restyled = true;
+                if (k.phase == .restore) k.phase = .finished;
             };
             if (exists and listed(old_anims, an.name)) continue;
             if (exists) continue;
@@ -756,7 +757,10 @@ pub const Animator = struct {
     /// Whether anything is animating (the host should keep producing frames).
     pub fn active(a: *const Animator) bool {
         for (a.running.items) |r| if (!r.done and !r.resting) return true;
-        for (a.keyframes.items) |k| if (!k.finished and k.anim.play_state == .running and k.anim.duration > 0) return true;
+        for (a.keyframes.items) |k| {
+            if (k.phase == .restore) return true;
+            if (k.phase == .active and k.anim.play_state == .running and k.anim.duration > 0) return true;
+        }
         return false;
     }
 
@@ -836,7 +840,6 @@ pub const Animator = struct {
             a.markDirty(r.node, r.prop);
             i += 1;
         }
-        // finished keyframe runs with fill none are kept (cheap) but inactive
     }
 
     fn markDirty(a: *Animator, id: NodeId, p: PropId) void {
@@ -858,22 +861,24 @@ pub const Animator = struct {
             k.paused_since = null;
         }
         const elapsed: f32 = @floatCast((k.paused_since orelse now) - k.start - an.delay);
-        const invalidate = k.restyled or k.paused_since == null;
-        k.restyled = false;
         if (an.duration <= 0) return;
         var iter = elapsed / an.duration;
+        // A live timing change can put a completed animation back in range.
+        if (iter < an.iterations) k.phase = .active;
+        const invalidate = k.restyled or (k.paused_since == null and k.phase == .active);
+        k.restyled = false;
         if (elapsed < 0) {
             if (an.fill != .backwards and an.fill != .both) return;
             iter = 0;
         }
         if (iter >= an.iterations) {
             const holds = an.fill == .forwards or an.fill == .both;
-            if (k.finished and !holds) return;
-            if (!k.finished) {
-                k.finished = true;
-                // Without fill the cascaded values apply again: restyle next
-                // frame. This frame still writes the end values so the style
-                // never keeps list data from the frame arena being reset.
+            if (k.phase == .finished and !holds) return;
+            if (k.phase == .active) {
+                // A non-filling run still needs one style pass after its
+                // final sample. Keep the host awake until that node actually
+                // restyles, even when every other animation is paused.
+                k.phase = if (holds) .finished else .restore;
                 if (!holds) a.doc.markStyleDirty(k.node);
             }
             iter = an.iterations;
