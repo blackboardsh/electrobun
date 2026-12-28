@@ -1,65 +1,233 @@
-name: Runtime smoke checks
-
+name: Validate motion notifications against the native desktop wrappers
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
+permissions:
+  actions: read
+  contents: read
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
-
-permissions:
-  contents: read
-
 jobs:
-  native:
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
+          - os: ubuntu-24.04
+            platform: linux
             arch: x64
-          - runner: windows-2025
+            platform_name: linux
+            artifact_platform: linux
+          - os: windows-2022
+            platform: win32
             arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+            platform_name: win
+            artifact_platform: win
+
+    # Matrix labels describe the target; profiles select its execution host.
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm;overrides.cache-tag=electrobun-macos-arm64-native-v2' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-native-v2' || matrix.os }}
+
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
+      ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
+      EXPECTED_HUTCH_VERSION: '0.32.0-canary.11'
+      # Track the compiled pair explicitly; the published template catalog must match it.
+      EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
+      EXPECTED_COTTONTAIL_VERSION: '0.7.3'
+      EXPECTED_APP_COTTONTAIL_VERSION: '0.7.9-canary.1'
+
     steps:
       - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          cache: npm
+          cache-dependency-path: package/package-lock.json
+
+      - name: Set up native Windows archive tooling
+        if: matrix.os == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
+
+      - name: Install Hutch
+        uses: ./.github/actions/install-hutch
         with:
-          channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+          channel: ${{ contains(env.EXPECTED_HUTCH_VERSION, '-') && 'canary' || 'production' }}
+
+      - uses: ./.github/actions/managed-compiler
+      - name: Verify template toolchain compatibility
+        run: node package/scripts/verify-release-toolchain.mjs --template-pairing --bun-only
+
+      - name: Install dependencies
+        run: hutch run install
+        working-directory: package
+
+      - name: Setup MSVC Developer Command Prompt
+        if: matrix.platform == 'win32'
+        uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-      - name: Install dependencies
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev at-spi2-core \
+            libx11-dev libxext-dev \
+            libayatana-appindicator3-dev \
+            libpipewire-0.3-dev \
+            build-essential \
+            cmake \
+            pkg-config \
+            xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils xdotool x11-xserver-utils desktop-file-utils \
+            mesa-utils mesa-vulkan-drivers vulkan-tools libegl1 libegl-mesa0 libgl1-mesa-dri
+
+      - name: Configure Namespace compiler and dependency cache
+        if: matrix.platform == 'linux' || (runner.environment == 'self-hosted' && (matrix.os == 'macos-26' || matrix.os == 'windows-2022'))
+        uses: ./.github/actions/namespace-build-cache
+        with:
+          job: build
+          ref: ${{ github.ref }}
+
+      - name: Get CEF version for cache key
+        id: cef-version
+        shell: bash
+        run: |
+          CEF_VER=$(grep "const CEF_VERSION " package/src/shared/cef-version.ts | head -1 | sed "s/.*\`\(.*\)\`.*/\1/" | tr '+' '-')
+          echo "version=$CEF_VER" >> $GITHUB_OUTPUT
+
+      - name: Restore static CEF wrapper
+        id: cef-wrapper
+        if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
+        uses: ./.github/actions/cef-wrapper
+        with:
+          image: ${{ matrix.os }}
+
+      - name: Cache core build dependencies
+        if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
+        uses: actions/cache@v5
+        with:
+          path: |
+            package/vendors/zig
+            package/vendors/zig-asar
+            package/vendors/zig-bsdiff
+            package/vendors/zig-zstd
+            package/vendors/wgpu
+          key: core-build-dependencies-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ hashFiles('package/src/shared/build-dependencies.ts') }}
+
+      - name: Cache process_helper binary
+        if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
+        uses: actions/cache@v5
+        with:
+          path: |
+            package/src/native/build/process_helper
+            package/src/native/build/process_helper.exe
+          key: process-helper-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}-${{ hashFiles('package/src/native/**/cef_process_helper_*', 'package/scripts/macos-release.js') }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
+
+      - uses: ./.github/actions/vendor-compiler
+
+      - name: Install the Spark compiler dependencies
+        run: npm ci --prefix package/src/browser/hop
+
+      - name: Fetch GPU UI SDK shaders
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52201763605'
+          name: spark-sdk-shaders
+          path: ${{ runner.temp }}/spark-sdk-shaders
+
+      - name: Prepare native compiler evidence
+        id: native-trace
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-impact-native.mjs') != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ runner.temp }}/native-deps
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" --init
+          printf 'directory=%s\n' "$TRACE" >> "$GITHUB_OUTPUT"
+
+      - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
+        env:
+          ELECTROBUN_NATIVE_TRACE_DIR: ${{ steps.native-trace.outputs.directory }}
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
+          ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
+          ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
+          ELECTROBUN_LINUX_SYMBOLS_DIR: ${{ runner.temp }}/linux-runtime-symbols
+        run: node scripts/package-release.js
         working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
+
+      - name: Audit native test impact against compiler dependencies
+        if: steps.native-trace.outputs.directory != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ steps.native-trace.outputs.directory }}
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" > native-impact.json
+          node -e 'const r = require("./native-impact.json"); console.log(r.status, r.units.length, "units,", r.inputCount, "inputs,", r.missingEdges.length, "missing edges,", r.missingSuites.length, "missing suites"); if (r.status !== "matched") console.log("::warning::Check native-impact.json before using test selection")'
+      - uses: actions/upload-artifact@v7
+        if: steps.native-trace.outputs.directory != ''
+        with:
+          name: native-impact-${{ matrix.artifact_platform }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: native-impact.json
+          if-no-files-found: error
+
+      - name: Verify Linux CEF parent lifetime
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_cef_parent_lifetime.sh') != '')
+        run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
+
+      - name: Exercise Windows sessions and UI reattachment
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-sessions.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
+
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash package/scripts/test-macos-system-appearance.sh
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.runner == 'windows-2025' && 'x64' || 'arm64' }}
+      - name: Check Windows initial and changed settings
+        shell: pwsh
+        run: |
+          $src = 'package/src/native/win'
+          & cl.exe /nologo /std:c++20 /EHsc /MT /O2 /utf-8 "$src/appearance_observer_test.cpp" /Fecheck.exe user32.lib advapi32.lib windowsapp.lib
+          if ($LASTEXITCODE) { throw 'Cannot compile' }
+          foreach ($sample in 1..3) {
+            & .\check.exe
+            if ($LASTEXITCODE) { throw 'Windows UI preference check failed' }
+          }
