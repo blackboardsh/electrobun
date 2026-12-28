@@ -119,6 +119,15 @@ try {
         [void][IO.Directory]::CreateDirectory($folder)
         $start.Environment[$key] = $folder
     }
+    # Refuse a loose payload or an install that would trigger shell integration.
+    $version = Get-Content -LiteralPath (Join-Path $Bundle 'Resources/version.json') -Raw | ConvertFrom-Json
+    $root = Join-Path -Path ($start.Environment['LOCALAPPDATA']) -ChildPath $version.identifier -AdditionalChildPath $version.channel
+    if ($Bundle -ne (Join-Path $root 'app')) { throw 'Unexpected staged install path' }
+    foreach ($record in @('uninstall.exe', '.electrobun-uninstall.json')) {
+        if (!(Test-Path -LiteralPath (Join-Path $root $record) -PathType Leaf)) {
+            throw "Missing staged install record: $record"
+        }
+    }
     $launcher = [Diagnostics.Process]::Start($start)
     $evidence.launcherPid = $launcher.Id
     $watch = [Diagnostics.Stopwatch]::StartNew()

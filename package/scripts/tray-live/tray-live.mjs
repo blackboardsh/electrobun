@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -34,6 +34,29 @@ function fixture(main) {
   assert.match(result, /transparent\(true\)/)
   assert.doesNotMatch(result, /\btray/i)
   return result + '\nexport function endProbe(): void { quit() }\n'
+}
+
+// Core derives its install scope from the executable's physical path. Move
+// the verified payload intact under the launcher's private LOCALAPPDATA.
+function stageInstalledBundle(scratch, bundle, info) {
+  const root = join(scratch, 'LOCALAPPDATA', info.identifier, info.channel)
+  const installed = join(root, 'app')
+  mkdirSync(root, { recursive: true })
+  renameSync(bundle, installed)
+
+  // Both files are required to avoid the launcher's legacy-install repair,
+  // which would create real shell shortcuts and an uninstall registration.
+  copyFileSync(join(installed, 'Resources', 'uninstall'), join(root, 'uninstall.exe'))
+  const name = info.displayName ?? info.name
+  const shortcut = name + ' (Canary).lnk'
+  save(join(root, '.electrobun-uninstall.json'), {
+    schema_version: 1, install_nonce: randomUUID().replaceAll('-', ''),
+    identifier: info.identifier, name, channel: info.channel, install_root_name: info.channel,
+    data_path_versions: [1],
+    desktop_shortcut: join(scratch, 'Desktop', shortcut),
+    start_menu_shortcut: join(scratch, 'APPDATA', 'Microsoft', 'Windows', 'Start Menu', 'Programs', shortcut)
+  })
+  return installed
 }
 
 async function main() {
@@ -130,9 +153,10 @@ async function main() {
     assert.deepEqual(imports.filter(name => /tray|updater|onQuitRequested|httpRequest/i.test(name)), [])
     assert.ok(WebAssembly.Module.exports(wasm).some(e => e.name === 'endProbe'))
     evidence.verified = { archive, mainProcess: build.mainProcess, guestTrayImports: 0, managed: true, channel: info.channel }
+    const installed = stageInstalledBundle(scratch, bundle, info)
     assert.equal(evidence.endpointConnections, 0)
     await run('pwsh.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', join(import.meta.dirname, 'observe.ps1'),
-      '-Bundle', bundle, '-Scratch', scratch, '-Report', observation], scratch, env, 100000)
+      '-Bundle', installed, '-Scratch', scratch, '-Report', observation], scratch, env, 100000)
     const observed = json(observation)
     assert.equal(observed.status, 'passed')
     assert.ok(observed.frameless && observed.samples === 3 && observed.exitCode === 0)
