@@ -514,16 +514,18 @@ test("Bun: background queue wakes survive idle, yield during bursts and detach c
   }
 });
 
-test("Bun: the host wake alone keeps an idle SDK worker alive until detach", () => {
-  const { binary, library } = runtimeFixtures.get("Bun");
-  const fixture = join(packageRoot, "scripts", "fixtures", "core-host-wake-lifetime.ts");
-  const result = spawnSync(binary, [fixture, library], {
-    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, killSignal: "SIGKILL",
+for (const mode of ["detach", "exit-attached"]) {
+  test(`Bun: the host wake keeps an idle SDK worker alive and retires on ${mode}`, () => {
+    const { binary, library } = runtimeFixtures.get("Bun");
+    const fixture = join(packageRoot, "scripts", "fixtures", "core-host-wake-lifetime.ts");
+    const result = spawnSync(binary, [fixture, library, mode], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, killSignal: "SIGKILL",
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `Bun wake worker failed (${result.signal}): ${result.stderr}`);
+    assert.equal(result.stdout.trim(), "delivered twice; detached and exited");
   });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, `Bun wake worker failed (${result.signal}): ${result.stderr}`);
-  assert.equal(result.stdout.trim(), "delivered twice; detached and exited");
-});
+}
 
 if (runtimeNames.includes("Cottontail")) {
 test("readiness survives idle periods and closing its stream preserves core draining", { timeout: 90_000, skip: process.platform === "win32" }, async () => {

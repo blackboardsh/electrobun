@@ -5,6 +5,7 @@ import { watchHostMessages } from "../../src/sdks/main/proc/hostMessageWake.ts";
 // Both threads load the same temporary Core, so the producer needs no
 // message listener, stdin or application timer in the SDK worker.
 const library = process.argv[2]!;
+const exitAttached = process.argv[3] === "exit-attached";
 const binding = dlopen(library, {
   testNativeHostMessage: { args: ["u32", "cstring"], returns: "void" },
   setHostMessageWakeHandler: { args: ["ptr", "bool"], returns: "u32" },
@@ -33,7 +34,7 @@ function pop() {
 }
 
 if (Bun.isMainThread) {
-  const worker = new Worker(import.meta.path, { argv: [library] });
+  const worker = new Worker(import.meta.path, { argv: [library, process.argv[3] ?? "detach"] });
   let next = 0;
   let pending: ReturnType<typeof setTimeout> | undefined;
   worker.onmessage = ({ data }) => {
@@ -60,12 +61,16 @@ if (Bun.isMainThread) {
     const turn = drains++;
     assert.equal(wakes, turn, "only the initial drain may run without a callback");
     assert.equal(pop(), turn ? String(turn) : null);
-    if (turn === 2) {
+    if (turn === 2 && !exitAttached) {
       stop();
       assert.equal(attached, false);
       enqueue(3);
     }
     if (turn) postMessage(turn);
+    if (turn === 2 && exitAttached) {
+      assert.equal(attached, true);
+      process.exit(0);
+    }
   }, wake => {
     const callback = new JSCallback(() => {
       wakes++;
@@ -81,6 +86,8 @@ if (Bun.isMainThread) {
   assert.ok(attached, "a polling fallback would mask early worker exit");
   process.once("exit", () => {
     stop(); // Retain the callback through teardown.
+    assert.equal(attached, false);
+    if (exitAttached) enqueue(3);
     assert.equal(wakes, 2, "no notifications after detach");
   });
   postMessage(0);
