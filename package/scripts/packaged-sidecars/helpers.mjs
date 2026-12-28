@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyNativeBinaries } from '../verify-architecture-devkit.mjs'
 import { bundlePaths } from '../../src/hop/native/test-sidecars.mjs'
-import { excludeCottontail, exe as ext, hash, hasOdin, json, mac, pkg, probe, reader, runMatrix, target, writeConfig } from './common.mjs'
+import { exe as ext, hash, hasOdin, json, mac, parseOnly, pkg, probe, reader, runMatrix, selectRuntimes, target, writeConfig } from './common.mjs'
 
 // Two different modules of each shareable runtime must resolve to the same
 // executable. Cottontail uses its own directory with a capability-specific payload.
@@ -19,15 +19,19 @@ const allProbes = [
   { name: 'zworker', runtime: 'zig', code: 0, marker: 'Zig helper' },
   { name: 'rworker', runtime: 'rust', code: 0, marker: 'Rust helper' },
   { name: 'gworker', runtime: 'go', code: 0, marker: 'Go helper' },
-  ...(hasOdin() ? [{ name: 'oworker', runtime: 'odin', code: 0, marker: 'Odin helper' }] : []),
+  { name: 'oworker', runtime: 'odin', code: 0, marker: 'Odin helper' },
   { name: 'custom', runtime: 'binary', code: 17, echo: true, stderr: 'Binary echo 名' },
 ]
 
-export function selectHelpers(env) {
-  return allProbes.filter(({ runtime }) => runtime !== 'cottontail' || !excludeCottontail(env))
+export function selectHelpers(only, host = target, env = {}) {
+  const supported = [...new Set(allProbes.map(p => p.runtime))].filter(name => name !== 'odin' || hasOdin(host))
+  const selection = selectRuntimes(supported, only, env)
+  // Always keep both shared-runtime probes together, in their original order.
+  const probes = selection.selected.flatMap(runtime => allProbes.filter(p => p.runtime === runtime))
+  return { ...selection, probes }
 }
 
-function makeProject(root, version, goDirective, diagnostics, probes) {
+export function makeProject(root, version, goDirective, diagnostics, probes) {
   const sidecars = {}
   for (const { name, runtime, stderr, marker } of probes) {
     const relative = 'workers/' + (runtime === 'binary' ? 'Vendor 名' : name)
@@ -92,12 +96,7 @@ pub fn main(init: std.process.Init) !void {
   writeFileSync(join(diagnostics, 'cases.json'), JSON.stringify(probes, null, 2))
 }
 
-function verifyPackage(root, kitManifest, diagnostics, summary, probes) {
-  const paths = bundlePaths(root, kitManifest.target)
-  const built = json(join(paths.resources, 'build.json'))
-  assert.equal(built.mainProcess, 'bun')
-  assert.equal(built.electrobunVersion, kitManifest.product.version)
-  assert.equal(built.sidecarOwnerVersion, kitManifest.sidecarOwnerVersion)
+export function verifyHelpers(root, paths, kitManifest, diagnostics, probes) {
   const metadata = join(paths.sidecars, 'sidecars.json')
   copyFileSync(metadata, join(diagnostics, 'sidecars.json'))
   const { schemaVersion, target: packagedTarget, sidecars } = json(metadata)
@@ -106,6 +105,10 @@ function verifyPackage(root, kitManifest, diagnostics, summary, probes) {
   assert.deepEqual(Object.keys(sidecars).sort(), probes.map(p => p.name).sort())
 
   const expected = new Set()
+  function checkFile(relative) {
+    const info = statSync(join(paths.sidecars, relative))
+    assert.ok(info.isFile() && info.size > 0, 'Expected a nonempty file at ' + relative)
+  }
   for (const { name, runtime, stderr } of probes) {
     const entry = sidecars[name]
     const guest = ['bun', 'spark', 'cottontail'].includes(runtime)
@@ -118,19 +121,42 @@ function verifyPackage(root, kitManifest, diagnostics, summary, probes) {
     expected.add(file)
     if (guest) {
       assert.equal(entry.entrypoint, name + (runtime === 'spark' ? '/main.wasm' : '/index.js'))
-      assert.ok(statSync(join(paths.sidecars, entry.entrypoint)).size > 0)
+      checkFile(entry.entrypoint)
     } else assert.equal(entry.entrypoint, undefined)
   }
   for (const [a, b] of [['first', 'second'], ['echo', 'status']]) {
+    if (!sidecars[a] && !sidecars[b]) continue
     assert.equal(sidecars[a].executable, sidecars[b].executable)
     assert.notEqual(hash(join(paths.sidecars, sidecars[a].entrypoint)), hash(join(paths.sidecars, sidecars[b].entrypoint)))
   }
 
-  const runtimes = ['bun' + ext, 'spark' + ext]
-  if (probes.some(p => p.runtime === 'cottontail')) runtimes.push('cottontail-cotton')
-  assert.deepEqual(readdirSync(join(paths.sidecars, '_runtimes')).sort(), runtimes.sort())
-  assert.equal(readFileSync(join(paths.sidecars, 'custom/description.txt'), 'utf8'), 'Bundled helper companion\n')
-  if (!mac) assert.equal(hash(join(paths.sidecars, sidecars.custom.executable)), hash(join(root, reader)))
+  const runtimes = []
+  if (sidecars.first) runtimes.push('bun' + ext)
+  if (sidecars.echo) runtimes.push('spark' + ext)
+  if (sidecars.cotton) {
+    runtimes.push('cottontail-cotton')
+    checkFile('_runtimes/cottontail-cotton/cottontail-core/host-bootstrap.jsc')
+  }
+  const contents = [...Object.keys(sidecars), 'sidecars.json']
+  if (runtimes.length) {
+    contents.push('_runtimes')
+    assert.deepEqual(readdirSync(join(paths.sidecars, '_runtimes')).sort(), runtimes.sort())
+  }
+  assert.deepEqual(readdirSync(paths.sidecars).sort(), contents.sort())
+  if (sidecars.custom) {
+    assert.equal(readFileSync(join(paths.sidecars, 'custom/description.txt'), 'utf8'), 'Bundled helper companion\n')
+    if (!mac) assert.equal(hash(join(paths.sidecars, sidecars.custom.executable)), hash(join(root, reader)))
+  }
+  return { expected, sidecars }
+}
+
+function verifyPackage(root, kitManifest, diagnostics, summary, probes) {
+  const paths = bundlePaths(root, kitManifest.target)
+  const built = json(join(paths.resources, 'build.json'))
+  assert.equal(built.mainProcess, 'bun')
+  assert.equal(built.electrobunVersion, kitManifest.product.version)
+  assert.equal(built.sidecarOwnerVersion, kitManifest.sidecarOwnerVersion)
+  const { expected, sidecars } = verifyHelpers(root, paths, kitManifest, diagnostics, probes)
   summary.sidecars = {
     helpers: probes.length, adapters: Array.from(new Set(probes.map(p => p.runtime))),
     binaries: verifyNativeBinaries(paths.sidecars, { ...target, requiredPaths: [...expected] }).count,
@@ -141,14 +167,14 @@ function verifyPackage(root, kitManifest, diagnostics, summary, probes) {
   }
   summary.appBinaries = verifyNativeBinaries(paths.bin, { ...target,
     requiredPaths: [basename(paths.launcher), basename(paths.supervisor)] }).count
-  if (mac) {
+  if (mac && sidecars.echo) {
     // This is a dev Bun host. Only Spark seals the outer dev bundle.
     probe('codesign', ['--verify', '--strict', join(paths.sidecars, sidecars.echo.executable)])
   }
   return paths.launcher
 }
 
-export function verifyResults(output, phase, summary, probes = allProbes) {
+export function verifyResults(output, phase, summary, probes = selectHelpers().probes) {
   const rows = Array.from(output.matchAll(/HELPER_OK (\{[^\r\n]*\})/g), match => JSON.parse(match[1]))
   summary.phases.push({ phase, rows })
   assert.equal(rows.length, probes.length)
@@ -181,8 +207,6 @@ async function exercise({ root, manifest, version, goDirective, hutch, run, diag
 }
 
 if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
-  const probes = selectHelpers(process.env)
-  const selected = [...new Set(probes.map(p => p.runtime))]
-  await runMatrix('helpers', { phases: [], selected, fullMatrixForTarget: probes.length === allProbes.length },
-    context => exercise(context, probes))
+  const { probes, ...selection } = selectHelpers(parseOnly(), target, process.env)
+  await runMatrix('helpers', { phases: [], ...selection }, context => exercise(context, probes))
 }
