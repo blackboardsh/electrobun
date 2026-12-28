@@ -59,11 +59,10 @@ function stageInstalledBundle(scratch, bundle, info) {
 }
 
 async function main(scenario) {
-  assert.ok(['prior', 'simulated', 'fixed', 'disabled'].includes(scenario))
-  const legacy = scenario === 'prior' || scenario === 'simulated'
-  const wantTray = scenario === 'simulated' || scenario === 'fixed'
-  const optIn = scenario !== 'disabled'
-  const pin = '0.32.0-canary.' + (legacy ? '12' : '13')
+  assert.ok(['fixed', 'disabled'].includes(scenario))
+  const optIn = scenario === 'fixed'
+  const wantTray = optIn
+  const pin = '0.32.0-canary.13'
   assert.equal(process.platform, 'win32')
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Only run on a disposable hosted CI desktop')
   assert.ok(['x64', 'arm64'].includes(process.arch))
@@ -150,14 +149,7 @@ async function main(scenario) {
     assert.equal(info.updateAuthority, 'direct')
     assert.equal(info.managed.appId, managed.appId)
     assert.equal(info.managed.apiUrl, managed.apiUrl)
-    if (legacy || !optIn) assert.equal(build.managed, undefined)
-    else assert.deepEqual(build.managed, managed)
-    // A development-only positive control simulates the two missing fields.
-    // Never touch the public-kit binaries or the actual fixed package.
-    if (scenario === 'simulated') {
-      save(join(resources, 'build.json'), { ...build, managed })
-      evidence.modifiedFixture = true
-    }
+    assert.deepEqual(build.managed, optIn ? managed : undefined)
     assert.ok(!existsSync(join(bundle, 'bin', 'spark-guest.dll')))
     const wasm = new WebAssembly.Module(readFileSync(join(resources, 'main.wasm')))
     const imports = WebAssembly.Module.imports(wasm).filter(i => i.module === 'hop').map(i => i.name)
@@ -190,5 +182,4 @@ async function main(scenario) {
   }
   assert.equal(evidence.status, 'passed')
 }
-const scenarios = process.env.CHECK_CANDIDATE ? ['fixed', 'disabled'] : ['prior', 'simulated']
-for (const scenario of scenarios) await main(scenario)
+for (const scenario of ['fixed', 'disabled']) await main(scenario)

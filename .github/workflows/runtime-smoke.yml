@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
           # Include the release commit beneath the diagnostic commits.
-          fetch-depth: 8
+          fetch-depth: 9
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
@@ -66,7 +66,7 @@ jobs:
       - name: Prepare Hutch's pinned Bun runtime before the offline build
         shell: pwsh
         run: |
-          $cli = (hutch self path 0.32.0-canary.12).Trim()
+          $cli = (hutch self path 0.32.0-canary.13).Trim()
           if ($LASTEXITCODE) { throw 'Expected the release CLI' }
           # A managed-compiler cache hit restores Zig without running Hutch sync.
           # Use the exact engine that will package the fixture to stage Bun.
