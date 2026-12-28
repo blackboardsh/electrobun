@@ -1,4 +1,6 @@
 """Pure Linux sampler and protocol tests. No display or Xlib required."""
+import os
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -7,6 +9,36 @@ import linux
 
 
 class TestLinux(unittest.TestCase):
+    def test_automatic_launch_probes_driverless_fallback_without_changing_cpu_control(self):
+        runner = linux.Runner(Path("work"), None)
+        runner.server = Mock()
+        runner.server.poll.return_value = None
+        runner.env = {"LIBGL_ALWAYS_SOFTWARE": "1", "VK_DRIVER_FILES": "/host/driver.json"}
+        for cpu, marker in [(False, True), (True, True), (False, False)]:
+            evidence = {}
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "wb") as feed:
+                feed.write(b"Child process spawned with PID 90\nHop ready\n")
+                if marker:
+                    feed.write(b"Thunder CPU UI\n")
+            with os.fdopen(reader, "rb") as stream, patch("linux.subprocess.Popen") as launch, \
+                    patch("linux.verify_child", return_value=123), patch("linux.time.sleep"), \
+                    patch("linux.studio.stop_group") as stop:
+                launch.return_value.stdout = stream
+                if marker:
+                    values = runner.run(Path("app"), cpu, 0, None, evidence)
+                    self.assertIn("bitmap_submit_ms", values)
+                    self.assertEqual(evidence["marker"], "Thunder CPU UI")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Missing Spark launch markers"):
+                        runner.run(Path("app"), cpu, 0, None, evidence)
+                env = launch.call_args.kwargs["env"]
+                self.assertEqual(env["HOP_FORCE_CPU"], "1" if cpu else "0")
+                self.assertEqual(env["VK_DRIVER_FILES"], "/host/driver.json" if cpu else "/nonexistent")
+                self.assertEqual(evidence.get("vkDriverFiles"), None if cpu else "/nonexistent")
+                self.assertEqual(runner.env["VK_DRIVER_FILES"], "/host/driver.json")
+                stop.assert_called_once_with(launch.return_value)
+
     def test_verify_parent_session_and_start(self):
         def stat(state="S", ids="90 90 90"):
             return f"91 (spark ) app) {state} {ids} " + "0 " * 15 + "8400 99"

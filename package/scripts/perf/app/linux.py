@@ -252,6 +252,12 @@ class Runner:
             raise RuntimeError("Lost private Xvfb server")
         folder = app / "bin"
         env = dict(self.env, HOP_FORCE_CPU="1" if cpu else "0")
+        if not cpu:
+            # Older Spark kits can present through Vulkan on software Mesa.
+            # LIBGL_ALWAYS_SOFTWARE affects GL only. Exercise driverless
+            # fallback on both kits without bypassing the renderer probe.
+            env["VK_DRIVER_FILES"] = "/nonexistent"
+            evidence["vkDriverFiles"] = env["VK_DRIVER_FILES"]
         start = time.monotonic()
         process = subprocess.Popen([folder / "launcher"], cwd=folder, start_new_session=True,
                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
