@@ -15,7 +15,9 @@ button.addEventListener("click", async event => {
     const reply = await view.rpc!.request.advance({ id });
     if (reply.id !== id || reply.value !== id * 17 + 3) throw Error("Wrong host reply");
     button.textContent = "Value " + reply.value;
-    report({ kind: "click", id, text: button.textContent, eventToDomMs: performance.now() - start });
+    const text = button.textContent;
+    const domAtMs = performance.now();
+    report({ kind: "click", id, text, eventAtMs: start, domAtMs, eventToDomMs: domAtMs - start });
   } catch (error) {
     failure(error);
   }
