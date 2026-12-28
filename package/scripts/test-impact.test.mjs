@@ -1435,6 +1435,61 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 		assert.equal(match.revision, inputs.base);
 		assert.ok(inputs.fallback.includes("Unknown, build or policy input: " + asset));
 	}
+
+	// Exercise the Git snapshot path for a workflow the planner has never seen.
+	const contract = "package/scripts/release-publication-contract.test.mjs";
+	const registry = [contract, "package/hutch.config.ts", "package/scripts/check-release.ts", "package/scripts/test-vm.ts"];
+	for (const file of registry) writeFileSync(join(root, file), readFileSync(new URL("../../" + file, import.meta.url)));
+	git("add", "--", ...registry);
+	git("commit", "-qm", "register publication checks");
+	const entry = ".github/workflows/new.diagnostic.yml";
+	writeFileSync(join(root, entry), "on: workflow_dispatch\n");
+	for (const action of ["add", "delete"]) {
+		if (action === "delete") rmSync(join(root, entry));
+		git("add", "--", entry);
+		git("commit", "-qm", action + " new workflow");
+		const change = plan(root, "HEAD^");
+		assert.deepEqual(change.changed, [entry]);
+		for (const suite of ["test:version-bump", "test:vm"]) {
+			assert.deepEqual(targets(change, suite), ["linux", "macos", "win"]);
+			const hit = change.recommendations.find(r => r.suite === suite);
+			assert.deepEqual(hit.chain, [entry, contract]);
+			assert.equal(hit.revision, action === "add" ? change.head : change.base);
+		}
+		assert.deepEqual(targets(change, "architecture-checks"), []);
+		assert.ok(change.testFiles.includes(contract));
+		assert.ok(change.fallback.includes("Unknown, build or policy input: " + entry));
+		assert.ok(change.advisoryOnly);
+		assert.equal(change.requiredCoverage, "full");
+	}
+});
+
+test("the publication scan supplements workflow jobs only for registered top-level .yml reads", () => {
+	const contract = "package/scripts/release-publication-contract.test.mjs";
+	const config = "package/hutch.config.ts";
+	const workflow = ".github/workflows/webview-performance.yml";
+	const driver = "package/scripts/perf/webview/paired.py";
+	const current = trackedFiles(contract, config, workflow, driver, "package/scripts/check-release.ts", "package/scripts/test-vm.ts");
+	const result = analyze(current, current, [workflow]);
+	assert.deepEqual(targets(result, "webview-performance"), ["linux"]);
+	assert.deepEqual(targets(result, "test:version-bump"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(result, "test:vm"), ["linux", "macos", "win"]);
+	assert.ok(result.testFiles.includes(driver) && result.testFiles.includes(contract));
+	assert.deepEqual(targets(analyze(current, current, [driver]), "test:version-bump"), []);
+	current.inputPaths = new Set([".github/workflows/nested/probe.yml", ".github/workflows/probe.yaml",
+		".github/workflows/probe.yml.bak", ".github/workflows/probe.YML", ".github/actions/probe.yml"]);
+	for (const input of current.inputPaths) {
+		assert.deepEqual(targets(analyze(current, current, [input]), "test:version-bump"), [], input);
+	}
+	const removed = { revision: "unregistered", files: new Map(current.files).set(config,
+		current.files.get(config).replace("scripts/release-publication-contract.test.mjs", "scripts/other.test.mjs")) };
+	const disabled = { revision: "no-scan", files: new Map(current.files).set(contract,
+		current.files.get(contract).replace("readdirSync(directory)", "[]")) };
+	const disconnected = analyze(removed, disabled, [workflow]);
+	assert.ok(!disconnected.testFiles.includes(contract));
+	assert.deepEqual(targets(disconnected, "test:version-bump"), []);
+	assert.deepEqual(targets(disconnected, "test:vm"), []);
+	assert.deepEqual(targets(disconnected, "webview-performance"), ["linux"]);
 });
 
 test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {

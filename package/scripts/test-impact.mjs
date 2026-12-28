@@ -245,6 +245,8 @@ const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
 const linuxKitchenCef = "kitchen/src/tests/macos-cef.test.ts";
 const vmRunner = "package/scripts/test-vm.ts";
 const checkRelease = "package/scripts/check-release.ts";
+const publicationContract = "package/scripts/release-publication-contract.test.mjs";
+const workflowEntry = /^\.github\/workflows\/[^/]*\.yml$/;
 const coreHostTransport = "package/scripts/core-host-transport.test.mjs";
 const macFocus = "package/scripts/test-macos-webview-focus.mjs";
 const macLaunch = "package/scripts/test-macos-launch-events.sh";
@@ -726,7 +728,7 @@ function snapshot(cwd, commit) {
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		const file = record.slice(i + 1);
 		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/") ||
-			file.startsWith(uiData) || file.startsWith(webviewFixture)) inputPaths.add(file);
+			file.startsWith(uiData) || file.startsWith(webviewFixture) || workflowEntry.test(file)) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
@@ -960,7 +962,7 @@ function workflowProbeEdges(files, edge) {
 	// smoke runs under Windows PowerShell directly, outside the Node shell.
 	let releaseSetup;
 	if (files.has(desktopSetup)) {
-		for (const contract of ["package/scripts/release-publication-contract.test.mjs", "package/scripts/test-impact.test.mjs"]) {
+		for (const contract of [publicationContract, "package/scripts/test-impact.test.mjs"]) {
 			if (!files.get(contract)?.includes(desktopSetup)) continue;
 			edge(desktopSetup, contract);
 			for (const workflow of desktopWorkflows.keys()) edge(workflow, contract);
@@ -1230,6 +1232,15 @@ function scriptContracts(files, consumers) {
 	return result;
 }
 
+// This contract enumerates names and reads each workflow directly. A path
+// in a comment or a check for a particular named workflow isn't this scan.
+function readsWorkflowDirectory(source) {
+	const body = source.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
+	return /\bdirectory\s*=\s*new URL\(\s*["']\.\.\/\.\.\/\.github\/workflows\/["']\s*,\s*import\.meta\.url/.test(body) &&
+		/\breaddirSync\(\s*directory\s*\)\.filter\(\s*(\w+)\s*=>\s*\1\.endsWith\(\s*["']\.yml["']\s*\)\s*\)/.test(body) &&
+		/\breadFileSync\(\s*new URL\(\s*filename\s*,\s*directory\s*\)/.test(body);
+}
+
 // Limit candidate edges before de-duplication. Reading a fixture by basename
 // can fan out to many files, even when very few unique edges would survive.
 const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
@@ -1264,6 +1275,8 @@ function reverseGraph(files, inputPaths, includes) {
 	}
 	const checks = workflowChecks(files, consumers, edge);
 	const contracts = scriptContracts(files, consumers);
+	const publicationScan = contracts.get(publicationContract)?.has("test:version-bump") &&
+		readsWorkflowDirectory(files.get(publicationContract));
 	const contractImports = new Map();
 	// The version check reads manifests and lockfiles assembled with join().
 	// Track paths from that revision, including Cargo files read by its helper,
@@ -1665,7 +1678,7 @@ function reverseGraph(files, inputPaths, includes) {
 		for (const binary of binaries) edge(binary, module);
 		for (const check of checks) if (files.has(check)) edge(module, check);
 	}
-	return { consumers, stages, knownWrappers, fuel, checks, contracts, contractImports };
+	return { consumers, stages, knownWrappers, fuel, checks, contracts, contractImports, publicationScan };
 }
 
 function report() {
@@ -1731,6 +1744,9 @@ function analyzeTrees(base, head, changed, singleGraph) {
 		for (const input of changed) {
 			if (!tree.files.has(input) && !tree.inputPaths?.has(input)) continue;
 			const parents = new Map([[input, null]]);
+			// A workflow's own contents affect the publication check. Changing
+			// a tool invoked by that workflow doesn't change what the check reads.
+			if (graph.publicationScan && workflowEntry.test(input)) parents.set(publicationContract, input);
 			if (!graph.fuel && input.startsWith("templates/spark-") && graph.consumers.get(input)?.has(sparkFuel)) {
 				fallback.add("Unresolved Spark fuel template list: " + input);
 			}
@@ -1867,7 +1883,10 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				for (const [suite, targets] of contracts ?? []) {
 					const imported = input === file || graph.contractImports.get(parents.get(file))?.has(file);
 					if (suite === "test:managed-services" && !imported) continue;
-					if (suite === "test:vm" && (contracts.has("test:unit") || file === coreHostTransport)) {
+					if (suite === "test:vm" && file === publicationContract && workflowEntry.test(input)) {
+						// Version checks run only in the primary release VM.
+						record(suite, targets, true);
+					} else if (suite === "test:vm" && (contracts.has("test:unit") || file === coreHostTransport)) {
 						// A basename in a source-reading fixture is only unit evidence.
 						// Follow real imports into primary VMs without inferring a
 						// secondary architecture run of the same file.
