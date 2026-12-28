@@ -2531,6 +2531,14 @@ test("standalone Linux CEF resources retain the local script without claiming is
 	}
 });
 
+function activeCefDecoder() {
+	const build = src + "native/linux/tests/build_cef_output.sh";
+	const script = trackedFiles(build).files.get(build).replace(/#.*/g, "");
+	const matches = [...script.matchAll(/\.\.\/\.\.\/shared\/(cef_viewport_png|cef_output_bytes)_test\.cpp\b/g)];
+	assert.equal(matches.length, 1, "expected a single shared decoder test in the Linux build");
+	return src + "native/shared/" + matches[0][1];
+}
+
 test("isolated CEF probes follow both Linux release trees without selecting unrelated hosts", () => {
 	const linux = src + "native/linux/";
 	const dir = linux + "tests/";
@@ -2541,7 +2549,7 @@ test("isolated CEF probes follow both Linux release trees without selecting unre
 	const release = "package/scripts/package-release.js";
 	const sources = ["cef_output_fixture.h", "cef_output_test.cpp", "cef_output_wrapper_test.cpp",
 		"cef_resources_test.cpp", "build_cef_output.sh", "run_cef_output.sh"].map(name => dir + name);
-	const decoder = src + "native/shared/cef_viewport_png_test.cpp";
+	const decoder = activeCefDecoder() + "_test.cpp";
 	const inputs = [linux + "cef_process_helper_linux.cpp", linux + "cef_loader.cpp", linux + "nativeWrapper.cpp",
 		linux + "global_shortcuts.cpp", src + "native/shared/webview_html.cpp", src + "shared/cef-version.ts",
 		src + "shared/build-dependencies.ts", src + "shared/linux-wrapper-build.ts", "package/scripts/verify-linux-elf-abi.js"];
@@ -2570,9 +2578,82 @@ test("isolated CEF probes follow both Linux release trees without selecting unre
 	assert.deepEqual(targets(analyze(local, local, [workflow]), "cef-isolated"), []);
 });
 
-test("shared viewport decoding reaches the Linux, Windows and macOS CEF fixtures", () => {
+test("the Linux CEF compiler selects only the decoder named in each revision", () => {
+	const build = src + "native/linux/tests/build_cef_output.sh";
+	const runner = src + "native/linux/tests/verify_cef_isolated.sh";
+	const previous = "cef_viewport_png";
+	const expanded = "cef_output_bytes";
+	const file = name => src + "native/shared/" + name;
+	const files = new Map([[runner, 'bash "$here/build_cef_output.sh"']]);
+	for (const name of [previous, expanded]) {
+		files.set(file(name + ".h"), "");
+		files.set(file(name + "_test.cpp"), '#include "' + name + '.h"');
+	}
+	function revision(name, dormant) {
+		const unused = "../../shared/" + dormant + "_test.cpp";
+		return { revision: name, files: new Map(files).set(build, [
+			"# c++ " + unused, "echo " + unused, '"${CXX:-c++}" -std=c++17 -UNDEBUG \\',
+			"  ../../shared/" + name + '_test.cpp -o "$out/decoder"',
+		].join("\n")) };
+	}
+	const old = revision(previous, expanded);
+	const current = revision(expanded, previous);
+	for (const [active, inactive] of [[old, current], [current, old]]) {
+		const probe = file(active.revision + "_test.cpp");
+		for (const input of [probe, file(active.revision + ".h")]) {
+			assert.deepEqual(analyze(inactive, inactive, [input]).recommendations, []);
+			for (const [a, b] of [[active, inactive], [inactive, active]]) {
+				const result = analyze(a, b, [input]);
+				assert.deepEqual(result.recommendations.map(r => r.suite), ["cef-isolated"]);
+				const [hit] = result.recommendations;
+				assert.equal(hit.platform, "linux");
+				assert.equal(hit.revision, active.revision);
+				assert.deepEqual(hit.chain, [...new Set([input, probe, build, runner])]);
+				assert.ok(result.testFiles.includes(probe));
+				assert.ok(result.fallback.length);
+				assert.equal(result.requiredCoverage, "full");
+			}
+		}
+	}
+});
+
+test("the shared PDF fixture reaches only CEF GUI checks that include it", () => {
 	const native = src + "native/";
-	const decoder = native + "shared/cef_viewport_png.h";
+	const dir = native + "linux/tests/";
+	const pdf = native + "shared/cef_output_pdf_fixture.h";
+	const build = dir + "build_cef_output.sh";
+	const runner = dir + "verify_cef_isolated.sh";
+	const mac = "package/scripts/test-macos-webview-resources.sh";
+	const win = "package/scripts/test-windows-cef-lifecycle.mjs";
+	const lifecycle = native + "shared/windows_cef_lifecycle_test.cpp";
+	const sources = trackedFiles(build, runner, mac, win, lifecycle);
+	sources.files.set(pdf, "");
+	const owners = [
+		["linux", "cef-isolated", "../../shared/", dir + "cef_output_test.cpp", build, runner],
+		["linux", "cef-isolated", "../../shared/", dir + "cef_output_wrapper_test.cpp", build, runner],
+		["macos", "macos-cef-resources", "../shared/", native + "macos/webview_resources_cef.test.mm", mac],
+		["win", "test:windows-cef-lifecycle", "", native + "shared/windows_cef_output_test.h", lifecycle, win],
+	];
+	assert.deepEqual(analyze(sources, sources, [pdf]).recommendations, []);
+	const combined = { revision: "all", files: new Map(sources.files) };
+	for (const [platform, suite, prefix, owner, ...chain] of owners) {
+		const include = '#include "' + prefix + 'cef_output_pdf_fixture.h"';
+		const tree = { revision: owner, files: new Map(sources.files).set(owner, include) };
+		combined.files.set(owner, include);
+		for (const [a, b] of [[sources, tree], [tree, sources]]) {
+			const report = analyze(a, b, [pdf]);
+			assert.deepEqual(report.recommendations, [{ platform, suite, revision: owner, chain: [pdf, owner, ...chain] }]);
+			assert.ok(report.fallback.length);
+			assert.equal(report.requiredCoverage, "full");
+		}
+	}
+	assert.deepEqual(analyze(combined, combined, [pdf]).recommendations.map(r => r.suite),
+		["cef-isolated", "macos-cef-resources", "test:windows-cef-lifecycle"]);
+});
+
+test("shared output decoding reaches the Linux, Windows and macOS CEF fixtures", () => {
+	const native = src + "native/";
+	const decoder = activeCefDecoder() + ".h";
 	const output = native + "shared/windows_cef_output_test.h";
 	const tree = trackedFiles(decoder, output, native + "shared/webview_output_cef.h",
 		native + "linux/nativeWrapper.cpp", native + "win/nativeWrapper.cpp", native + "macos/nativeWrapper.mm",

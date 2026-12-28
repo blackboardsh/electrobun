@@ -9844,12 +9844,12 @@ static uint32_t startViewOutput(uint32_t viewId, uint64_t document, uint32_t kin
   return accessOutputWebview(viewId, ^uint32_t(WKWebView *view, CEFWebViewImpl *cef) {
     if (view) return electrobun::startWebviewOutput(view, kind, settings, token, done,
         []() { return NSPrintPanel.printPanel; }, document);
-    if (!token || !done) return 5;
-    if (kind != CefWebviewOutput::capabilities || settings) return 1;
     auto client = cef.client;
     auto browser = cef.browser;
     if (!client || !browser) return 6;
     NSView *child = cef.nsView;
+    if (kind != CefWebviewOutput::snapshot)
+      return client->output.start(browser, kind, settings, token, done, document, 0, 0);
     const NSSize pixels = [child convertRectToBacking:child.bounds].size;
     if (!(pixels.width > 0 && pixels.width <= 16384 &&
           pixels.height > 0 && pixels.height <= 16384)) return 4;

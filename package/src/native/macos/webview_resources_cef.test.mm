@@ -7,6 +7,7 @@ static void *fixtureLookup(void *handle, const char *name);
 #define dlsym fixtureLookup
 #include "nativeWrapper.mm"
 #undef dlsym
+#include "../shared/cef_output_pdf_fixture.h"
 #include "../shared/wgpu_cube_fake.h"
 #include <cassert>
 #include <algorithm>
@@ -581,7 +582,7 @@ static constexpr const char *url = "views://fixture/viewport.html";
 static NSWindow *target, *cover;
 static CEFWebViewImpl *page;
 static uint64_t first, second;
-static std::atomic<unsigned> deliveries;
+static std::atomic<unsigned> deliveries, pdfDeliveries;
 static unsigned stage;
 
 static void done(uint64_t token, uint32_t status, const uint8_t *data, uint32_t length) {
@@ -613,6 +614,22 @@ static uint32_t capture(uint64_t token, uint64_t ticket) {
   return electrobunNativeStartWebviewOutputForDocument(viewID, ticket, 4, nullptr, token, done);
 }
 
+static void pdfDone(uint64_t token, uint32_t status, const uint8_t *data, uint32_t length) {
+  // The callback borrows the bytes. Check both pages before returning.
+  assert(token == 6 + pdfDeliveries.load());
+  if (token == 6) {
+    assert(status == 0 && cef_pdf_fixture::check(data, length));
+  } else {
+    assert(token == 7 && status == 3 && !data && !length);
+  }
+  ++pdfDeliveries;
+}
+
+static uint32_t pdf(uint64_t token, uint64_t ticket) {
+  return electrobunNativeStartWebviewOutputForDocument(
+      viewID, ticket, 2, &cef_pdf_fixture::paper, token, pdfDone);
+}
+
 static void step() {
   uint64_t ticket = 0;
   uint32_t flags = 0;
@@ -626,17 +643,19 @@ static void step() {
     assert(electrobunNativeWebviewOutputCapabilities(viewID, &flags) == 1 && !flags);
     assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 1 && !ticket);
     assert(capture(9, 0) == 5 && capture(9, first) == 1);
+    assert(pdf(9, 0) == 5 && pdf(9, first) == 1);
     [target orderFront:nil];
     assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == first);
-    assert(first && !electrobunNativeWebviewOutputCapabilities(viewID, &flags) && flags == 4);
+    assert(first && !electrobunNativeWebviewOutputCapabilities(viewID, &flags) &&
+           flags == (2 | 4 | 16)); // PDF, viewport PNG and PDF page settings only.
     EBPageSettings settings{};
     assert(electrobunNativeStartWebviewOutput(viewID, 1, nullptr, 9, done) == 1);
-    assert(electrobunNativeStartWebviewOutput(viewID, 2, nullptr, 9, done) == 1);
     assert(electrobunNativeStartWebviewOutput(viewID, 4, &settings, 9, done) == 1);
     [page setHidden:YES];
     assert(electrobunNativeWebviewOutputCapabilities(viewID, &flags) == 1 && !flags);
     assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 1 && !ticket);
     assert(capture(9, first) == 1);
+    assert(pdf(9, first) == 1);
     [page setHidden:NO];
     assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == first);
     stage = 1;
@@ -646,6 +665,7 @@ static void step() {
     stage = 2;
   } else if (stage == 2) {
     assert(!capture(1, first) && capture(9, first) == 8);
+    assert(pdf(9, first) == 8);
     stage = 3;
   } else if (stage == 3 && deliveries == 1) {
     assert(!electrobunNativeStartWebviewOutput(viewID, 4, nullptr, 2, done));
@@ -656,12 +676,22 @@ static void step() {
   } else if (stage == 4 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket) &&
              ticket != first) {
     assert(ticket && capture(9, first) == 3);
+    assert(pdf(9, first) == 3);
     second = ticket;
     stage = 5;
   } else if (stage == 5) {
     assert(!capture(3, second));
     stage = 6;
   } else if (stage == 6 && deliveries == 3) {
+    // Export the exact document that produced the blue PNG. Both kinds
+    // share the view's single pending operation.
+    assert(!pdf(6, second) && capture(9, second) == 8);
+    stage = 7;
+  } else if (stage == 7 && pdfDeliveries == 1) {
+    assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == second);
+    assert(!electrobunNativeStartWebviewOutput(viewID, 2, nullptr, 7, pdfDone));
+    std::thread([] { electrobunNativeCancelWebviewOutput(7); }).join();
+    assert(pdfDeliveries == 2);
     assert(!capture(4, second));
     // Inject the UI callback before CEF can return the frame. Unlike the
     // real reload above, this also tests cancellation during navigation
@@ -671,23 +701,28 @@ static void step() {
     assert(!page.client->OnBeforeBrowse(page.browser, page.browser->GetMainFrame(),
                                         navigation, false, false));
     assert(deliveries == 4 && capture(9, second) == 3);
+    assert(pdf(9, second) == 3);
     [page reload];
-    stage = 7;
-  } else if (stage == 7 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket)) {
+    stage = 8;
+  } else if (stage == 8 && !electrobunNativeGetWebviewOutputDocument(viewID, &ticket)) {
     assert(ticket && ticket != second && !capture(5, ticket));
     WKWebViewImpl *replacement = [WKWebViewImpl new];
     replacement.webviewId = viewID;
     trackBrowserView(replacement);
     assert(deliveries == 5);
+    // The uninitialized replacement now owns the ID, even before the old
+    // CEF page is removed. Its predecessor's ticket cannot export a PDF.
+    assert(pdf(9, ticket) == 8);
     webviewRemove(page);
     assert(globalAbstractViews[@(viewID)] == replacement);
     webviewRemove(replacement);
     assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 6 && !ticket);
     assert(capture(9, second) == 6);
+    assert(pdf(9, second) == 6);
     [target removeChildWindow:cover];
     [target orderOut:nil];
     [cover orderOut:nil];
-    stage = 8;
+    stage = 9;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       CefQuitMessageLoop();
     });
@@ -702,6 +737,15 @@ static int run() {
   globalAbstractViews = [NSMutableDictionary new];
   webviewHTMLReady.store(true);
   useCEF = true;
+  // The script creates a disposable fixture bundle. Keep the screen
+  // color change on same-URL reload independent of the print-only pages.
+  NSString *html = [NSString stringWithUTF8String:
+      "<!doctype html><html><head><script>"
+      "document.documentElement.style.background = sessionStorage.painted ? 'blue' : 'red';"
+      "sessionStorage.painted = 'yes';"
+      "</script></head><body>" EB_CEF_TEST_PRINT_PAGES "</body></html>"];
+  NSString *path = [packagedResources() stringByAppendingPathComponent:@"app/views/fixture/viewport.html"];
+  assert([html writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
   const NSRect bounds = NSMakeRect(0, 0, 160, 100);
   target = [[NSWindow alloc] initWithContentRect:bounds styleMask:NSWindowStyleMaskBorderless
                                          backing:NSBackingStoreBuffered defer:NO];
@@ -720,11 +764,12 @@ static int run() {
     abort();
   });
   CefRunMessageLoop();
-  assert(stage == 8 && deliveries == 5);
+  assert(stage == 9 && deliveries == 5 && pdfDeliveries == 2);
   page = nil;
   cover = target = nil;
   CefShutdown();
   puts("PASS macOS CEF viewport, occlusion, same-URL reload, cancellation and replacement");
+  puts("PASS macOS CEF two-page PDF, custom paper, document guard and cancellation");
   return 0;
 }
 } // namespace viewport
@@ -872,6 +917,7 @@ int main(int argc, char **argv) {
       assert(checkedRoot.load() && rootWindow.contentView);
       uint32_t flags = 42;
       assert(electrobunNativeWebviewOutputCapabilities(74, &flags) == 1 && !flags); // OSR
+      assert(electrobunNativeStartWebviewOutput(74, 2, &cef_pdf_fixture::paper, 9, viewport::pdfDone) == 1);
       webviewRemove(rootView);
       assert(probe->closed && !assetsForBrowser(probe->browserId));
       assert(!closing.client && !closing.browser && !closing.nsView && !globalAbstractViews[@72]);

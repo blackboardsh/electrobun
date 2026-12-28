@@ -255,12 +255,14 @@ async function openPrintDialog(view: BrowserView) {
 | macOS WebKit | Yes, with optional page settings | Default layout | Yes |
 | Windows WebView2 | Launch only on supported versions | Depends on runtime, query settings separately | Yes |
 | Linux WebKitGTK | Unavailable | Unavailable | Yes |
-| Windowed CEF on macOS, Windows and Linux | Unavailable | Unavailable | Yes, while shown and attached |
+| Windowed CEF on macOS, Windows and Linux | Unavailable | Yes, with optional page settings | Yes, while shown and attached |
 | Windowless CEF and CEF popups | Unavailable | Unavailable | Unavailable |
 
-For a CEF snapshot, keep the primary view attached and visible. Another
-window can cover it. Hiding the view pauses capture until you show it again.
-Navigation to a new document invalidates an outstanding capture.
+For either CEF export, keep the primary view attached and visible. Another
+window can cover it. The snapshot captures the visible viewport. PDF export
+uses the document's print layout and can span multiple pages. Without
+explicit settings, CSS `@page` can specify the paper size. Only one export
+can be pending per view. A reload or navigation cancels the pending request.
 
 When `printLaunchOnly` is true, `ok` means the renderer accepted the
 dialog launch. **Never use this status as proof of submission or physical

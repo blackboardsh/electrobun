@@ -934,12 +934,15 @@ Immediate output calls continue to target the current document.
 | 16 | PDF page settings |
 | 32 | Launch-only print dialog. Success indicates the platform accepted opening its UI. Job submission and completion are unknown. |
 
-Windowed CEF on macOS, Windows and Linux offers viewport PNG only. The
+Windowed CEF on macOS, Windows and Linux offers PDF export with optional
+page settings and viewport PNG (bits 2, 16 and 4). It supports one pending
+output per view across both formats. PDF export uses the document’s print
+layout. Explicit dimensions take precedence over CSS page size. The
 primary browser child must be shown and attached to its window for the
 capability query, document ticket and start. Covering that window with
 another does not affect capture. Hiding it temporarily prevents output.
 Showing the same committed page again preserves its ticket. Windowless
-CEF and popups do not offer this operation.
+CEF and popups do not offer these operations.
 
 Use a null or empty path for print. No API silently selects a printer.
 Export requires a new absolute UTF-8 path (up to 128 KiB, subject to OS
