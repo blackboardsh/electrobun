@@ -383,7 +383,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
+            libgtk-3-dev at-spi2-core \
             libx11-dev libxext-dev \
             libayatana-appindicator3-dev \
             libpipewire-0.3-dev \
@@ -556,7 +556,9 @@ jobs:
 
       - name: Verify Linux X11 window resize handles
         if: matrix.platform == 'linux' && matrix.arch == 'x64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-linux-window-resize-native.js') != '')
-        run: xvfb-run -a node package/scripts/test-linux-window-resize-native.js
+        # GTK treats warnings as fatal in this fixture. Give the accessibility
+        # bridge a real bus and keep this session private to the test.
+        run: dbus-run-session -- xvfb-run -a node package/scripts/test-linux-window-resize-native.js
 
       - name: Verify Linux CEF parent lifetime
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_cef_parent_lifetime.sh') != '')
