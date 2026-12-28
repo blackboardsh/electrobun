@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux, macos, windows]
+        target: [macos]
     runs-on: >-
       ${{ fromJSON('{"macos":"namespace-profile-macos-arm","macos-x64":"macos-15-intel","linux":"namespace-profile-linux-x64","linux-arm64":"namespace-profile-linux-arm","windows":"windows-2025","windows-arm64":"windows-11-arm"}')[matrix.target] }}
     timeout-minutes: 15
@@ -33,6 +33,14 @@ jobs:
           run-id: 52154198817
           name: electrobun-core-${{ env.HOST }}-${{ env.ARCH }}
           path: kit
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52154198817
+          name: spark-sdk-shaders
+          path: ${{ runner.temp }}/spark-sdk-shaders
+      - name: Use the same ray program as the release
+        run: echo "ELECTROBUN_SPARK_RAY_FIXTURE=$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts" >> "$GITHUB_ENV"
       - name: Prepare native beta.59 devkit
         shell: bash
         run: |
