@@ -27,6 +27,14 @@ struct AppearanceObserverTest {
         DispatchMessageW(&msg);
     }
 
+    static inline unsigned realCalls;
+    static void realSample(uint32_t available, uint32_t flags, uint32_t rgba) {
+        assert(GetCurrentThreadId() == thread);
+        assert(available && !(flags & ~available) && !(flags & WindowsAppearance::accent));
+        assert((available & WindowsAppearance::accent) || !rgba);
+        ++realCalls;
+    }
+
     static void run() {
         thread = GetCurrentThreadId();
         const auto module = GetModuleHandleW(nullptr);
@@ -38,6 +46,24 @@ struct AppearanceObserverTest {
         BOOL animate;
         if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0))
             assert((actual.available & 8) && !!(actual.flags & 8) == !animate);
+
+        // Spark subscribes and immediately reads a snapshot. On Windows ARM64
+        // the second UISettings activation used to fail in a fresh apartment.
+        // Exercise repeated subscriptions, refreshes and teardown without
+        // imposing any COM initialization on the test thread.
+        AppearanceObserver live;
+        for (unsigned round = 0; round != 4; ++round) {
+            const auto before = realCalls;
+            assert(live.set(module, realSample) == 0 && realCalls == before + 1);
+            const auto next = WindowsAppearance::read();
+            assert(next.available && !(next.flags & ~next.available));
+            if (actual.available & WindowsAppearance::accent)
+                assert(next.available & WindowsAppearance::accent);
+            SendMessageW(live.window, WM_SETTINGCHANGE, 0, 0);
+            flush(live.window);
+            assert(realCalls == before + 2);
+            assert(live.set(module, nullptr) == 0 && !live.window);
+        }
 
         assert(observer.set(module, receive) == 1 && !calls && !observer.window);
         sample = {8, 8, 0};
