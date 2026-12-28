@@ -288,6 +288,9 @@ const namespaceAction = ".github/actions/namespace-build-cache/action.yml";
 const managedDir = ".github/actions/managed-compiler/";
 const managedAction = managedDir + "action.yml";
 const managedLock = managedDir + ".hutch/dependencies.lock";
+const desktopPython = ".github/actions/windows-arm-desktop-python/";
+const desktopPythonAction = desktopPython + "action.yml";
+const desktopPythonTest = desktopPython + "cache.test.mjs";
 const warmWorkflow = ".github/workflows/zig-cache.yml";
 const perfRunner = perf + "run.mjs";
 const appBench = perf + "app/";
@@ -733,7 +736,8 @@ function snapshot(cwd, commit) {
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
 		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
 		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction || file === cefWarmer ||
-		file === namespaceAction || file === managedAction || file === warmWorkflow || file === webviewWorkflow) && mode.startsWith("100"));
+		file === namespaceAction || file === managedAction || file === desktopPythonAction ||
+		file === warmWorkflow || file === webviewWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -952,6 +956,27 @@ function workflowChecks(files, consumers, edge) {
 		}
 	}
 	managedCompilerChecks(files, consumers, edge, checks, register, commands);
+	// Only hosted Windows ARM64 runs the cache action. Its Node contract
+	// runs on every host of each job that names it in the test command.
+	const contract = files.get(desktopPythonTest) ?? "";
+	if (commands(desktopPythonAction).includes('node "$env:GITHUB_ACTION_PATH/cache.mjs" plan')) {
+		edge(desktopPython + "cache.mjs", desktopPythonAction);
+	}
+	const reads = new Set(Array.from(contract.matchAll(/["'](?:\.\.\/\.\.\/workflows\/)?([\w-]+\.yml)["']/g), match => match[1]));
+	if (reads.has("action.yml")) edge(desktopPythonAction, desktopPythonTest);
+	const usePython = "uses: ./" + path.dirname(desktopPythonAction);
+	for (const [workflow, suite] of [...desktopWorkflows, [warmWorkflow, "zig-cache"]]) {
+		if (workflow !== warmWorkflow && !suite.endsWith("desktop-smoke")) continue;
+		const lines = commands(workflow);
+		if (files.has(desktopPythonAction) && lines.some(line => line === usePython || line === "- " + usePython)) {
+			register(desktopPythonAction, suite, ["win"]);
+		}
+		if (contract && lines.some(line => line.startsWith("node --test ") && line.split(/\s+/).includes(desktopPythonTest))) {
+			register(desktopPythonTest, suite, platforms, desktopPythonTest);
+			register(workflow, suite, platforms, desktopPythonTest);
+		}
+		if (reads.has(path.basename(workflow))) edge(workflow, desktopPythonTest);
+	}
 	return checks;
 }
 
@@ -1346,10 +1371,9 @@ function reverseGraph(files, inputPaths, includes) {
 			}
 			continue;
 		}
-		// This action is its own project. Its cache and manifest names are
-		// also used by unrelated workflows and scratch projects. The exact
-		// consumers are registered above, including the release pin check.
-		if (file.startsWith(managedDir)) continue;
+		// These actions share cache and manifest names with unrelated projects.
+		// Follow exact imports and workflow commands instead of basename guesses.
+		if (file.startsWith(managedDir) || file.startsWith(desktopPython)) continue;
 		const name = path.basename(file);
 		if (!byName.has(name)) byName.set(name, []);
 		byName.get(name).push(file);
@@ -1654,7 +1678,7 @@ function reverseGraph(files, inputPaths, includes) {
 				// Resolve cl.exe arguments from packageRoot, not by basename.
 				if (files.has(winDll)) edge(winDll, file);
 				for (const [, relative] of body.matchAll(/["'](src\/native\/[\w./-]+\.cpp)["']/g)) local("../" + relative);
-			} else if (fixture.test(file) && file !== sparkRelaunch) {
+			} else if (fixture.test(file) && file !== sparkRelaunch && file !== desktopPythonTest) {
 				// Scratch projects also contain main.ts, main.zig and build.zig.
 				// Their explicit edges above avoid selecting unrelated projects.
 				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl|sh)\b/g)) {
@@ -2114,6 +2138,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					suggest("desktop-smoke");
 				}
 				for (const next of consumers ?? []) {
+					if (next === desktopPythonTest && workflowEntry.test(file) && input !== file) continue;
 					// Only imported Python code can change the offline contract.
 					// Studio's workloads, the Spark UI host's wrapper contract and
 					// the other workflow calling stage() are separate consumers.
