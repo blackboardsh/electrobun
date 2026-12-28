@@ -23,6 +23,21 @@ function trackedFiles(...paths) {
 		[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
 }
 
+test("Odin release checks follow the template collection, Kitchen and staged SDK", () => {
+	const runner = "package/scripts/test-odin-templates.mjs";
+	const helper = "package/scripts/odin-template-sdk.mjs";
+	const inputs = [helper, "package/scripts/odin-template-sdk.test.mjs", src + "sdks/odin/electrobun.odin",
+		"kitchen/src/odin/main.odin", "templates/odin-example/src/odin/motion_test.odin"];
+	const tree = { revision: "current", files: new Map(inputs.map(file => [file, ""])) };
+	tree.files.set(runner, 'import { odinTemplateSdk } from "./odin-template-sdk.mjs";');
+	for (const input of inputs) {
+		const report = analyze(tree, tree, [input]);
+		for (const suite of ["test:odin-templates", "test:vm"]) {
+			assert.deepEqual(targets(report, suite), ["linux", "macos", "win"], input);
+		}
+	}
+});
+
 test("Kitchen callback tasks follow their own fixtures, compiler pins and lockfile on both trees", () => {
 	const languages = {
 		rust: ["kitchen/src/rust/window_size_observation.rs", "kitchen/src/rust/fullscreen_observation.rs",
@@ -188,6 +203,28 @@ test("delayed UI frame fixtures follow native headers and their real launch comm
 			assert.equal(r.requiredCoverage, "full");
 		}
 	}
+});
+
+test("X11 resize handles follow the compiled GTK fixture and its Xvfb release step", () => {
+	const header = src + "native/linux/window_resize_handles.h";
+	const fixture = src + "native/linux/tests/window_resize_handles_test.cpp";
+	const runner = "package/scripts/test-linux-window-resize-native.js";
+	const release = ".github/workflows/release.yml";
+	const tree = trackedFiles(header, fixture, runner, release);
+	const suite = "test:linux-window-resize-native";
+	for (const input of [header, fixture, runner, release]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, suite), ["linux"], input);
+		assert.ok(result.testFiles.includes(runner));
+		assert.equal(result.requiredCoverage, "full");
+		if (input === header) {
+			assert.deepEqual(result.recommendations.find(r => r.suite === suite).chain, [header, fixture, runner]);
+		}
+	}
+	const old = { revision: "old", files: new Map(tree.files) };
+	old.files.set(release, "  # run: xvfb-run -a node " + runner);
+	assert.deepEqual(targets(analyze(old, old, [release]), suite), []);
+	assert.deepEqual(targets(analyze(tree, old, [release]), suite), ["linux"]);
 });
 
 test("the cross-platform resize queue is exercised by Linux CEF and the Windows native harness", () => {
@@ -450,6 +487,31 @@ test("the Linux Spark host follows nested application and RPC probes only when l
 	const software = analyze(before, after, [headerFile]).recommendations.find(r => r.suite === "spark-host");
 	assert.equal(software.revision, "registered");
 	assert.deepEqual(software.chain, [headerFile, unitFile, host]);
+});
+
+test("Linux Spark follows native HTTP, AOT string and sidecar contract checks only when registered", () => {
+	const native = src + "hop/native/";
+	const host = native + "test-linux.sh";
+	const network = native + "network.zig";
+	const vm = native + "aot/component_vm.zig";
+	const guest = native + "aot/guest.zig";
+	const sidecars = native + "test-sidecars.mjs";
+	const contract = native + "test-sidecars.test.mjs";
+	const current = trackedFiles(host, network, vm, guest, sidecars, contract);
+	const old = { revision: "manual", files: new Map(current.files).set(host,
+		"# zig test network.zig\n# zig test aot/component_vm.zig\n# node --test test-sidecars.test.mjs") };
+	for (const chain of [[network, host], [vm, host], [guest, vm, host], [contract, host], [sidecars, contract, host]]) {
+		const input = chain[0];
+		assert.deepEqual(targets(analyze(old, old, [input]), "spark-host"), [], input);
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "spark-host"), ["linux"], input);
+			const probe = result.recommendations.find(r => r.suite === "spark-host");
+			assert.equal(probe.revision, current.revision);
+			assert.deepEqual(probe.chain, chain);
+			assert.ok(result.testFiles.includes(host));
+		}
+	}
 });
 
 test("Linux CPU ray and offline compiler checks follow actual host commands on either revision", () => {

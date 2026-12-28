@@ -193,6 +193,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		["build (linux-x64)", "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
 		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
+		[linux, "Verify Linux X11 window resize handles", "linux/test:linux-window-resize-native"],
 		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
 		[linux, "Verify isolated Linux CEF resources and viewport output", "linux/cef-isolated"],
 		[linux, "Test portable CEF find behavior", "linux/cef-find-session"],
@@ -234,6 +235,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
 	for (const job of [mac, win, "build (linux-arm64)", "build (ubuntu-24.04-arm, linux, arm64, linux, linux)"]) {
 		assert.equal(groupFor(job, "Verify Linux Spark scene idle and input"), null);
+		assert.equal(groupFor(job, "Verify Linux X11 window resize handles"), null);
 	}
 	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);
 	assert.equal(groupFor(linux, "Verify macOS CEF resource ownership"), null);

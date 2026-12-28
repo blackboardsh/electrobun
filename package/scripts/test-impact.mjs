@@ -88,6 +88,7 @@ const windowsLauncher = src + "launcher/windows_process_identity.integration.tes
 const updaterBindings = "package/scripts/test-updater-bindings.mjs";
 const wgpuTemplates = "package/scripts/test-wgpu-templates.mjs";
 const wgpuTemplateTest = "package/scripts/test-wgpu-templates.test.mjs";
+const odinTemplates = "package/scripts/test-odin-templates.mjs";
 // These inputs are copied into scratch projects. In particular, a main.zig
 // in an unrelated template must not select the native SDK tests.
 const wgpuInputs = [
@@ -179,6 +180,7 @@ function desktopBridge(file) {
 const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay|webkit_focus)\.sh$/;
 const linuxFrame = native + "linux/tests/run_ui_frame.sh";
 const linuxX11Source = native + "linux/tests/run_x11_event_source.sh";
+const linuxResize = "package/scripts/test-linux-window-resize-native.js";
 const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
 const cefTests = native + "linux/tests/";
 const cefIsolated = cefTests + "verify_cef_isolated.sh";
@@ -209,7 +211,7 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
-const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
+const nativeReleaseProbes = new Set([macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -333,6 +335,8 @@ for (const [language, ext, fullscreen] of [
 // import edge. Only connect them in revisions containing the actual runner.
 featureEdges.push(
 	...wgpuInputs.map(input => [input, wgpuTemplates]),
+	[src + "sdks/odin/electrobun.odin", odinTemplates],
+	["package/scripts/odin-template-sdk.test.mjs", odinTemplates],
 	// The producer imports the native harness's flags and links the same
 	// Core and adapter sources. Native execution stays on Windows ARM.
 	[src + "core/main.zig", syncRunner],
@@ -551,6 +555,7 @@ const taskConsumers = new Map([
 	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
 	["package/scripts/run-bun-test.js", bunHarness],
 	[vmRunner, ["test:vm"]],
+	[odinTemplates, ["test:odin-templates", "test:vm"]],
 	[updaterBindings, ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
@@ -655,7 +660,7 @@ function workflowProbeEdges(files, edge) {
 		for (const line of step.split("\n")) {
 			const command = line.trim().replace(/^run:\s*/, "").replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
 			if (command === "hutch test:cef-debug" && files.has(cefFlags)) edge(releaseWorkflow, cefFlags);
-			const match = /^(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
+			const match = /^(?:xvfb-run\s+-a\s+)?(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
 			if (!match) continue;
 			const runner = "package/" + match[1];
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;
@@ -778,6 +783,9 @@ function reverseGraph(files, inputPaths, includes) {
 		}
 		if (files.has(wgpuTemplates) && /^package\/src\/sdks\/go\/[^/]+\.go$/.test(file) &&
 			!file.endsWith("_test.go")) edge(file, wgpuTemplates);
+		if (files.has(odinTemplates) && /^(?:kitchen|templates\/odin-[^/]+)\/src\/odin\/.+\.odin$/.test(file)) {
+			edge(file, odinTemplates);
+		}
 		// Request the wake/idle diagnostic only in a revision containing
 		// that fixture. It exercises the contract with a synthetic guest.
 		if (file === sceneSource && body.includes("THUNDER_SCENE_WAIT")) {
@@ -1141,6 +1149,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
 				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
+				if (file === linuxResize) probe("test:linux-window-resize-native", ["linux"]);
 				if (file === cefIsolated) probe("cef-isolated", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
 				if (file === portableCef) probe("cef-find-session");
@@ -1229,7 +1238,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === wgpuTemplates && (next === updaterBindings || next === wgpuTemplateTest)) ||
 								(file === sparkRays && next === sparkKitchen) ||
-								((file === sparkSockets || file === linuxRpc) && next === linuxSpark)) && !parents.has(next)) {
+								((file === sparkSockets || file === linuxRpc || file === sparkSidecarContract) && next === linuxSpark)) && !parents.has(next)) {
 								parents.set(next, file);
 							}
 						}
