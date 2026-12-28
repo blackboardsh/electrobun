@@ -292,6 +292,11 @@ const windows_uninstall_ui = if (builtin.os.tag == .windows) struct {
 } else struct {};
 
 const windows_installer_ui = if (builtin.os.tag == .windows) struct {
+    extern fn electrobun_set_windows_shortcut_app_id(
+        shortcut: [*:0]const u16,
+        identifier: [*:0]const u16,
+        channel: [*:0]const u16,
+    ) callconv(.c) c_long;
     extern fn electrobun_windows_installer_ui_start(app_name: [*:0]const u16) callconv(.c) ?*anyopaque;
     extern fn electrobun_windows_installer_ui_set_phase(
         ui: *anyopaque,
@@ -5057,8 +5062,19 @@ fn installWindowsIntegration(
     errdefer deleteFileIfExists(desktop_shortcut) catch {};
     errdefer deleteFileIfExists(start_menu_shortcut) catch {};
     bootstrapTrace("windows integration: write shortcuts");
-    try createWindowsShortcutFile(allocator, desktop_shortcut, target_path, working_dir, target_path);
-    try createWindowsShortcutFile(allocator, start_menu_shortcut, target_path, working_dir, target_path);
+    const identifier_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, metadata.identifier);
+    defer allocator.free(identifier_w);
+    const channel_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, metadata.channel);
+    defer allocator.free(channel_w);
+    for ([_][]const u8{ desktop_shortcut, start_menu_shortcut }) |shortcut| {
+        try createWindowsShortcutFile(allocator, shortcut, target_path, working_dir, target_path);
+        const shortcut_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, shortcut);
+        defer allocator.free(shortcut_w);
+        const result = windows_installer_ui.electrobun_set_windows_shortcut_app_id(shortcut_w, identifier_w, channel_w);
+        if (result < 0) {
+            std.debug.print("Warning: Could not set the AppUserModelID for {s}: HRESULT {X}\n", .{ shortcut, @as(u32, @bitCast(result)) });
+        }
+    }
     bootstrapTrace("windows integration: register uninstall entry");
     try registerWindowsUninstallEntry(allocator, manifest, app_dir, paths.uninstaller, true);
     bootstrapTrace("windows integration: complete");

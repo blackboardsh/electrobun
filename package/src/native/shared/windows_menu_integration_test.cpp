@@ -1,4 +1,6 @@
 #include <Windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
 #include <atomic>
 #include <cstdio>
 #include <functional>
@@ -9,6 +11,9 @@
 #include "callbacks.h"
 #include "../win/display_observer.h"
 #include "../win/window_controls.h"
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
 
 using namespace electrobun;
 static void require(bool value, const char* message) {
@@ -179,6 +184,12 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            PWSTR appId = nullptr;
+            require(SUCCEEDED(GetCurrentProcessExplicitAppUserModelID(&appId)), "Runtime AppUserModelID was not set");
+            const std::wstring actualAppId(appId);
+            CoTaskMemFree(appId);
+            require(actualAppId == L"dev.electrobun.menu-regression.dev", "Runtime AppUserModelID must match the installed channel");
+            std::puts("PASS: native runtime sets the release channel's AppUserModelID");
             testDisplaySubscription(module);
             first = create(801, 0, 0, 320, 240, 0, "default", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);

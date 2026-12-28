@@ -246,6 +246,11 @@ pub fn build(b: *std.Build) void {
         headless_tests.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ macos_sdk.?, "usr", "include" }) });
     }
     if (target.result.os.tag == .windows) {
+        for ([_]*std.Build.Module{ exe.root_module, headless.root_module, unit_tests.root_module, headless_tests.root_module }) |module| {
+            module.addCSourceFile(.{ .file = b.path("windows_shortcut_app_id.c"), .flags = &.{} });
+            module.linkSystemLibrary("ole32", .{});
+            module.linkSystemLibrary("uuid", .{});
+        }
         headless_tests.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         const http_worker = b.addExecutable(.{ .name = "update-http-test-worker", .root_module = b.createModule(.{
             .root_source_file = b.path("update_http_test_worker.zig"),

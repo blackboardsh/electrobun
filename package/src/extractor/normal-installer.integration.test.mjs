@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -289,7 +289,15 @@ for (const native of installedLaunch ? [false, true] : [false]) test(native
     assert.equal(manifest.channel, channel);
     assert.ok(existsSync(manager));
     if (windows) {
-      for (const path of [manifest.desktop_shortcut, manifest.start_menu_shortcut]) assert.ok(path && existsSync(path), `missing registered shortcut: ${path}`);
+      const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const quote = value => "'" + value.replaceAll("'", "''") + "'";
+      for (const path of [manifest.desktop_shortcut, manifest.start_menu_shortcut]) {
+        assert.ok(path && existsSync(path), `missing registered shortcut: ${path}`);
+        const command = `$shell = New-Object -ComObject Shell.Application; $shell.Namespace(${quote(dirname(path))}).ParseName(${quote(basename(path))}).ExtendedProperty('System.AppUserModel.ID')`;
+        const shortcut = await run(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], "read shortcut AppUserModelID");
+        assert.equal(shortcut.code, 0, shortcut.stderr);
+        assert.equal(shortcut.stdout.trim(), `${identifier}.${channel}`);
+      }
       const registration = await run(reg, ["query", registryKey, "/v", "InstallLocation", "/reg:64"], "query install registration");
       assert.equal(registration.code, 0, registration.stderr);
       const installedPath = registration.stdout.match(/\sInstallLocation\s+REG_SZ\s+([^\r\n]+)/)?.[1].trim();

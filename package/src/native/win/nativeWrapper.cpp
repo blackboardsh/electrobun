@@ -82,6 +82,7 @@
 #include "../shared/download_event.h"
 #include "../shared/app_paths.h"
 #include "../shared/windows_utf.h"
+#include "../shared/windows_app_user_model_id.h"
 #include "../shared/windows_notifications.h"
 #include "../shared/windows_dialog_options.h"
 #include "../shared/windows_profile_paths.h"
@@ -9255,6 +9256,15 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     }
     if (channel && channel[0]) {
         g_electrobunChannel = std::string(channel);
+    }
+
+    // Match the IDs written to the installed shortcuts, before creating any windows.
+    std::wstring identifierWide, channelWide;
+    wchar_t appUserModelId[ELECTROBUN_APP_USER_MODEL_ID_CAPACITY];
+    if (electrobun::utf8ToWide(g_electrobunIdentifier, identifierWide) &&
+        electrobun::utf8ToWide(g_electrobunChannel, channelWide) &&
+        electrobun_windows_app_user_model_id(identifierWide.c_str(), channelWide.c_str(), appUserModelId)) {
+        SetCurrentProcessExplicitAppUserModelID(appUserModelId);
     }
 
     loadWebView2PermissionPolicy();
