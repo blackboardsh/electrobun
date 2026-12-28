@@ -175,12 +175,18 @@ jobs:
           STUDIO_WORKLOAD: ${{ inputs.studio_workload }}
           STUDIO_CPU: ${{ toJSON(inputs.studio_cpu) }}
           STUDIO_SAMPLES: ${{ inputs.studio_samples }}
-        run: node package/scripts/perf/app/published.mjs
+        run: |
+          set -e
+          for delay in 0 700
+          do
+            STUDIO_EDITOR_DELAY=$delay node package/scripts/perf/app/published.mjs
+            mv studio-results "editor-$delay"
+          done
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: studio-${{ matrix.target }}-${{ github.run_attempt }}
-          path: studio-results/*.json
+          path: editor-*/*.json
           if-no-files-found: error
   native-rpc:
     if: github.event_name == 'workflow_dispatch' && inputs.native_rpc

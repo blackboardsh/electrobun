@@ -91,6 +91,7 @@ def install_input_driver(app, editor=False, metal_timing=False):
     if editor:
         caret = editor_document().index("const entry_1000 = ")
         flags.append(f"-DEDITOR_CARET={caret}")
+        flags.append(f"-DEDITOR_DELAY_MS={int(os.environ.get('STUDIO_EDITOR_DELAY', '0'))}")
     for command in (
         ["xcrun", "install_name_tool", "-id", "@loader_path/PerfOriginal.dylib", original],
         ["codesign", "--force", "--sign", "-", original],
@@ -209,6 +210,14 @@ def parse_input_frames(log, pacing=None):
         raise RuntimeError("Unexpected Metal dispatch sequence")
     # Exclude a partial line at the drain deadline.
     lines = log.rpartition(b"\n")[0].decode("utf-8", "replace").splitlines()
+    if pacing is not None and b"Studio editor " in log:
+        intervals = re.findall(rb"Studio editor (\d+) (\d+) (\d+) (\d+) (\d+)\n", log)
+        if [int(row[0]) for row in intervals] != INPUT_SEQUENCE:
+            raise RuntimeError("Missing per-input editor timings")
+        pacing["editorDelayMs"] = int(os.environ.get("STUDIO_EDITOR_DELAY","0"))
+        pacing["editorSteps"] = [
+            dict(index=int(i), insertMs=int(a)/1e6, firstPollMs=int(b)/1e6, polls=int(c), replyMs=int(d)/1e6)
+            for i,a,b,c,d in intervals]
     return list(metal.input_frames(lines, [float(stamp) for _, stamp in events], pacing=pacing))
 
 

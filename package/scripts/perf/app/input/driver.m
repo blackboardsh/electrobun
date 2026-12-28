@@ -8,6 +8,11 @@
 
 static const int samples = 20;
 static int completed, attempts;
+#if defined(EDITOR_CARET) && defined(INPUT_METAL_TIMING)
+static uint64_t insertNs, firstPollNs;
+static unsigned polls;
+static BOOL settled;
+#endif
 
 #ifndef EDITOR_CARET
 // Same wrapper entry point used by the native Spark mask hit-test probe.
@@ -62,12 +67,18 @@ static void again(unsigned delayMs) {
 // second steady-state event when a reply is slow. Its full delay counts.
 static void observeReply(NSWindow *window, NSString *expected, NSString *reply,
                          uint64_t start, double dispatched) {
+#if defined(EDITOR_CARET) && defined(INPUT_METAL_TIMING)
+    if (polls++ == 0) firstPollNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+#endif
     if ([window.title isEqualToString:reply]) {
         uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
         ++completed;
 #ifdef INPUT_METAL_TIMING
         // Only accepted dispatches count. Close the last observation
         // window on the same schedule as the other input intervals.
+#ifdef EDITOR_CARET
+        fprintf(stderr, "Studio editor %d %llu %llu %u %llu\n", completed, (unsigned long long)insertNs, (unsigned long long)firstPollNs, polls, (unsigned long long)elapsed);
+#endif
         fprintf(stderr, "Studio dispatch %d %.9f\n", completed, dispatched);
         if (completed > samples) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
@@ -121,6 +132,13 @@ static void press(void) {
         again(10);
         return;
     }
+#if defined(INPUT_METAL_TIMING) && EDITOR_DELAY_MS > 0
+    if (!settled) {
+        settled = YES;
+        again(EDITOR_DELAY_MS);
+        return;
+    }
+#endif
     // The document is ASCII. Set the initial insertion point with a single
     // zero-length replacement. Timed edits use the editor's own moving caret.
     NSRange target = NSMakeRange(completed ? NSNotFound : EDITOR_CARET, 0);
@@ -151,6 +169,10 @@ static void press(void) {
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #ifdef EDITOR_CARET
     [editor insertText:@"x" replacementRange:target];
+#ifdef INPUT_METAL_TIMING
+    insertNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    polls = 0;
+#endif
 #else
     [window sendEvent:pair[0]];
     [window sendEvent:pair[1]];
