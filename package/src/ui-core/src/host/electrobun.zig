@@ -793,12 +793,20 @@ fn isNamedKeyValue(key: []const u8) bool {
 const macNamedKey = @import("macos_keys.zig").namedKey;
 
 fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, chars: [*:0]const u8, raw: [*:0]const u8) callconv(.c) u32 {
-    _ = repeat;
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return 0;
-    hv.input();
     const ui = uiOf(hv) orelse return 0;
+    // Standalone Shift belongs only to a scene. Preserve the modifier on
+    // ordinary keys, and let a held scene key release even during composition.
+    if (std.mem.eql(u8, std.mem.span(raw), "Shift")) {
+        const send = (hv.presenter orelse return 0).scene_key orelse return 0;
+        if (down != 0 and (repeat != 0 or mods_raw & 14 != 0 or hv.composition_input.active(&ui.ix))) return 0;
+        if (!send(ui, code, mods_raw, down, raw)) return 0;
+        if (liveView(ctx)) |view| if (native) |n| view.request(n);
+        return 1;
+    }
+    hv.input();
     const m = mods(mods_raw);
     defer if (liveView(ctx)) |view| {
         if (native) |n| view.request(n);
@@ -2137,6 +2145,54 @@ test "native text drag hands off once outside the view and invalidates canceled 
     }
     try t.expectEqual(1, h.dropped);
     try t.expectEqual(2, h.cleared);
+}
+
+test "standalone Shift reaches only scene controls and can release during composition" {
+    const t = std.testing;
+    const Probe = struct {
+        var edges: u32 = 0;
+        fn scene(_: *ui_mod.Ui, _: u32, _: u32, down: u32, _: [*:0]const u8) bool {
+            edges += 1;
+            return down != 0;
+        }
+        fn filter(_: *anyopaque, _: capi.NativeInput.Event) capi.NativeInput.Result {
+            @panic("Shift leaked into a UI input filter");
+        }
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    const saved = native;
+    defer native = saved;
+    native = null;
+    Probe.edges = 0;
+    var token: u8 = 0;
+    const instance = capi.instance(id).?;
+    instance.native_input = .{ .context = &token, .send = Probe.filter };
+    defer instance.native_input = null;
+    var hv = View{ .callback_id = std.math.maxInt(usize) - 11, .ui_id = id, .view = &token, .renderer = undefined, .surface = undefined };
+    try views.append(gpa, &hv);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    try t.expectEqual(0, onKey(ctx, 0, 1, 1, 0, "", "Shift"));
+    hv.presenter = .{ .scene_key = Probe.scene, .draw = undefined, .release = undefined };
+    defer hv.presenter = null;
+    try t.expectEqual(0, onKey(ctx, 0, 3, 1, 0, "", "Shift"));
+    try t.expectEqual(0, onKey(ctx, 0, 1, 1, 1, "", "Shift"));
+    try t.expectEqual(1, onKey(ctx, 56, 1, 1, 0, "", "Shift"));
+    try t.expectEqual(1, Probe.edges);
+    try ui.setHtml("<input id='editor'>");
+    ui.resize(300, 100, 1);
+    _ = try ui.update();
+    ui.ix.focus(ui.doc.elementById("editor"), false);
+    onText(ctx, 1, "か", 3);
+    try t.expect(hv.composition_input.active(&ui.ix));
+    try t.expectEqual(0, onKey(ctx, 0, 1, 1, 0, "", "Shift"));
+    try t.expectEqual(0, onKey(ctx, 0, 2, 0, 0, "", "Shift"));
+    try t.expectEqual(2, Probe.edges);
+    try t.expect(hv.composition_input.active(&ui.ix));
+    onText(ctx, 1, "", 0);
 }
 
 test "native IME callbacks track UTF16 selection, replacements and one commit per field or terminal" {

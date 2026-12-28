@@ -4966,6 +4966,7 @@ struct UIHostState {
     bool wantsFocus = true;
     // the WM_CHARs of a key the UI consumed (shortcuts) are not text
     bool suppressChar = false;
+    bool sceneShiftDown = false;
     wchar_t highSurrogate = 0;
     bool composing = false;
     electrobun::ime::ResultEcho imeEcho;
@@ -10096,9 +10097,32 @@ static std::string uiKeyText(UINT vk, UINT scanCode, BYTE* state) {
     return uiUtf8(text);
 }
 
+static void uiReleaseSceneShift(WGPUView* view) {
+    if (!view->ui.sceneShiftDown) return;
+    view->ui.sceneShiftDown = false;
+    const auto h = uiInputHandlersOf(view);
+    if (h.key) h.key(h.ctx, 0, uiModifiers() & ~1u, 0, 0, "", "Shift");
+}
+
 static void uiHandleKey(WGPUView* view, UINT msg, WPARAM wParam, LPARAM lParam) {
     const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     UINT vk = (UINT)wParam;
+    // A scene can hold Shift independently of a text-producing key. Keep
+    // its edges out of WM_CHAR suppression and IME commit bookkeeping.
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
+        const uint32_t mods = uiModifiers();
+        if (!down) {
+            if (!(mods & 1)) uiReleaseSceneShift(view); // Both sides are up.
+        } else if (!view->ui.sceneShiftDown && !(mods & 14) && !(lParam & (1 << 30)) &&
+                   !view->ui.composing) {
+            const auto h = uiInputHandlersOf(view);
+            if (h.key) {
+                view->ui.sceneShiftDown = true;
+                h.key(h.ctx, 0, mods, 1, 0, "", "Shift");
+            }
+        }
+        return;
+    }
     // TranslateMessage posts a key's WM_CHARs before the next key-down is
     // read, so every key-down ends the previous key's suppression
     if (down) {
@@ -11159,6 +11183,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         uiScheduleFrame(view);
         return 0;
     case WM_KILLFOCUS: {
+        uiReleaseSceneShift(view);
         uiCompleteComposition(view);
         view->ui.imeEcho.reset();
         view->ui.highSurrogate = 0;
@@ -11229,6 +11254,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 static void uiResetAttachmentInput(WGPUView* view) {
     const HWND hwnd = view->hwnd;
     view->ui.inputAttachment = 0;
+    view->ui.sceneShiftDown = false;
     if (hwnd && view->ui.composing) {
         view->ui.composing = false;
         if (HIMC imc = ImmGetContext(hwnd)) {

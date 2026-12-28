@@ -3734,6 +3734,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) void *uiCtx;
 @property(nonatomic, assign) UIViewPointerCallback uiPointer;
 @property(nonatomic, assign) UIViewKeyCallback uiKey;
+@property(nonatomic, assign) BOOL uiSceneShiftDown;
 @property(nonatomic, assign) UIViewTextCallback uiText;
 @property(nonatomic, assign) UIViewFrameCallback uiFrame;
 @property(nonatomic, strong) id uiDisplayLink;
@@ -3746,6 +3747,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) NSRange uiMarkedSelection;
 @property(nonatomic, assign) NSUInteger uiMarkedLength;
 - (void)uiFinishComposition;
+- (void)uiReleaseSceneShift;
 @property(nonatomic, assign) BOOL uiFrameRequested;
 @property(nonatomic, assign) UIViewA11yRequestCallback uiA11yRequest;
 @property(nonatomic, assign) UIViewA11yActionCallback uiA11yAction;
@@ -3858,6 +3860,15 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   default:
     return;
   }
+  // The aggregate flag stays set until both Shift keys are up. Keep the
+  // window delegate's existing modifier notifications below.
+  if (self.uiKey && ([event keyCode] == 0x38 || [event keyCode] == 0x3C)) {
+    const uint32_t mods = [self modifierMaskFromEvent:event];
+    if (isDown != self.uiSceneShiftDown && (!isDown || (!(mods & 14) && !self.uiComposing))) {
+      self.uiSceneShiftDown = isDown;
+      self.uiKey(self.uiCtx, (uint32_t)[event keyCode], mods, isDown, 0, "", "Shift");
+    }
+  }
   if (self.uiKey && ([event keyCode] == 0x3A || [event keyCode] == 0x3D)) {
     self.uiKey(self.uiCtx, (uint32_t)[event keyCode],
                [self modifierMaskFromEvent:event], isDown, 0, "Alt", "Alt");
@@ -3874,7 +3885,14 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 - (BOOL)becomeFirstResponder {
   return YES;
 }
+- (void)uiReleaseSceneShift {
+  if (self.uiSceneShiftDown) {
+    self.uiSceneShiftDown = NO;
+    if (self.uiKey) self.uiKey(self.uiCtx, 0x38, 0, 0, 0, "", "Shift");
+  }
+}
 - (BOOL)resignFirstResponder {
+  [self uiReleaseSceneShift];
   [self uiFinishComposition];
   return [super resignFirstResponder];
 }
@@ -7644,7 +7662,10 @@ static void closeGPUInteractions(NSWindow *owner) {
   syncWKWebFocus(window);
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
-  syncWKWebFocus(notification.object);
+  NSWindow *window = notification.object;
+  if ([window.firstResponder isKindOfClass:[WGPUInputView class]])
+    [(WGPUInputView *)window.firstResponder uiReleaseSceneShift];
+  syncWKWebFocus(window);
   if (self.blurHandler) {
     self.blurHandler(self.windowId);
   }
@@ -8165,6 +8186,7 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     const bool replaceFrames = !frame || view.uiCtx != ctx || view.uiFrame != frame;
     if (replaceFrames)
       [view uiResetFrames];
+    if (view.uiCtx != ctx || view.uiKey != key) view.uiSceneShiftDown = NO;
     if (view.uiCtx != ctx || !pointer) {
       view.uiImeEdit = nullptr;
       view.uiImeRanges = nullptr;
