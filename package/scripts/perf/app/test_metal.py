@@ -82,6 +82,56 @@ class MetalTraceTest(unittest.TestCase):
 
 
 class InputFrameTest(unittest.TestCase):
+    def test_first_command_precedes_input_and_uses_frame_ids_instead_of_callback_order(self):
+        pacing = {}
+        row, = input_frames([
+            "[hop-metal] stream=1 frame=2 acquire_s=2.001 acquired_s=2.002 submit_s=2.004 "
+            "gpu_start_s=2.007 gpu_end_s=2.011 completed=1",
+            "[hop-metal] stream=1 frame=1 presented_s=1.050",
+            "[hop-metal] stream=1 frame=1 acquire_s=1 acquired_s=1.010 submit_s=1.030 "
+            "gpu_start_s=1.035 gpu_end_s=1.042 completed=1",
+        ], [2, 3], pacing=pacing)
+        self.assertEqual(pacing["firstCommand"], dict(
+            frame=1, status="observed", presentation="shown", drawable_wait_ms=10,
+            encode_ms=20, submit_to_gpu_start_ms=5, gpu_ms=7, acquire_to_gpu_end_ms=42,
+            submit_to_present_ms=20))
+        self.assertEqual(row, dict(input=1, dispatch_s=2, candidates=1, status="observed",
+                                   frame=2, drawable_wait_ms=1, encode_ms=2, dispatch_to_submit_ms=4,
+                                   submit_to_gpu_start_ms=3, gpu_ms=4, dispatch_to_gpu_end_ms=11,
+                                   presentation="missing"))
+
+    def test_first_command_never_falls_forward_or_counts_failed_work(self):
+        later = "[hop-metal] stream=1 frame=2 acquire_s=2 acquired_s=2.1 submit_s=2.2 completed=1"
+        for early, status in [
+            ([], "missing"), (["presented_s=1.5"], "missing"),
+            (["acquire_s=1 acquired_s=1.1 submit_s=1.2 completed=0"], "invalid"),
+            (["acquire_s=1 acquired_s=1.3 submit_s=1.2 completed=1"], "invalid"),
+            (["acquire_s=1 acquired_s=1.1 submit_s=inf completed=1"], "invalid"),
+        ]:
+            with self.subTest(early=early):
+                pacing = {}
+                lines = [later] + ["[hop-metal] stream=1 frame=1 " + text for text in early]
+                row, = input_frames(lines, [2, 3], pacing=pacing)
+                self.assertEqual(row["status"], "observed")
+                self.assertEqual(pacing["firstCommand"]["status"], status)
+                self.assertNotIn("encode_ms", pacing["firstCommand"])
+
+    def test_gpu_clock_must_follow_submit_and_advance_for_both_first_and_input_samples(self):
+        for start, end in [("1.1", "1.3"), ("1.2", "1.2"), ("nan", "1.4"), ("1.3", "inf")]:
+            with self.subTest(start=start, end=end):
+                pacing = {}
+                row, = input_frames([
+                    "[hop-metal] stream=1 frame=1 acquire_s=1 acquired_s=1.1 submit_s=1.2 "
+                    f"gpu_start_s={start} gpu_end_s={end} completed=1",
+                ], [1, 2], pacing=pacing)
+                for sample in (row, pacing["firstCommand"]):
+                    self.assertEqual(sample["drawable_wait_ms"], 100)
+                    self.assertEqual(sample["encode_ms"], 100)
+                    self.assertNotIn("gpu_ms", sample)
+                    self.assertNotIn("submit_to_gpu_start_ms", sample)
+                self.assertNotIn("acquire_to_gpu_end_ms", pacing["firstCommand"])
+                self.assertNotIn("dispatch_to_gpu_end_ms", row)
+
     def test_nonmonotonic_presentation_is_excluded_from_both_latency_and_pacing(self):
         lines = [
             "[hop-metal] stream=1 frame=1 presented_s=1.5",
@@ -108,6 +158,8 @@ class InputFrameTest(unittest.TestCase):
         self.assertEqual(rows[1]["frame"], 3)
         self.assertEqual(rows[1]["dispatch_to_submit_ms"], 5)
         self.assertEqual(rows[1]["gpu_ms"], 2)
+        self.assertEqual(rows[1]["submit_to_gpu_start_ms"], 5)
+        self.assertEqual(rows[1]["dispatch_to_gpu_end_ms"], 12)
         self.assertEqual(rows[1]["dispatch_to_present_ms"], 1010)
         self.assertNotIn("dispatch_to_submit_ms", rows[0])
 
@@ -123,6 +175,8 @@ class InputFrameTest(unittest.TestCase):
         report = summarize_inputs([rows])
         self.assertEqual(report["intervals"], {"observed": 0, "ambiguous": 1, "missing": 1, "invalid": 2})
         self.assertEqual(report["dispatch_to_submit_ms"], {"samples": 0, "launches": 0})
+        self.assertEqual(report["encode_ms"], {"samples": 0, "launches": 0})
+        self.assertEqual(report["drawable_wait_ms"], {"samples": 0, "launches": 0})
 
     def test_unavailable_or_impossible_times_do_not_contribute_latency(self):
         trace = [f"[hop-metal] stream=1 frame={i} acquire_s={i} acquired_s={i}.01 submit_s={i}.02 "

@@ -319,11 +319,16 @@ def launch_metrics(row):
         return row["values"]
     values = dict(row["values"])
     timing = metal.summarize_inputs([row["inputFrames"]])
-    for key in ("dispatch_to_submit_ms", "gpu_ms", "dispatch_to_present_ms"):
+    for key in metal.INPUT_METRICS:
         complete = timing[key]["samples"] == len(INPUT_SEQUENCE) - 1
         for percentile in ("p50", "p95"):
             name = f"metal_{key[:-3]}_{percentile}_ms"
             values[name] = timing[key][percentile] if complete else None
+    # One first command per launch, independent of the input windows. Older
+    # reports have no phase evidence and cannot contribute to these deltas.
+    first = row.get("evidence", {}).get("metalPacing", {}).get("firstCommand", {})
+    for key in metal.FIRST_COMMAND_METRICS:
+        values["metal_first_command_" + key] = first.get(key) if first.get("status") == "observed" else None
     return values
 
 

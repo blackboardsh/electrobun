@@ -17,6 +17,11 @@ from statistics import median
 import sys
 
 
+COMMAND_METRICS = ("drawable_wait_ms", "encode_ms", "submit_to_gpu_start_ms", "gpu_ms")
+INPUT_METRICS = ("dispatch_to_submit_ms", *COMMAND_METRICS, "dispatch_to_gpu_end_ms", "dispatch_to_present_ms")
+FIRST_COMMAND_METRICS = (*COMMAND_METRICS, "acquire_to_gpu_end_ms")
+
+
 def frames(lines):
     pending = {}
     for line in lines:
@@ -67,6 +72,38 @@ def frames(lines):
         yield dict(stream=stream, frame=frame, **row)
 
 
+def command_phases(frame):
+    """Keep valid CPU timings even if the device supplies no usable GPU clock."""
+    acquire, acquired = frame.get("acquire_s", 0), frame.get("acquired_s", 0)
+    submit = frame.get("submit_s", 0)
+    if (frame.get("completed") != 1 or not 0 < acquire <= acquired <= submit or not isfinite(submit)):
+        return None
+    result = {"drawable_wait_ms": frame["drawable_wait_ms"], "encode_ms": frame["encode_ms"]}
+    start, end = frame.get("gpu_start_s", 0), frame.get("gpu_end_s", 0)
+    if submit <= start < end and isfinite(end):
+        result["submit_to_gpu_start_ms"] = round((start - submit) * 1000, 6)
+        result["gpu_ms"] = frame["gpu_ms"]
+    return result
+
+
+def first_command(trace):
+    """The presenter's frame counter starts at one. Never substitute a later frame."""
+    first = next((f for f in trace if f["frame"] == 1), None)
+    if first is None:
+        return {"status": "missing"}
+    sample = {"frame": 1, "presentation": first["presentation"]}
+    phases = command_phases(first)
+    if phases is None:
+        sample["status"] = "invalid" if "completed" in first else "missing"
+        return sample
+    sample.update(phases, status="observed")
+    if "gpu_ms" in phases:
+        sample["acquire_to_gpu_end_ms"] = round((first["gpu_end_s"] - first["acquire_s"]) * 1000, 6)
+    if "submit_to_present_ms" in first:
+        sample["submit_to_present_ms"] = first["submit_to_present_ms"]
+    return sample
+
+
 def summarize_pacing(trace):
     """Summarize one presenter's whole trace, independent of input attribution."""
     statuses = Counter(shown=0, skipped=0, missing=0, invalid=0)
@@ -76,6 +113,7 @@ def summarize_pacing(trace):
     if intervals:
         timing.update(p50=median(intervals), p95=intervals[ceil(.95 * len(intervals)) - 1], max=intervals[-1])
     return {
+        "firstCommand": first_command(trace),
         "presentation": statuses,
         "missingFrameIds": sum(b["frame"] - a["frame"] - 1 for a, b in zip(trace, trace[1:])),
         "missingCompletions": sum("completed" not in row for row in trace),
@@ -103,17 +141,15 @@ def input_frames(lines, boundaries, *, pacing=None):
             continue
         frame, = rows
         sample["frame"] = frame["frame"]
-        submit = frame.get("submit_s", 0)
-        if (frame.get("completed") != 1 or
-                not frame["acquire_s"] <= frame.get("acquired_s", 0) <= submit < end):
+        phases = command_phases(frame)
+        if phases is None or frame["submit_s"] >= end:
             sample["status"] = "invalid"  # Includes work spanning two dispatches.
             yield sample
             continue
-        sample["status"] = "observed"
-        sample["dispatch_to_submit_ms"] = round((submit - start) * 1000, 6)
-        gpu_end = frame.get("gpu_end_s", 0)
-        if submit <= frame.get("gpu_start_s", 0) < gpu_end and isfinite(gpu_end):
-            sample["gpu_ms"] = frame["gpu_ms"]
+        sample.update(phases, status="observed")
+        sample["dispatch_to_submit_ms"] = round((frame["submit_s"] - start) * 1000, 6)
+        if "gpu_ms" in phases:
+            sample["dispatch_to_gpu_end_ms"] = round((frame["gpu_end_s"] - start) * 1000, 6)
         if frame["presentation"] != "shown":
             sample["presentation"] = frame["presentation"]
         else:
@@ -137,7 +173,7 @@ def summarize_inputs(launches):
         "intervals": intervals,
         "presentation": presentation,
     }
-    for key in ("dispatch_to_submit_ms", "gpu_ms", "dispatch_to_present_ms"):
+    for key in INPUT_METRICS:
         batches = [sorted(r[key] for r in rows if key in r) for rows in steady]
         batches = [b for b in batches if b]
         result = {"samples": sum(map(len, batches)), "launches": len(batches)}
