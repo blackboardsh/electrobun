@@ -120,3 +120,78 @@ test("display changes coalesce, detach on last unsubscribe, and stop before shut
 	expect(() => events.subscribe(fn)).toThrow("closed");
 	expect(() => displayObserver(() => 1, () => []).subscribe(fn)).toThrow("unavailable");
 });
+
+test("a queued display change expires when the last listener detaches", async () => {
+	let wake!: () => void;
+	let reads = 0;
+	const events = displayObserver(callback => {
+		if (callback) wake = callback;
+		return 0;
+	}, () => { reads++; return [display]; });
+	const seen: string[] = [];
+	const first = events.subscribe(() => seen.push("first"));
+	const nativeWake = wake;
+	wake();
+	first();
+	const second = events.subscribe(() => seen.push("second"));
+	expect(wake).toBe(nativeWake);
+	await Promise.resolve();
+	expect(reads).toBe(0);
+	expect(seen).toEqual([]);
+
+	// Queue fresh work before the stale task runs. An intervening wake
+	// should still coalesce with the fresh task.
+	wake();
+	second();
+	events.subscribe(() => seen.push("third"));
+	queueMicrotask(() => { seen.push("between"); wake(); });
+	nativeWake();
+	await Promise.resolve();
+	await Promise.resolve();
+	expect(seen).toEqual(["between", "third"]);
+	expect(reads).toBe(1);
+});
+
+test("a failed display detach preserves the listener and its pending wake", async () => {
+	let wake!: () => void;
+	let detachStatus = 8;
+	const events = displayObserver(callback => {
+		if (!callback) return detachStatus;
+		wake = callback;
+		return 0;
+	}, () => [display]);
+	let calls = 0;
+	const remove = events.subscribe(() => { calls++; });
+	wake();
+	expect(remove).toThrow("would_block");
+	await Promise.resolve();
+	expect(calls).toBe(1);
+	detachStatus = 0;
+	remove();
+	wake();
+	await Promise.resolve();
+	expect(calls).toBe(1);
+});
+
+test("resubscribing during a display snapshot only receives the next change", async () => {
+	let wake!: () => void;
+	let remove!: () => void;
+	let reads = 0;
+	const seen: number[] = [];
+	const events = displayObserver(callback => {
+		if (callback) wake = callback;
+		return 0;
+	}, () => {
+		if (++reads === 1) {
+			remove();
+			events.subscribe(displays => seen.push(displays[0]!.id));
+			wake();
+		}
+		return [{ ...display, id: reads }];
+	});
+	remove = events.subscribe(() => seen.push(-1));
+	wake();
+	await Promise.resolve();
+	await Promise.resolve();
+	expect(seen).toEqual([2]);
+});
