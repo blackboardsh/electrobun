@@ -1,3 +1,4 @@
+import {zstdDecompressSync} from 'node:zlib'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -40,7 +41,17 @@ try {
       .replace('build: {','release: '+JSON.stringify(release)+', build: { mac: {bundleMode: "expanded", createDmg:false, codesign:false, notarize:false},')
     writeFileSync(config,source)
     execFileSync(cli,['electrobun','build','--env='+channel],{cwd:root,env,stdio:'inherit',timeout:400000})
-    const folder=join(root,'build',channel+'-'+os+'-'+arch)
+    let folder=join(root,'build',channel+'-'+os+'-'+arch)
+    if (channel !== 'dev') {
+      const artifacts=join(root,'artifacts')
+      const tag=channel+'-'+os+'-'+arch
+      const manifest=json(join(artifacts,tag+'-update.json'))
+      const archive=manifest.artifact.file
+      assert.ok(archive.endsWith('.tar.zst'))
+      const payload=zstdDecompressSync(readFileSync(join(artifacts,archive)),{maxOutputLength:1024**3})
+      folder=mkdtempSync(join(root,'unpacked-'))
+      execFileSync('tar',['-xf','-'],{cwd:folder,input:payload,maxBuffer:1024**2})
+    }
     const paths=readdirSync(folder,{recursive:true}).filter(file=>/(^|[\\/])Resources[\\/]build\.json$/.test(file))
     assert.equal(paths.length,1,JSON.stringify(readdirSync(folder)))
     const file=join(folder,paths[0])
