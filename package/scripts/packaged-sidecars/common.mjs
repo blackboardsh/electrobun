@@ -22,6 +22,10 @@ export const json = file => JSON.parse(readFileSync(file, 'utf8'))
 export const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex')
 export const cleanup = path => rmSync(path, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
 
+export function excludeCottontail(env) {
+  return env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === '1'
+}
+
 export function hasOdin(host = target) {
   return !(host.platform === 'win32' && host.arch === 'arm64')
 }
@@ -69,8 +73,11 @@ function tools(summary) {
   env.HUTCH_BINARY = hutch
   env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
   if (env.ZIG) env.ZIG = zig
-  // This explicit matrix exercises the optional Cottontail runtime too.
-  if (!summary.selected || summary.selected.includes('cottontail')) delete env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL
+  // nativeSdkEnvironment defaults to Bun only. Never override an explicit exclusion.
+  if (summary.selected.includes('cottontail')) {
+    assert.ok(!excludeCottontail(process.env), 'Cottontail is excluded from this run')
+    delete env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL
+  }
   return { manifest, version, hutch, zig, env }
 }
 
