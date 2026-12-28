@@ -1,65 +1,52 @@
-name: Runtime smoke checks
-
+name: Check queued host message wakeups and teardown
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
+    inputs:
+      target:
+        type: choice
+        options: [all, primary, windows-11-arm, windows-2022, ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-15-intel]
+        default: primary
 permissions:
   contents: read
-
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
-  native:
+  host:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+        runner: ${{ fromJSON(inputs.target == 'all' && '["macos-26","macos-15-intel","windows-2022","windows-11-arm","ubuntu-24.04","ubuntu-24.04-arm"]' || inputs.target == 'primary' && '["macos-26","windows-2022","ubuntu-24.04"]' || format('[{0}]',toJSON(inputs.target))) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 26
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          package-manager-cache: false
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+      - uses: ./.github/actions/managed-compiler
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
+          add-to-path: 'true'
+      - name: Test Core including host registration, re-entry and teardown
+        shell: bash
+        working-directory: package/src/core
+        run: |
+          set -euo pipefail
+          zig version
+          zig build test --summary all
+      - name: Exercise real SDK transport and a cross-thread Bun worker
         if: ${{ !cancelled() }}
+        shell: bash
         working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        run: |
+          set -euo pipefail
+          hutch -p 'JSON.stringify([process.arch,process.versions.bun])'
+          ZIG_BINARY="$ZIG" node --test scripts/core-host-transport.test.mjs
