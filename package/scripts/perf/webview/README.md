@@ -1,0 +1,80 @@
+# Packaged Bun and WebKitGTK comparison
+
+This manual Linux diagnostic compares two local canary payloads built with
+published Electrobun kits. It runs on x64 and arm64. The app requests native
+RPC and the system WebView. Use a separate report for default WebSocket RPC,
+CEF, Spark or a real display.
+
+## Run on a hosted Linux worker
+
+Use a full checkout with Node 24, Python 3.9+, one pinned Hutch executable
+and its Bun runtime. Use the same Hutch for both kits. Install the Linux
+libraries from the Studio job in performance.yml, plus zstd for unpacking.
+Run in a clean, otherwise idle job, from the repository root.
+
+```sh
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth zstd
+python3 -m venv "$RUNNER_TEMP/webview-python"
+export PATH="$RUNNER_TEMP/webview-python/bin:$PATH"
+python3 -m pip install python-xlib==0.33
+python3 -B package/scripts/perf/webview/test_paired.py
+export ROOT="$(mktemp -d)"
+node --input-type=module <<'JS'
+import { stage } from './package/scripts/perf/app/published.mjs'
+const { arch, platform } = process
+const target = 'linux-' + arch
+for (const version of ['2.0.9-beta.59', '2.0.9-beta.62']) {
+  await stage(process.env.ROOT, version, { target, platform, arch })
+}
+JS
+python3 -B package/scripts/perf/webview/paired.py \
+  --baseline-devkit "$ROOT/2.0.9-beta.59/kit" --devkit "$ROOT/2.0.9-beta.62/kit" \
+  --hutch "$(command -v hutch)" --output "$RUNNER_TEMP/bun-webview.json"
+```
+
+If CI has already called `stage()`, reuse its two kit roots with sibling
+`electrobun-artifacts.json` and `core.tar.gz`. Preserve the JSON on failure.
+The script rechecks the release version, target, ABI and archive digest.
+It checks the packaged launcher, Core and native wrapper against the staged
+files, requires identical Bun bytes, and records Hutch, Bun, fixture and
+payload hashes. Build and unpack time are excluded. It runs the extracted
+canary payload directly without installing or publishing it.
+For an A/A control, pass the .59 root to both options and set
+`--version 2.0.9-beta.59`. A separate `--baseline-hutch` changes the
+comparison to one of paired toolchains.
+
+## Read the results
+
+Each kit gets one excluded warmup. Four ABBA blocks by default yield eight
+measured launches per kit. Every launch uses a fresh app profile on a shared
+private Xvfb software display, with warm OS caches. Use `--blocks 8` for more
+data and `--idle-seconds 30` for longer idle windows. Keep architectures,
+runner configurations and WebKit versions separate.
+
+* Launch timing starts immediately before spawning the packaged launcher.
+  Readiness means the driver's receipt of a Bun log after the page verified
+  its button was visible and hit-testable. The first click uses XTest on the
+  private display. Its receipt includes window discovery, input routing,
+  WebView-to-Bun native RPC, validated reply, DOM mutation and the return
+  message through Bun stdout. These are software acknowledgements. There is
+  no measurement of paint, GPU time, physical input or screen presentation.
+* The next 20 clicks are spaced 50 ms after each receipt. Per-launch p50 and
+  p95 cover dispatch to receipt. Event-to-DOM uses the page clock, starts
+  inside the click handler and ends after changing the button text. Coarse
+  WebView clocks may report zeros. No cross-process clock subtraction is used.
+* Idle starts after 1.5 seconds of settling. The tree includes the launcher,
+  Bun and identified descendants present at both endpoints. Xvfb is excluded.
+  CPU uses Linux user and system ticks, with 100% representing one logical
+  core. Summed RSS counts shared pages repeatedly. PSS is available only
+  when every process allows reading its rollup. Process churn, PID reuse or
+  missing WebKit web-process evidence omit the tree estimates. Short-lived
+  helpers between snapshots can escape detection. Inspect each idle record
+  and the complete block count before quoting results.
+* Differences are candidate minus baseline. Each balanced block averages
+  two adjacent reversed-order differences. Missing values invalidate that
+  metric's block. Medians and MAD are diagnostic and carry no release gate.
+
+Windows needs a WebView2-aware driver and tree accounting. macOS needs a
+WKWebView driver and separate attribution of WebKit helpers hosted outside
+the app's process tree. Neither platform is covered by this Linux report.
