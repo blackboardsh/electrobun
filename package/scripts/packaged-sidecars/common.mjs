@@ -141,7 +141,15 @@ export async function runMatrix(role, details, exercise) {
         ...(mac ? ['-target', macosZigTarget(process.arch)] : []), '-femit-bin=' + reader]
       const compile = await run(zig, args, root, 'reader', 300_000)
       summary.readerBuildMs = compile.durationMs
-      summary.readerSha256 = hash(join(root, reader))
+      const binary = join(root, reader)
+      // Dev packaging preserves custom binaries. Unlike ARM Zig, Intel Zig
+      // can emit an unsigned reader. Prepare the signed parent-suite input
+      // once, before any host copies it. Leave the helper suite input as built.
+      if (mac && role === 'parents') {
+        if (process.arch === 'x64') probe('/usr/bin/codesign', ['--force', '--sign', '-', binary])
+        probe('/usr/bin/codesign', ['--verify', '--strict', binary])
+      }
+      summary.readerSha256 = hash(binary)
     }
     save()
     await exercise({ root, manifest, version, goDirective, hutch, run, diagnostics, summary, save })
