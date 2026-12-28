@@ -1,6 +1,7 @@
 // Exercise the staged native ABI without loading the SDK or subscribing to
 // view events. Both renderer callbacks and worker-side cancellation are real.
 #include "../../shared/callbacks.h"
+#include "../../shared/cef_output_pdf_fixture.h"
 #include "../../shared/webview_output.h"
 #include "cef_output_fixture.h"
 #include <glib.h>
@@ -40,7 +41,8 @@ using namespace fixture;
 constexpr uint32_t viewId = 78;
 void* window;
 AbstractView* page;
-uint64_t first = 0, restored = 0;
+uint64_t first = 0, restored = 0, printable = 0;
+std::atomic_uint pdfReplies{0};
 unsigned stage = 0;
 
 void replacePage(const char* html) {
@@ -50,6 +52,16 @@ void replacePage(const char* html) {
 uint32_t capture(uint64_t token, uint64_t ticket = 0) {
     if (ticket) return electrobunNativeStartWebviewOutputForDocument(viewId, ticket, 4, nullptr, token, done);
     return electrobunNativeStartWebviewOutput(viewId, 4, nullptr, token, done);
+}
+
+uint32_t pdf(uint64_t token, uint64_t ticket) {
+    return electrobunNativeStartWebviewOutputForDocument(
+        viewId, ticket, 2, &cef_pdf_fixture::paper, token,
+        [](uint64_t id, uint32_t status, const uint8_t* bytes, uint32_t length) {
+            assert(id == 101 && !status && std::this_thread::get_id() != ui);
+            assert(cef_pdf_fixture::check(bytes, length));
+            assert(++pdfReplies == 1);
+        });
 }
 
 // Opt-in retention trial driven by cef_output_retention.py. No changes to the
@@ -148,20 +160,22 @@ gboolean step(gpointer) {
         stage = 1;
     } else if (stage == 1 && !electrobunNativeGetWebviewOutputDocument(viewId, &first)) {
         assert(first && !deliveries);
-        assert(!electrobunNativeWebviewOutputCapabilities(viewId, &flags) && flags == 4);
+        assert(!electrobunNativeWebviewOutputCapabilities(viewId, &flags) && flags == 22);
         EBPageSettings settings{612,792,36,36,36,36};
         assert(electrobunNativeStartWebviewOutput(viewId, 1, nullptr, 9, done) == 1);
-        assert(electrobunNativeStartWebviewOutput(viewId, 2, nullptr, 9, done) == 1);
+        assert(electrobunNativeStartWebviewOutput(viewId, 1, &settings, 9, done) == 1);
         assert(electrobunNativeStartWebviewOutput(viewId, 4, &settings, 9, done) == 1);
         assert(electrobunNativeStartWebviewOutputForDocument(viewId, 0, 4, nullptr, 9, done) == 5);
         if (!retention::enabled) {
+            assert(pdf(9, 0) == 5);
             hideWindow(window);
             ticket = first;
             assert(electrobunNativeWebviewOutputCapabilities(viewId, &flags) == 1 && !flags);
             assert(electrobunNativeGetWebviewOutputDocument(viewId, &ticket) == 1 && !ticket);
             assert(capture(9, first) == 1 && !deliveries);
+            assert(pdf(9, first) == 1 && !pdfReplies);
             showWindow(window, false);
-            assert(!electrobunNativeWebviewOutputCapabilities(viewId, &flags) && flags == 4);
+            assert(!electrobunNativeWebviewOutputCapabilities(viewId, &flags) && flags == 22);
             assert(!electrobunNativeGetWebviewOutputDocument(viewId, &ticket) && ticket == first);
         }
         cover();
@@ -172,6 +186,7 @@ gboolean step(gpointer) {
             return G_SOURCE_CONTINUE;
         }
         assert(!capture(1, first) && capture(9) == 8);
+        assert(pdf(9, first) == 8);
         stage = 2;
     } else if (stage == 2 && deliveries == 1) {
         assert(!capture(2));
@@ -194,23 +209,41 @@ gboolean step(gpointer) {
             }));
         stage = 4;
     } else if (stage == 4 && deliveries == 3) {
-        replacePage(blue);
+        replacePage(cef_pdf_fixture::blue);
         webviewReload(page);
         stage = 5;
     } else if (stage == 5 && !electrobunNativeGetWebviewOutputDocument(viewId, &ticket) &&
                ticket != restored) {
         assert(ticket && ticket != first && capture(9, restored) == 3);
+        assert(pdf(9, restored) == 3 && !pdfReplies);
+        printable = ticket;
         assert(!capture(4, ticket));
         stage = 6;
     } else if (stage == 6 && deliveries == 4) {
+        assert(!pdf(101, printable) && capture(9) == 8);
+        stage = 7;
+    } else if (stage == 7 && pdfReplies == 1) {
+        assert(!electrobunNativeGetWebviewOutputDocument(viewId, &ticket) && ticket == printable);
+        assert(!electrobunNativeStartWebviewOutput(
+            viewId, 2, nullptr, 102,
+            [](uint64_t id, uint32_t status, const uint8_t* bytes, uint32_t length) {
+                assert(id == 102 && status == 3 && !bytes && !length);
+                assert(++pdfReplies == 2);
+            }));
+        std::thread cancel([] {
+            electrobunNativeCancelWebviewOutput(102);
+            electrobunNativeCancelWebviewOutput(102);
+        });
+        cancel.join();
+        assert(pdfReplies == 2);
         assert(!capture(5));
         std::thread remove([] { webviewRemove(page); });
         remove.join();
         assert(deliveries == 5);
         assert(electrobunNativeGetWebviewOutputDocument(viewId, &ticket) == 6 && !ticket);
-        assert(capture(9, first) == 6);
-        stage = 7;
-    } else if (stage == 7) {
+        assert(capture(9, first) == 6 && pdf(9, printable) == 6);
+        stage = 8;
+    } else if (stage == 8) {
         closeWindow(window);
         stopEventLoop();
         return G_SOURCE_REMOVE;
@@ -238,7 +271,7 @@ int main() {
         std::puts("PASS CEF retention trial");
         return 0;
     }
-    assert(stage == 7 && fixture::deliveries == 5);
+    assert(stage == 8 && fixture::deliveries == 5 && pdfReplies == 2);
     XCloseDisplay(fixture::display);
-    std::puts("PASS Linux CEF wrapper output, occlusion, provisional abort, same-URL replacement and teardown");
+    std::puts("PASS Linux CEF wrapper PNG, two-page PDF, occlusion, abort, same-URL replacement and teardown");
 }
