@@ -5,7 +5,7 @@
 
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { waitForWindowObservation } from "../test-framework/window-observation";
-import { GpuWindow, WGPUView } from "electrobun/main";
+import { GpuWindow, SystemAppearance, WGPUView } from "electrobun/main";
 import { createUI, createUIWindow, isUIAvailable, live, signal, store, For, type UI } from "electrobun/main/ui";
 
 async function withUI(
@@ -39,12 +39,6 @@ function near(actual: number[], expected: number[], tol = 6) {
 }
 
 const base = `body { margin: 0; font: 14px system-ui; background: #ffffff; }`;
-
-// Unscaled wait for tests that measure animation time (sleep() stretches its
-// waits on Windows to absorb slow page loads, which would overshoot them).
-function realSleep(ms: number) {
-	return new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
 
 export const nativeUiTests = [
 	defineTest({
@@ -573,29 +567,49 @@ export const nativeUiTests = [
 	defineTest({
 		name: "Native UI: CSS transitions animate",
 		category: "Native UI",
-		description: "A width transition produces intermediate values over time and settles at the target.",
+		description: "A width transition animates to its target or snaps on the first frame under reduced motion.",
 		async run({ log }) {
 			const [wide, setWide] = signal(false);
-			// long enough that a mid-transition sample stays mid-transition
-			// even when frames are slow (software rendering takes ~200 ms)
 			await withUI(
 				"native-ui-transition",
-				`${base} #t { height: 20px; width: 100px; background: #000; transition: width 1.2s linear } #t.wide { width: 300px }`,
+				`${base}
+				#t { height: 20px; width: 100px; background: #000; transition: width 1.2s linear }
+				#t.wide { width: 300px }
+				@media (prefers-reduced-motion: reduce) { #t { height: 21px } }`,
 				() => <div id="t" class={live(() => (wide() ? "wide" : ""))} />,
 				async (ui) => {
 					const el = ui.querySelector("#t")!;
-					setWide(true);
-					await ui.nextFrame();
-					await realSleep(200);
-					await ui.nextFrame();
-					const mid = el.getBoundingClientRect().width;
-					await realSleep(1200);
-					await ui.nextFrame();
-					const end = el.getBoundingClientRect().width;
-					expect(mid).toBeGreaterThan(110);
-					expect(mid).toBeLessThan(290);
-					expect(end).toBe(300);
-					log(`mid=${mid.toFixed(1)} end=${end}`);
+					// Observe each layout, even if a busy JS thread misses several frames.
+					const widths: number[] = [];
+					const stop = ui.document.watchRect(el, (rect) => {
+						if (rect.visible) widths.push(rect.width);
+					});
+					try {
+						await ui.nextFrame();
+						expect(widths.at(-1)).toBe(100);
+						// Height witnesses the engine's preference independently of the
+						// transition. On macOS both APIs read the same NSWorkspace value.
+						const reduced = el.getBoundingClientRect().height === 21;
+						if (process.platform === "darwin") expect(SystemAppearance.get()?.reducedMotion).toBe(reduced);
+						widths.length = 0;
+						setWide(true);
+						await ui.nextFrame();
+						if (reduced) {
+							expect(widths[0]).toBe(300);
+							expect(widths.every((w) => w === 300)).toBe(true);
+						} else {
+							// Observe automatic frame scheduling without requesting another frame.
+							await waitForWindowObservation("width transition", () => {
+								ui.document.pump();
+								return widths.at(-1);
+							}, (width) => width === 300, { log });
+							expect(widths.some((w) => w > 110 && w < 290)).toBe(true);
+						}
+						expect(el.getBoundingClientRect().width).toBe(300);
+						log(`reduced=${reduced} widths=${widths.map((w) => w.toFixed(1)).join(",")}`);
+					} finally {
+						stop();
+					}
 				},
 			);
 		},

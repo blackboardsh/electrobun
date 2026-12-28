@@ -2286,6 +2286,16 @@ test "native motion preference wakes an idle presenter and ignores retired attac
             notify = callback;
             callback(ctx, true);
         }
+        fn sample(host: *TestCaretHost, ui_id: u32, time: f64, width: f32, animating: bool) !void {
+            const engine = capi.engine(ui_id).?;
+            try host.step(viewFor(ui_id).?, engine, time);
+            const node = engine.doc.node(engine.doc.elementById("t"));
+            const box = @import("../layout.zig").boxOfNode(node).?;
+            try std.testing.expectApproxEqAbs(width, box.w, 0.5);
+            try std.testing.expectEqual(animating, engine.wantsFrames());
+            try std.testing.expectEqual(animating, host.immediate > 0);
+            try std.testing.expect(host.delay == null);
+        }
         fn destroy(_: ?*anyopaque, _: ?*anyopaque, _: ?DestroyCb) callconv(.c) void {}
         fn release() void {}
     };
@@ -2294,7 +2304,11 @@ test "native motion preference wakes an idle presenter and ignores retired attac
     try t.expect(id != 0);
     defer capi.ebui_destroy(id);
     const ui = capi.engine(id).?;
-    try ui.setHtml("<div></div>");
+    try ui.setHtml(
+        \\<style>#t { width: 100px; height: 20px; transition: width 1.2s linear }
+        \\ #t.wide { width: 300px }</style><div id="t"></div>
+    );
+    const element = ui.doc.elementById("t");
     const saved = native;
     defer native = saved;
     var n = TestCaretHost.callbacks();
@@ -2314,15 +2328,26 @@ test "native motion preference wakes an idle presenter and ignores retired attac
     const callback = Harness.notify.?;
     const old = Harness.token;
     try t.expect(ui.reduced_motion);
-    _ = try ui.update();
+    try Harness.sample(&target, id, 0, 100, false);
     target.immediate = 0;
     callback(old, true);
     try t.expectEqual(0, target.immediate);
+    // The Kitchen transition snaps in both directions under reduced motion.
+    try ui.doc.setAttribute(element, "class", "wide");
+    try Harness.sample(&target, id, 1, 300, false);
+    try ui.doc.setAttribute(element, "class", "");
+    try Harness.sample(&target, id, 2, 100, false);
     callback(old, false);
     try t.expect(!ui.reduced_motion);
     try t.expectEqual(1, target.immediate);
     _ = try ui.update();
     try t.expect(!ui.doc.needs_paint and !ui.wantsFrames());
+
+    // With motion restored, a fresh change after idle starts at this tick.
+    try ui.doc.setAttribute(element, "class", "wide");
+    try Harness.sample(&target, id, 100, 100, true);
+    try Harness.sample(&target, id, 100.2, 133.333, true);
+    try Harness.sample(&target, id, 101.25, 300, false);
 
     ebui_detach_view(id);
     try t.expect(Harness.notify == null);
@@ -2333,6 +2358,8 @@ test "native motion preference wakes an idle presenter and ignores retired attac
     callback(old, false);
     try t.expect(ui.reduced_motion and !ui.doc.needs_paint);
     try t.expectEqual(0, target.immediate);
+    try ui.doc.setAttribute(element, "class", "");
+    try Harness.sample(&target, id, 102, 100, false);
 }
 
 test "native view accepts one UI owner until its destroy callback retires it" {
