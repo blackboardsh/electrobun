@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { MACOS_DEPLOYMENT_TARGET, macosNativeArchitecture } from "./macos-release.js";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 
 const packageRoot = resolve(import.meta.dirname, "..");
@@ -40,6 +41,15 @@ if (process.platform === "win32") {
 		source,
 		`/Fo${join(outputDir, "cef-remote-debugging-test.obj")}`,
 		`/Fe:${output}`,
+	];
+} else if (process.platform === "darwin") {
+	// Match the wrapper's Apple toolchain and avoid building a separate
+	// C++ standard library for this standalone fixture on cold runners.
+	compileCommand = "xcrun";
+	compileArgs = [
+		"--sdk", "macosx", "clang++", "-arch", macosNativeArchitecture(process.arch),
+		`-mmacosx-version-min=${MACOS_DEPLOYMENT_TARGET}`,
+		"-std=c++20", "-UNDEBUG", `-I${include}`, source, "-o", output,
 	];
 } else if (existsSync(zig)) {
 	compileCommand = zig;
