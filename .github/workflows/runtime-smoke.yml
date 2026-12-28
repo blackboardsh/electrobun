@@ -1,65 +1,106 @@
-name: Runtime smoke checks
-
+name: Validate real PNG and content bounds on isolated desktops
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
+    inputs:
+      target:
+        type: choice
+        options: [first, macos, windows, linux, all]
+        default: first
+      suite:
+        type: choice
+        options: [all, spark, ts, native]
+        default: all
 permissions:
   contents: read
-
+  actions: read
+env:
+  HUTCH_RUNTIME: bun
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.12'
 jobs:
-  native:
+  probe:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        target: ${{ fromJSON(inputs.target == 'first' && '["macos","windows"]' || inputs.target == 'all' && '["macos","windows","linux"]' || format('[{0}]', toJSON(inputs.target))) }}
+    runs-on: ${{ fromJSON('{"macos":"namespace-profile-macos-arm","windows":"windows-2025","linux":"namespace-profile-linux-arm"}')[matrix.target] }}
+    timeout-minutes: 50
+    env:
+      HOST: ${{ matrix.target == 'windows' && 'win' || matrix.target == 'macos' && 'darwin' || 'linux' }}
+      ARCH: ${{ matrix.target == 'windows' && 'x64' || 'arm64' }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
+          architecture: ${{ env.ARCH }}
+          package-manager-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          arch: x64
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ./.github/actions/managed-compiler
+        with:
+          add-to-path: 'true'
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52217994496'
+          name: electrobun-core-${{ env.HOST }}-${{ env.ARCH }}
+          path: kit
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52217994496'
+          name: electrobun-cef-${{ env.HOST }}-${{ env.ARCH }}
+          path: kit
+      - name: Verify real kit and install the independent PNG decoder
+        shell: bash
+        run: |
+          mkdir -p package/dist
+          tar -xzf kit/electrobun-core-*.tar.gz -C package/dist
+          tar -xzf kit/electrobun-cef-*.tar.gz -C package/dist
+          node package/scripts/verify-architecture-devkit.mjs
+          npm install --prefix decoder --no-package-lock --ignore-scripts --no-audit --no-fund pngjs@7.0.0
+      - name: Install disposable Linux desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 xvfb xauth dbus-x11 libvulkan1 mesa-vulkan-drivers at-spi2-core openbox libnss3 libasound2t64 libgbm1 libxss1
+      - name: Set up Kitchen using the new devkit
+        id: prepare
+        working-directory: kitchen
+        env:
+          HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
+        run: |
+          hutch run install
+          hutch electrobun prepare
+      - name: Spark in both modes
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'spark') }}
+        timeout-minutes: 12
+        shell: node scripts/ci-desktop-shell.mjs {0} 680
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node parity.mjs spark
+      - name: Bun native Kitchen
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'ts') }}
+        timeout-minutes: 12
+        shell: node scripts/ci-desktop-shell.mjs {0} 680
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node parity.mjs ts
+      - name: Four native SDKs on both renderers
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.suite == 'all' || inputs.suite == 'native') }}
+        timeout-minutes: 35
+        shell: node scripts/ci-desktop-shell.mjs {0} 2060
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node parity.mjs native
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: png-${{ matrix.target }}-${{ github.run_attempt }}
+          path: parity-results/**
+          if-no-files-found: warn
