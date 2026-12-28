@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cef_viewport_png.h"
+#include "cef_output_bytes.h"
 #include "webview_output.h"
 #include "include/cef_browser.h"
 #include "include/cef_task.h"
@@ -13,22 +13,24 @@
 
 namespace electrobun {
 
-// Trusted host only. One fixed compositor operation, no JavaScript, file
-// names, DevTools window or remote debugging listener. No observer exists
-// until a capture is requested. CEF methods run on its browser UI thread.
+// Only Core can request a viewport or a page PDF. Neither operation accepts
+// a command name, script or path. Share the document ticket, single pending
+// slot and in-place decode. Install an observer only while awaiting a reply.
 class CefWebviewOutput {
+    using Format = cef_output_bytes::Format;
     struct Job {
         const uint64_t token;
         const EBWebviewOutputDone done;
         const int browser;
         const std::string frame;
+        const Format format;
         int message = 0, early = 0;
         uint32_t earlyStatus = 4;
         CefRefPtr<CefRegistration> registration;
         std::unique_ptr<uint8_t[]> reply;
         size_t size = 0;
-        Job(uint64_t t, EBWebviewOutputDone cb, int id, const std::string& f)
-            : token(t), done(cb), browser(id), frame(f) {}
+        Job(uint64_t t, EBWebviewOutputDone cb, int id, const std::string& f, Format output)
+            : token(t), done(cb), browser(id), frame(f), format(output) {}
     };
 
     // Cancellation, timeout, teardown and worker completion compete for
@@ -57,7 +59,7 @@ class CefWebviewOutput {
         explicit Decode(const std::shared_ptr<Job>& job) : job_(job) {}
         void Execute() override {
             if (auto job = job_.lock()) {
-                const uint32_t size = cef_png::decode(job->reply.get(), job->size);
+                const uint32_t size = cef_output_bytes::decode(job->reply.get(), job->size, job->format);
                 finish(*job, size ? 0 : 4, size);
             }
         }
@@ -92,7 +94,7 @@ class CefWebviewOutput {
         static uint32_t receive(Job& job, CefRefPtr<CefBrowser> browser, bool success,
                                 const void* result, size_t length) {
             if (!stable(browser, job.frame)) return 3;
-            if (!success || !result || !length || length > cef_png::maxReply) return 4;
+            if (!success || !result || !length || length > cef_output_bytes::maxReply(job.format)) return 4;
             job.reply.reset(new (std::nothrow) uint8_t[length]);
             if (!job.reply) return 4;
             // The result is borrowed only during this callback. Navigation
@@ -144,8 +146,29 @@ class CefWebviewOutput {
         return entry && entry->IsValid() ? entry->GetCompletionTime().val : 0;
     }
 
+    // Use the same point limits as Core even for direct native callers.
+    // Comparisons also reject non-finite values before constructing the request.
+    static bool validPage(const EBPageSettings& page) {
+        return page.width >= 36 && page.width <= 14400 && page.height >= 36 && page.height <= 14400 &&
+               page.marginLeft >= 0 && page.marginRight >= 0 && page.marginTop >= 0 && page.marginBottom >= 0 &&
+               page.marginLeft + page.marginRight <= page.width - 1 &&
+               page.marginTop + page.marginBottom <= page.height - 1;
+    }
+    static bool configurePage(CefDictionaryValue& params, const EBPageSettings* page) {
+        // The renderer accepts inches. Let a document specify CSS page size
+        // only when the caller has not supplied an explicit paper size.
+        if (!params.SetBool("preferCSSPageSize", !page)) return false;
+        return !page || (params.SetDouble("paperWidth", page->width / 72.0) &&
+                         params.SetDouble("paperHeight", page->height / 72.0) &&
+                         params.SetDouble("marginTop", page->marginTop / 72.0) &&
+                         params.SetDouble("marginRight", page->marginRight / 72.0) &&
+                         params.SetDouble("marginBottom", page->marginBottom / 72.0) &&
+                         params.SetDouble("marginLeft", page->marginLeft / 72.0));
+    }
+
 public:
-    static constexpr uint32_t capabilities = 4;
+    static constexpr uint32_t pdf = 2, snapshot = 4;
+    static constexpr uint32_t capabilities = pdf | snapshot | (pdf << 3);
     ~CefWebviewOutput() { retire(); }
 
     void attach(CefRefPtr<CefBrowser> browser) {
@@ -231,23 +254,27 @@ public:
                    uint64_t token, EBWebviewOutputDone done, uint64_t expected,
                    uint32_t width, uint32_t height) {
         if (!token || !done) return 5;
-        if (kind != capabilities || settings) return 1;
+        if (kind != pdf && (kind != snapshot || settings)) return 1;
+        if (settings && !validPage(*settings)) return 5;
+        const auto format = kind == pdf ? Format::pdf : Format::png;
         uint64_t ticket = 0;
         if (auto status = document(browser, &ticket)) return status == 8 && expected ? 3 : status;
         if (expected && ticket != expected) return 3;
-        if (!cef_png::bounded(width, height)) return 4;
+        if (kind == snapshot && !cef_output_bytes::bounded(width, height)) return 4;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (active_.count(token_) || active_.count(token)) return 8;
         }
         auto host = browser->GetHost();
         auto params = CefDictionaryValue::Create();
-        if (!host || !params || !params->SetString("format", "png") ||
-            !params->SetBool("fromSurface", true) ||
-            !params->SetBool("captureBeyondViewport", false)) return 4;
+        if (!host || !params) return 4;
+        if (kind == pdf) {
+            if (!configurePage(*params, settings)) return 4;
+        } else if (!params->SetString("format", "png") || !params->SetBool("fromSurface", true) ||
+                   !params->SetBool("captureBeyondViewport", false)) return 4;
         std::shared_ptr<Job> job;
         try {
-            job = std::make_shared<Job>(token, done, browser_, frame_);
+            job = std::make_shared<Job>(token, done, browser_, frame_, format);
             CefRefPtr<Observer> observer = new (std::nothrow) Observer(job);
             if (!observer) return 4;
             job->registration = host->AddDevToolsMessageObserver(observer);
@@ -265,7 +292,7 @@ public:
         } catch (const std::bad_alloc&) {
             return 4;
         }
-        job->message = host->ExecuteDevToolsMethod(0, "Page.captureScreenshot", params);
+        job->message = host->ExecuteDevToolsMethod(0, kind == pdf ? "Page.printToPDF" : "Page.captureScreenshot", params);
         if (job->message <= 0) return take(token, job.get()) ? 4 : 0;
         if (job->early == job->message) dispatch(job, job->earlyStatus);
         else if (job->early) job->reply.reset();

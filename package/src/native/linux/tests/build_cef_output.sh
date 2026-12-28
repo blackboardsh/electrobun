@@ -14,7 +14,7 @@ case "${1:-}" in
   standalone)
     cef="$root"
     "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -UNDEBUG \
-      ../../shared/cef_viewport_png_test.cpp -o "$out/decoder"
+      ../../shared/cef_output_bytes_test.cpp -o "$out/decoder"
     "${CXX:-c++}" -std=c++20 -UNDEBUG -I"$cef" cef_output_test.cpp \
       "$cef/build/libcef_dll_wrapper/libcef_dll_wrapper.a" -L"$cef/Release" \
       -lcef -pthread -ldl $(pkg-config --cflags --libs cairo x11) -o "$out/standalone"
