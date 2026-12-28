@@ -1,7 +1,8 @@
-import { CString, dlopen, ptr } from "bun:ffi";
+import { CString, dlopen, JSCallback, ptr } from "bun:ffi";
 import { createInterface } from "node:readline";
 import { Socket } from "node:net";
 import { fstatSync } from "node:fs";
+import { supportsLifecycleWake } from "../../src/sdks/main/proc/webviewLifecycle";
 
 // Runs in its own process, like each Desktop host. The test-only library adds
 // registration for a synthetic webview; listener, AES, framing, and queue code
@@ -13,8 +14,11 @@ const library = dlopen(process.argv[2]!, {
   testHostTransportPort: { args: [], returns: "u32" },
   testHostTransportPreload: { args: ["u32"], returns: "ptr" },
   testNativeHostMessage: { args: ["u32", "cstring"], returns: "void" },
+  testNativeHostBurst: { args: ["u32"], returns: "bool" },
   sendHostMessageToWebviewViaTransport: { args: ["u32", "cstring"], returns: "bool" },
   popNextQueuedHostMessage: { args: ["ptr"], returns: "ptr" },
+  popQueuedHostMessageBatch: { args: ["u32", "ptr"], returns: "ptr" },
+  setHostMessageWakeHandler: { args: ["ptr"], returns: "u32" },
   getHostTransportDebugJSON: { args: [], returns: "ptr" },
   freeCoreString: { args: ["ptr"], returns: "void" },
   getHostMessageWakeupReadFD: { args: [], returns: "int" },
@@ -34,7 +38,45 @@ if (!core.testInstallTransportWebview(2, Number(process.argv[3]))) {
 }
 const messages: unknown[] = [];
 let wakeups = 0;
+let continuations = 0;
 let watcher: Socket | undefined;
+let callback: JSCallback | undefined;
+let attached = false;
+
+function detachWakeHandler() {
+  // Bun may already have posted callbacks. Keep the callback rooted by the
+  // exit listener for the lifetime of this process, even after detaching.
+  if (!callback || !attached) return;
+  if (core.setHostMessageWakeHandler(null) !== 0) throw new Error("Failed to detach the host wake handler");
+  attached = false;
+}
+
+// Match the SDK's four batches per turn. Only a real callback or a scheduled
+// continuation enters this path. Empty queues schedule no work.
+function drainCallbackTurn() {
+  const length = new Uint32Array(1);
+  for (let batch = 0; batch < 4; batch++) {
+    const payload = core.popQueuedHostMessageBatch(256, ptr(length));
+    if (!payload) {
+      if (length[0] !== 0) throw new Error("Failed to pop the host message batch");
+      process.stdout.write(`${JSON.stringify({ id: "wake", messages, wakeups, continuations })}\n`);
+      messages.length = 0;
+      return;
+    }
+    try {
+      const entries = JSON.parse(new CString(payload, 0, length[0]).toString());
+      for (const { webviewId, message } of entries) messages.push({ webviewId, message: JSON.parse(message) });
+    } finally {
+      core.freeCoreString(payload);
+    }
+  }
+  setTimeout(() => {
+    if (!attached) return;
+    continuations++;
+    drainCallbackTurn();
+  }, 0);
+}
+
 function drain() {
   const webviewId = new Uint32Array(1);
   while (true) {
@@ -51,6 +93,18 @@ if (process.argv[5] === "readiness" && process.platform !== "win32") {
   watcher = new Socket({ fd: core.duplicateHostMessageWakeupReadFD(), readable: true, writable: false });
   watcher.on("data", () => { wakeups++; drain(); });
   watcher.on("error", error => { throw error; });
+}
+if (process.argv[5] === "callback") {
+  if (typeof process.versions.cottontail === "string" || !supportsLifecycleWake(process.versions)) {
+    throw new Error(`Host callback tests require real Bun 1.4.4+, got ${process.versions.bun}`);
+  }
+  callback = new JSCallback(() => {
+    wakeups++;
+    if (attached) drainCallbackTurn();
+  }, { args: [], returns: "void", threadsafe: true });
+  process.once("exit", detachWakeHandler);
+  if (!callback.ptr || core.setHostMessageWakeHandler(callback.ptr) !== 0) throw new Error("Failed to register the host wake handler");
+  attached = true;
 }
 const preload = core.testHostTransportPreload(2);
 if (!preload) throw new Error("Missing synthetic webview preload");
@@ -76,8 +130,19 @@ process.stdout.write(`${JSON.stringify({
 
 for await (const line of createInterface({ input: process.stdin })) {
   const command = JSON.parse(line);
-  if (command.type === "stop") process.exit(0);
+  if (command.type === "stop") break;
+  if (command.type === "burst") {
+    if (!core.testNativeHostBurst(command.count)) throw new Error("Failed to start the native burst producer");
+    process.stdout.write(`${JSON.stringify({ id: command.id })}\n`);
+    continue;
+  }
+  if (command.type === "detach") {
+    detachWakeHandler();
+    process.stdout.write(`${JSON.stringify({ id: command.id, wakeups })}\n`);
+    continue;
+  }
   if (command.type !== "drain") throw new Error("Unknown fixture command");
+  if (attached) throw new Error("Manual drains are forbidden while the host callback is attached");
   for (const message of command.nativeMessages ?? []) {
     const payload = Buffer.from(`${JSON.stringify(message)}\0`);
     core.testNativeHostMessage(2, ptr(payload));
@@ -96,4 +161,5 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (diagnostics) core.freeCoreString(diagnostics);
   }
 }
+detachWakeHandler();
 process.exit(0);

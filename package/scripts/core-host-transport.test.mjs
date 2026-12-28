@@ -157,6 +157,22 @@ export fn testHostTransportPreload(webview_id: u32) ?[*:0]u8 {
 export fn testNativeHostMessage(webview_id: u32, message: [*:0]const u8) void {
     hostBridgeQueueTrampoline(webview_id, message);
 }
+// Hold the Bun thread in this call while the producer fills the queue. This
+// guarantees a burst larger than one turn even on a fast runtime.
+export fn testNativeHostBurst(count: u32) bool {
+    const Producer = struct {
+        fn run(n: u32) void {
+            var buffer: [16]u8 = undefined;
+            for (0..n) |id| {
+                const message = std.fmt.bufPrintSentinel(&buffer, "{d}", .{id}, 0) catch unreachable;
+                hostBridgeQueueTrampoline(2, message.ptr);
+            }
+        }
+    };
+    const worker = std.Thread.spawn(.{}, Producer.run, .{count}) catch return false;
+    worker.join();
+    return true;
+}
 `;
 
 function runtimeBinary() {
@@ -241,11 +257,12 @@ after(async () => {
   }
 });
 
-function startPeer(binary, library, keyByte, port = 0, readiness = false, transport = "websocket") {
-  const child = spawn(binary, [join(packageRoot, "scripts", "fixtures", "core-host-transport-peer.ts"), library, String(keyByte), String(port), readiness ? "readiness" : "poll", transport], { stdio: ["pipe", "pipe", "pipe"] });
+function startPeer(binary, library, keyByte, port = 0, mode = "poll", transport = "websocket") {
+  const child = spawn(binary, [join(packageRoot, "scripts", "fixtures", "core-host-transport-peer.ts"), library, String(keyByte), String(port), mode, transport], { stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   let nextId = 0;
   const pending = new Map();
+  const notifications = [];
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   let readyResolve;
   let readyReject;
@@ -261,6 +278,7 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false, transp
       } else {
         const request = pending.get(message.id);
         if (request) { pending.delete(message.id); clearTimeout(request.timer); request.resolve(message); }
+        else if (message.id === "wake") notifications.push(message);
       }
     } catch (error) { readyReject(error); }
   });
@@ -278,19 +296,27 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false, transp
     child.once("exit", (code, signal) => settle(new Error(`Core peer exited (${code ?? signal}): ${stderr}`)));
     child.once("error", settle);
   });
+  function receive(id, command) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Core peer ${command?.type ?? "wake"} timed out: ${stderr}`));
+      }, 3_000);
+      pending.set(id, { resolve, reject, timer });
+      if (command) child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+    });
+  }
   return {
     ready,
-    drain(closeWatcher = false, nativeMessages = []) {
-      const id = ++nextId;
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { pending.delete(id); reject(new Error("Core peer drain timed out")); }, 3_000);
-        pending.set(id, { resolve, reject, timer });
-        child.stdin.write(`${JSON.stringify({ type: "drain", id, closeWatcher, nativeMessages })}\n`);
-      });
-    },
+    drain: (closeWatcher = false, nativeMessages = []) => receive(++nextId, { type: "drain", closeWatcher, nativeMessages }),
+    burst: count => receive(++nextId, { type: "burst", count }),
+    detach: () => receive(++nextId, { type: "detach" }),
+    // Unsolicited callback delivery. Waiting here never sends a peer command.
+    nextWake: () => notifications.shift() ?? receive("wake"),
     async stop() {
       if (!finished) {
-        child.kill("SIGTERM");
+        if (mode === "callback") child.stdin.end('{"type":"stop"}\n');
+        else child.kill("SIGTERM");
         await Promise.race([exited, delay(1_000, undefined, { ref: false })]);
       }
       if (!finished) {
@@ -302,6 +328,7 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false, transp
       child.stdout.destroy();
       child.stderr.destroy();
       if (!finished) throw new Error("Core test peer did not exit after SIGKILL");
+      if (mode === "callback") assert.equal(child.exitCode, 0, `Callback peer teardown failed: ${stderr}`);
     },
   };
 }
@@ -360,7 +387,7 @@ test(`${runtime}: native-only RPC initializes without binding a listener and ret
   let peer;
   try {
     const { binary, library } = runtimeFixtures.get(runtime);
-    peer = startPeer(binary, library, 17, occupiedPort.address().port, false, "native");
+    peer = startPeer(binary, library, 17, occupiedPort.address().port, "poll", "native");
     const ready = await peer.ready;
     assert.equal(ready.started, true, "Native mode must not depend on binding the requested port");
     assert.equal(ready.port, 0);
@@ -443,12 +470,55 @@ test(`${runtime}: oversized frame lengths are rejected before allocating or rece
 });
 }
 
+test("Bun: background queue wakes survive idle, yield during bursts and detach cleanly", { timeout: 90_000 }, async () => {
+  const { binary, library } = runtimeFixtures.get("Bun");
+  const peer = startPeer(binary, library, 17, 0, "callback");
+  let socket;
+  try {
+    const ready = await peer.ready;
+    assert.equal(ready.started, true);
+    socket = await connect(ready.port, ready.token);
+    async function separatedRequest(id, continuations) {
+      await delay(100);
+      socket.send(encryptedRequest(17, id, "background"));
+      const result = await peer.nextWake();
+      assert.equal(result.wakeups, id, "each separated enqueue must wake Bun exactly once");
+      assert.equal(result.continuations, continuations, "idle periods must not schedule additional drains");
+      assert.deepEqual(result.messages, [{
+        webviewId: 2, message: { type: "request", id, method: "identity", params: { owner: "background" } },
+      }]);
+    }
+    await separatedRequest(1, 0);
+    await separatedRequest(2, 0);
+
+    const count = 4 * 256 + 1;
+    await peer.burst(count);
+    const burst = await peer.nextWake();
+    assert.equal(burst.wakeups, 3, "a nonempty queue should coalesce a whole producer burst");
+    assert.equal(burst.continuations, 1, "the final message needs a second turn without another edge");
+    assert.deepEqual(burst.messages, Array.from({ length: count }, (_, message) => ({ webviewId: 2, message })));
+    await separatedRequest(4, 1);
+
+    const detached = await peer.detach();
+    assert.equal(detached.wakeups, 4);
+    await peer.burst(2);
+    await delay(100); // Allow any incorrectly retained callback to arrive before checking the fallback.
+    const fallback = await peer.drain();
+    assert.equal(fallback.wakeups, detached.wakeups, "no callbacks should be posted after detaching");
+    assert.deepEqual(fallback.messages, [{ webviewId: 2, message: 0 }, { webviewId: 2, message: 1 }]);
+    assert.deepEqual((await peer.drain()).messages, [], "fallback must consume each message once");
+  } finally {
+    socket?.close();
+    await peer.stop();
+  }
+});
+
 if (runtimeNames.includes("Cottontail")) {
 test("readiness survives idle periods and closing its stream preserves core draining", { timeout: 90_000, skip: process.platform === "win32" }, async () => {
   let peer, socket;
   try {
     const { binary, library } = runtimeFixtures.get("Cottontail");
-    peer = startPeer(binary, library, 17, 0, true);
+    peer = startPeer(binary, library, 17, 0, "readiness");
     const ready = await peer.ready;
     socket = await connect(ready.port, ready.token);
     for (let id = 1; id <= 3; id++) {
