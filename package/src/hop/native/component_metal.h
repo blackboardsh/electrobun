@@ -514,11 +514,14 @@ struct MetalUI {
                         stream,frame,acquire,acquired,submit,done.GPUStartTime,done.GPUEndTime,
                         done.status == MTLCommandBufferStatusCompleted);
             }];
+#if !TARGET_OS_SIMULATOR
+            // Simulator SDKs omit the drawable presentation timestamp API.
             [surface addPresentedHandler:^(id<MTLDrawable> shown) {
                 // Zero means skipped or unavailable, never a latency sample.
                 fprintf(stderr, "[hop-metal] stream=%u frame=%u presented_s=%.9f\n",
                         stream,frame,shown.presentedTime);
             }];
+#endif
         }
         [cmd presentDrawable:surface];
         [cmd commit];
