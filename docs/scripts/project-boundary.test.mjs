@@ -36,7 +36,7 @@ test("Hutch owns the reproducible docs install", () => {
 });
 
 test("documentation examples own their ambient runtime types", () => {
-  assert.equal(manifest.devDependencies["@types/bun"], "^1.4.0");
+  assert.equal(manifest.devDependencies["@types/bun"], "^1.5.0");
   assert.match(
     exampleChecker,
     /typeRoots:\s*\[join\(docsRoot, "node_modules", "@types"\)\]/,
