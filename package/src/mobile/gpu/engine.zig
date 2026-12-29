@@ -94,6 +94,10 @@ export fn ebgpu_create(layer: *anyopaque, directory: [*:0]const u8) ?*Host {
     };
 }
 
+export fn ebgpu_active(h: *Host, active: bool) void {
+    if (!h.failed and @hasDecl(App, "setActive")) h.application.setActive(active);
+}
+
 export fn ebgpu_destroy(h: *Host) void {
     h.ime.reset(h.ui.ix.gpa);
     h.accessibility.deinit(alloc);
@@ -159,6 +163,9 @@ export fn ebgpu_accessibility_action(h: *Host, id: u32, action: u8) bool {
 }
 export fn ebgpu_reduce_motion(h: *Host, reduced: bool) bool {
     return !h.failed and h.ui.setReducedMotion(reduced);
+}
+export fn ebgpu_preferred_text_scale(h: *Host, scale: f64) bool {
+    return !h.failed and h.ui.setPreferredTextScale(@floatCast(scale));
 }
 
 export fn ebgpu_scroll(h: *Host, px: f64, py: f64, dx: f64, dy: f64) bool {

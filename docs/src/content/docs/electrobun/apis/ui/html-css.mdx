@@ -62,6 +62,7 @@ Elements that don't render: `head`, `script`, `style`, `template`, `title`,
 | Specificity, source order, `!important`, inheritance, `initial`/`inherit`/`unset` | ✓ |
 | `@layer` (named, anonymous, statement form) | ✓ |
 | Custom properties and `var()` with fallbacks | ✓ |
+| `env(preferred-text-scale, 1)` | iOS Dynamic Type in the native UIKit host. Defaults to `1` elsewhere. |
 | `@property` | ✓ |
 | `@media`: `width`/`height` (min/max and range syntax), `prefers-color-scheme`, `prefers-reduced-motion`, `orientation`, `hover`, `pointer` | ✓ |
 | `@supports` | ✓ |
@@ -118,6 +119,21 @@ ligatures, kerning, and supported color-emoji formats. Bidirectional reordering,
 complex-script shaping (such as Arabic and Indic), and variable-font instances
 are not implemented there. macOS uses CoreText by default. Font coverage depends
 on the fonts installed on the system.
+
+### Following the system text size
+
+The experimental native iOS GPU UI host updates the unitless
+[`preferred-text-scale`](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Values/env)
+when the user changes Dynamic Type. Opt in on a panel or on the root element.
+
+```css
+.article { font-size: calc(17px * env(preferred-text-scale, 1)); line-height: 1.4; }
+.article h2 { font-size: 1.3em; }
+```
+
+The heading already scales with its parent. Apply the multiplier only once,
+allow labels to wrap, and test the largest accessibility sizes. Fixed `px`
+sizes and display density stay unchanged.
 
 ## Motion
 

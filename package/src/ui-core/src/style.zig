@@ -386,6 +386,9 @@ pub const Engine = struct {
     font_faces: std.ArrayList(sheet_mod.FontFace) = .empty,
     env: sheet_mod.MediaEnv = .{},
     env_dirty: bool = true,
+    // Unitless CSS env(preferred-text-scale), independent of display density.
+    preferred_text_scale: f32 = 1,
+    uses_text_scale: bool = false,
     root_font_size: f32 = 16,
     has_pseudo_rules: bool = false,
     has_scrollbar_rules: bool = false,
@@ -428,6 +431,16 @@ pub const Engine = struct {
         if (std.meta.eql(env, e.env)) return;
         e.env = env;
         e.env_dirty = true;
+    }
+
+    /// Keep the latest preference for rules that start matching later.
+    /// A document that has never read it can stay asleep.
+    pub fn setPreferredTextScale(e: *Engine, scale: f32) bool {
+        if (!std.math.isFinite(scale) or scale <= 0 or scale == e.preferred_text_scale) return false;
+        e.preferred_text_scale = scale;
+        if (!e.uses_text_scale) return false;
+        e.env_dirty = true;
+        return true;
     }
 
     fn clearIndex(e: *Engine) void {
@@ -547,10 +560,11 @@ pub const Engine = struct {
         if (doc.sheets_dirty or e.ua_sheet == null) {
             try e.rebuildIndex(doc);
             doc.sheets_dirty = false;
-            doc.markAllStyleDirty();
+            e.env_dirty = true;
         }
         if (e.env_dirty) {
             e.env_dirty = false;
+            e.uses_text_scale = false;
             doc.markAllStyleDirty();
         }
         const root = doc.node(doc.root);
@@ -1477,6 +1491,12 @@ const Computer = struct {
                     }
                 }
                 const name = std.mem.trim(u8, src[open .. comma orelse j], " \t\r\n");
+                if (is_env and std.mem.eql(u8, name, "preferred-text-scale")) {
+                    c.e.uses_text_scale = true;
+                    try out.print(c.arena, "{d}", .{c.e.preferred_text_scale});
+                    i = @min(j + 1, src.len);
+                    continue;
+                }
                 const fallback: ?[]const u8 = if (comma) |cm| std.mem.trim(u8, src[cm + 1 .. @min(j, src.len)], " \t\r\n") else null;
                 const value: ?[]const u8 = if (is_var) c.lookupVar(name) else null;
                 if (value) |v| {

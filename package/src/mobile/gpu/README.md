@@ -44,8 +44,19 @@ Use native HTML control types, label fields and provide an `aria-label` for icon
 
 The host follows Reduce Motion changes while the app is open. GPU UI settles CSS transitions automatically. Put nonessential keyframe animations inside `@media (prefers-reduced-motion: no-preference)`.
 
+### Dynamic Type
+
+Use `env(preferred-text-scale, 1)` to follow the user's text size. UIKit supplies the ratio between the current Body font size and its default size. Changing the preference reflows styles that use it. Existing fixed sizes keep their dimensions.
+
+```css
+.message { font-size: calc(17px * env(preferred-text-scale, 1)); line-height: 1.4; }
+.message strong { font-size: 1.125em; }
+```
+
+Apply the scale once. Let children inherit the result or use `em`. Prefer wrapping labels and flexible heights so large text has room to grow. This scales text independently of the screen's pixel density.
+
 ## Validation and limits
 
 The file headers of `controller_test.mm` and `metal_test.mm` give reproducible local commands. One exercises the UIKit controller with a recording engine, the other submits to a Metal layer and checks pixels and fallback. Verify a real linked application on Simulator and hardware before distribution.
 
-Check candidate placement with an international keyboard, key repeat with a hardware keyboard, and focus order, spoken labels and activation with VoiceOver on a device. Dynamic Type needs more work. The host supplies no network session, account storage or remote terminal service. Use the [push SDK](../notifications/README.md) separately for apps that support notifications.
+On a device, check the largest accessibility text size, candidate placement with an international keyboard, key repeat with a hardware keyboard, and focus order, spoken labels and activation with VoiceOver. The host supplies no network session, account storage or remote terminal service. Use the [push SDK](../notifications/README.md) separately for apps that support notifications.

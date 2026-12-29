@@ -12,6 +12,8 @@ extern "C" {
 typedef struct EBGPUHost EBGPUHost;
 EBGPUHost *ebgpu_create(void *metalLayer, const char *resourceDirectory);
 void ebgpu_destroy(EBGPUHost *host);
+// Per-scene activation. Cancel pending input before the next foreground frame.
+void ebgpu_active(EBGPUHost *host, bool active);
 void ebgpu_resize(EBGPUHost *host, double width, double height, double scale);
 // Milliseconds to the next frame. -1 means idle, -2 means fatal error.
 int32_t ebgpu_frame(EBGPUHost *host);
@@ -23,6 +25,7 @@ void ebgpu_accessibility_discard(EBGPUHost *host);
 enum { EBGPU_AX_PRESS, EBGPU_AX_FOCUS, EBGPU_AX_INCREMENT, EBGPU_AX_DECREMENT };
 bool ebgpu_accessibility_action(EBGPUHost *host, uint32_t node, uint8_t action);
 bool ebgpu_reduce_motion(EBGPUHost *host, bool reduced);
+bool ebgpu_preferred_text_scale(EBGPUHost *host, double scale);
 enum { EBGPU_DOWN, EBGPU_MOVE, EBGPU_UP, EBGPU_CANCEL, EBGPU_SCROLL };
 // dx/dy are scroll deltas (positive dy scrolls down). A drag ending in
 // CANCEL never activates the target. Send scroll in place of a tap.

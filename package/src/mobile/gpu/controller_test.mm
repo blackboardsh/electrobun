@@ -16,7 +16,8 @@ struct Key { std::string key, text; uint32_t mods; };
 static std::vector<Input> inputs;
 static std::vector<Key> keys;
 static EBGPUHost host;
-static bool destroyed, drag, scrollable;
+static bool destroyed, drag, scrollable, sceneActive;
+void ebgpu_active(EBGPUHost *h, bool active) { assert(h == &host); sceneActive = active; }
 static int continuations;
 static int mode, calls, backend, delay = -1;
 static CGSize viewport;
@@ -47,6 +48,13 @@ bool ebgpu_accessibility_action(EBGPUHost *, uint32_t node, uint8_t action) {
     return true;
 }
 bool ebgpu_reduce_motion(EBGPUHost *, bool) { ++preferenceChanges; return true; }
+static std::vector<double> textScales;
+static bool usesTextScale;
+bool ebgpu_preferred_text_scale(EBGPUHost *h, double value) {
+    assert(h == &host && value > 0 && std::isfinite(value));
+    textScales.push_back(value);
+    return usesTextScale;
+}
 void ebgpu_pointer(EBGPUHost *, int32_t kind, double x, double y, double dx, double dy) {
     inputs.push_back({kind, x, y, dx, dy});
 }
@@ -140,10 +148,24 @@ static CADisplayLink *testFrames(EBGPUViewController *controller, EBGPUSurface *
     assert(view.layer.contentsScale == 3);
 
     [controller resume:nil];
+    assert(sceneActive);
     CADisplayLink *link = [controller valueForKey:@"link"];
     assert(link && !link.paused);
     [view drawFrame:link];
     assert(!controller.hasRenderedFrame && link.paused && calls == 1);
+    assert(!textScales.empty());
+    size_t samples = textScales.size();
+    view.traitOverrides.preferredContentSizeCategory = UIContentSizeCategoryAccessibilityExtraExtraExtraLarge;
+    [view updateTraitsIfNeeded];
+    // Catalyst may supply a constant point size even for accessibility
+    // categories. Verify the trait observer and conditional wake directly.
+    assert(textScales.size() > samples && link.paused);
+    usesTextScale = true;
+    view.traitOverrides.preferredContentSizeCategory = UIContentSizeCategoryLarge;
+    [view updateTraitsIfNeeded];
+    assert(!link.paused && textScales.back() == 1 && scale == 3);
+    usesTextScale = false;
+    link.paused = YES;
     [controller wake];
     assert(!link.paused);
     backend = 1;
@@ -206,6 +228,7 @@ static void testTouches(EBGPUViewController *controller, EBGPUSurface *view, CAD
     NSTimer *timer = [controller valueForKey:@"timer"];
     assert(timer.valid);
     [controller suspend:nil];
+    assert(!sceneActive);
     [view touchesCancelled:touches withEvent:nil];
     [view touchesEnded:touches withEvent:nil];
     assert(inputs.size() == 2 && inputs[1].kind == EBGPU_CANCEL);

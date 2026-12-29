@@ -15,6 +15,7 @@
 - (instancetype)initWithController:(EBGPUViewController *)controller;
 - (void)drawFrame:(CADisplayLink *)link;
 - (void)cancelContact;
+- (void)setSceneActive:(BOOL)active;
 - (void)stopScrolling;
 @end
 
@@ -91,11 +92,13 @@
 
 - (void)resume:(NSNotification *)notification {
     if (_link || !_surface || _surface.hidden) return;
+    [_surface setSceneActive:YES];
     _link = [CADisplayLink displayLinkWithTarget:_surface selector:@selector(drawFrame:)];
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
 - (void)suspend:(NSNotification *)notification {
+    if (_link) [_surface setSceneActive:NO];
     [_timer invalidate];
     _timer = nil;
     [_link invalidate];
@@ -220,6 +223,10 @@ struct EBScrollMotion {
 
 + (Class)layerClass { return CAMetalLayer.class; }
 
+- (void)setSceneActive:(BOOL)active {
+    if (_host) ebgpu_active(_host, active);
+}
+
 - (instancetype)initWithController:(EBGPUViewController *)controller {
     if ((self = [super initWithFrame:CGRectZero])) {
         _controller = controller;
@@ -231,6 +238,14 @@ struct EBScrollMotion {
         for (NSString *name in @[UIAccessibilityReduceMotionStatusDidChangeNotification,
                 UIAccessibilityVoiceOverStatusDidChangeNotification, UIAccessibilitySwitchControlStatusDidChangeNotification])
             [center addObserver:self selector:@selector(assistiveSettingsChanged:) name:name object:nil];
+        // Use this view's category so per-scene overrides work too.
+        if (@available(iOS 17.0, *)) {
+            [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class]
+                withAction:@selector(updateTextScale:)];
+        } else {
+            [center addObserver:self selector:@selector(updateTextScale:)
+                name:UIContentSizeCategoryDidChangeNotification object:nil];
+        }
 
         // Scroll wheels and trackpads supply translations without a direct touch.
         UIPanGestureRecognizer *wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(wheel:)];
@@ -244,6 +259,20 @@ struct EBScrollMotion {
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     if (_host) ebgpu_destroy(_host);
+}
+
+- (void)updateTextScale:(id)sender {
+    UITraitCollection *traits = self.traitCollection;
+    if ([sender isKindOfClass:NSNotification.class]) {
+        UIContentSizeCategory category = [sender userInfo][UIContentSizeCategoryNewValueKey];
+        if (category) traits = [UITraitCollection traitCollectionWithPreferredContentSizeCategory:category];
+    }
+    // Body's size at the default category is the unit. Read points from
+    // UIKit rather than embedding a per-version Dynamic Type lookup table.
+    UITraitCollection *base = [UITraitCollection traitCollectionWithPreferredContentSizeCategory:UIContentSizeCategoryLarge];
+    CGFloat standard = [UIFont preferredFontForTextStyle:UIFontTextStyleBody compatibleWithTraitCollection:base].pointSize;
+    CGFloat preferred = [UIFont preferredFontForTextStyle:UIFontTextStyleBody compatibleWithTraitCollection:traits].pointSize;
+    if (standard > 0 && ebgpu_preferred_text_scale(_host, preferred / standard)) [_controller wake];
 }
 
 - (void)assistiveSettingsChanged:(NSNotification *)notification {
@@ -313,6 +342,7 @@ struct EBScrollMotion {
     CGSize size = self.bounds.size;
     CGFloat scale = self.traitCollection.displayScale;
     if (CGSizeEqualToSize(size, _viewport) && scale == _scale) return;
+    if (_scale == 0) [self updateTextScale:nil];
     [self cancelContact];
     _viewport = size;
     _scale = scale;

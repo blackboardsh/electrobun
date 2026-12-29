@@ -324,6 +324,13 @@ pub const Ui = struct {
         return true;
     }
 
+    /// Supplies CSS env(preferred-text-scale). Wake the presenter if true.
+    pub fn setPreferredTextScale(ui: *Ui, scale: f32) bool {
+        if (!ui.styles.setPreferredTextScale(scale)) return false;
+        ui.doc.needs_paint = true;
+        return true;
+    }
+
     /// See `transparent`.
     pub fn setTransparent(ui: *Ui, on: bool) void {
         if (ui.transparent == on) return;
@@ -910,6 +917,56 @@ test "css transitions and keyframes" {
     ui.tick(2.0);
     _ = try ui.update();
     try std.testing.expectApproxEqAbs(@as(f32, 100), layout.boxOfNode(ui.doc.node(b)).?.w, 0.5);
+}
+
+test "preferred text scale reflows opted-in styles once without changing display density" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>
+        \\:root { --scale: env(preferred-text-scale, 1); font-size: calc(1rem * var(--scale)); }
+        \\#copy { font-size: 125%; line-height: 1.25; }
+        \\#caption { font-size: clamp(12px, calc(14px * env(preferred-text-scale)), 22px); }
+        \\#code { font-size: 13px; }
+        \\</style><div id="copy">Welcome</div><div id="caption">Details</div><div id="code">Terminal</div>
+    );
+    defer ui.destroy();
+    const copy = ui.doc.elementById("copy");
+    const caption = ui.doc.elementById("caption");
+    const code = ui.doc.elementById("code");
+    try t.expectEqual(@as(f32, 20), style_mod.of(ui.doc, copy).font_size);
+    ui.resize(400, 300, 3);
+    _ = try ui.update();
+    for ([_]f32{ 1.5, 2, 0.75, 1 }, [_]f32{ 21, 22, 12, 14 }) |scale, capped| {
+        try t.expect(ui.setPreferredTextScale(scale));
+        try t.expect(try ui.update());
+        try t.expectEqual(@as(f32, 20) * scale, style_mod.of(ui.doc, copy).font_size);
+        try t.expectEqual(@as(f32, 25) * scale, layout.boxOfNode(ui.doc.node(copy)).?.h);
+        try t.expectEqual(capped, style_mod.of(ui.doc, caption).font_size);
+        try t.expectEqual(@as(f32, 13), style_mod.of(ui.doc, code).font_size);
+        try t.expectEqual(@as(f32, 3), ui.scale);
+        try t.expect(!ui.setPreferredTextScale(scale));
+        try t.expect(!try ui.update());
+    }
+}
+
+test "preferred text scale stays dormant until a matching rule reads it" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>#copy {font-size: 16px}
+        \\#copy.large {font-size: calc(16px * env(preferred-text-scale))}</style>
+        \\<div id="copy">Welcome</div>
+    );
+    defer ui.destroy();
+    const copy = ui.doc.elementById("copy");
+    const version = ui.doc.version;
+    for ([_]f32{ 1.25, 0, -1, std.math.inf(f32), std.math.nan(f32) }) |scale| {
+        try t.expect(!ui.setPreferredTextScale(scale));
+        try t.expect(!ui.doc.needs_paint and !try ui.update());
+    }
+    try t.expectEqual(version, ui.doc.version);
+    try ui.doc.setAttribute(copy, "class", "large");
+    try t.expect(try ui.update());
+    try t.expectEqual(@as(f32, 20), style_mod.of(ui.doc, copy).font_size);
 }
 
 test "reduced motion wakes an idle UI once and updates CSS media queries" {
