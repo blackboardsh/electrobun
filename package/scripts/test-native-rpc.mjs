@@ -122,12 +122,15 @@ try {
     console.log("BUNDLE29", JSON.stringify({ label, renderer, main, bytes: statSync(bun).size, buildMs }));
     projects.push({ label, project, main, resultPath, environment, launcher });
   }
-  for (let trial = -1; trial < 8; trial++) {
+  const start = process.platform === "win32" ? renderer === "native" ? -10 : -2 : -1;
+  for (let trial = start; trial < 8; trial++) {
   for (const {label, project, main, resultPath, environment, launcher} of (trial % 2 ? [...projects].reverse() : projects)) {
     for (const f of [resultPath, resultPath+".finish"]) rmSync(f, { force: true });
+    const delayed = start < -1 && trial === start;
+    appendFileSync(join(project, "app.log"),"\ntrial "+trial+" "+label+"\n");
     const started = Date.now();
     const app = launch(launcher, [], {
-      cwd: dirname(launcher), env: environment, log: join(project, "app.log"), timeout: runTimeout,
+      cwd: dirname(launcher), env: delayed ? { ...environment, EB_CONTROL_DELAY: "1" } : environment, log: join(project, "app.log"), timeout: runTimeout,
     });
     try {
       while (!existsSync(resultPath)) {
@@ -146,6 +149,10 @@ try {
       assert.ok(Number.isSafeInteger(result.pid) && result.pid > 0);
       assertNoMacListeners(result.pid);
       const { workerTime, windowTime, pageTime, firstComplete, rss } = result.timers;
+      if (delayed) {
+        console.log("QUEUED29", label, "worker start", workerTime - started, "window done", windowTime - started);
+        assert.ok(windowTime - workerTime > 250, "worker must be blocked on UI for the delayed pump control");
+      }
       assert.ok(rss > 0 && pageTime > 0 && firstComplete > 0);
       console.log("SAMPLE29", JSON.stringify({ label, trial, main, renderer, rss, worker: workerTime-started, window: windowTime-started, page: pageTime-started, handshake: firstComplete-started }));
       writeFileSync(`${resultPath}.finish`, "finish\n");

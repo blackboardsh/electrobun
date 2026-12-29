@@ -237,6 +237,9 @@ ${fileData.toString("utf8")}
 		process.exit(1);
 	}
 	startAppWorker(appEntrypointPath);
+	if (process.platform === 'win32' && process.env.EB_CONTROL_DELAY === '1') {
+		Bun.sleepSync(650);
+	}
 
 	const runStatus = lib.symbols.electrobun_core_run_main_thread(
 		ptr(new Uint8Array(Buffer.from(identifier + "\0", "utf8"))),

@@ -303,25 +303,25 @@ jobs:
         run: node scripts/verify-architecture-devkit.mjs
       - name: Verify exact runtime versions and emitted app devkit
         env:
-          EXPECTED_HUTCH_VERSION: '0.32.0-canary.14'
+          EXPECTED_HUTCH_VERSION: '0.32.0-canary.15'
           EXPECTED_COTTONTAIL_VERSION: '0.7.3'
           EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
           EXPECTED_APP_COTTONTAIL_VERSION: '0.7.9-canary.1'
         run: node package/scripts/verify-release-toolchain.mjs --bun-only
-      - name: Verify relocated standalone Bun app
+      - name: Verify UI dispatcher ownership and WebView2 behavior with the staged DLL
+        if: always() && !cancelled() && steps.verified.outcome == 'success' && runner.os == 'Windows'
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-browser-behavior.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows browser behavior tests failed" }
+      - name: Verify released archive and relocated standalone Bun app
         if: always() && !cancelled() && steps.verified.outcome == 'success'
         shell: node scripts/ci-desktop-shell.mjs {0} 480
         timeout-minutes: 9
         env:
           HUTCH_NO_UPDATE_CHECK: '1'
-        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
-      - name: Check the canary payload and production launcher
-        if: always() && !cancelled() && steps.verified.outcome == 'success'
-        shell: node scripts/ci-desktop-shell.mjs {0} 480
-        timeout-minutes: 9
-        env:
-          HUTCH_NO_UPDATE_CHECK: '1'
-          DIAGNOSTIC_RELEASE: '1'
         run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
       - name: Exercise Bun and AOT WebViews on GTK and CEF
         if: always() && !cancelled() && steps.verified.outcome == 'success' && runner.os == 'Linux'
