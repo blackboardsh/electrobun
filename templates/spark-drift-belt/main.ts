@@ -4,8 +4,8 @@ import * as art from "./artwork"
 
 // Remix the flight. Set THRUST to 730 to double the acceleration.
 const THRUST: f32 = 365      // Acceleration in world units per second squared
-const TURN: f32 = 4.15       // Radians per second when turning with the keys
-const DRIFT_DRAG: f32 = 0.39 // Lower for a longer glide. Zero keeps momentum.
+const TURN: f32 = 4.65       // Radians per second when turning with the keys
+const DRIFT_DRAG: f32 = 0.16 // Lower for a longer glide. Zero keeps momentum.
 const FIRE_DELAY: f32 = 0.14 // Seconds between shots while holding fire
 
 // Design wave one. Each line places one rock at (x, y) from 0 to 1,
@@ -13,12 +13,12 @@ const FIRE_DELAY: f32 = 0.14 // Seconds between shots while holding fire
 // final number turns its path away from the ship by that many radians.
 const SMALL = 0, MEDIUM = 1, LARGE = 2
 function firstWave(): void {
-  openingRock(0.84,  0.42, LARGE,  47) // The ship starts facing this rock.
-  openingRock(0.125, 0.38, LARGE,  39)
+  openingRock(0.865, 0.445, LARGE,  47) // The ship starts facing this rock.
+  openingRock(0.125, 0.445, LARGE,  39)
   openingRock(0.16,  0.81, LARGE,  30)
-  openingRock(0.78,  0.84, MEDIUM, 42,  0.61)
+  openingRock(0.825, 0.81, MEDIUM, 42,  0.61)
   openingRock(0.63,  0.71, SMALL,  51, -1.95)
-  openingRock(0.32,  0.50, SMALL,  47,  1.85)
+  openingRock(0.292, 0.54, SMALL,  47,  1.85)
   // Uncomment the next line to add a seventh rock on the lower right.
   // openingRock(0.90, 0.68, LARGE, 55)
 }
@@ -33,6 +33,7 @@ let time:f32=0, accumulator:f32=0, cooldown:f32=0, shield:f32=0, intro:f32=1
 let intermission:f32=0, overTime:f32=0, hitFlash:f32=0
 let thrusting=false, fireHeld=false, resetHeld=false, reduced=false
 let pendingShot=false, pendingAim=false
+let targetX:f32=0, targetY:f32=0
 let seed:u32=42
 
 class Body {
@@ -56,6 +57,7 @@ class Spark extends Body {
   life:f32=0
   length:f32=0
   color:u32=0
+  points:i32=0
 }
 const ship=new Body()
 const rocks:Rock[]=[], shots:Spark[]=[], sparks:Spark[]=[]
@@ -148,7 +150,9 @@ function nextWave():void {
   report()
 }
 
-function burst(x:f32,y:f32,count:i32,hot:bool):void {
+// The first spark of a burst carries its expanding ring and score.
+const ION:u32=0x20edff, ROSE:u32=0xff269f, GOLD:u32=0xffb024
+function burst(x:f32,y:f32,count:i32,hot:bool,points:i32=0):void {
   for(let i=0;i<count;i++) {
     const p=sparks[nextSpark]
     nextSpark=(nextSpark+1)%sparks.length
@@ -158,7 +162,8 @@ function burst(x:f32,y:f32,count:i32,hot:bool):void {
     p.life=.24+random()*.47
     p.length=i==0?0:10+random()*35
     if(i==0) { p.life=.38;p.vx=p.vy=0 }
-    p.color=hot?(i%3==1?0xffddb0:0xff6426):0x66f4ff
+    p.color=hot?(i%3==0?ROSE:i%3==1?GOLD:ION):(i%2==0?ION:ROSE)
+    p.points=i==0?points:0
   }
 }
 
@@ -166,9 +171,10 @@ function shatter(index:i32,shot:bool):void {
   const r=rocks[index]
   const last=rocks.pop()
   if(index<rocks.length) rocks[index]=last
-  burst(r.x,r.y,16+r.size*9,true)
+  const points=shot?(r.size==2?100:r.size==1?150:250):0
+  burst(r.x,r.y,16+r.size*9,true,points)
   if(shot) {
-    score+=r.size==2?100:r.size==1?150:250
+    score+=points
     best=max(score,best)
   }
   if(r.size>0) {
@@ -188,9 +194,10 @@ function fire():void {
   const shot=shots[nextShot]
   nextShot=(nextShot+1)%shots.length
   const c=Mathf.cos(ship.angle),s=Mathf.sin(ship.angle)
-  shot.angle=ship.angle
   shot.x=wrap(ship.x+c*24,width); shot.y=wrap(ship.y+s*24,height)
-  shot.vx=c*SHOT_SPEED+ship.vx*.22; shot.vy=s*SHOT_SPEED+ship.vy*.22
+  // Bolts carry the ship's momentum. Lead a target when drifting sideways.
+  shot.vx=c*SHOT_SPEED+ship.vx; shot.vy=s*SHOT_SPEED+ship.vy
+  shot.angle=Mathf.atan2(shot.vy,shot.vx)
   shot.life=1.18
   cooldown=Mathf.max(.04,FIRE_DELAY)
 }
@@ -198,7 +205,7 @@ function fire():void {
 function steer(turn:i32,thrust:bool,brake:bool,aim:bool):void {
   let engine:f32=thrust?1:0
   if(aim) {
-    const dx=(pointerX()+1)*width*.5-ship.x,dy:f32=(1-pointerY())*height*.5-ship.y
+    const dx=targetX*width-ship.x,dy=targetY*height-ship.y
     const distance=Mathf.sqrt(dx*dx+dy*dy)
     if(distance>5)ship.angle=Mathf.atan2(dy,dx)
     // A distant pointer gently tows the ship. Close targets let it coast.
@@ -268,27 +275,27 @@ function tick(turn:i32,thrust:bool,brake:bool,aim:bool,firing:bool):void {
   }
 }
 
-// All sprites share this unit quad. The GPU retains its mesh and the original
-// textures, so movement only changes a transform and tint.
-const pass=new RenderPass(0x050a1e)
+// All sprites share one retained quad. Only transforms and tints change.
+const INK:u32=0x030508
+const pass=new RenderPass(INK)
 const vertices=new Float32Array(44),indices=new Uint32Array(6)
 const quad=new IndexedGeometry(vertices,indices)
 const matrix=new Float32Array(16)
-const skiff=art.skiff()
-const glow=art.flare(),ring=art.flare(true),white=art.block(),title=art.title()
-const ore:Texture[]=[],digits:Texture[]=[]
+const skiff=art.skiff(),life=art.life()
+const glow=art.flare(),ring=art.flare(true),white=art.block()
+let title=white
+const ore:Texture[]=[],chips:Texture[]=[],digits:Texture[]=[]
 const hullLabel=art.label("HULL"),waveLabel=art.label("WAVE"),scoreLabel=art.label("SCORE")
 const clear=art.label("WAVE CLEAR"),paused=art.label("PAUSED"),lost=art.label("SHIP LOST")
-const launch=art.label("HOLD TO LAUNCH"),record=art.label("BEST")
-const replay=art.label("HOLD TO REPLAY"),resume=art.label("HOLD TO RESUME")
+const launch=art.label("PRESS TO START"),record=art.label("BEST")
+const replay=art.label("PRESS TO REPLAY"),resume=art.label("PRESS TO RESUME")
 
-// On desktop, spread the expensive paintings over several frames. One
-// working ore sprite is enough to play while the other variations arrive.
-let sky=white,horizon=white,moon=white
+// Use heavier strokes on small fragments. Stagger the uploads on the
+// desktop interpreter so a frame always stays within the instruction cap.
 function prepare():void {
-  if(sky===white)sky=art.sky()
-  else if(horizon===white)horizon=art.horizon()
-  else if(ore.length<6)ore.push(art.rock(ore.length))
+  if(ore.length>=6)return
+  ore.push(art.rock(ore.length,false))
+  chips.push(art.rock(chips.length,true))
 }
 
 function draw(tex:Texture,x:f32,y:f32,w:f32,h:f32,angle:f32=0,color:u32=0xffffff,alpha:f32=1):void {
@@ -309,43 +316,43 @@ function wrapped(tex:Texture,x:f32,y:f32,w:f32,h:f32,angle:f32,color:u32=0xfffff
 }
 
 function backdrop():void {
-  draw(sky,width*.5,height*.5,Mathf.max(width,height*1.12),Mathf.max(height,width*.47))
-  const size=Mathf.min(204,width*.238)
-  draw(moon,width*.875,height*.105,size,size*.478,-.33)
-  if(horizon===white)return
-  draw(horizon,215,height-143,580,444)
-  const x:f32=273,y=height-142
-  draw(glow,x,y,310,233,0,0xff6f5c,.58)
-  draw(glow,x,y,395,9,0,0xffb989,.74)
-  draw(glow,x,y,102,90,0,0xffcd87,.98)
-  draw(glow,x,y,47,43)
-  // Slowly moving pinpoints add a second layer of depth.
-  for(let i=0;i<28;i++) {
-    const px=(f32((i*271+109)%997)*width/997+(reduced?0:time*f32(i%3+1)*1.5))%width
-    const py=f32((i*i*79+11)%499)*height/499
-    const t:f32=reduced?.8:.65+.32*Mathf.sin(f32(i*11)+time*1.6)
-    draw(glow,px,py,29,29,0,0x46baff,t*.4)
-    draw(glow,px,py,4,16,0,0xdcfaff,t)
-    draw(glow,px,py,14,4,0,0xdcfaff,t)
+  // A fixed star map makes changes in the ship's heading easy to track.
+  for(let i=0;i<119;i++) {
+    const x=f32((i*271+109)%997)*width/997
+    const y=f32((i*i*79+11)%499)*height/499
+    if(y<67*uiScale)continue
+    const d:f32=i%5==0?2.1:1.45
+    draw(white,x,y,d,d,0,0xcad3e0,.29+f32(i%4)*.14)
+    if(i%13==0) {
+      const t:f32=reduced?.7:.65+.25*Mathf.sin(f32(i)+time*1.6)
+      draw(glow,x,y,4,16,0,0xffffff,t)
+      draw(glow,x,y,14,4,0,0xffffff,t)
+    }
   }
 }
 
 function drawShip():void {
   const c=Mathf.cos(ship.angle),s=Mathf.sin(ship.angle)
-  const w:f32=54+37*intro
-  const power:f32=(mode==READY||thrusting?1:.31)*(reduced?1:1+.09*Mathf.sin(time*32))
-  const gap=w*.43
-  const x=ship.x-c*gap,y=ship.y-s*gap
-  wrapped(glow,x,y,w*2,w*1.5,ship.angle,0x136dff,.42+power*.32)
-  wrapped(glow,x-c*power*10,y-s*power*10,w*1.8*power,w*.42,ship.angle,0x00eaff)
-  wrapped(glow,x,y,w*1.12*power,w*.23,ship.angle)
+  const w:f32=51+45*intro
+  const power:f32=(mode==READY||thrusting?1:.18)*(reduced?1:1+.12*Mathf.sin(time*27))
+  const x=ship.x-c*w*.37,y=ship.y-s*w*.37
+  const tail=w*power
+  wrapped(glow,x-c*tail*.37,y-s*tail*.37,tail*2.1,w*.81,ship.angle,0x1266ff,.56)
+  wrapped(glow,x-c*tail*.27,y-s*tail*.27,tail*1.39,w*.33,ship.angle,ION)
+  wrapped(glow,x-c*tail*.12,y-s*tail*.12,tail*.82,w*.17,ship.angle)
   wrapped(skiff,ship.x,ship.y,w,w*.833,ship.angle)
   if(shield>0) {
     const pulse:f32=reduced?.7:.65+.28*Mathf.sin(time*19)
-    wrapped(glow,ship.x,ship.y,118,118,0,0x1fccff,pulse*.58)
-    wrapped(ring,ship.x,ship.y,82,82,0,0x9dfaff,pulse)
+    wrapped(glow,ship.x,ship.y,118,118,0,ION,pulse*.34)
+    wrapped(ring,ship.x,ship.y,82,82,0,ION,pulse)
   }
-  if(cooldown>.08) wrapped(glow,ship.x+c*27,ship.y+s*27,60,35,ship.angle,0xa6ffff)
+  if(cooldown>.08)wrapped(glow,ship.x+c*24,ship.y+s*24,48,30,ship.angle,ION)
+}
+
+function bolt(x:f32,y:f32,a:f32):void {
+  draw(glow,x,y,80,26,a,ION,.88)
+  draw(glow,x,y,56,10,a)
+  wrapped(white,x,y,14,2,a)
 }
 
 function number(n:i32,places:i32,right:f32,y:f32,size:f32,color:u32=0xffffff):void {
@@ -354,82 +361,129 @@ function number(n:i32,places:i32,right:f32,y:f32,size:f32,color:u32=0xffffff):vo
     n/=10
   }
 }
-function prompt(label:Texture,y:f32,w:f32):void {
-  const x=width*.5
-  w*=uiScale
-  draw(glow,x,y,w*2,110,0,0x030819,.9)
-  draw(label,x,y,w,13*uiScale)
-  const l=w*.5+28
-  draw(white,x-l,y,32,2,0,0x71eaff)
-  draw(white,x+l,y,32,2,0,0x71eaff)
+
+function flare(x:f32,y:f32,t:f32,color:u32):void {
+  draw(glow,x,y,200,165,0,color,t*.91)
+  draw(glow,x,y,155,10,0,GOLD,t)
+  draw(glow,x,y,12,121,0,ION,t*.65)
+  draw(glow,x,y,50,50,0,0xffffff,t)
 }
-let uiScale:f32=1
-function hud():void {
-  const x=width*.5,y=height*.5
-  if(mode==READY) {
-    const w=Mathf.min(602,width*.64)
-    draw(title,x,height*.247,w,w*.1333)
-    prompt(launch,height*(width<780?.935:.836),153)
+
+function trail(x:f32,y:f32,d:f32,a:f32,c:u32,t:f32):void {
+  draw(glow,x,y,d*2.4,11,a,c,t*.84)
+  draw(white,x,y,d,1.9,a,c,t)
+}
+
+// The attract screen previews a shot and its impact on the opening rock.
+// No gameplay objects or random numbers are consumed until launch.
+function preview():void {
+  if(!rocks.length)return
+  const r=rocks[0],dx=r.x-ship.x,dy=r.y-ship.y
+  const dist=Mathf.sqrt(dx*dx+dy*dy)-r.radius*1.12
+  if(dist<105)return
+  const c=Mathf.cos(ship.angle),s=Mathf.sin(ship.angle)
+  const x=ship.x+c*dist,y=ship.y+s*dist
+  const pulse:f32=reduced?.9:.91+.09*Mathf.sin(time*5)
+  if(dist>162)bolt(ship.x+c*dist*.54,ship.y+s*dist*.54,ship.angle)
+  flare(x,y,pulse,ROSE)
+  for(let i=0;i<37;i++) {
+    const a=f32(i)*2.4,j=f32((i*23)%17)
+    const span:f32=(14+j*3.65+f32(i%4)*6)*pulse
+    trail(x+Mathf.cos(a)*span,y+Mathf.sin(a)*span,i%4==0?4:7+j*1.3,a,i%3==0?ROSE:i%3==1?GOLD:ION,pulse)
+  }
+}
+
+function drawBurst(p:Spark):void {
+  const t=Mathf.min(1,p.life*2.6)
+  if(p.length>0) {
+    trail(p.x,p.y,p.length*t,p.angle,p.color,t)
     return
   }
-  draw(glow,64,15,520,220,0,0x030819,.9)
-  draw(glow,width-64,15,520,220,0,0x030819,.9)
-  draw(glow,x,15,476,180,0,0x030819,.9)
-  draw(hullLabel,22+24*uiScale,24,46*uiScale,12*uiScale,0,0x9fdbff)
-  for(let i=0;i<3;i++) {
-    const px=f32(i)*31+37
-    draw(white,px,44,26,11,0,i>=hull?0x3c4662:hull==1?0xff7056:0x6ef3ff)
+  const d:f32=186-p.life*420
+  if(!reduced) {
+    flare(p.x,p.y,t,p.color)
+    draw(ring,p.x,p.y,d,d,0,p.color,t*.74)
   }
-  draw(waveLabel,x-17*uiScale,32,57*uiScale,14*uiScale,0,0xb6e6ff)
-  number(wave,wave>=100?3:2,x+49*uiScale,32,19*uiScale)
-  draw(scoreLabel,width-22-30*uiScale,24,57*uiScale,12*uiScale,0,0x9fdbff)
-  number(score,7,width-22,50,21*uiScale)
+  if(p.points>0) {
+    const size:f32=15*uiScale
+    const x=Mathf.max(size*1.4,Mathf.min(width-size*1.4,p.x))
+    const y=p.y<105+size*4?p.y+92:p.y-92
+    number(p.points,3,x+size*1.17,y+(reduced?0:24*t-12),size)
+  }
+}
+
+let uiScale:f32=1
+function prompt(label:Texture,y:f32):void {
+  const x=width*.5,h=Mathf.min(uiScale*18,width*.038),w=f32(label.width)/36*h
+  const v:f32=reduced?1:.89+.11*Mathf.sin(time*4)
+  draw(label,x,y,w,h,0,0xffffff,v)
+  for(let side=-1;side<=1;side+=2) {
+    const dx=f32(side)*(w*.5+15*uiScale)
+    draw(white,x+dx,y,6*uiScale,6*uiScale,.785,0xffffff,v)
+    draw(white,x+dx+f32(side)*24*uiScale,y,24*uiScale,1.6*uiScale,0,0xffffff,v*.65)
+  }
+}
+
+function hud():void {
+  const x=width*.5,y=height*.5,z=uiScale
+  const side=z*22,row=z*24,low=z*47
+  const faint:u32=0xb6bfcf
+  const compact=z>1.23&&height<690
+  const line=compact?row+4:low
+  if(!compact) {
+    draw(scoreLabel,side+28*z,row,58*z,13*z,0,faint)
+    draw(hullLabel,width-side-23*z,row,49*z,13*z,0,faint)
+  }
+  draw(waveLabel,compact?x-21*z:x,compact?line:row,49*z,13*z,0,faint)
+  number(score,7,side+110*z,line,20*z)
+  number(wave,wave>=100?3:2,x+(wave>=100?23:16)*z+(compact?28*z:0),line,20*z)
+  for(let i=0;i<3;i++) {
+    const px=width-side-(f32(i)*27+11)*z
+    draw(life,px,line,22*z,22*z,0,0xffffff,i<hull?1:.22)
+  }
+  if(mode==READY) {
+    const w=Mathf.min(625,width*.77)
+    draw(title,x,height*.227,w,w*.1385)
+    prompt(launch,height*(width<735*uiScale?.927:.858))
+  }
   if(intermission>0&&mode==PLAY) {
-    draw(glow,x,y-90,610,180,0,0x030819)
-    draw(clear,x,y-90,244,30,0,0x88f6ff)
+    draw(glow,x,y-90,610,160,0,INK)
+    draw(clear,x,y-90,267,30)
   }
   if(mode==OVER||mode==PAUSED) {
-    draw(white,x,y,width,height,0,0x030819,.66)
+    draw(white,x,y,width,height,0,INK,.74)
     if(mode==PAUSED) {
-      draw(paused,x,y-24,231,45)
-      prompt(resume,y+43,166)
+      draw(paused,x,y-31,231,45)
+      prompt(resume,y+46)
     } else {
-      draw(lost,x,y-58,340,44,0,0xffad6f)
-      draw(record,x-58,y+3,65,18,0,0xb6e6ff)
-      number(best,7,x+91,y+3,19)
-      prompt(replay,y+70,166)
+      draw(lost,x,y-82,340,44)
+      draw(scoreLabel,x-64*z,y-14*z,76*z,18*z,0,faint)
+      number(score,7,x+103*z,y-14*z,19*z)
+      draw(record,x-71*z,y+14*z,61*z,18*z,0,faint)
+      number(best,7,x+103*z,y+14*z,19*z)
+      prompt(replay,y+85)
     }
   }
 }
 
-// Give each ore texture its own title-screen zoom. Scaling by radius lets
-// edits to a rock's size show up before launch as well as during play.
-const previewZoom:f32[]=[2.776,2.347,2.959,2.667,2.529,3.412]
 function paint():void {
   backdrop()
   for(let i=0;i<rocks.length;i++) {
-    const r=rocks[i]
-    const d=r.radius*(2.58*(f32(1)-intro)+previewZoom[r.variant]*intro)
-    wrapped(ore[r.variant<ore.length?r.variant:0],r.x,r.y,d,d,r.angle)
+    const r=rocks[i],index=r.variant<ore.length?r.variant:0
+    const d=r.radius*(2.3+.44*intro)
+    wrapped(r.size==SMALL?chips[index]:ore[index],r.x,r.y,d,d,r.angle)
   }
+  if(mode==READY)preview()
   for(let i=0;i<shots.length;i++) {
     const b=shots[i]
-    if(b.life<=0) continue
-    wrapped(glow,b.x,b.y,93,31,b.angle,0x17ccff)
-    wrapped(glow,b.x,b.y,54,10,b.angle)
+    if(b.life>0)bolt(b.x,b.y,b.angle)
   }
   for(let i=0;i<sparks.length;i++) {
     const p=sparks[i]
-    if(p.life<=0) continue
-    const t=Mathf.min(1,p.life*2.6)
-    if(p.length==0) {
-      const d:f32=186-p.life*420
-      draw(glow,p.x,p.y,205,205,0,p.color,t)
-      draw(ring,p.x,p.y,d,d,0,p.color,t*.74)
-    } else draw(glow,p.x,p.y,p.length*t,6,p.angle,p.color,t)
+    if(p.life>0)drawBurst(p)
   }
   if(mode!=OVER)drawShip()
-  if(hitFlash>0&&!reduced)draw(white,width*.5,height*.5,width,height,0,0xff3a29,hitFlash)
+  if(hitFlash>0&&!reduced)draw(white,width*.5,height*.5,width,height,0,ROSE,hitFlash*.57)
   hud()
   pass.present()
 }
@@ -437,6 +491,7 @@ function paint():void {
 export function start():void {
   window("Drift Belt")
   windowSize(960,616)
+  title=art.title()
   for(let i=0;i<4;i++) {
     const u=f32(i%2),v=f32(i/2),k=i*11
     vertices[k]=u-.5;vertices[k+1]=v-.5
@@ -445,13 +500,13 @@ export function start():void {
   }
   indices[0]=0;indices[1]=2;indices[2]=1;indices[3]=1;indices[4]=2;indices[5]=3
   matrix[10]=matrix[15]=1;matrix[14]=.5
-  moon=art.moon()
-  ore.push(art.rock(0))
-  if(!isDefined(SPARK_NATIVE))while(ore.length<6)prepare()
+  while(ore.length<(isDefined(SPARK_NATIVE)?1:6))prepare()
   for(let i=0;i<10;i++)digits.push(art.label(i.toString()))
   // A bolt lives 1.18 seconds, so even a 0.04 second delay fits 30 slots.
   for(let i=0;i<30;i++)shots.push(new Spark())
-  for(let i=0;i<180;i++)sparks.push(new Spark())
+  // Even if every fragment and bolt straddles a corner, the 24-rock
+  // remix, 30 bolts, 108 sparks and HUD fit Thunder's 1024 draws.
+  for(let i=0;i<108;i++)sparks.push(new Spark())
   setup()
   text("action","Play")
 }
@@ -474,7 +529,7 @@ export function frame(dt:f32,aspect:f32,dx:f32,dy:f32,pressed:i32):void {
   prepare()
   fit(Mathf.max(.1,aspect))
   const sw=surfaceWidth()
-  uiScale=sw>0?Mathf.min(1.37,Mathf.max(1,.8*width/sw)):1
+  uiScale=sw>0?Mathf.min(Mathf.min(width/435,1.83),Mathf.max(1,.91*width/sw)):1
   reduced=prefersReducedMotion()
   const turn=i32(keyDown(Key.Right)||keyDown(Key.D))-i32(keyDown(Key.Left)||keyDown(Key.A))
   const thrust=keyDown(Key.Up)||keyDown(Key.W),brake=keyDown(Key.Down)||keyDown(Key.S)
@@ -482,8 +537,12 @@ export function frame(dt:f32,aspect:f32,dx:f32,dy:f32,pressed:i32):void {
   if(restart&&!resetHeld) reset()
   else if(mode==READY&&(turn!=0||thrust||firing))toggle()
   else if(firing&&!fireHeld&&(mode==PAUSED||mode==OVER&&overTime>.45))toggle()
-  // A quick tap can start and finish between two physics steps on a fast
-  // display. Keep it until the next step has sampled the controls.
+  // Capture both the tap and its position. The pointer can move or lift
+  // between physics steps, even before a single step has elapsed.
+  if(pressed!=0) {
+    targetX=(pointerX()+1)*.5
+    targetY=(1-pointerY())*.5
+  }
   if(mode==PLAY&&firing&&!fireHeld) {
     pendingShot=true;pendingAim=pressed!=0
   }

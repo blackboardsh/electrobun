@@ -29,8 +29,8 @@ function send(name, args) {
   }
 }
 
-function tick(keys=0, press=0, x=0, y=0, dt=.05, w=1040, h=590) {
-  send('frame',[dt,w/h,0,0,press,x,y,keys,w,h])
+function tick(keys=0, press=0, x=0, y=0, dt=.05, w=1040, h=590, reducedMotion=0) {
+  send('frame',[dt,w/h,0,0,press,x,y,keys,w,h,reducedMotion])
 }
 function fly(n, keys=0, press=0, x=0, y=0) {
   for (let i=0;i<n;i++) tick(keys,press,x,y)
@@ -43,11 +43,27 @@ function reset() {
 // Observe the cockpit by reading the submitted transforms. Resizing the
 // view cannot affect the physics. The artwork is uploaded just once.
 tick()
-const texture = (w,h) => scene.updates.find(t=>t.width===w && t.height===h).id
-const ship=texture(45,43), flame=texture(17,29), pad=texture(88,13)
+// On the launch screen the ship and deck are upright. Find each mesh
+// from its projected dimensions, without depending on upload order.
+function cockpit() {
+  const draws = []
+  for (let i=0;i<scene.draws.length;i+=48) draws.push(scene.draws.subarray(i,i+48))
+  const mesh = predicate => {
+    const matches = draws.filter(d=>d[1]===0 && predicate(d[0]*520,-d[5]*295))
+    assert.equal(matches.length,1)
+    return matches[0][44]
+  }
+  const ship = mesh((w,h)=>Math.abs(w/h-90/86)<.001)
+  const pad = mesh((w,h)=>Math.abs(w/h-176/22)<.01 && w>100)
+  const flame = mesh(w=>Math.abs(w-draw(ship)[0]*520*24/90)<.001)
+  return {ship,pad,flame}
+}
+const {ship,pad,flame}=cockpit()
+assert.deepEqual(scene.updates.filter(a=>a.pixels).map(a=>[a.width,a.height]).sort(),[[1,64],[65,65]],
+  'only the line brush and soft glow require textures')
 function draw(id) {
   for (let i=0;i<scene.draws.length;i+=48)
-    if (scene.draws[i+45]===id) return scene.draws.subarray(i,i+48)
+    if (scene.draws[i+44]===id) return scene.draws.subarray(i,i+48)
 }
 const spawn=draw(ship), originalPad=draw(pad)
 fly(10)
@@ -89,11 +105,32 @@ fly(164,space)
 assert.match(state.status,/Out of fuel/)
 assert.ok(draw(ship) && !draw(flame),'an empty tank cuts off thrust')
 
+// A phone player following only the cockpit cues should be able to land.
+// Allow 200 ms between seeing an instruction and responding to it.
+reset()
+send('action')
+const touches = Array(12).fill(0)
+let sawBrake=false, sawRelease=false
+for (let i=0;i<720 && state.button==='Reset';i++) {
+  tick(0,touches.shift(),0,0,1/60,360,540)
+  const brake=state.status.startsWith('Hold thrust to ')
+  if (brake) sawBrake=true
+  if (state.status.startsWith('Release thrust')) sawRelease=true
+  touches.push(brake ? 1 : 0)
+}
+assert.ok(sawBrake && sawRelease)
+assert.match(state.status,/Pad 01 secured/)
+
 // Timing alone cannot pass the other checks.
 reset()
 tick(space)
-fly(150)
+fly(138)
 assert.equal(state.button,'Retry')
+assert.ok(!draw(ship))
+const sparks=scene.draws.length
+tick(0,0,0,0,0,1040,590,1)
+assert.ok(sparks > scene.draws.length+48*30,'reduced motion suppresses the impact burst')
+fly(12)
 assert.match(state.status,/thrust sooner/)
 reset()
 fly(15,left)
@@ -108,6 +145,9 @@ function approach(key=space) {
   fly(101)
   assert.match(state.status,/Hold thrust/)
   fly(60,key)
+  assert.ok(draw(pad)[0] > originalPad[0]*1.2, 'zoom in for final approach')
+  tick(0,0,0,0,0,1040,590,1)
+  assert.equal(draw(pad)[0],originalPad[0], 'steady camera with reduced motion')
   fly(24)
 }
 for (const [key, reason] of [[left,/level out/],[right,/drift/]]) {
@@ -125,6 +165,13 @@ approach()
 fly(25)
 assert.match(state.status,/Pad 01 secured/)
 assert.equal(state.button,'Next site')
+const points = () => Number(state.status.match(/(\d+) pts/)[1])
+const first=points()
+assert.ok(first>100 && first<1000)
+reset()
+approach()
+fly(25)
+assert.equal(points(),first,'repeating a touchdown does not double the score')
 send('action')
 tick(0,1)
 tick()
@@ -135,6 +182,8 @@ fly(6)
 fly(60,0,1)
 fly(54)
 assert.match(state.status,/Pad 02 secured/)
+const second=points()
+assert.ok(second>first && second<=first+1000)
 tick(space)
 tick()
 tick(up)
@@ -147,9 +196,14 @@ fly(50)
 assert.equal(state.safe,1)
 assert.equal(state.button,'Replay')
 assert.match(state.status,/All three sites/)
+assert.ok(points()>second && points()<=second+1000)
 send('action')
 tick()
 assert.deepEqual(draw(ship),spawn)
+
+approach()
+fly(25)
+assert.equal(points(),first,'replaying clears the previous mission score')
 
 // Recompile the two edits described in the README. Measure the pad shift
 // in units of the original 44 m deck, then coast for the same two seconds.
@@ -157,11 +211,12 @@ invoke = await build(sources['main.ts']
   .replace('padX: 10', 'padX: -24')
   .replace('GRAVITY: f32 = 2.4', 'GRAVITY: f32 = 1.2'))
 tick()
-const movedPad=draw(texture(88,13)), remixedShip=texture(45,43)
+const {pad:remixedPad, ship:remixedShip}=cockpit()
+const movedPad=draw(remixedPad)
 assert.ok(Math.abs((originalPad[12]-movedPad[12])/originalPad[0]-34/44) < .001)
 assert.deepEqual(draw(remixedShip),spawn)
 send('action')
 fly(40)
 assert.equal(draw(remixedShip)[12],coasting[12])
 assert.ok(draw(remixedShip)[13] > coasting[13]+.025,'half gravity slows the fall')
-console.log('Moonfall passed controls, fuel, crashes, all sites, replay and recompiled flight edits')
+console.log('Moonfall passed vectors, controls, fuel, impacts, reduced motion, scoring, replay and live edits')

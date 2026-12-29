@@ -1,22 +1,29 @@
-body { margin: 0; background: #080e21; color: #dbe6ff; font-family: Roboto, sans-serif; }
+body { margin: 0; background: #030508; color: #c5cbd2; font-family: Roboto, sans-serif; }
 gpuview { display: block; width: 100%; height: calc(100vh - 56px); }
-.bar { display: flex; align-items: center; height: 56px; padding: 0 15px 0 5px; gap: 7px; font-size: 14px; }
-.keys { display: flex; align-items: center; gap: 7px; }
-.key { margin-left: 10px; color: #edfcff; background: #202e48; padding: 5px 8px; border-radius: 5px; }
-.hint { flex: 1; color: #94aecb; text-align: center; }
-button { height: 32px; width: 80px; border: 0; border-radius: 6px; font-size: 14px; color: #071226; background: #70ecff; }
-button:hover { background: #c5f7ff; }
-button:active { background: #42b6d6; }
-.reset { color: #c9d7fc; background: #1d2945; }
-.reset:hover { background: #334461; }
-.reset:active { background: #415877; }
-@media (max-width: 790px) {
-  .hint { font-size: 0; color: transparent; }
-  .bar { gap: 5px; padding: 0 8px 0 0; font-size: 12px; }
-  .key { padding: 4px; margin-left: 7px; }
-  button { width: 65px; font-size: 12px; }
+.bar, .keys { display: flex; align-items: center; gap: 8px; }
+.bar { height: 56px; padding: 0 18px 0 6px; font-size: 14px; }
+.key { margin-left: 12px; color: #fff; border: 1px solid #545c64; border-radius: 3px; padding: 4px 7px; }
+.hint { flex: 1; color: #b6bfcf; text-align: center; }
+button { width: 86px; height: 36px; border: 1px solid #fff; border-radius: 3px; font-size: 14px; font-weight: 600; background: #fff; color: #030508; cursor: pointer; }
+button:hover { background: #dde4ed; border-color: #dde4ed; }
+button:active { background: #a9b5c0; }
+.reset { color: #fff; background: #030508; border-color: #707780; }
+.reset:hover { background: #282e36; border-color: #fff; }
+.reset:active { background: #39414a; }
+@media (max-width: 795px) {
+  .bar { font-size: 12px; padding: 0 10px 0 4px; gap: 6px; }
+  .keys { gap: 5px; }
+  .key { padding: 4px 5px; margin-left: 6px; }
+  .hint { color: transparent; font-size: 0; }
+  button { width: 70px; font-size: 13px; }
 }
-@media (max-width: 460px) {
+@media (max-width: 525px) {
+  .bar { padding: 0 10px; }
   .keys { display: none; }
-  .hint { color: #b3c9e0; font-size: 12px; }
+  .hint { text-align: left; color: #dbe1e8; font-size: 13px; }
+  button { height: 40px; }
+}
+@media (max-width: 330px) {
+  .hint { font-size: 11px; }
+  button { width: 60px; font-size: 12px; }
 }

@@ -1,15 +1,15 @@
-body { margin: 0; background: #080d19; font-family: Roboto,sans-serif; color: #e4ebfa; }
+body { margin: 0; background: #040608; font-family: Roboto, sans-serif; color: #f7fbff; }
 gpuview { display: block; width: 100vw; height: calc(100vh - 58px); }
-.console { display: flex; align-items: center; height: 58px; gap: 22px; padding: 0 22px; font-size: 15px; }
-.status { flex: 1; font-weight: 500; }
-.status.good { color: #80ffd9; }
-.status.caution { color: #ff926c; }
-.help { font-size: 14px; color: #a1adc4; }
-button { padding: 0 16px; height: 32px; font-size: 14px; background: #1b2537; border: 1px solid #364360; color: #ecf3ff; border-radius: 6px; cursor: pointer; }
-button:hover { background: #354567; }
-button:active { background: #465d87; }
-@media (max-width: 890px) {
-  .console { padding: 0 12px; font-size: 13px; gap: 8px; }
+.console { display: flex; align-items: center; height: 58px; gap: 16px; padding: 0 18px; font-size: 14px; }
+.status { flex: 1; }
+.status.good { color: #35fff5; }
+.status.caution { color: #ffb537; }
+.help { font-size: 13px; color: #b7c1c9; }
+button { padding: 0 16px; height: 38px; font-size: 14px; font-weight: 600; border-radius: 3px; background: #f7fbff; border: 1px solid #f7fbff; color: #040608; cursor: pointer; }
+button:hover { background: #35fff5; border-color: #35fff5; }
+button:active { background: #b7c1c9; }
+@media (max-width: 980px) {
+  .console { padding: 0 10px; font-size: 12px; gap: 8px; }
   .help { display: none; }
   button { padding: 0 10px; font-size: 13px; }
 }

@@ -25,7 +25,7 @@ async function play(project, native = false) {
   const invoke = launch(module)
   const signals = {}
   const ore = new Set()
-  let skiff, frame
+  let skiff, frame, flare
   function event(name, ...args) {
     for (const cmd of invoke(name, args)) {
       if (cmd.kind === 'signal') signals[cmd.name] = cmd.value
@@ -34,13 +34,14 @@ async function play(project, native = false) {
       assert.ok(frame.draws.length > 0 && frame.draws.length <= 1024 * 48)
       for (const { id, width, height } of frame.updates) {
         if (width === 240 && height === 200) skiff = id
-        if (width === height && width === (native ? 88 : 160)) ore.add(id)
+        if (width === height && width === 180) ore.add(id)
+        if (width === 128 && height === 128 && !flare) flare = id
       }
     }
   }
-  function tick(keys = 0, pointer = null, dt = .05, ratio = aspect) {
+  function tick(keys = 0, pointer = null, dt = .05, ratio = aspect, reduced = false) {
     event('frame', dt, ratio, 0, 0, +!!pointer, pointer?.x ?? 0, pointer?.y ?? 0,
-      keys, 560 * ratio, 560)
+      keys, 560 * ratio, 560, +reduced)
   }
   function sprites(match) {
     const out = [], d = frame.draws
@@ -48,24 +49,33 @@ async function play(project, native = false) {
       if (!match(d[i + 45])) continue
       const x = d[i + 12], y = d[i + 13]
       if (Math.abs(x) > 1 || Math.abs(y) > 1) continue // seam copies
-      out.push({ x, y, angle: Math.atan2(-d[i + 1], d[i] * aspect) })
+      out.push({
+        id: d[i + 45], x, y, angle: Math.atan2(-d[i + 1], d[i] * aspect),
+        width: 280 * Math.hypot(d[i] * aspect, d[i + 1]),
+      })
     }
     return out
   }
   const ship = () => sprites(id => id === skiff)[0]
   const rocks = () => sprites(id => ore.has(id))
+  const bolts = () => sprites(id => id === flare).filter(p => Math.abs(p.width - 80) < .01)
 
   event('start')
   for (let i = 0; i < 25; i++) tick()
   assert.equal(signals.action, 'Play')
-  assert.equal(ore.size, 6)
+  assert.equal(new Set(rocks().map(r => r.id)).size, 6)
   assert.equal(frame.updates.length, 0)
-  return { event, tick, signals, ship, rocks, draws: () => frame.draws }
+  tick(0, null, .05, .52, true)
+  const ready = frame.draws
+  tick(0, null, .05, .52, true)
+  assert.deepEqual(frame.draws, ready, 'reduced motion freezes the attract screen')
+  tick(0, null, 0, aspect)
+  return { event, tick, signals, ship, rocks, bolts, draws: () => frame.draws }
 }
 
 let defaultTravel
 for (const native of [false, true]) {
-  const { event, tick, signals, ship, rocks, draws } = await play(source, native)
+  const { event, tick, signals, ship, rocks, bolts, draws } = await play(source, native)
   assert.equal(rocks().length, 6)
   const initial = ship()
   for (let i = 0; i < 4; i++) tick(RIGHT | UP)
@@ -92,6 +102,25 @@ for (const native of [false, true]) {
   event('reset')
   tick(UP, null, .08)
   assert.deepEqual(ship(), afterStall, 'catch-up time is capped')
+
+  // Accelerate, turn across the direction of travel, then shoot. The bolt
+  // inherits sideways velocity, so it moves straight ahead relative to us.
+  event('reset')
+  for (let i = 0; i < 8; i++) tick(UP)
+  for (let i = 0; i < 6; i++) tick(RIGHT)
+  tick(SPACE)
+  const start = ship(), bolt = bolts()[0]
+  assert.ok(bolt.angle < start.angle - .13)
+  tick()
+  const end = ship(), next = bolts()[0]
+  const dx = (next.x - bolt.x - end.x + start.x) * aspect
+  const dy = next.y - bolt.y - end.y + start.y
+  assert.ok(Math.abs(Math.atan2(-dy, dx) - start.angle) < .01)
+
+  event('reset')
+  tick(0, { x: -1, y: -.12 }, .004)
+  tick()
+  assert.ok(Math.cos(ship().angle) < -.99, 'a short tap keeps its aim after release')
   event('reset')
   tick(SPACE, null, .004) // shorter than one 120 Hz step
   for (let i = 0; i < 9; i++) tick()
@@ -113,16 +142,19 @@ for (const native of [false, true]) {
   assert.match(signals.status, /Wave 1\. Hull 3\. Score 0\. Rocks remaining 6/)
   assert.equal(signals.action, 'Pause')
 
-  event('reset')
-  tick()
-  for (let i = 0; i < 800 && !signals.status.includes('Wave 3.'); i++) {
-    const p = ship()
-    assert.ok(p, 'pointer pilot lost the ship')
-    const distance = r => Math.hypot((r.x - p.x) * aspect, r.y - p.y)
-    const nearest = rocks().sort((a, b) => distance(a) - distance(b))[0]
-    tick(0, nearest)
+  for (const ratio of [.52, aspect]) {
+    tick(0, null, 0, ratio)
+    event('reset')
+    tick(0, null, .05, ratio)
+    for (let i = 0; i < 800 && !signals.status.includes('Wave 3.'); i++) {
+      const p = ship()
+      assert.ok(p, 'pointer pilot lost the ship')
+      const distance = r => Math.hypot((r.x - p.x) * ratio, r.y - p.y)
+      const nearest = rocks().sort((a, b) => distance(a) - distance(b))[0]
+      tick(0, nearest, .05, ratio)
+    }
+    assert.match(signals.status, /Wave 3\. Hull 3\. Score 10850\. Rocks remaining 6/)
   }
-  assert.match(signals.status, /Wave 3\. Hull 3\. Score 10850\. Rocks remaining 6/)
   const before = ship()
   for (const ratio of [.52, 1, 3, aspect]) {
     tick(0, null, 0, ratio)
@@ -130,7 +162,7 @@ for (const native of [false, true]) {
     assert.equal(rocks().length, 6)
   }
   console.log('Drift Belt', native ? 'desktop' : 'browser',
-    'passed thrust, drift, brakes, pause, split, shield, replay, pointer, two waves and resize')
+    'passed drift, brakes, bolt momentum, pause, split, shield, replay, taps, two waves, resize and reduced motion')
 }
 
 // Compile the two edits suggested in main.ts. Check the new rock on the title

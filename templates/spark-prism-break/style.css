@@ -1,51 +1,58 @@
-body { margin: 0; font-family: Roboto, sans-serif; background: #0e0b24; color: #fafaff; }
+body { margin: 0; font-family: Roboto, sans-serif; background: #020305; color: #ffffff; }
 header, footer, .brand, .lives, .move, .hint, button { display: flex; align-items: center; }
-header { height: 66px; padding: 0 24px; gap: 38px; border-bottom: 1px solid #332850; }
-.brand { flex: 1; gap: 10px; }
-h1 { font-size: 19px; font-weight: 800; letter-spacing: 1px; margin: 0; }
+header { height: 66px; padding: 0 22px; gap: 34px; }
+.brand { flex: 1; gap: 12px; }
 svg { display: block; pointer-events: none; }
-.meter span { display: block; font-size: 10px; font-weight: 600; letter-spacing: 1.7px; color: #a7a1c9; }
-.meter strong { display: block; margin-top: 1px; font-size: 20px; letter-spacing: 1.3px; }
-.stage strong { color: #8eeeff; }
-.lives { gap: 4px; color: #ff537f; }
-.lost { color: #413553; }
-button { justify-content: center; gap: 8px; border: 1px solid #393251; border-radius: 11px; background: #211a3b; color: #f1edff; font: 600 15px Roboto, sans-serif; padding: 0; }
-button:hover { background: #3b325a; }
-button:active { background: #504474; }
+.meter span { display: block; font-size: 10px; font-weight: 600; letter-spacing: 2px; color: #adb7c1; }
+.meter strong { display: block; margin-top: 2px; font-size: 20px; letter-spacing: 1.7px; }
+.lives { gap: 5px; }
+.lost { color: #394149; }
+button { justify-content: center; gap: 9px; border: 1px solid #6c757d; border-radius: 3px; background: #020305; color: #ffffff; font: 600 15px Roboto, sans-serif; padding: 0; }
+button:hover { background: #23292e; border-color: #ffffff; }
+button:active { background: #36404a; }
 .reset { width: 36px; height: 36px; }
 gpuview { display: block; width: 100%; height: calc(100vh - 130px); }
-footer { height: 64px; padding: 0 24px; color: #c6c2e2; font-size: 14px; }
-.move, .hint { flex: 1; gap: 8px; }
+footer { height: 64px; padding: 0 22px; color: #bfc7cf; font-size: 14px; }
+.move, .hint { flex: 1; gap: 6px; }
 .hint { justify-content: flex-end; }
-.keys { color: #edeafa; font-size: 18px; }
-.emphasis { font-weight: 600; color: #ffdb90; }
-.action { height: 39px; padding: 0 16px; background: #92f4fa; border-color: #c0ffff; color: #130f33; }
-.action:hover { background: #ccffff; }
-.action:active { background: #5cdae7; }
-.action.playing { color: #f2ebff; background: #292246; border-color: #463969; }
-.action.playing:hover { background: #483c74; }
-.space { font-size: 10px; letter-spacing: 1px; padding: 3px 5px; margin-left: 4px; border-radius: 5px; border: 1px solid #15123666; }
-.playing .space { border-color: #ffffff55; }
+.keys { color: #ffffff; font-size: 18px; margin-right: 4px; }
+.emphasis { font-weight: 600; color: #ffffff; }
+.action { height: 38px; padding: 0 16px; background: #ffffff; border-color: #ffffff; color: #020305; }
+.action:hover { background: #d7dfe4; }
+.action:active { background: #acb5bc; }
+.action.playing { color: #ffffff; background: #020305; border-color: #899098; }
+.action.playing:hover { background: #23292e; }
+.space { font-size: 10px; letter-spacing: 1.2px; padding: 3px 5px; margin-left: 4px; border-radius: 2px; border: 1px solid #03050766; }
+.playing .space { border-color: #ffffff66; }
 .hidden { display: none; }
-@media (max-width: 730px) {
-  header { padding: 0 14px; gap: 18px; }
+@media (max-width: 780px) {
+  header { padding: 0 14px; gap: 20px; }
   footer { font-size: 12px; padding: 0 14px; }
-  .move, .hint { gap: 5px; }
+  .move, .hint { gap: 4px; }
   .action { padding: 0 12px; }
 }
-@media (max-width: 580px) {
-  h1, .move { display: none; }
+@media (max-width: 695px) {
+  .best, .pointer { display: none; }
+}
+@media (max-width: 585px) {
+  .wordmark, .move, .space { display: none; }
   header { height: 54px; gap: 16px; padding: 0 10px; }
   .meter strong { font-size: 16px; }
-  .lives { gap: 0; }
+  .lives { gap: 2px; }
   .lives svg { width: 18px; height: 18px; }
-  .reset { width: 30px; height: 30px; }
+  .reset { width: 34px; height: 34px; }
   footer { height: 54px; }
   gpuview { height: calc(100vh - 108px); }
 }
-@media (max-width: 370px) {
-  .space, .brand { display: none; }
+@media (max-width: 355px) {
+  .brand { display: none; }
   header { justify-content: space-between; gap: 6px; }
   footer { padding: 0 8px; }
   .action { padding: 0 8px; }
+}
+@media (max-height: 450px) {
+  header, footer { height: 46px; }
+  .meter strong { font-size: 15px; margin-top: 0; }
+  .action { height: 32px; }
+  gpuview { height: calc(100vh - 92px); }
 }

@@ -1,9 +1,9 @@
 import { signal, size, text, window } from "electrobun"
-import { IndexedGeometry, Key, RenderPass, Texture, keyDown, pointerX, pointerY, prefersReducedMotion } from "electrobun/thunder"
+import { IndexedGeometry, Key, RenderPass, Texture, keyDown, pointerX, pointerY, prefersReducedMotion, surfaceWidth } from "electrobun/thunder"
 import * as art from "./artwork"
 
 // Draw the first stage here. A dot leaves a gap and * makes a gold star.
-// r red, o orange, y yellow, g green, c cyan, b blue, v violet, p pink.
+// Blast colors: r red, o orange, y yellow, g green, c cyan, b blue, v violet, p pink.
 // Use capital letters for stars in those colors.
 const firstLevel: string[] = [
   "...rrrrrrr...",
@@ -64,17 +64,19 @@ const levels: string[][] = [
   ],
 ]
 
-const skies: u32[] = [0xffffff, 0x9dedff, 0xffc3d3, 0xb6bdff, 0xffdeaa]
+const CYAN: u32 = 0x09eeff, PINK: u32 = 0xff32bc, GOLD: u32 = 0xffc12d
 const W: f32 = 900
 const R: f32 = 9
 const halfPad = clamp(PADDLE_WIDTH, 60, 360) * .5
 const STEP: f32 = 1.0/120
 const READY = 0, PLAY = 1, PAUSED = 2, CLEAR = 3, OVER = 4, WON = 5
 let state = READY, level = 0, lives = 3, score = 0, combo = 0, remaining = 0
+let bestScore=0, charged=false, scoreChanged=false
 let height: f32 = 550, viewWidth: f32 = W, rowGap: f32 = 33
 let pad: f32 = 450, target: f32 = 450, padY: f32 = 506, bounce: f32 = 0
 let x: f32 = 450, y: f32 = 480, vx: f32 = 0, vy: f32 = 0, speed: f32 = 0
 let time: f32 = 0, accumulator: f32 = 0, lastMouse: f32 = 0
+let ink: f32 = 1
 let keyHeld = false, pointerHeld = false, reduced = false
 
 class Brick {
@@ -93,6 +95,7 @@ class Spark {
   life: f32 = 0
   color: u32 = 0
   ring: bool = false
+  angle: f32 = 0
 }
 const bricks: Brick[] = [], sparks: Spark[] = []
 const trailX = new Float32Array(18), trailY = new Float32Array(18)
@@ -102,9 +105,15 @@ function clamp(v: f32, low: f32, high: f32): f32 {
   return Mathf.max(low, Mathf.min(high,v))
 }
 
+function padded(n: i32): string {
+  const s=n.toString()
+  return "000000".slice(s.length)+s
+}
+
 function showScore(): void {
-  const s = score.toString()
-  text("points", "000000".slice(s.length) + s)
+  text("points",padded(score))
+  text("best",padded(bestScore))
+  scoreChanged=false
 }
 
 function showLives(): void {
@@ -116,9 +125,11 @@ function showLives(): void {
 
 function hint(): void {
   const streak = state==PLAY && combo>1
-  const plain = (state==READY || state==PLAY) && !streak
+  const plain = state==READY || (state==PLAY && !streak && !charged)
   signal("emphasis", plain ? 0 : 1)
-  text("message", plain ? "Stars blast nearby bricks" :
+  text("message", state==READY ? "Stars blast nearby bricks" :
+    plain ? "Hit the ceiling to charge" :
+    state==PLAY && charged ? "Blast charged" :
     streak ? combo.toString() + " in a row" :
     state==OVER ? "Game over" : state==WON ? "All stages clear!" :
     state==CLEAR ? "Stage clear!" : "Paused")
@@ -133,6 +144,7 @@ function setState(mode: i32): void {
 }
 
 function catchBall(): void {
+  charged=false
   x=pad
   y=padY-9-R
   trail=0
@@ -163,6 +175,7 @@ function setup(index: i32): void {
   if (!bricks.length) addRow("*******", 3)
   remaining=bricks.length
   combo=0
+  bounce=0
   pad=target=450
   for (let i=0; i<sparks.length; i++) sparks[i].life=0
   catchBall()
@@ -174,11 +187,16 @@ function setup(index: i32): void {
 export function reset(): void {
   lives=3
   score=0
-  bounce=accumulator=0
+  accumulator=0
   setup(0)
 }
 
-function serveAngle(): f32 { return lives==2 ? -.46 : .46 }
+// Center serves alternate after a loss. Move toward either rail to bank
+// the opening shot inward, using the dots to line up a particular target.
+function serveAngle(): f32 {
+  const bias=clamp((pad-450)/300,-1,1)
+  return (lives==2 ? -.46 : .46)*(1-Mathf.abs(bias))-.68*bias
+}
 
 export function action(): void {
   if (state==OVER || state==WON) reset()
@@ -194,29 +212,32 @@ export function action(): void {
 }
 
 function burst(cx: f32, cy: f32, color: u32, count: i32): void {
-  if (reduced) count=2
+  if (reduced) count=0
   for (let i=0; i<=count; i++) {
     const s=sparks[nextSpark++ % sparks.length]
     const angle=f32(i)*2.4+time
-    const force: f32=52+f32((i*71)%139)
+    const force: f32=72+f32((i*71)%204)
+    s.angle=angle
     s.x=cx; s.y=cy
     s.ring=i==0
     s.vx=Mathf.cos(angle)*force
     s.vy=Mathf.sin(angle)*force-32
-    s.life=i==0 ? .27 : .32+f32(i%4)*.074
-    s.color=i%4==2 ? 0xffffff : color
+    s.life=reduced ? .12 : i==0 ? .34 : .39+f32(i%4)*.075
+    s.color=i%6==2 ? 0xffffff : i%6==4 ? GOLD : i%6==5 ? PINK : i%6==3 ? CYAN : color
   }
 }
 
 // Fuse neighboring tiles instead of removing them immediately. A second
 // star starts a new wave when its fuse burns down.
-function shatter(b: Brick): void {
+function shatter(b: Brick, boost: bool=false): void {
   b.gone=true
   remaining--
   combo++
   score+=100*min(9,combo)
-  burst(b.x,b.y,art.colors[b.color],b.star?25:13)
-  if (b.star) {
+  bestScore=max(bestScore,score)
+  scoreChanged=true
+  burst(b.x,b.y,boost ? PINK : art.colors[b.color],b.star || boost ? 23 : 13)
+  if (b.star || boost) {
     for (let i=0; i<bricks.length; i++) {
       const next=bricks[i]
       if (!next.gone && next.fuse==0 && abs(next.row-b.row)<=1 && abs(next.col-b.col)<=1) {
@@ -224,11 +245,10 @@ function shatter(b: Brick): void {
       }
     }
   }
-  showScore()
   if (remaining==0) {
     setState(level+1>=levels.length ? WON : CLEAR)
     for (let i=0; i<7; i++) burst(120+f32(i)*110,height*(.24+f32(i%3)*.08),art.colors[i],19)
-  } else hint()
+  }
 }
 
 function strikeBrick(): void {
@@ -253,7 +273,8 @@ function strikeBrick(): void {
       vy=vy<0 ? -speed*.4 : speed*.4
       vx=(vx<0 ? -.916515 : .916515)*speed
     }
-    shatter(b)
+    shatter(b,charged)
+    charged=false
     return
   }
 }
@@ -279,7 +300,7 @@ function rebound(): void {
   vy=-speed*Mathf.cos(angle)
   bounce=.16
   hint()
-  burst(x,y+7,0x79faff,7)
+  burst(x,y+7,CYAN,7)
 }
 
 function moveBall(dt: f32): void {
@@ -292,23 +313,30 @@ function moveBall(dt: f32): void {
   trailY[trail%18]=y
   trail++
   const oldY=y
-  x+=vx*dt
-  y+=vy*dt
+  // Tall touch screens have much longer rallies. Shorten the flight while
+  // keeping every physics step smaller than the collision radius.
+  const flight=dt*clamp(1+(height-600)*.0007,1,1.68)
+  x+=vx*flight
+  y+=vy*flight
   if (x<R || x>W-R) {
     x=x<R ? R*2-x : 2*(W-R)-x
     vx=-vx
-    burst(x,y,0xaf9dff,4)
+    burst(x,y,CYAN,4)
   }
   if (y<R) {
     y=2*R-y
     vy=-vy
-    burst(x,y,0xacfaff,4)
+    // Shoot through a gap to energize the next hit, even on plain glass.
+    charged=true
+    burst(x,y,PINK,16)
+    hint()
   }
   const line=padY-9-R
   if (vy>0 && oldY<=line && y>=line && Mathf.abs(x-pad)<halfPad+R*.7) {
     y=2*line-y
     rebound()
   } else if (y>height+R) {
+    burst(x,height-10,PINK,15)
     lives--
     combo=0
     showLives()
@@ -325,7 +353,7 @@ function tick(dir: i32): void {
     const s=sparks[i]
     if (s.life<=0) continue
     s.life-=STEP
-    if (!s.ring) {
+    if (!s.ring && !reduced) {
       s.vy+=330*STEP
       s.x+=s.vx*STEP
       s.y+=s.vy*STEP
@@ -340,25 +368,18 @@ function tick(dir: i32): void {
 
 // Every draw uses the same quad, centered at (0,0). The matrix translates
 // from world coordinates (origin at the top left) into clip space.
-const pass=new RenderPass(0x100c2c)
+const pass=new RenderPass(0x020305)
 const vertices=new Float32Array(44), indices=new Uint32Array(6)
 const quad=new IndexedGeometry(vertices,indices)
 const m=new Float32Array(16)
-const sky=art.postcard(), paddle=art.paddle(), ball=art.orb()
+const horizon=art.horizon(), paddle=art.paddle(), ball=art.orb()
 const star=art.flare(true), glow=art.flare(), ring=art.flare(false,true)
 const glass: Texture[] = []
+const ready=art.banner("READY"), title=art.banner("PRISM BREAK"), drag=art.banner("DRAG TO STEER")
 const banners: Texture[] = [
-  art.banner("PAUSED",0x94f7ff), art.banner("STAGE CLEAR",0xffcf65),
-  art.banner("GAME OVER",0xff659d), art.banner("YOU WIN",0x54ffc8),
+  art.banner("PAUSED"), art.banner("STAGE CLEAR"),
+  art.banner("GAME OVER"), art.banner("YOU WIN"),
 ]
-let nextSlice=0
-function prepare(steps: i32): bool {
-  for (let i=0; i<steps && glass.length<8; i++) {
-    if (nextSlice<art.SLICES) art.landscape(nextSlice++)
-    else glass.push(art.brick(glass.length))
-  }
-  return glass.length==8
-}
 
 function draw(sprite: Texture | null, cx: f32, cy: f32, w: f32, h: f32,
               color: u32=0xffffff, opacity: f32=1, angle: f32=0): void {
@@ -372,28 +393,28 @@ function draw(sprite: Texture | null, cx: f32, cy: f32, w: f32, h: f32,
 }
 
 function scenery(): void {
-  // Anchor the landscape at the water's edge, keeping the sun circular.
-  // On a wide display, mirror the forest beyond the two side rails.
-  const w=clamp(height*18/11,W,1170)
-  const h=w*11/18, cx: f32=450+(w-W)*.15
-  draw(sky,cx,height-h*.5,w,h,skies[level%skies.length])
-  if (viewWidth>W+.01) {
-    draw(sky,-450,height-h*.5,-w,h,0x63567c)
-    draw(sky,1350,height-h*.5,-w,h,0x63567c)
-    draw(null,0,height*.5,2,height,0xcdbaff,.35)
-    draw(null,W,height*.5,2,height,0xcdbaff,.35)
+  const depth=clamp(height*.39,170,385)
+  const stroke=Mathf.max(2,ink*1.1)
+  draw(horizon,450,height-depth*.5,W,depth,0xebf5ff,.59)
+  // Leave the top and sides closed. The open rail at the bottom is a drain.
+  const rail: u32=0xc7cfd6
+  draw(null,450,3,W,stroke,rail,.71)
+  for (let side=0; side<=1; ++side) {
+    const u=f32(side)*W, dir: f32=side==0 ? 1 : -1
+    draw(null,u+dir*3,height*.5,stroke,height,rail,.7)
+    draw(null,u+dir*13,4,24,5)
+    draw(null,u+dir*4,14,5,24)
+    for (let j=1; j<=7; ++j) {
+      draw(null,u+dir*7,height*f32(j)*.125,j==4 ? 14 : 8,stroke,rail,.73)
+    }
+    draw(null,u+dir*5,padY,7,23)
   }
-  for (let i=0; i<25; ++i) {
-    const u=f32((i*181)%863)+23, v=(f32((i*43)%65)+5)*.01
-    const k=reduced ? f32(.3) : .5+.5*Mathf.sin(time*1.7+u)
-    draw(star,u,v*height,11*k,15*k,0xfff1ff,.2+.66*k)
-  }
-  if (reduced) return
-  for (let i=0; i<12; ++i) {
-    const px=cx-w*(.18+.061*Mathf.sin(f32(i)*17))
-    const py=height-h*(.20-f32(i)*.009)
-    const b=Mathf.sin(time*2.2+f32(i))
-    draw(glow,px+b*8,py,55,4,0xffd8b8,.45+b*.36)
+  for (let i=0; i<28; ++i) {
+    const u=f32((i*181)%863)+23, v=f32((i*43)%73+4)*.01
+    const sy=v*height
+    if (sy<rowGap*9 || (state==READY && Mathf.abs(u-450)<320)) continue
+    const k=reduced ? f32(.5) : .5+.5*Mathf.sin(time*1.4+u)
+    draw(star,u,sy,8*ink,10*ink,0xffffff,.16+.39*k)
   }
 }
 
@@ -401,71 +422,96 @@ function gems(): void {
   for (let i=0; i<bricks.length; i++) {
     const b=bricks[i]
     if (b.gone) continue
-    draw(glass[b.color],b.x,b.y,80,rowGap*1.39)
-    if (b.star) {
-      const pulse=reduced ? f32(0) : Mathf.sin(time*4+f32(i))
-      draw(glow,b.x,b.y,51,38,0x331035,.56)
-      draw(star,b.x,b.y,26,28,0x451855,.69)
-      draw(star,b.x,b.y,21+pulse,23+pulse)
+    draw(glass[b.star ? 7 : b.color],b.x,b.y,80,rowGap*1.39)
+    if (b.star || b.color==7) {
+      // A narrow beam lights the center of each star and pink beacon.
+      const color=b.star ? art.colors[b.color] : PINK
+      const pulse=reduced ? f32(0) : Mathf.sin(time*3.6+f32(i)*.65)
+      draw(glow,b.x,b.y,79,50,color,.69+pulse*.11)
+      draw(null,b.x,b.y,28,8,color)
+      if (b.star) draw(star,b.x,b.y,25+pulse,27+pulse)
+      else draw(null,b.x,b.y,7,7,0xffffff,1,.7854)
     }
-    if (b.fuse>0) draw(glow,b.x,b.y,105,83,0xffffff,.9)
-    else if (!reduced) {
-      const k=Mathf.max(0,1-Mathf.abs((time*2.3+f32(i)*4.81)%14-7))
-      if (k>0) draw(star,b.x-20,b.y-rowGap*.3,23*k,28*k)
+    if (b.fuse>0) {
+      draw(glow,b.x,b.y,104,80,art.colors[b.color],.92)
+      draw(star,b.x,b.y,57,31)
     }
   }
 }
 
 function player(): void {
   const dip=reduced || bounce<0 ? f32(0) : Mathf.sin(bounce*19.64)
-  // The glass is 156 units wide inside a 192-unit texture with a halo.
   const scale=halfPad/78
-  draw(glow,pad,padY+3,280*scale,83,0x4681ff,.51+dip*.4)
-  draw(paddle,pad,padY+dip*3,192*scale+dip*11,48-dip*8)
+  if (dip>0) draw(glow,pad,padY,280*scale,84,CYAN,dip*.85)
+  const thickness: f32=1+(ink-1)*.22
+  draw(paddle,pad,padY+dip*3+9*(thickness-1),192*scale+dip*8,48*thickness-dip*6)
   if (state==OVER || state==WON || state==CLEAR) return
+  const color=charged ? PINK : CYAN
   if (state==READY) {
-    for (let i=0; i<9; ++i) {
-      const d: f32=22+f32(i)*13
-      const u=x+d*Mathf.sin(serveAngle())
-      const size: f32=6-f32(i)*.39
-      draw(ball,u>W-R ? (W-R)*2-u : u,y-d*Mathf.cos(serveAngle()),size,size,
-        0xe6faff,.92-f32(i)*.086)
+    const angle=serveAngle()
+    const room=padY-9*rowGap
+    const compact=surfaceWidth()<=585 && room>415
+    const span=clamp(compact ? room*.62-160 : room*.52,74,320)
+    for (let i=0; i<10; ++i) {
+      const d: f32=23+f32(i)*span*.1
+      const u=x+d*Mathf.sin(angle)
+      const size: f32=(6-f32(i)*.24)*Mathf.min(ink,2)
+      draw(ball,u,y-d*Mathf.cos(angle),size,size,0xffffff,.92-f32(i)*.064)
+    }
+    if (compact) {
+      const cy: f32=9*rowGap+room*.32
+      draw(title,450,cy,600,56)
+      draw(drag,450,cy+78,356,28,0xc0c9d2)
+    } else {
+      const cy: f32=9*rowGap+room*.24
+      const factor=height>860 ? f32(1.3) : f32(.72)
+      draw(ready,450,cy,132*factor,28*factor,0xffffff,.87)
+      for (let side=-1; side<=1; side+=2)
+        draw(null,450+f32(side)*107*factor,cy,44*factor,Mathf.max(2,ink),0xffffff,.42)
     }
   } else if (!reduced) {
     for (let i=min(18,trail); i>0; --i) {
       const t=(trail-i)%18, k=(f32(19)-f32(i))/18
-      draw(ball,trailX[t],trailY[t],k*18,k*18,i>8 ? 0xee7cff : 0x66edff,k*.5)
+      draw(ball,trailX[t],trailY[t],k*18,k*18,i>10 ? (charged ? CYAN : PINK) : color,k*.72)
     }
   }
-  draw(glow,x,y,77,77,0x74f4ff,.95)
+  const halo: f32=charged ? 119 : 74+24*(ink-1)
+  draw(glow,x,y,halo,halo,color,1)
+  if (ink>1.25) draw(ball,x,y,23,23,color)
+  if (charged) draw(ring,x,y,33,33,color)
   draw(ball,x,y,19,19)
-  draw(star,x-4,y-4,12,12)
 }
 
 function paint(): void {
   scenery()
   gems()
-  player()
   for (let i=0; i<sparks.length; i++) {
     const s=sparks[i]
     if (s.life<=0) continue
     if (s.ring) {
-      const w: f32=114-s.life*340
-      draw(ring,s.x,s.y,w,w,s.color,s.life*2.8)
-    } else {
-      const w=s.life*14
-      if (i%4==0) draw(star,s.x,s.y,w*3,w*4,s.color,s.life*2)
-      else draw(null,s.x,s.y,w,w*1.64,s.color,s.life*3,s.life*11)
+      const w: f32=149-s.life*380
+      if (!reduced) draw(ring,s.x,s.y,w,w,s.color,s.life*2.45)
+      draw(glow,s.x,s.y,182,143,s.color,s.life*3.8)
+      draw(star,s.x,s.y,370*s.life,136*s.life,0xffffff,s.life*4)
+    } else if (!reduced) {
+      const w=Mathf.min(4,s.life*11)
+      if (i%4==0) {
+        draw(glow,s.x,s.y,w*12,w*12,s.color,s.life*1.6)
+        draw(star,s.x,s.y,w*6,w*8,s.color,s.life*3)
+      } else draw(null,s.x,s.y,w*4,w*.78,s.color,s.life*4,s.angle)
     }
   }
+  // The ball stays legible through the brightest part of an explosion.
+  player()
   if (state>=PAUSED) {
-    const title=banners[state-PAUSED], w=f32(title.width)
+    const banner=banners[state-PAUSED], w=f32(banner.width)*1.25
     const cy=height*.5
-    draw(null,450,cy,viewWidth,height,0x090621,state==CLEAR || state==WON ? .2 : .67)
-    draw(glow,450,cy,810,292,0x291859,.97)
-    draw(star,420-w*.5,cy,27,33,0xffde8f)
-    draw(star,480+w*.5,cy,27,33,0xffde8f)
-    draw(title,450,cy,w,39)
+    draw(null,450,cy,viewWidth,height,0x000000,state==CLEAR || state==WON ? .2 : .72)
+    const color=state==OVER ? PINK : state==PAUSED ? CYAN : GOLD
+    draw(glow,450,cy,640,146,color,.22)
+    draw(star,416-w*.5,cy,25,35,color)
+    draw(star,484+w*.5,cy,25,35,color)
+    draw(banner,450,cy,w,35)
   }
   pass.present()
 }
@@ -497,25 +543,19 @@ export function start(): void {
   indices[0]=0; indices[1]=2; indices[2]=1
   indices[3]=1; indices[4]=2; indices[5]=3
   m[10]=m[15]=1; m[14]=.5
-  if (!isDefined(SPARK_NATIVE)) prepare(art.SLICES+8)
+  for (let i=0; i<8; ++i) glass.push(art.brick(i))
   for (let i=0; i<180; ++i) sparks.push(new Spark())
   reset()
 }
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
   resize(aspect)
-  if (isDefined(SPARK_NATIVE) && !prepare(2)) {
-    const w: f32=300*f32(nextSlice+glass.length)/f32(art.SLICES+8)
-    draw(null,450,height*.5,300,6,0x37325b)
-    draw(null,300+w*.5,height*.5,w,6,0x77e4fa)
-    pass.present()
-    return
-  }
   reduced=prefersReducedMotion()
+  ink=surfaceWidth()>0 ? clamp(viewWidth/surfaceWidth(),1,2.8) : 1
   const key=keyDown(Key.Space), mouse=pointerX(), held=pressed!=0
-  const dir=i32(keyDown(Key.Right))-i32(keyDown(Key.Left))
+  const dir=i32(keyDown(Key.Right) || keyDown(Key.D))-i32(keyDown(Key.Left) || keyDown(Key.A))
   // Moving the mouse takes control back from the keyboard.
-  if (dir==0 && (held || (mouse!=lastMouse && Mathf.abs(pointerY())<=1 && Mathf.abs(mouse)<=1))) {
+  if ((state==PLAY || state==READY) && dir==0 && (held || (mouse!=lastMouse && Mathf.abs(pointerY())<=1 && Mathf.abs(mouse)<=1))) {
     target=clamp(W*.5+mouse*viewWidth*.5,halfPad,W-halfPad)
   }
   const click=held && !pointerHeld
@@ -532,5 +572,6 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
     tick(dir)
     accumulator-=STEP
   }
+  if (scoreChanged) { showScore(); hint() }
   paint()
 }

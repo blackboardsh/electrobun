@@ -1,331 +1,121 @@
-// A small procedural art studio. Each image is painted once, at startup.
-// All coordinates here are texture pixels. Transparent pixels use straight alpha.
+// Vector artwork in texture space. Thunder caches each finished drawing.
+// Paths are x,y pairs. A negative x lifts the pen between strokes.
 import { Texture } from "electrobun/thunder"
 
-// The desktop interpreter has an instruction cap per call. Sample fewer
-// pixels there, while keeping the same composition and lighting model.
-const native=isDefined(SPARK_NATIVE)
-
 function sat(t:f32):f32 { return Mathf.min(1,Mathf.max(0,t)) }
-function byte(t:f32):u8 { return u8(Mathf.min(255,Mathf.max(0,t))) }
-function mix(a:u32,b:u32,s:f32):u32 {
-  const t=u32(sat(s)*256),u:u32=256-t
-  return ((((a&0xff00ff)*u+(b&0xff00ff)*t)>>8)&0xff00ff) |
-    ((((a&0xff00)*u+(b&0xff00)*t)>>8)&0xff00)
-}
 
-let seed:u32=114
-function random():f32 {
-  seed=seed*1664525+1013904223
-  return f32(seed>>8)/16777216
-}
-
-// A repeating grid of random values with smooth interpolation between cells.
-const values=new Float32Array(256*256)
-for(let i=0;i<values.length;i++) unchecked(values[i]=random()-.5)
-
-function noise(x:f32,y:f32):f32 {
-  const col=i32(Mathf.floor(x)), row=i32(Mathf.floor(y))
-  const u=col&255,v=(row&255)<<8,s=(col+1)&255,t=((row+1)&255)<<8
-  let a=x-f32(col), b=y-f32(row)
-  a=a*a*(3-2*a); b=b*b*(3-2*b)
-  return unchecked((1-b)*(values[u+v]*(1-a)+values[s+v]*a)+b*(values[u+t]*(1-a)+values[s+t]*a))
-}
-
-function clouds(x:f32,y:f32):f32 {
-  const base=noise(x,y)+.52*noise(2*x+y,2*y-x)
-  return native?base:base+.26*noise(5*x,5*y)+.13*noise(10*x,10*y)
-}
-
-// Store one RGBA pixel at a time in little-endian order.
-function rgba(c:u32,alpha:u8=255):u32 {
-  return (u32(alpha)<<24)|((c&255)<<16)|(c&0xff00)|(c>>16)
-}
-class Canvas {
+class Plate {
   pixels:Uint32Array
-  constructor(public w:i32,public h:i32) { this.pixels=new Uint32Array(w*h) }
+  constructor(public w:i32, public h:i32) { this.pixels=new Uint32Array(w*h) }
   texture():Texture { return new Texture(this.w,this.h,Uint8Array.wrap(this.pixels.buffer)) }
 
-  pixel(x:i32,y:i32,c:u32,alpha:u8=255):void {
-    if(x<0||y<0||x>=this.w||y>=this.h)return
-    this.pixels[x+y*this.w]=rgba(c,alpha)
-  }
-
-  light(x:i32,y:i32,r:f32,g:f32,b:f32):void {
-    if(x<0||y<0||x>=this.w||y>=this.h)return
-    const i=x+y*this.w,p=this.pixels[i]
-    this.pixels[i]=u32(byte(f32(p&255)+r)) | (u32(byte(f32((p>>8)&255)+g))<<8) |
-      (u32(byte(f32((p>>16)&255)+b))<<16) | (p&0xff000000)
-  }
-
-  // Fill a closed polygon. Used for the ship's panels and wordmark.
-  shape(c:u32,points:i32[],sx:i32=0,sy:i32=0,mirror:bool=false):void {
-    let low=this.h,high=0
-    for(let i=1;i<points.length;i+=2) {
-      low=min(low,points[i]);high=max(high,points[i])
-    }
-    const intersections=new Int32Array(points.length),color=rgba(c)
-    for(let y=low;y<high;y++) {
-      let n=0, last=points.length-2
-      for(let i=0;i<points.length;i+=2) {
-        const top=points[last+1], bottom=points[i+1]
-        if((top>y)!=(bottom>y)) {
-          const x=points[last]+(points[i]-points[last])*(y-top)/(bottom-top)
-          let k=n++
-          while(k>0 && intersections[k-1]>x) {
-            intersections[k]=intersections[k-1]; k--
-          }
-          intersections[k]=x
-        }
-        last=i
-      }
-      for(let j=0;j<n;j+=2) {
-        const offset=(sy+(mirror?-y:y))*this.w+sx
-        this.pixels.fill(color,offset+intersections[j],offset+intersections[j+1])
+  // Follow the longer axis of a stroke, visiting only the pixels near it.
+  // Fade the edges and keep the brighter coverage at joins.
+  line(x:i32,y:i32,u:i32,v:i32,r:f32,light:f32=255):void {
+    const swap=abs(v-y)>abs(u-x)
+    if(swap) { const a=x,b=u;x=y;u=v;y=a;v=b }
+    if(x>u) { const a=x,b=y;x=u;y=v;u=a;v=b }
+    const dx=f32(u-x),dy=f32(v-y),step=dy/Mathf.max(1,dx)
+    const margin=i32((r+1)*1.42)+1,scale:f32=1/Mathf.max(1,dx*dx+dy*dy)
+    for(let i=x-margin;i<=u+margin;i++) {
+      const center=y+i32(step*f32(max(0,min(u,i)-x)))
+      for(let j=center-margin;j<=center+margin;j++) {
+        const a=swap?j:i,b=swap?i:j
+        if(a<0||b<0||a>=this.w||b>=this.h)continue
+        const s=f32(i-x),t=f32(j-y),k=sat((s*dx+t*dy)*scale)
+        const h=s-k*dx,l=t-k*dy
+        const alpha=u32(light*sat(.5+(r-Mathf.sqrt(h*h+l*l))*.55))
+        const at=a+b*this.w
+        // Both coordinates were clipped to the plate above.
+        if(alpha>(unchecked(this.pixels[at])>>24))unchecked(this.pixels[at]=(alpha<<24)|0xffffff)
       }
     }
   }
-}
-
-// Two crossing clouds of interstellar dust. Distort the sampling coordinates
-// to curl each band around pockets of dark gas.
-export function sky():Texture {
-  const a=new Canvas(native?336:1024,native?208:640)
-  // The nebula only needs a color sample every four pixels. Interpolate
-  // between them before scattering the much sharper stars.
-  const stride=a.w/4+1,cloud=new Uint32Array(stride*(a.h/4+1))
-  for(let y=0;y<=a.h;y+=4) for(let x=0;x<=a.w;x+=4) {
-    const u=f32(x)/f32(a.w),v=f32(y)/f32(a.h)
-    const warp=clouds(u*4+11,v*3-8)
-    const q=clouds(8*u+warp,6*v+warp*.6)
-    const detail=clouds(38*u+q*2,27*v+warp)
-    const bank=v+u*.88-1.24+warp*.24+q*.17
-    const edge=sat(1-Mathf.abs(bank)*3.3)
-    const dust=edge*edge*sat(.56+q*.8+detail*.48)
-    const wisp=sat(1-Mathf.abs(bank+detail*.034)*19)*dust
-    const blue=sat(1-Mathf.abs(v+u*.82-.49+warp*.37+q*.08)*2.7)*sat(.48+q+detail*.25)
-    let c=mix(0x050a1e,0x182357,.24+warp*.42+edge*.62+blue)
-    c=mix(c,0x34348d,dust*1.8)
-    c=mix(c,0x9d548b,dust*dust+wisp*.36)
-    c=mix(c,0xff927d,wisp*wisp*.72)
-    c=mix(c,0x116e9a,blue*blue*1.1)
-    cloud[y/4*stride+x/4]=c
-  }
-  for(let y=0;y<a.h;y++) for(let x=0;x<a.w;x++) {
-    const i=(y>>2)*stride+(x>>2), t=f32(x&3)*.25
-    const upper=mix(cloud[i],cloud[i+1],t),lower=mix(cloud[i+stride],cloud[i+stride+1],t)
-    a.pixel(x,y,mix(upper,lower,f32(y&3)*.25))
-    if(native) continue
-    const grain=random()*4-2
-    a.light(x,y,grain,grain,grain)
-  }
-  const stars=native?590:2100
-  for(let i=0;i<stars;i++) {
-    const x=i32(random()*f32(a.w)),y=i32(random()*f32(a.h))
-    const r=random(), power:f32=12+r*r*r*r*141
-    const warm=i%7==0
-    a.light(x,y,warm?power:power*.76,power*.92,warm?power*.7:power)
-    if(native||i%13!=0) continue
-    for(let j=-7;j<=7;j++)for(let k=-7;k<=7;k++) {
-      const d=f32(j*j+k*k)
-      const f=power*2/(f32(1)+d*3)
-      a.light(x+j,y+k,f*.7,f*.9,f*1.3)
+  path(p:i32[],radius:f32,light:f32=255):void {
+    for(let i=2;i<p.length;i+=2) {
+      if(p[i-2]>=0&&p[i]>=0)this.line(p[i-2],p[i-1],p[i],p[i+1],radius,light)
     }
   }
+}
+
+// Each silhouette has a few long faces, short chipped edges and an
+// occasional deep bite. The last point closes the silhouette.
+const edges:i32[][]=[
+  [8,75, 39,30, 89,14, 120,30, 137,27, 170,74, 150,99, 165,121, 127,160, 84,164, 60,141, 35,149, 14,115, 8,75],
+  [10,69, 28,37, 77,12, 130,20, 158,54, 136,75, 173,100, 154,135, 117,163, 58,159, 48,139, 19,124, 10,69],
+  [7,95, 30,54, 33,33, 85,13, 114,41, 148,30, 172,86, 155,129, 105,165, 71,148, 37,157, 17,126, 7,95],
+  [13,66, 62,16, 120,15, 127,39, 151,45, 170,87, 153,119, 140,148, 79,170, 29,141, 44,107, 13,96, 13,66],
+  [9,81, 48,21, 96,29, 122,17, 161,63, 154,96, 170,117, 124,166, 56,155, 20,132, 31,112, 9,81],
+  [17,55, 67,13, 126,19, 168,65, 143,90, 161,135, 126,148, 98,168, 39,142, 10,99, 17,55]
+]
+const facets:i32[][]=[
+  [8,75, 43,77, 78,43, 89,14, -1,0, 78,43, 124,62, 137,27, -1,0, 124,62, 150,99, 111,127, 127,160, -1,0, 111,127, 80,115, 60,141, -1,0, 80,115, 43,77, 35,149, -1,0, 103,77, 85,88, 93,99],
+  [28,37, 59,57, 103,42, 130,20, -1,0, 103,42, 136,75, 108,125, 117,163, -1,0, 108,125, 65,112, 48,139, -1,0, 65,112, 39,89, 10,69, -1,0, 39,89, 59,57, -1,0, 154,135, 121,129],
+  [30,54, 69,67, 85,13, -1,0, 69,67, 114,41, 137,88, 172,86, -1,0, 137,88, 107,124, 105,165, -1,0, 107,124, 58,112, 37,157, -1,0, 58,112, 69,67, -1,0, 58,112, 7,95, -1,0, 92,89, 102,91, 110,82],
+  [62,16, 69,58, 127,39, 143,89, 153,119, -1,0, 69,58, 44,107, 94,131, 79,170, -1,0, 94,131, 143,89, -1,0, 13,66, 69,58],
+  [9,81, 56,70, 48,21, -1,0, 56,70, 96,29, 121,80, 161,63, -1,0, 121,80, 94,124, 124,166, -1,0, 94,124, 31,112, -1,0, 56,70, 63,94],
+  [17,55, 58,64, 67,13, -1,0, 58,64, 109,37, 126,19, -1,0, 109,37, 143,90, 97,130, 98,168, -1,0, 97,130, 51,111, 39,142, -1,0, 51,111, 58,64]
+]
+
+export function rock(index:i32,chip:bool):Texture {
+  const a=new Plate(180,180)
+  a.path(facets[index],chip?2.8:1.45,chip?157:167)
+  a.path(edges[index],chip?4.35:2.05)
   return a.texture()
 }
 
-// A blue world seen grazing the limb. Foreshorten the clouds at the horizon
-// by projecting the pixel onto a sphere, then add the glow of its atmosphere.
-export function horizon():Texture {
-  const a=new Canvas(native?204:680,native?156:520)
-  const scale=f32(680)/f32(a.w)
-  for(let y=0;y<a.h;y++)for(let x=0;x<a.w;x++) {
-    const u=(f32(x)*scale-108)/448, v=(f32(y)*scale-593)/448
-    const d=Mathf.sqrt(u*u+v*v), r:f32=1-d
-    const sun=sat(1-3.3*Mathf.abs(u-.60))
-    if(r<0) {
-      const t=sat(1+r*4.1), glow=t*t*t*t
-      const c=mix(0x349eff,0xffb399,sun*sun)
-      a.pixel(x,y,c,byte(glow*142+glow*glow*glow*115))
-      continue
-    }
-    const z=Mathf.sqrt(1-d*d)
-    const s=u*6-z*3,t=v*8+z*6
-    const q=clouds(s,t)
-    const swirl=clouds(s*2+q*3,t*2-q)
-    const vapor=clouds(s*8+swirl*4,t*10+q+swirl*2)+noise(s*142,t*169)*.22
-    const cover=sat(.07+swirl+vapor*.9+q*.25)
-    const day=sat(.83-z+u*.29)
-    let c=mix(0x061029,0x10559b,day)
-    c=mix(c,0x49bbdd,sat(.24+q*2+vapor*.22)*day*.72)
-    c=mix(c,0xd5f6ff,cover*day*.92)
-    c=mix(c,0x100f33,sat(.68-day))
-    const rim=sat(1-r*7)
-    c=mix(c,0x27beff,rim*rim*.9)
-    c=mix(c,0xff9276,sun*sun*rim)
-    c=mix(c,0xe4ffff,sat(1-r*44))
-    a.pixel(x,y,c)
-  }
-  return a.texture()
-}
-
-// A distant ringed moon. Paint the far half of the rings behind the planet
-// and the near half in front.
-export function moon():Texture {
-  const a=new Canvas(native?228:456,native?109:218)
-  const scale=f32(456)/f32(a.w)
-  for(let y=0;y<a.h;y++)for(let x=0;x<a.w;x++) {
-    const u=(f32(x)*scale-228)/94,v=(f32(y)*scale-109)/94
-    const d=Mathf.sqrt(u*u+v*v)
-    const ring=Mathf.sqrt(u*u+v*v*32)
-    let surface:u32=0
-    if(d<=1) {
-      const z=Mathf.sqrt(1-d*d)
-      const band=v+z*.31
-      const q=noise(u*2,band*27)+.45*noise(u*5,band*93)
-      const day=sat(-.78*u+.57*v-z*.43+.07)
-      let c=mix(0x101633,0x8575c7,(.13+day)*(.95+q*.49))
-      c=mix(c,0xffacac,day*day)
-      c=mix(c,0xffd6b8,sat(1-z*3)*day)
-      surface=c
-      a.pixel(x,y,c)
-    }
-    if((d>1||v>0)&&ring>1.23&&ring<2.36) {
-      const grain=noise(ring*100,31)
-      const stripe:f32=ring<1.38?.14:ring<1.86?.5:ring<1.92?.05:ring<2.1?.27:.07
-      const alpha=byte((stripe+grain*.25)*(u>0?f32(130):f32(237)))
-      if(d<=1)a.pixel(x,y,mix(surface,0xe6bad9,f32(alpha)/255))
-      else a.pixel(x,y,0xe6bad9,alpha)
-    }
-  }
-  return a.texture()
-}
-
-// Weathered ore. Build a heightfield, then light its slopes. The distance
-// between the two nearest mineral grains makes a network of hot fissures.
-export function rock(index:i32):Texture {
-  const size=native?88:160
-  const scale=f32(160)/f32(size)
-  const a=new Canvas(size,size)
-  const height=new Float32Array(size*size)
-  const cracks=new Float32Array(size*size)
-  const salt=f32(index)*13.67
-  for(let y=1;y<size-1;y++)for(let x=1;x<size-1;x++) {
-    const u=(f32(x)*scale-80)/68,v=(f32(y)*scale-80)/68
-    const p=u*3.2+salt,q=v*3.2-salt
-    const grain=clouds(p,q)
-    const d=Mathf.sqrt(u*u+v*v)+grain*.28+.11*noise(p*2,q*2)+Mathf.abs(v)*.14
-    if(d>=1)continue
-    const s=p+.09*clouds(p*3,q*3),t=q+.09*clouds(p*3+11,q*3)
-    let near:f32=4,next:f32=4
-    for(let j=-1;j<=1;j++)for(let k=-1;k<=1;k++) {
-      const cx=i32(Mathf.floor(s))+k,cy=i32(Mathf.floor(t))+j
-      const row=(cy&255)*256
-      const dx=f32(cx)+.5+values[row+(cx&255)]-s
-      const dy=f32(cy)+.5+values[row+((cx+60)&255)]-t
-      const cell=dx*dx+dy*dy
-      if(cell<near) { next=near; near=cell }
-      else if(cell<next)next=cell
-    }
-    const i=x+y*size
-    const edge=Mathf.sqrt(next)-Mathf.sqrt(near)
-    const grit=noise(s*5,t*5)*.048+noise(s*12,t*12)*.016
-    height[i]=Mathf.sqrt(1-d*d)*.63+grain*.21+grit+.09*sat(edge*3)
-    const heat=clouds(p*.64+23,q*.64)-grit*3
-    cracks[i]=sat((.15+heat*.42-edge)*6)*sat(heat*3.5+.20)
-  }
-  for(let y=1;y<size-1;y++)for(let x=1;x<size-1;x++) {
-    const i=x+y*size,h=height[i]
-    if(h<=0)continue
-    const dx=(height[i-1]-height[i+1])*20/scale
-    const dy=(height[i-size]-height[i+size])*20/scale
-    const n:f32=1/Mathf.sqrt(1+dx*dx+dy*dy)
-    const light=sat((.29-dx*.64-dy*.71)*n+.2-f32(x+y)*scale/820)
-    const bounce=sat((.72*dx+.68*dy)*n-.18)
-    const rim=sat(1-h*3.8)
-    let c=mix(0x100f23,0x555674,light)
-    c=mix(c,0xc5cbdd,light*light*light)
-    c=mix(c,0x986370,bounce*(.46+rim))
-    c=mix(c,0x9eefff,rim*light)
-    const fire=cracks[i]
-    c=mix(c,0xff581c,sat(fire*2))
-    c=mix(c,0xffda84,sat(fire*2-1))
-    a.pixel(x,y,c)
-    if(fire>.1) a.light(x,y,fire*150,fire*19,0)
-  }
-  return a.texture()
-}
-
-// The skiff faces right. Mirror the swept wings and armor plates across
-// the centerline before fitting the orange cowl and turquoise canopy.
+// The skiff faces right. A swept delta wing frames its canopy and twin fins.
 export function skiff():Texture {
-  const a=new Canvas(240,200)
-  for(let i=0;i<2;i++) {
-    const flip=i==1
-    a.shape(0x092041,[16,0, 12,30, 39,31, 19,78, 23,98, 71,85, 136,36, 230,8, 237,0],0,100,flip)
-    a.shape(0x5c77ac,[25,82, 92,24, 158,24, 76,81, 20,95],0,100,flip)
-    a.shape(0xe5f5ff,[20,83, 59,26, 150,27, 70,74, 20,92],0,100,flip)
-    a.shape(0xff5228,[19,82, 44,47, 66,56, 46,82, 19,93],0,100,flip)
-    a.shape(0xff9651,[19,82, 45,47, 50,50, 21,90],0,100,flip)
-    a.shape(0x526386,[53,66, 80,32, 103,34],0,100,flip)
-    a.shape(0x172b4b,[27,8, 51,48, 122,40, 181,18, 195,1],0,100,flip)
-    a.shape(0x5990b6,[31,35, 54,46, 113,36, 113,26],0,100,flip)
-    a.shape(0xeffcff,[25,25, 43,42, 138,29, 178,12],0,100,flip)
-    a.shape(0xff5437,[33,21, 47,40, 84,35, 67,20],0,100,flip)
-    a.shape(0x141d37,[19,0, 16,24, 114,27, 230,7, 235,0],0,100,flip)
-    a.shape(0x8fb6d9,[41,0, 52,21, 124,24, 219,8, 235,0],0,100,flip)
-    a.shape(0xf8ffff,[58,0, 88,22, 151,20, 235,0],0,100,flip)
-    a.shape(0xff7037,[84,0, 100,21, 160,18, 233,1],0,100,flip)
-    a.shape(0x053454,[84,0, 115,14, 142,12, 166,0],0,100,flip)
-    a.shape(0x19ceef,[106,0, 122,10, 143,8, 157,0],0,100,flip)
-    a.shape(0x52faff,[13,3, 13,18, 26,19, 34,3],0,100,flip)
-    a.shape(0xffffff,[13,4, 13,15, 22,15, 22,4],0,100,flip)
-  }
-  a.shape(0xd7ffff,[117,96, 126,91, 146,94, 139,98])
-  a.shape(0xffffff,[172,100, 220,95, 237,100])
+  const a=new Plate(240,200)
+  a.path([12,15, 229,100, 12,185, 46,124, 46,76, 12,15],4.4)
+  a.path([12,15, 92,82, 184,100, 92,118, 12,185, -1,0, 46,76, 92,82, 75,100, 92,118, 46,124],3.1,240)
+  a.path([107,100, 121,96, 143,100, 121,104, 107,100, -1,0, 29,86, 29,114],3.5)
   return a.texture()
 }
 
-// The same falloff serves as a round glow, a stretched engine jet or a spark.
+export function life():Texture {
+  const a=new Plate(52,52)
+  a.path([26,4, 47,47, 26,37, 5,47, 26,4],2.9)
+  return a.texture()
+}
+
+// An inline, forward-leaning marquee. Offset the secondary stroke to
+// suggest depth without filling the counters or the space between letters.
+export function title():Texture {
+  const a=new Plate(924,128)
+  const mark:i32[][]=[
+    [0,0, 78,0, 100,22, 100,78, 78,100, 0,100, 0,0, -1,0, 28,24, 62,24, 72,34, 72,66, 62,76, 28,76, 28,24],
+    [114,0, 196,0, 214,18, 214,52, 196,70, 220,100, 185,100, 162,71, 142,71, 142,100, 114,100, 114,0, -1,0, 142,24, 180,24, 186,30, 186,42, 180,48, 142,48, 142,24],
+    [232,0, 260,0, 260,100, 232,100, 232,0],
+    [274,0, 358,0, 358,24, 302,24, 302,43, 350,43, 350,66, 302,66, 302,100, 274,100, 274,0],
+    [371,0, 467,0, 467,24, 433,24, 433,100, 405,100, 405,24, 371,24, 371,0],
+    [517,0, 597,0, 614,17, 614,40, 604,50, 616,62, 616,83, 599,100, 517,100, 517,0, -1,0, 545,22, 582,22, 587,27, 587,35, 582,40, 545,40, 545,22, -1,0, 545,60, 583,60, 588,65, 588,73, 583,78, 545,78, 545,60],
+    [630,0, 716,0, 716,24, 658,24, 658,39, 707,39, 707,61, 658,61, 658,76, 716,76, 716,100, 630,100, 630,0],
+    [730,0, 758,0, 758,76, 812,76, 812,100, 730,100, 730,0],
+    [784,0, 880,0, 880,24, 846,24, 846,100, 818,100, 818,24, 784,24, 784,0]
+  ]
+  for(let i=0;i<mark.length;i++) {
+    const p=mark[i]
+    for(let j=0;j<p.length;j+=2) {
+      if(p[j]>=0)p[j]+=36-p[j+1]/4
+      p[j+1]+=10
+    }
+    a.path(p,2.75)
+    for(let j=1;j<p.length;j+=2)p[j]+=7
+    a.path(p,1.55,92)
+  }
+  return a.texture()
+}
+
+// Tinted by the caller. Stretched flares make the engine plume and
+// the white-hot cores of bursts. A ring marks the shock front.
 export function flare(ring:bool=false):Texture {
-  const a=new Canvas(128,128)
+  const a=new Plate(128,128)
   for(let y=0;y<128;y++)for(let x=0;x<128;x++) {
     const dx=f32(x)-63.5,dy=f32(y)-63.5
     const d=Mathf.sqrt(dx*dx+dy*dy)/64
-    const t=ring?sat(1-Mathf.abs(d-.86)*8):sat(1-d)
-    a.pixel(x,y,0xffffff,byte(255*t*t*t))
-  }
-  return a.texture()
-}
-
-// Cut the letters from one plate, then shear and shade the whole mark.
-export function title():Texture {
-  const plate=new Canvas(860,100), a=new Canvas(900,120)
-  const ink:u32=0xffffff
-  plate.shape(ink,[0,0, 78,0, 101,22, 101,77, 78,100, 0,100])
-  plate.shape(0,[29,24, 63,24, 72,33, 72,67, 63,76, 29,76])
-  plate.shape(ink,[111,0, 194,0, 211,17, 211,53, 195,69, 219,100, 183,100, 162,71, 140,71, 140,100, 111,100])
-  plate.shape(0,[140,24, 177,24, 182,29, 182,43, 177,48, 140,48])
-  plate.shape(ink,[225,0, 255,0, 255,100, 225,100])
-  plate.shape(ink,[266,0, 353,0, 353,25, 295,25, 295,43, 342,43, 342,67, 295,67, 295,100, 266,100])
-  const tee:i32[]=[0,0, 96,0, 96,25, 63,25, 63,100, 33,100, 33,25, 0,25]
-  plate.shape(ink,tee,360)
-  plate.shape(ink,[487,0, 569,0, 585,16, 585,40, 574,50, 587,60, 587,83, 570,100, 487,100])
-  plate.shape(0,[515,23, 554,23, 558,27, 558,37, 554,41, 515,41])
-  plate.shape(0,[515,59, 554,59, 558,63, 558,73, 554,77, 515,77])
-  plate.shape(ink,[598,0, 685,0, 685,24, 627,24, 627,39, 677,39, 677,61, 627,61, 627,76, 685,76, 685,100, 598,100])
-  plate.shape(ink,[696,0, 725,0, 725,75, 780,75, 780,100, 696,100])
-  plate.shape(ink,tee,760)
-  for(let y=0;y<100;y++) {
-    const t=f32(y)/100
-    const ice=rgba(mix(0xffffff,0xa2dcff,t*t)),fire=rgba(mix(0xffdb70,0xff4826,t))
-    for(let x=0;x<860;x++) {
-      if(!(plate.pixels[x+860*y]&255))continue
-      const px=x+31-y/4
-      a.pixels[px-2+(y+14)*a.w]=x<480?rgba(0x254288):rgba(0xa01f36)
-      a.pixels[px+(y+6)*a.w]=x<480?ice:fire
-    }
+    const t=ring?sat(1-Mathf.abs(d-.86)*13):sat(1-d)
+    a.pixels[x+y*128]=(u32(t*t*255)<<24)|0xffffff
   }
   return a.texture()
 }
@@ -370,30 +160,22 @@ const strokes:i32[][]=[
 ]
 
 export function label(s:string):Texture {
-  const a=new Canvas(s.length*32,36)
+  const a=new Plate(s.length*32,36)
   for(let i=0;i<s.length;i++) {
     const id=alphabet.indexOf(s.charAt(i))
-    if(id<0) continue
+    if(id<0)continue
     const p=strokes[id]
     for(let j=2;j<p.length;j+=2) {
-      if(p[j-2]<0||p[j]<0) continue
-      const x=2*p[j-2]+6+i*32,y=2*p[j-1]+4
-      const dx=2*(p[j]-p[j-2]),dy=2*(p[j+1]-p[j-1])
-      const steps=max(abs(dx),abs(dy))
-      for(let k=0;k<=steps;k++) {
-        const cx=x+dx*k/steps,cy=y+dy*k/steps
-        for(let v=-2;v<=2;v++) {
-          const center=cx+(cy+v)*a.w
-          a.pixels.fill(0xffffffff,center-2,center+3)
-        }
-      }
+      if(p[j-2]<0||p[j]<0)continue
+      const x=i*32+6
+      a.line(x+2*p[j-2],4+2*p[j-1],x+2*p[j],4+2*p[j+1],2.4)
     }
   }
   return a.texture()
 }
 
 export function block():Texture {
-  const a=new Canvas(1,1)
-  a.pixel(0,0,0xffffff)
+  const a=new Plate(1,1)
+  a.pixels[0]=0xffffffff
   return a.texture()
 }
