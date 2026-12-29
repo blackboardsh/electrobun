@@ -1,6 +1,7 @@
 // Run against a same-host devkit with Node 24. Linux needs a display (xvfb-run -a).
 // node package/scripts/test-bun-aot.mjs package/dist [--hutch PATH] [--timeout-ms N]
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -12,7 +13,9 @@ import { nativeSdkEnvironment, runNativeSdkCommand } from './test-native-sdk-arc
 import { verifyArchitectureDevkit } from './verify-architecture-devkit.mjs'
 import { parseHutchPragma, resolvePinnedHutchExecutable } from './verify-release-toolchain.mjs'
 
-const bundle = mac ? 'BunProbe-dev.app' : 'BunProbe-dev'
+// Exercise the expanded distribution and its ad hoc signatures on Mac.
+const channel = mac ? 'canary' : 'dev'
+const bundle = mac ? 'BunProbe-canary.app' : 'BunProbe-dev'
 const contents = mac ? join(bundle, 'Contents') : bundle
 const args = ['--version', '', 'two words', '雪', 'a"b', 'C:\\back slash\\', '--', '--automation']
 
@@ -24,7 +27,7 @@ function project(dir, version, token) {
     build: {
       bun: { entrypoint: 'worker.ts', aot: true },
       copy: { 'input.txt': 'staged.txt' },
-      mac: { bundleMode: 'expanded', createDmg: false, codesign: true, notarize: false },
+      mac: { icons: null, bundleMode: 'expanded', createDmg: false, codesign: true, notarize: false },
     },
     scripts: { postBuild: 'post.mjs' },
   }
@@ -87,14 +90,19 @@ try {
   const env = nativeSdkEnvironment(process.env, root)
   env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
   env.HUTCH_BINARY = hutch
-  await run(hutch, ['electrobun', 'build', '--env=dev'], dir, env, timeout ?? 300_000)
+  if (mac) env.ELECTROBUN_DEVELOPER_ID = '-'
+  await run(hutch, ['electrobun', 'build', '--env=' + channel], dir, env, timeout ?? 300_000)
 
   // Launch only the relocated bundle. The SDK projection, hooks and original assets are gone.
   const { os, arch } = manifest.target
-  renameSync(join(dir, 'build', 'dev-' + os + '-' + arch, bundle), join(temp, bundle))
+  renameSync(join(dir, 'build', channel + '-' + os + '-' + arch, bundle), join(temp, bundle))
   await cleanup(dir)
   const resources = join(temp, contents, 'Resources')
   const bin = join(temp, contents, mac ? 'MacOS' : 'bin')
+  if (mac) {
+    execFileSync('codesign', ['--verify', '--strict', '--deep', join(temp, bundle)])
+    execFileSync('codesign', ['--verify', '--strict', join(bin, 'bun')])
+  }
   const metadata = json(join(resources, 'build.json'))
   const bun = manifest.toolchains.bun.defaultVersion
   assert.equal(metadata.bunAotVersion, 1)
@@ -102,7 +110,9 @@ try {
   assert.equal(metadata.electrobunVersion, version)
   assert.equal(metadata.runtimeVersions.bun, bun)
   for (const file of ['main.js', 'app/bun/index.js']) assert.ok(!existsSync(join(resources, file)), 'Unexpected ' + file)
-  await run(join(bin, 'launcher' + exe), args, temp, { ...process.env, PROBE_REPORT: report },
+  const launchEnv = { ...process.env, PROBE_REPORT: report, ELECTROBUN_CONSOLE: '1' }
+  if (mac) launchEnv.HOME = temp
+  await run(join(bin, 'launcher' + exe), args, temp, launchEnv,
     timeout ?? 30_000)
   const { executable, ...result } = json(report)
   assert.equal(realpathSync(executable), realpathSync(join(bin, 'bun' + exe)))
