@@ -1,0 +1,53 @@
+---
+title: "From React Native to Spark"
+description: "Find GPU UI controls for familiar React Native components and see which behaviors your app or host supplies."
+---
+
+Use this guide to translate a screen built with [React Native components](https://reactnative.dev/docs/components-and-apis)
+into [Spark](/electrobun/guides/hello-world-spark/). Write markup in `view.html`,
+styles in CSS and actions in AssemblyScript. GPU UI draws the controls.
+The `eb-*` classes come from the [component stylesheet](/electrobun/apis/ui/components/#component-stylesheet).
+Try them in [Component Studio](/electrobun/apis/ui/components/#try-component-studio).
+
+## Controls
+
+| React Native | Spark and GPU UI |
+| --- | --- |
+| `View`, `Text` | Use `<div>` for containers and `<p>` or `<span>` for text. For a vertical [flex layout](/electrobun/apis/ui/html-css/#layout), set `display: flex` and `flex-direction: column`. |
+| `Button`, [Pressable](https://reactnative.dev/docs/pressable) | Use `<button onclick={save}>` with `:active` for pressed feedback. Enter and Space activate a focused button. |
+| [Switch](https://reactnative.dev/docs/switch) | Wrap a checkbox and an empty `<span>` in `<label class="eb-switch">`. Use `bind:checked` for state. See [form controls](/electrobun/apis/ui/components/#form-controls). |
+| [TextInput](https://reactnative.dev/docs/textinput) | Use `<input>` or a multiline `<textarea>`. Bind `value` with `bind:value` or handle `oninput`. Use `type="password"` for secure entry. |
+| [Image](https://reactnative.dev/docs/image) | Give `<img>` a data URL or a file path the host can read. Your app fetches remote images. Use [`object-fit`](/electrobun/apis/ui/html-css/#visuals) for cropping. |
+| [ActivityIndicator](https://reactnative.dev/docs/activityindicator) | Show an [`eb-spinner`](/electrobun/apis/ui/components/#feedback) while busy. Include a text label so progress is clear with motion disabled. |
+| [Modal](https://reactnative.dev/docs/modal) | A [`data-eb-modal` overlay](/electrobun/apis/ui/components/#modal-dialogs-in-spark) confines keyboard focus and restores it on close. Handle `oncancel` to dismiss. The overlay stays inside the GPU UI window. |
+
+## Lists and gestures
+
+| React Native | Spark and GPU UI |
+| --- | --- |
+| [ScrollView](https://reactnative.dev/docs/scrollview) | Give a container a bounded height and `overflow-y: auto`. All children remain mounted. |
+| [FlatList](https://reactnative.dev/docs/flatlist) | Use [`<virtual-list>`](/electrobun/apis/ui/components/#virtual-lists-and-file-trees) for fixed-height labels. For [custom rows](/electrobun/apis/ui/components/#custom-rows-in-a-spark-component), the Spark component SDK provides `State.virtualList()` and `range.render()`. Load more data on `range.endReached()`. |
+| [SectionList](https://reactnative.dev/docs/sectionlist) | Flatten headers and items into rows with stable keys. Render headers yourself. [Sticky positioning](/electrobun/apis/ui/html-css/#layout) currently behaves like relative positioning. |
+| [RefreshControl](https://reactnative.dev/docs/refreshcontrol) | [Pull to refresh](/electrobun/apis/ui/components/#pull-to-refresh) uses `data-eb-refresh`, `onrefresh` and `aria-busy` on iOS and touch browsers running GPU UI. Provide a Refresh button for other input methods. |
+| [PanResponder](https://reactnative.dev/docs/panresponder) | Track [pointer events](/electrobun/apis/ui/events/#listening) for custom drags. Handle cancellation. The iOS host follows one touch at a time. |
+
+There is no built-in `hitSlop` or `onLongPress`. Increase the button's padding
+to enlarge the tap target. Give secondary actions a visible menu button.
+
+## Keyboard and accessibility
+
+The [native iOS host](https://github.com/blackboardsh/electrobun/blob/main/package/src/mobile/gpu/README.md)
+is experimental. Test keyboard and screen reader behavior on your target device.
+
+| React Native | Spark and GPU UI |
+| --- | --- |
+| [KeyboardAvoidingView](https://reactnative.dev/docs/keyboardavoidingview) | On iOS, the whole surface fits between the safe area and the keyboard. Allow the content to shrink or scroll. |
+| `inputMode`, `returnKeyType` | On iOS, set `inputmode` and `enterkeyhint`. Your Enter handler moves focus or submits the form. |
+| [Accessibility labels and state](https://reactnative.dev/docs/accessibility) | Use semantic controls, `<label>`, `aria-label` and [ARIA states](/electrobun/apis/ui/events/#accessibility) such as `aria-expanded`. The iOS host exposes controls to VoiceOver. Linux lacks a native accessibility bridge. |
+| [allowFontScaling](https://reactnative.dev/docs/text#allowfontscaling), [Reduce Motion](https://reactnative.dev/docs/accessibilityinfo) | Opt into [Dynamic Type](/electrobun/apis/ui/html-css/#following-the-system-text-size) on iOS with `env(preferred-text-scale, 1)`. Wrap decorative animations in a [motion preference query](/electrobun/apis/ui/html-css/#motion). |
+
+For international keyboards, UIKit can edit the current candidate before
+committing it. Password and `data-private` controls accept committed text only.
+Native selection handles and corrections that need surrounding text are
+unavailable. See [desktop input methods](/electrobun/apis/ui/events/#text-editing)
+for macOS, Windows and Linux.
