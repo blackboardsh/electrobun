@@ -38,6 +38,12 @@ The `UITextInput` document exposes only the current candidate. It never mirrors 
 
 For a terminal, use `<textarea readonly data-gpu-terminal="true"></textarea>` and handle `App.key(name, value, flags)`. The host keeps tentative text out of the viewport and the PTY. A commit arrives once with an empty key name and a UTF-8 value. The app remains responsible for safe paste handling and forwarding committed text to the PTY.
 
+## Pull to refresh
+
+Attach `.pullToRefresh("reload", state.flag("loading"))` to a Spark viewport with `overflow-y:auto`. Start the request on the `reload` action and set `loading` until it completes or fails. For a synchronous action the second argument defaults to false. Include a Refresh button that invokes the same action for VoiceOver, keyboard and pointer users.
+
+Only a direct downward pull starting at the top of the nearest scroll container can trigger the action. A captured drag, a swipe that reaches the top later, momentum, or a cancelled contact never requests a refresh. The progress indicator stays inside the list and does not change its scroll offset.
+
 ## Accessibility
 
 Use native HTML control types, label fields and provide an `aria-label` for icon buttons. The UIKit surface exposes visible controls and text as accessibility elements on demand. Names, descriptions, toggle states and slider values come from GPU UI's shared semantic tree. VoiceOver can activate a button, focus an input, adjust a range or scroll the list containing an element. The surface retains element identity across layout changes and redraws. Passwords and `data-private` input values stay out of the semantic snapshot. Keep secrets out of labels and descriptions as well.

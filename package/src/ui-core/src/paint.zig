@@ -15,6 +15,7 @@ const range_mod = @import("range.zig");
 const minimap = @import("minimap.zig");
 const editor_gutter = @import("editor_gutter.zig");
 const scrollbar = @import("scrollbar.zig");
+const refresh = @import("refresh.zig");
 const Palette = @import("code_syntax.zig").Palette;
 const diagnostic_colors = [_]u32{ 0xf14c4c, 0xe5ab20, 0x3794ff, 0x8996a7 };
 
@@ -495,6 +496,7 @@ const Deferred = struct {
 
 pub const Painter = struct {
     doc: *Document,
+    pull: refresh.Gesture = .{},
     L: *layout.Layout,
     dl: *DisplayList,
     hooks: Hooks = .{},
@@ -854,7 +856,14 @@ pub const Painter = struct {
         const sx: f32 = if (clip) p.doc.node(it.node).scroll_x else 0;
         const sy: f32 = if (clip) p.doc.node(it.node).scroll_y else 0;
         const cx = x - sx;
-        const cy = y - sy;
+        // Reveal a small progress indicator inside the scroller's clip.
+        // Its offset affects both painted rows and hit positions, never
+        // layout, scroll events, the virtual row window or pagination.
+        const reveal = if (visible and clip and sy == 0 and it.pseudo == .none and doc.node(it.node).hasAttr(doc.atoms.@"data-eb-refresh"))
+            try p.paintRefresh(it.node, st, bb.inset(box.border))
+        else
+            0;
+        const cy = y - sy + reveal;
 
         // With a sole inline run, layout already put all children in its
         // fragments (including atomic boxes). An out-of-flow child creates
@@ -1004,6 +1013,29 @@ pub const Painter = struct {
             const hit: Rect = .{ .x = x - size, .y = y - size, .w = size, .h = size };
             try p.dl.hits.append(p.a(), .{ .node = id, .resize = true, .rect = hit, .radii = .{}, .clip = p.currentClip(), .inv = p.currentInverse() });
         }
+    }
+
+    fn paintRefresh(p: *Painter, id: NodeId, st: *const Style, pad: Rect) !f32 {
+        const busy = refresh.busy(p.doc, id);
+        const progress = if (busy) 1 else if (p.pull.id == id) p.pull.distance / refresh.threshold else 0;
+        if (progress == 0 or pad.h <= 0 or pad.w <= 0) return 0;
+        const height = @min(36, pad.h * 0.5) * progress;
+        const span = @min(pad.w * 0.75, 48);
+        const cx = pad.x + pad.w * 0.5;
+        const cy = pad.y + height * 0.5;
+        if (busy) {
+            // A static ellipsis needs neither a display link nor a motion
+            // preference override while waiting for the network.
+            for (0..3) |i| {
+                const x = cx + (@as(f32, @floatFromInt(i)) - 1) * @min(8, span / 3);
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = x - 2, .y = cy - 2, .w = 4, .h = 4 }, .radii = Corners.all(2), .color = st.color } });
+            }
+        } else {
+            const w = span * progress;
+            const h: f32 = if (progress == 1) 5 else @min(height, 3);
+            try p.dl.push(.{ .rect = .{ .rect = .{ .x = cx - w * 0.5, .y = cy - h * 0.5, .w = w, .h = h }, .radii = Corners.all(h / 2), .color = st.color.withAlpha(if (progress == 1) 1 else 0.55) } });
+        }
+        return height;
     }
 
     fn paintScrollbars(p: *Painter, it: Item, st: *const Style, box: *Box, bb: Rect, grip: f32) !void {

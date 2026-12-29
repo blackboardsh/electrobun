@@ -62,6 +62,13 @@ bool ebgpu_scroll(EBGPUHost *h, double x, double y, double dx, double dy) {
     ebgpu_pointer(h, EBGPU_SCROLL, x, y, dx, dy);
     return scrollable;
 }
+static bool acceptsPull;
+static std::vector<int> pulls;
+bool ebgpu_pull(EBGPUHost *, int32_t kind, double, double) {
+    if (!acceptsPull) return false;
+    pulls.push_back(kind);
+    return kind == EBGPU_DOWN || kind == EBGPU_MOVE;
+}
 bool ebgpu_continue_scroll(EBGPUHost *h, double x, double y, double dx, double dy) {
     ++continuations;
     if (!scrollable) return false;
@@ -289,10 +296,34 @@ static void testMomentum(EBGPUViewController *controller, EBGPUSurface *view) {
     };
     // Captured control drags and terminal/custom wheel handlers cannot coast.
     drag = true;
+    acceptsPull = true;
     flick();
     tick();
+    assert(pulls.empty());
     assert(inputs.size() == 3 && inputs.back().kind == EBGPU_UP && frame.link.paused);
     drag = false;
+    // Even a fast pull that would start momentum on a scrollable list
+    // ends exactly once. A cancellation never requests a refresh.
+    scrollable = true;
+    for (bool cancel : { false, true }) {
+        inputs.clear();
+        pulls.clear();
+        continuations = 0;
+        touch.point = {40, 30};
+        touch.timestamp = 9;
+        [view touchesBegan:touches withEvent:nil];
+        touch.point = {40, 120};
+        touch.timestamp += 0.02;
+        [view touchesMoved:touches withEvent:nil];
+        if (cancel) [view touchesCancelled:touches withEvent:nil];
+        [view touchesEnded:touches withEvent:nil];
+        frame.targetTimestamp = CACurrentMediaTime();
+        tick();
+        assert(inputs.size() == 2 && inputs.back().kind == EBGPU_CANCEL);
+        assert((pulls == std::vector<int>{ EBGPU_DOWN, EBGPU_MOVE, cancel ? EBGPU_CANCEL : EBGPU_UP }));
+        assert(!continuations && frame.link.paused);
+    }
+    acceptsPull = false;
     scrollable = false;
     flick();
     tick();

@@ -168,6 +168,21 @@ export fn ebgpu_preferred_text_scale(h: *Host, scale: f64) bool {
     return !h.failed and h.ui.setPreferredTextScale(@floatCast(scale));
 }
 
+export fn ebgpu_pull(h: *Host, kind: i32, px: f64, py: f64) bool {
+    if (h.failed) return false;
+    const ix = &h.ui.ix;
+    switch (kind) {
+        0 => {
+            h.scroller = 0;
+            return h.pressed and ix.pull.watch(ix, @floatCast(px), @floatCast(py));
+        },
+        1 => if (ix.pull.move(ix, @floatCast(px), @floatCast(py))) return true,
+        else => {},
+    }
+    ix.pull.finish(ix, kind == 2);
+    return false;
+}
+
 export fn ebgpu_scroll(h: *Host, px: f64, py: f64, dx: f64, dy: f64) bool {
     if (h.failed) return false;
     h.scroller = 0;

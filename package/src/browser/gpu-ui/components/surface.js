@@ -321,7 +321,9 @@ export function mountUI(host, runtime, options) {
       }
       if (!options.pointer?.(type,x,y,e)) {
         if (i === 1) pressed = e.pointerId
-        if (i === 0 && ui.movePointer) {
+        if (e.pointerType === 'touch' && ui.touchInput) {
+          ui.touchInput(i,x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.timeStamp/1000)
+        } else if (i === 0 && ui.movePointer) {
           const dirty = ui.movePointer(x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.timeStamp/1000)
           // Moving within a textarea (e.g. across a link) need not repaint.
           syncCursor(root,ui)

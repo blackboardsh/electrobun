@@ -220,6 +220,10 @@ function testModal(): void {
 }
 
 export function test(): void {
+  const list = h("virtual-list").pullToRefresh("reload",true,"builds")
+  assert(list.attributes!.has("data-eb-refresh") && list.read("aria-busy") == "true")
+  assert(list.handlers![0].type == "refresh" && list.handlers![0].action == "reload" && list.handlers![0].arg == "builds")
+  assert(h("div").pullToRefresh("reload").read("aria-busy") == "false")
   testModal()
   testListNavigation()
   testListPagination()

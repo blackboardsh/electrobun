@@ -63,14 +63,17 @@ const seats = 2</textarea>
   </section>
   <section class="eb-card form history" class:hide={hideLogs}>
     <div class="setting choices">
-      <h2>Build events</h2>
+      <div class="choices"><h2>Build events</h2>
+        <button id="refresh" class="eb-btn secondary sm" onclick={refreshEvents}>Refresh</button>
+      </div>
       <div class="eb-stepper">
         <button id="prevPage" aria-label="Previous page" disabled={atStart} onclick={previousPage}>&lt;</button>
         <output>{position}</output>
         <button id="nextPage" aria-label="Next page" disabled={atEnd} onclick={nextPage}>&gt;</button>
       </div>
     </div>
-    <virtual-list id="eventsList" rows={events} row-height="30" aria-label="Sample build events" onchange={inspectEvent}></virtual-list>
+    <virtual-list id="eventsList" rows={events} row-height="30" aria-label="Sample build events"
+      data-eb-refresh onrefresh={refreshEvents} onchange={inspectEvent}></virtual-list>
     <div class="setting choices"><strong>{detail}</strong><span class="eb-badge">2,000 simulated events</span></div>
   </section>
   <div class="eb-overlay" class:hide={dialogHidden} role="dialog" aria-modal="true"

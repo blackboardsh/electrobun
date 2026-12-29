@@ -32,6 +32,7 @@ test {
     _ = @import("textarea_resize_test.zig");
     _ = @import("outside_test.zig");
     _ = @import("modal_test.zig");
+    _ = @import("refresh_test.zig");
     _ = @import("patch.zig"); // Retained listener lifetime across a drag.
 }
 
@@ -75,6 +76,7 @@ pub const EventType = enum(u6) {
     focusoutside,
     pointercancel,
     cancel,
+    refresh,
 
     pub fn isOutside(t: EventType) bool {
         return t == .pointerdownoutside or t == .focusoutside;
@@ -82,7 +84,7 @@ pub const EventType = enum(u6) {
 
     pub fn bubbles(t: EventType) bool {
         return switch (t) {
-            .cancel, .pointerenter, .pointerleave, .focus, .blur, .scroll, .toggle, .resize, .pointerdownoutside, .focusoutside => false,
+            .refresh, .cancel, .pointerenter, .pointerleave, .focus, .blur, .scroll, .toggle, .resize, .pointerdownoutside, .focusoutside => false,
             else => true,
         };
     }
@@ -486,6 +488,7 @@ pub const Interaction = struct {
     dl: *paint.DisplayList,
     host: Host = .{},
     modal: @import("modal.zig").Dialogs = .{},
+    pull: @import("refresh.zig").Gesture = .{},
     /// Called only when a keyboard movement needs new editor row geometry
     /// before the next frame. Painting stays with the normal update.
     prepare_editor_layout: ?*const fn (*Interaction) bool = null,

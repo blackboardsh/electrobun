@@ -203,6 +203,7 @@ export function prepare(runtime, compiled, files, onFault) {
     ui = view.ui
     copy = view.copy
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
+    if (ui.touchInput && files['view.html'].includes('data-eb-refresh')) root.style.touchAction = 'none'
     // Signal bindings must exist before mount, but editable fields don't
     // exist until the document is mounted. Apply initial values afterwards.
     update(commands.filter(command => command.kind !== 'setValue'))
@@ -461,7 +462,7 @@ export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
 
 function bindHandlers(compiled, html, ui, copy, handlers) {
   for (const match of html.matchAll(
-    /\bon(?:click|input|change|dblclick)\s*=\s*\{\s*(\w+)\s*\}/g,
+    /\bon(?:click|input|change|dblclick|cancel|refresh)\s*=\s*\{\s*(\w+)\s*\}/g,
   )) {
     const name = match[1],
       id = handlers.size + 1
@@ -494,9 +495,11 @@ function applySignal(ui, copy, signals, name, value) {
 
 function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
   const keyboard = mobileInput?.(root, ui, copy, repaint, fail)
+  let activeTouch
   const input = (kind, x = 0, y = 0, event) => {
     try {
-      if (event && ui.pointerInput) ui.pointerInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
+      if (event?.pointerType === 'touch' && ui.touchInput) ui.touchInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
+      else if (event && ui.pointerInput) ui.pointerInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
       else ui.input(kind, x, y)
       if (kind <= 3) syncCursor(root,ui)
       repaint()
@@ -509,10 +512,17 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
     'pointerdown',
     'pointerup',
     'pointerleave',
+    'pointercancel',
   ].entries()) {
     root.addEventListener(type, (e) => {
+      if (i === 4 && !ui.pointerInput) return
       if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
-      if (keyboard && !e.isPrimary) return
+      if ((keyboard || e.pointerType === 'touch') && !e.isPrimary) return
+      if (e.pointerType === 'touch' && ui.touchInput) {
+        if (i === 1) activeTouch = e.pointerId
+        else if (activeTouch !== e.pointerId) return
+        if (i === 2 || i === 4) activeTouch = undefined
+      }
       if (i === 1 && !passes) {
         if (!keyboard?.active()) root.focus()
         root.setPointerCapture(e.pointerId)
@@ -527,6 +537,11 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
       if (keyboard && i === 2) keyboard.sync()
     })
   }
+  root.addEventListener('lostpointercapture', e => {
+    if (activeTouch === undefined || activeTouch !== e.pointerId) return
+    activeTouch = undefined
+    input(4, 0, 0, e)
+  })
   root.onblur = () => { if (!keyboard) input(7) }
   root.onkeydown = (e) => {
     const overlay = passes && e.target.closest('.gpuview')
@@ -592,6 +607,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
     if (dead) return
     try {
       bindHandlers(compiled, html, ui, copy, handlers)
+      if (ui.touchInput && html.includes('data-eb-refresh')) root.style.touchAction = 'none'
       if (passes) ui.setTransparent(true)
       if (!ui.mount(...copy(html), ...copy(css))) throw Error('Check child window UI markup and styles')
       mounted = true

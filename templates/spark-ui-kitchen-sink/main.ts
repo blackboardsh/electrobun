@@ -87,6 +87,7 @@ export function choose(): void {
 // row slots. In a connected app, fetch this page from the host on demand.
 let loaded = false
 let page = 0
+let run = 0
 const pageSize = 80
 const pageCount = 25
 const stages = ["Read configuration", "Compile main.ts", "Package views", "Prepare icons", "Write bundle"]
@@ -96,13 +97,20 @@ function loadPage(): void {
   for (let i = 0; i < pageSize; i++) {
     const index = page * pageSize + i
     const id = (index + 1).toString()
-    rows.push(id + "\t#" + id + "    " + stages[index % stages.length])
+    const elapsed = 12 + (index * 7 + run * 37) % 180
+    rows.push(id + "\t#" + id + "    " + stages[index % stages.length] + "    " + elapsed.toString() + " ms")
   }
   text("events", rows.join("\n"))
   text("detail", "Select a build event")
   text("position", (page + 1).toString() + " of " + pageCount.toString())
   signal("atStart", page == 0 ? 1 : 0)
   signal("atEnd", page == pageCount - 1 ? 1 : 0)
+}
+// A downward pull and the keyboard-accessible button share this action.
+export function refreshEvents(): void {
+  run++
+  loadPage()
+  text("detail", "Run " + (run + 1).toString() + " · Updated timings")
 }
 export function previousPage(): void { if (page > 0) { page--; loadPage() } }
 export function nextPage(): void { if (page < pageCount - 1) { page++; loadPage() } }

@@ -906,6 +906,7 @@ pub const WellKnown = struct {
     @"aria-valuetext": Atom,
     @"data-private": Atom,
     @"data-eb-modal": Atom,
+    @"data-eb-refresh": Atom,
     title: Atom,
     alt: Atom,
     for_: Atom,

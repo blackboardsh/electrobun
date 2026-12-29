@@ -449,7 +449,7 @@ pub const Ui = struct {
             if (composited) ui.frame_dirty = true;
             return composited;
         }
-        var painter = paint.Painter{ .doc = ui.doc, .L = &ui.layout, .dl = &ui.dl, .hooks = ui.paint_hooks, .scale = ui.scale, .transparent_canvas = ui.transparent };
+        var painter = paint.Painter{ .doc = ui.doc, .pull = ui.ix.pull, .L = &ui.layout, .dl = &ui.dl, .hooks = ui.paint_hooks, .scale = ui.scale, .transparent_canvas = ui.transparent };
         try painter.paint();
         ui.ix.refreshCursor();
         ui.doc.needs_paint = false;

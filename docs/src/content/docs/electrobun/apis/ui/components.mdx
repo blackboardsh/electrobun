@@ -408,6 +408,40 @@ manage their children. The default row height is 24 CSS pixels and the
 supported range is 12–512. The experimental native HTML web export currently
 requires a separate browser component for these tags.
 
+### Pull to refresh
+
+On iOS and touch browsers running GPU UI, pull down from the top of a
+list until the handle fills, then release. Pulling back before it fills
+or cancelling the touch leaves the list alone. Mouse wheels, trackpads
+and momentum never request a refresh. Give keyboard and assistive
+technology users a button for the same action.
+
+```html
+<button disabled={loading} onclick={reload}>Refresh</button>
+<virtual-list rows={events} aria-label="Build events"
+  data-eb-refresh aria-busy={loading} onrefresh={reload}></virtual-list>
+```
+
+Initialize `loading` to 0. Set it to 1 when starting an asynchronous
+request and back to 0 on success, failure or cancellation. The list shows
+a busy indicator and ignores new pulls while loading. For a synchronous
+refresh you can omit `aria-busy`. Try the Logs tab in Component Studio.
+
+In a Spark component, call `pullToRefresh(action, refreshing, arg)` on
+the viewport that scrolls, including a custom virtual list. The last
+argument is optional. A nested scroller keeps its own gestures. The
+temporary reveal stays inside the viewport and never changes `scrollTop`.
+
+```ts sdk=spark
+import { State, View, h } from "./sdk/ui"
+
+export function inbox(state: State): View {
+  return h("div").style("height:320px;overflow-y:auto")
+    .pullToRefresh("reload", state.flag("loading"), "inbox")
+    .add(h("p", "", state.get("latestMessage")))
+}
+```
+
 ### Loading folders on demand
 
 Use `lazy` when opening a folder requires a filesystem or network request.

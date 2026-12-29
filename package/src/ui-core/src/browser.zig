@@ -10,6 +10,7 @@ const patch = @import("patch.zig");
 const events = @import("events.zig");
 const Document = struct {
     ui: *Ui,
+    touch_last: ?[2]f32 = null,
     patches: patch.Tree = .{},
     patch_observations: std.ArrayList(i32) = .empty,
     rt: rx.Runtime,
@@ -249,12 +250,46 @@ export fn pointerInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: 
         2 => ui.ix.pointerUp(x, y, 0, mods),
         3 => ui.ix.pointerLeaveWindow(),
         4 => {
+            ui.ix.pull.finish(&ui.ix, false);
             ui.ix.cancelPress(0);
             ui.ix.pointerLeaveWindow();
         },
         else => return,
     }
     active.rt.flush();
+}
+
+// Direct touches have a single owner. Only opted-in scrollports use this
+// recognizer; mouse, pen and all existing pointer handlers stay unchanged.
+export fn touchInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: bool, meta: bool, seconds: f64) void {
+    const ix = &ui.ix;
+    if (kind == 1) {
+        pointerInput(kind, x, y, shift, ctrl, alt, meta, seconds);
+        active.touch_last = null;
+        _ = ix.pull.watch(ix, x, y);
+        return;
+    }
+    if (ix.pull.id != 0 and (kind == 0 or kind == 2)) {
+        const dx = x - ix.pull.x;
+        const dy = y - ix.pull.y;
+        if (active.touch_last == null and dx * dx + dy * dy < 8 * 8) {
+            if (kind == 0) return;
+            ix.pull.finish(ix, false);
+        } else {
+            if (active.touch_last == null) {
+                ix.cancelPress(0);
+                ix.pointerLeaveWindow();
+            }
+            const last = active.touch_last orelse .{ ix.pull.x, ix.pull.y };
+            if (!ix.pull.move(ix, x, y))
+                _ = ix.continueScroll(ix.pull.id, ix.pull.x, ix.pull.y, last[0] - x, last[1] - y);
+            active.touch_last = .{ x, y };
+            if (kind == 2) ix.pull.finish(ix, true);
+            active.rt.flush();
+            return;
+        }
+    }
+    pointerInput(kind, x, y, shift, ctrl, alt, meta, seconds);
 }
 
 // Mouse Pointer Events report the first press and last release as down/up.
@@ -311,7 +346,10 @@ export fn input(kind: u32, x: f32, y: f32) void {
         4 => ui.ix.keyDown("Tab", .{ .shift = x != 0 }),
         5 => ui.ix.keyDown("Enter", .{}),
         6 => ui.ix.keyUp("Enter", .{}),
-        7 => ui.ix.windowBlur(),
+        7 => {
+            ui.ix.pull.finish(&ui.ix, false);
+            ui.ix.windowBlur();
+        },
         8 => ui.ix.keyDown(" ", .{}),
         9 => ui.ix.keyUp(" ", .{}),
         else => ui.ix.blur(),

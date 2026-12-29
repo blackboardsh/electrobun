@@ -633,6 +633,11 @@ export class View {
   }
   id(value: string): View { return this.attr("id",value) }
   scrollTop(value: i32): View { return this.attr("data-eb-scroll-top",max(0,value).toString()) }
+  // Bind to the scroll viewport itself. The application owns busy state,
+  // so async success and failure can both finish the same refresh.
+  pullToRefresh(action: string, refreshing: bool = false, arg: string = ""): View {
+    return this.attr("data-eb-refresh","").attr("aria-busy",refreshing ? "true" : "false").on("refresh",action,arg)
+  }
   key(value: string): View { this.identity = value; return this }
   style(css: string): View { return this.attr("style",css) }
   on(type: string, action: string, arg: string = ""): View {

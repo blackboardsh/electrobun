@@ -217,7 +217,7 @@ struct EBScrollMotion {
     UIView *_silentInput;
     UITouch *_contact;
     CGPoint _origin, _previous;
-    BOOL _dragging, _scrolling, _braking;
+    BOOL _dragging, _scrolling, _braking, _watchingPull;
     EBScrollMotion _motion;
 }
 
@@ -396,11 +396,12 @@ struct EBScrollMotion {
     [self stopScrolling];
     _motion.last = _contact.timestamp;
     _origin = _previous = [_contact locationInView:self];
-    _dragging = _scrolling = NO;
+    _dragging = _scrolling = _watchingPull = NO;
     if (_braking) return;
     [self cancelComposition];
     ebgpu_pointer(_host, EBGPU_DOWN, _origin.x, _origin.y, 0, 0);
     _dragging = _contact.type != UITouchTypeDirect || ebgpu_dragging(_host);
+    _watchingPull = !_dragging && ebgpu_pull(_host, EBGPU_DOWN, _origin.x, _origin.y);
     [_controller wake];
 }
 
@@ -417,9 +418,12 @@ struct EBScrollMotion {
             _scrolling = YES;
             if (!_braking) ebgpu_pointer(_host, EBGPU_CANCEL, _origin.x, _origin.y, 0, 0);
         }
-        CGPoint delta = {_previous.x - point.x, _previous.y - point.y};
-        bool moved = ebgpu_scroll(_host, _origin.x, _origin.y, delta.x, delta.y);
-        _motion.sample(delta, _contact.timestamp, moved);
+        if (_watchingPull) _watchingPull = ebgpu_pull(_host, EBGPU_MOVE, point.x, point.y);
+        if (!_watchingPull) {
+            CGPoint delta = {_previous.x - point.x, _previous.y - point.y};
+            bool moved = ebgpu_scroll(_host, _origin.x, _origin.y, delta.x, delta.y);
+            _motion.sample(delta, _contact.timestamp, moved);
+        }
     }
     _previous = point;
     [_controller wake];
@@ -433,7 +437,8 @@ struct EBScrollMotion {
     if (!_contact || ![touches containsObject:_contact]) return;
     CGPoint point = [_contact locationInView:self];
     [self moveTo:point];
-    if (_scrolling) _motion.release(_contact.timestamp, CACurrentMediaTime(), UIAccessibilityIsReduceMotionEnabled());
+    if (_watchingPull) ebgpu_pull(_host, _scrolling ? EBGPU_UP : EBGPU_CANCEL, point.x, point.y);
+    else if (_scrolling) _motion.release(_contact.timestamp, CACurrentMediaTime(), UIAccessibilityIsReduceMotionEnabled());
     _contact = nil;
     if (!_scrolling && !_braking) {
         ebgpu_pointer(_host, EBGPU_UP, point.x, point.y, 0, 0);
@@ -445,6 +450,7 @@ struct EBScrollMotion {
 - (void)cancelContact {
     [self stopScrolling];
     if (!_contact) return;
+    if (_watchingPull) ebgpu_pull(_host, EBGPU_CANCEL, _previous.x, _previous.y);
     _contact = nil;
     if (!_scrolling && !_braking) ebgpu_pointer(_host, EBGPU_CANCEL, _previous.x, _previous.y, 0, 0);
     [_controller wake];
