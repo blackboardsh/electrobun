@@ -1961,6 +1961,52 @@ test("only real nested imports can promote an indirect script to a contract", ()
 	assert.ok(result.fallback.includes("Fixture-only coverage: " + input));
 });
 
+test("packaged Bun AOT follows the launcher, devkit and worker SDK only on registered revisions", () => {
+	const runner = "package/scripts/test-bun-aot.mjs";
+	const workflow = ".github/workflows/release.yml";
+	const shell = "scripts/ci-desktop-shell.mjs";
+	const setup = "scripts/prepare-windows-desktop.ps1";
+	const mac = src + "native/macos/nativeWrapper.mm";
+	const imports = [
+		["launcher/appWorker.ts", "launcher/main.ts"],
+		["launcher/main_process.zig", "launcher/main.zig"],
+		["sdks/main/core/Utils.ts", "sdks/main/index.ts"],
+		["shared/bun-version.ts", "shared/native-devkit-manifest.ts"],
+	].map(pair => pair.map(file => src + file));
+	const direct = [runner, "package/hutch.config.ts", "package/scripts/test-native-sdk-architecture.mjs",
+		"package/scripts/packaged-sidecars/common.mjs", "package/scripts/verify-architecture-devkit.mjs",
+		src + "launcher/build.zig", shell];
+	const active = trackedFiles(...direct, ...imports.flat(), setup);
+	active.files.set(mac, "");
+	const step = ["- name: Prepare Windows", "  run: |", "    & ./" + setup,
+		"- name: Test packaged Bun AOT launcher and worker", "  if: hashFiles('" + runner + "') != ''",
+		"  shell: node " + shell + " {0} 450",
+		"  run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node " + runner + " package/dist"].join("\n");
+	active.files.set(workflow, step);
+	const old = { revision: "local-only", files: new Map(active.files).set(workflow, step.replace("run: $", "# run: $")) };
+	for (const [input, via] of [...imports, ...[...direct, workflow, setup, mac].map(file => [file])]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "bun-aot"), [], input);
+		for (const [before, after] of [[old, active], [active, old]]) {
+			const result = analyze(before, after, [input]);
+			const expected = input === setup ? ["win"] : input === mac ? ["macos"] : ["linux", "macos", "win"];
+			assert.deepEqual(targets(result, "bun-aot"), expected, input);
+			const probe = result.recommendations.find(r => r.suite === "bun-aot");
+			assert.equal(probe.revision, active.revision);
+			if (via) assert.deepEqual(probe.chain, [input, via, runner]);
+			assert.ok(result.testFiles.includes(runner));
+			assert.equal(result.requiredCoverage, "full");
+			assert.equal(result.advisoryOnly, true);
+		}
+	}
+	for (const input of ["kitchen/hutch.config.ts", "templates/other/worker.ts", src + "hop/native/aot/compile.mjs"]) {
+		active.files.set(input, "");
+		assert.deepEqual(targets(analyze(active, active, [input]), "bun-aot"), [], input);
+	}
+	const missing = { revision: "without-probe", files: new Map(active.files) };
+	missing.files.delete(runner);
+	assert.deepEqual(targets(analyze(old, missing, [imports[0][0]]), "bun-aot"), []);
+});
+
 test("manual packaged hosts and helpers follow separate input sets on either revision", () => {
 	const workflow = ".github/workflows/packaged-sidecars.yml";
 	const dir = "package/scripts/packaged-sidecars/";

@@ -35,6 +35,7 @@ const mappings = [
 	["build (", "headless-installer", /^Test unattended installation with native release artifacts$/],
 	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Linux$/, ["linux"]],
 	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Windows$/, ["win"]],
+	["build (", "bun-aot", /^Test packaged Bun AOT launcher and worker$/],
 	["build (", "spark-sidecars", /^Test packaged Spark sidecars in both optimization modes$/],
 	["build (", "spark-sidecars", /^Test packaged Spark sidecars on legacy macOS tags$/, ["macos"]],
 	["build (", "posix-sidecar-owner", /^Test POSIX sidecar ownership with the release devkit$/, ["linux", "macos"]],

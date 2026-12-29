@@ -134,6 +134,7 @@ const packagedDirectory = "package/scripts/packaged-sidecars/";
 const packagedParents = packagedDirectory + "parents.mjs";
 const packagedHelpers = packagedDirectory + "helpers.mjs";
 const packagedSidecars = new Map([[packagedParents, "packaged-parents"], [packagedHelpers, "packaged-helpers"]]);
+const bunAot = "package/scripts/test-bun-aot.mjs";
 const webkitPartitions = "package/scripts/test-linux-webkit-partitions.mjs";
 const webkitLifecycle = "package/scripts/test-webkit-lifecycle.mjs";
 const webkitFocus = native + "linux/tests/run_webkit_focus.sh";
@@ -270,7 +271,7 @@ const cefAction = ".github/actions/cef-wrapper/action.yml";
 const cefKey = ".github/actions/cef-wrapper/key.mjs";
 const cefWarmer = ".github/workflows/cef-cache.yml";
 const cefCacheTest = ".github/actions/cef-wrapper/cache.test.mjs";
-const nativeReleaseProbes = new Set([macLaunch, macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
+const nativeReleaseProbes = new Set([bunAot, macLaunch, macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
 	macSparkUpdates, linuxSpark, metalPresenters, sparkFuel, sparkTemplates, ...sceneTemplates.keys(), ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
@@ -352,6 +353,13 @@ for (const runner of packagedSidecars.keys()) {
 			"shared/cottontail-version.ts", "shared/build-dependencies.ts"].map(p => src + p), sparkSidecars]) {
 		featureEdges.push([input, runner]);
 	}
+}
+// The relocated Bun application embeds the JS launcher and an electrobun/main
+// worker. Its generated project has no tracked imports of those entry points.
+for (const input of ["package/hutch.config.ts", packageManifest, ".github/actions/install-hutch/action.yml",
+	...["launcher/build.zig", "launcher/main.zig", "launcher/main.ts", "core/main.zig", "sdks/main/index.ts",
+		"shared/native-devkit-manifest.ts", "sdks/hop/starter/icon.png", "sdks/hop/starter/icon.ico"].map(p => src + p)]) {
+	featureEdges.push([input, bunAot]);
 }
 for (const input of ["guest.ts", "main.go", "main.rs", "main.zig"]) featureEdges.push([packagedDirectory + input, packagedParents]);
 for (const input of ["sdks/main/__tests__/sidecar.app.ts", "sdks/odin/sidecar_smoke/main.odin", "sdks/odin/electrobun.odin",
@@ -1005,7 +1013,9 @@ function workflowProbeEdges(files, edge) {
 	for (const step of files.get(releaseWorkflow)?.split(/^[ \t]*- name:/m) ?? []) {
 		if (step === releaseSetup) prepared = true;
 		for (const line of step.split("\n")) {
-			const command = line.trim().replace(/^run:\s*/, "").replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
+			const command = line.trim().replace(/^run:\s*/, "")
+				.replace(/^\$\{\{\s*runner\.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' \|\| ''\s*\}\}\s*/, "")
+				.replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
 			if (command === "hutch test:cef-debug" && files.has(cefFlags)) edge(releaseWorkflow, cefFlags);
 			const probe = /^node\s+((?:templates|scripts)\/[\w./-]+\.mjs)(?:\s|$)/.exec(command)?.[1];
 			if (nativeReleaseProbes.has(probe) && files.has(probe)) {
@@ -1017,7 +1027,8 @@ function workflowProbeEdges(files, edge) {
 			const runner = "package/" + match[1];
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;
 			edge(releaseWorkflow, runner);
-			if (winDllTasks.has(runner) && /^[ \t]*shell: node \.\.\/scripts\/ci-desktop-shell\.mjs\b/m.test(step)) {
+			if ((winDllTasks.has(runner) && /^[ \t]*shell: node \.\.\/scripts\/ci-desktop-shell\.mjs\b/m.test(step)) ||
+				(runner === bunAot && /^[ \t]*shell: node scripts\/ci-desktop-shell\.mjs\b/m.test(step))) {
 				edge(desktopShell, runner);
 				if (prepared) edge(desktopSetup, runner);
 			}
@@ -1678,7 +1689,7 @@ function reverseGraph(files, inputPaths, includes) {
 				// Resolve cl.exe arguments from packageRoot, not by basename.
 				if (files.has(winDll)) edge(winDll, file);
 				for (const [, relative] of body.matchAll(/["'](src\/native\/[\w./-]+\.cpp)["']/g)) local("../" + relative);
-			} else if (fixture.test(file) && file !== sparkRelaunch && file !== desktopPythonTest) {
+			} else if (fixture.test(file) && file !== sparkRelaunch && file !== desktopPythonTest && file !== bunAot) {
 				// Scratch projects also contain main.ts, main.zig and build.zig.
 				// Their explicit edges above avoid selecting unrelated projects.
 				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl|sh)\b/g)) {
@@ -1765,6 +1776,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 			result.fallback.push(error.message);
 			return result;
 		}
+		const runsBunAot = graph.consumers.get(releaseWorkflow)?.has(bunAot);
 		for (const input of changed) {
 			if (!tree.files.has(input) && !tree.inputPaths?.has(input)) continue;
 			const parents = new Map([[input, null]]);
@@ -2020,6 +2032,7 @@ function analyzeTrees(base, head, changed, singleGraph) {
 					file === sparkSurface) probe("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", portableSidecars(tree.files) ? platforms : ["macos"]);
 				if (file === sparkSidecarContract) probe("spark-sidecars");
+				if (file === bunAot && runsBunAot) probe("bun-aot", input === desktopSetup ? ["win"] : platforms);
 				if (file === ownerProbe) {
 					probe("posix-sidecar-owner", ["linux", "macos"]);
 					// Launching an isolated ownership check is not a Core source edit.
@@ -2072,9 +2085,15 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				const unit = file.startsWith(native) && nativeRoot.exec(file.slice(native.length));
 				if (unit) {
 					if (input === file) fallback.add("Native entry point or exports: " + file);
-					if (path.basename(file).startsWith("nativeWrapper.") && tree.files.has(cubeRunner)) {
-						tests.add(cubeRunner);
-						suggest("wgpu-cube", [unit[1]], true, cubeRunner);
+					if (path.basename(file).startsWith("nativeWrapper.")) {
+						if (tree.files.has(cubeRunner)) {
+							tests.add(cubeRunner);
+							suggest("wgpu-cube", [unit[1]], true, cubeRunner);
+						}
+						if (runsBunAot) {
+							tests.add(bunAot);
+							suggest("bun-aot", [unit[1]], true, bunAot);
+						}
 					}
 					// Runtime lookup of the wrapper affects every renderer and language on this OS.
 					for (const suite of ["test:vm", "test:unit", "spark-kitchen", "desktop-smoke"]) suggest(suite, [unit[1]]);
