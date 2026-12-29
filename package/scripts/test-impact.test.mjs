@@ -1228,16 +1228,20 @@ test("Windows Core staging follows the Linux producer, manifest and native compa
 test("callback compiler pins and host validation select both SDK architecture and dev:test", () => {
 	const runner = "package/scripts/test-native-sdk-architecture.mjs";
 	const fixture = "package/scripts/test-native-sdk-architecture.test.mjs";
+	const helper = "package/scripts/native-sdk-build-environment.mjs";
 	const host = src + "shared/vendored-toolchain-host.ts";
 	const inputs = [host, src + "shared/rust-version.ts", src + "shared/go-version.ts"];
-	const tree = trackedFiles(runner, fixture, ...inputs);
-	for (const input of [...inputs, runner]) {
+	const tree = trackedFiles(runner, fixture, helper, ...inputs);
+	for (const input of [...inputs, helper, runner]) {
 		const r = analyze(tree, tree, [input]);
 		for (const suite of ["sdk-architecture", "architecture-checks", "dev:test", "test:vm"]) {
 			assert.deepEqual(targets(r, suite), ["linux", "macos", "win"], input + " " + suite);
 		}
 		assert.ok(r.testFiles.includes(runner) && r.testFiles.includes(fixture));
-		if (input === host) assert.deepEqual(r.recommendations.find(s => s.suite === "dev:test").chain, [input, runner, fixture]);
+		if (input === host) {
+			assert.deepEqual(r.recommendations.find(s => s.suite === "dev:test").chain, [input, helper, fixture]);
+			assert.deepEqual(r.recommendations.find(s => s.suite === "sdk-architecture").chain, [input, helper, runner]);
+		}
 	}
 	const unit = analyze(tree, tree, [fixture]);
 	assert.deepEqual(targets(unit, "sdk-architecture"), []);

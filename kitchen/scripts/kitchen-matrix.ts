@@ -332,7 +332,7 @@ export function pipePrefixed(stream: Readable, prefix: string, target: Writable,
 
 const LAUNCH_TIMEOUT_KILL_GRACE_MS = 5000;
 
-function runHutchForVariant(
+async function runHutchForVariant(
 	hutchBinary: string,
 	workingRoot: string,
 	variant: KitchenVariant,
@@ -340,6 +340,22 @@ function runHutchForVariant(
 	timeoutSeconds: number | null = null,
 ): Promise<void> {
 	const key = kitchenVariantKey(variant);
+	const environment = kitchenVariantEnvironment(process.env, variant);
+	let env = environment;
+	// Source smoke also runs Kitchen from a standalone copy with no package
+	// scripts beyond the launcher. Load the CI helper only for native builds.
+	if (
+		command === "build" && process.platform === "win32" && process.arch === "x64" &&
+		environment["GITHUB_ACTIONS"] === "true" &&
+		(variant.mainProcess === "rust" || variant.mainProcess === "go") &&
+		existsSync(join(import.meta.dirname, "../../package/scripts/native-sdk-build-environment.mjs"))
+	) {
+		const { kitchenBuildEnvironment } = await import("../../package/scripts/native-sdk-build-environment.mjs");
+		env = kitchenBuildEnvironment(environment);
+		console.log(env === environment
+			? `[${key}] Using Hutch's default compiler search`
+			: `[${key}] Offering verified vendored ${variant.mainProcess} to Hutch`);
+	}
 	return new Promise((resolvePromise, rejectPromise) => {
 		// A timed run is unattended, so it may leave the terminal's foreground
 		// group; the isolated group lets the watchdog reap launcher, app, and
@@ -349,7 +365,7 @@ function runHutchForVariant(
 			process.platform !== "win32";
 		const child = spawn(hutchBinary, ["electrobun", command], {
 			cwd: workingRoot,
-			env: kitchenVariantEnvironment(process.env, variant),
+			env,
 			stdio: ["ignore", "pipe", "pipe"],
 			// Interactive runs must stay in the terminal's foreground process group
 			// so Ctrl+C reaches the app even if an outer Hutch runner exits first.
