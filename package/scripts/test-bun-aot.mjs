@@ -1,0 +1,116 @@
+// Run against a same-host devkit with Node 24. Linux needs a display (xvfb-run -a).
+// node package/scripts/test-bun-aot.mjs package/dist [--hutch PATH] [--timeout-ms N]
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import { selectHutchBinary } from './hutch-launcher.mjs'
+import { cleanup, exe, json, mac, pkg, probe, source, target } from './packaged-sidecars/common.mjs'
+import { nativeSdkEnvironment, runNativeSdkCommand } from './test-native-sdk-architecture.mjs'
+import { verifyArchitectureDevkit } from './verify-architecture-devkit.mjs'
+import { parseHutchPragma, resolvePinnedHutchExecutable } from './verify-release-toolchain.mjs'
+
+const bundle = mac ? 'BunProbe-dev.app' : 'BunProbe-dev'
+const contents = mac ? join(bundle, 'Contents') : bundle
+const args = ['--version', '', 'two words', '雪', 'a"b', 'C:\\back slash\\', '--', '--automation']
+
+function project(dir, version, token) {
+  // Omit mainProcess to exercise the default Bun path.
+  const config = {
+    app: { name: 'BunProbe', identifier: 'org.electrobun.aot.' + token, version: '0.0.1' },
+    release: { generatePatch: false },
+    build: {
+      bun: { entrypoint: 'worker.ts', aot: true },
+      copy: { 'input.txt': 'staged.txt' },
+      mac: { bundleMode: 'expanded', createDmg: false, codesign: true, notarize: false },
+    },
+    scripts: { postBuild: 'post.mjs' },
+  }
+  for (const icon of ['icon.png', 'icon.ico']) copyFileSync(join(source, 'sdks/hop/starter', icon), join(dir, icon))
+  writeFileSync(join(dir, 'electrobun.config.ts'), 'export default ' + JSON.stringify(config))
+  writeFileSync(join(dir, 'hutch.config.ts'), 'export default ' + JSON.stringify({ electrobun: { version } }))
+  writeFileSync(join(dir, 'input.txt'), 'asset 雪 ' + token)
+  writeFileSync(join(dir, 'post.mjs'), `
+    import { appendFileSync } from 'node:fs'
+    import { join } from 'node:path'
+    const entry = join(process.env.ELECTROBUN_BUILD_DIR, ${JSON.stringify(contents)}, 'Resources/app/bun/index.js')
+    appendFileSync(entry, '\\n;globalThis.postBuildProbe = "${token}";\\n')
+  `)
+  writeFileSync(join(dir, 'worker.ts'), `
+    import { app, Utils } from 'electrobun/main'
+    import { readFileSync, writeFileSync } from 'node:fs'
+    setImmediate(() => {
+      const result = {
+        standalone: Bun.isStandaloneExecutable, mainThread: Bun.isMainThread,
+        executable: process.execPath, version: Bun.version,
+        args: process.argv.slice(2), bunArgs: Bun.argv.slice(2),
+        hook: globalThis.postBuildProbe, asset: readFileSync('../Resources/app/staged.txt', 'utf8'),
+        windows: Utils.listWindowIds(),
+      }
+      app.on('before-quit', () => writeFileSync(process.env.PROBE_REPORT, JSON.stringify(result)))
+      Utils.quit()
+    })
+  `)
+}
+
+function pinnedHutch() {
+  const pins = parseHutchPragma(readFileSync(join(pkg, 'hutch.config.ts'), 'utf8'))
+  return resolvePinnedHutchExecutable(pins.hutch, (command, args) =>
+    probe(command === 'hutch' ? selectHutchBinary() : command, args))
+}
+
+const { values, positionals } = parseArgs({ allowPositionals: true,
+  options: { hutch: { type: 'string' }, 'timeout-ms': { type: 'string' } } })
+assert.equal(positionals.length, 1, 'Expected the native devkit directory')
+const timeout = values['timeout-ms'] === undefined ? undefined : Number(values['timeout-ms'])
+if (timeout !== undefined) assert.ok(Number.isInteger(timeout) && timeout > 0 && timeout <= 2 ** 31 - 1, 'Invalid --timeout-ms')
+const { root, manifest, version } = verifyArchitectureDevkit(positionals[0], target)
+const hutch = values.hutch ? resolve(values.hutch) : pinnedHutch()
+const temp = mkdtempSync(join(tmpdir(), 'Bun AOT 雪 '))
+const log = join(temp, 'probe.log')
+const report = join(temp, 'result.json')
+const token = randomUUID()
+
+async function run(command, args, cwd, env, timeoutMs) {
+  const { signal, exitCode, output } = await runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
+  assert.equal(signal, null, command + ' terminated by signal')
+  assert.equal(exitCode, 0, command + ' failed')
+  assert.doesNotMatch(output, /\[waitForShutdownComplete\] Timed out/)
+}
+
+try {
+  const dir = join(temp, 'project')
+  mkdirSync(dir)
+  project(dir, version, token)
+  const env = nativeSdkEnvironment(process.env, root)
+  env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
+  env.HUTCH_BINARY = hutch
+  await run(hutch, ['electrobun', 'build', '--env=dev'], dir, env, timeout ?? 300_000)
+
+  // Launch only the relocated bundle. The SDK projection, hooks and original assets are gone.
+  const { os, arch } = manifest.target
+  renameSync(join(dir, 'build', 'dev-' + os + '-' + arch, bundle), join(temp, bundle))
+  await cleanup(dir)
+  const resources = join(temp, contents, 'Resources')
+  const bin = join(temp, contents, mac ? 'MacOS' : 'bin')
+  const metadata = json(join(resources, 'build.json'))
+  const bun = manifest.toolchains.bun.defaultVersion
+  assert.equal(metadata.bunAotVersion, 1)
+  assert.equal(metadata.mainProcess, 'bun')
+  assert.equal(metadata.electrobunVersion, version)
+  assert.equal(metadata.runtimeVersions.bun, bun)
+  for (const file of ['main.js', 'app/bun/index.js']) assert.ok(!existsSync(join(resources, file)), 'Unexpected ' + file)
+  await run(join(bin, 'launcher' + exe), args, temp, { ...process.env, PROBE_REPORT: report },
+    timeout ?? 30_000)
+  const { executable, ...result } = json(report)
+  assert.equal(realpathSync(executable), realpathSync(join(bin, 'bun' + exe)))
+  assert.deepEqual(result, {
+    standalone: true, mainThread: false, version: bun, args, bunArgs: args,
+    hook: token, asset: 'asset 雪 ' + token, windows: [],
+  })
+  console.log('PASS packaged Bun AOT', bun, 'Electrobun', version, os, arch)
+} finally {
+  await cleanup(temp)
+}
