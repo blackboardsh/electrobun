@@ -77,7 +77,7 @@
 		"typescript": "^5.9.3"
 	},
 	"dependencies": {
-		"@types/bun": "^1.4.0",
+		"@types/bun": "^1.5.0",
 		"png-to-ico": "^2.1.8",
 		"rcedit": "^4.0.1"
 	}
