@@ -11,6 +11,11 @@ const core = dlopen(join(process.cwd(), process.platform === "win32" ? "Electrob
   getHostTransportDebugJSON: { args: [], returns: "ptr" },
   freeCoreString: { args: ["ptr"], returns: "void" },
 });
+const workerTime = Date.now();
+let windowTime = 0;
+let pageTime = 0;
+let firstComplete = 0;
+let rss = 0;
 let failed = false;
 let generation = 0;
 let win: BrowserWindow;
@@ -73,6 +78,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
       },
       complete: ({ generation: current, queued, socketAttempts }) => {
         check(current === generation && queued === 1 && socketAttempts === 0, "Page lifecycle/native queue assertions failed");
+        if (!current) firstComplete = Date.now();
         completed.push(current);
         setTimeout(() => {
           try {
@@ -87,7 +93,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
               createWindow();
             } else {
               const debug = assertNativeOnly();
-              writeResult({ ok: true, pid: process.pid, renderer, completed, debug, standalone: Bun.isStandaloneExecutable === true });
+              writeResult({ ok: true, pid: process.pid, timers: { workerTime, windowTime, pageTime, firstComplete, rss }, renderer, completed, debug, standalone: Bun.isStandaloneExecutable === true });
               const finish = setInterval(() => {
                 if (!existsSync(finishPath)) return;
                 clearInterval(finish);
@@ -104,6 +110,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
         if (current !== generation) { fail(new Error("Stale page sent an initialization packet")); return; }
         // The page deliberately has not constructed Electroview yet. The
         // production preload must retain this packet until its handler exists.
+        if (!current) { pageTime = Date.now(); rss = process.memoryUsage.rss(); }
         void rpc.proxy.send.queued({ generation });
       },
       burst: ({ generation: current, index }) => {
@@ -132,4 +139,5 @@ setTimeout(() => fail(new Error("Native RPC fixture exceeded its 90 second deadl
 try {
   check(BuildConfig.getSync().runtime?.rpcTransport === "native", "Built fixture lost runtime.rpcTransport");
   createWindow();
+  windowTime = Date.now();
 } catch (error) { fail(error); }

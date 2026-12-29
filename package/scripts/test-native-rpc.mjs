@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { statSync, appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -86,7 +86,10 @@ function assertNoMacListeners(pid) {
 
 console.log(`[native-rpc] Diagnostics: ${root}`);
 try {
-  for (const main of mains) for (const renderer of renderers) {
+  assert.deepEqual(mains, ["bun", "bun-aot"]);
+  for (const renderer of renderers) {
+  const projects = [];
+  for (const main of mains) {
     const label = `${main}-${renderer}`;
     const project = join(root, label);
     cpSync(join(packageRoot, "test-apps", "native-rpc"), project, { recursive: true });
@@ -106,6 +109,7 @@ try {
       ELECTROBUN_NATIVE_RPC_RESULT: resultPath,
     };
     console.log(`[native-rpc] Build ${label}`);
+    const beforeBuild = Date.now();
     const build = launch(selectHutchBinary(), ["electrobun", "build", "--env=dev", "--no-inspect"], {
       cwd: project, env: environment, log: join(project, "build.log"), timeout: buildTimeout,
     });
@@ -113,6 +117,15 @@ try {
     build.check();
     const launcher = findLauncher(join(project, "build"));
     console.log(`[native-rpc] Run ${label} (${basename(launcher)})`);
+    const bun = join(dirname(launcher), process.platform === 'win32' ? 'bun.exe' : 'bun');
+    const buildMs = Date.now() - beforeBuild;
+    console.log("BUNDLE29", JSON.stringify({ label, renderer, main, bytes: statSync(bun).size, buildMs }));
+    projects.push({ label, project, main, resultPath, environment, launcher });
+  }
+  for (let trial = -1; trial < 8; trial++) {
+  for (const {label, project, main, resultPath, environment, launcher} of (trial % 2 ? [...projects].reverse() : projects)) {
+    for (const f of [resultPath, resultPath+".finish"]) rmSync(f, { force: true });
+    const started = Date.now();
     const app = launch(launcher, [], {
       cwd: dirname(launcher), env: environment, log: join(project, "app.log"), timeout: runTimeout,
     });
@@ -132,6 +145,9 @@ try {
       assert.equal(result.debug.connections, 0);
       assert.ok(Number.isSafeInteger(result.pid) && result.pid > 0);
       assertNoMacListeners(result.pid);
+      const { workerTime, windowTime, pageTime, firstComplete, rss } = result.timers;
+      assert.ok(rss > 0 && pageTime > 0 && firstComplete > 0);
+      console.log("SAMPLE29", JSON.stringify({ label, trial, main, renderer, rss, worker: workerTime-started, window: windowTime-started, page: pageTime-started, handshake: firstComplete-started }));
       writeFileSync(`${resultPath}.finish`, "finish\n");
       await app.exited;
       app.check();
@@ -139,6 +155,8 @@ try {
     } finally {
       if (!app.finished) { app.stop(); await app.exited; }
     }
+  }
+  }
   }
   success = true;
 } finally {

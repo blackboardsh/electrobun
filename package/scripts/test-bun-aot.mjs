@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { readdirSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { systemTarBinary } from './windows-tar.mjs'
 import { selectHutchBinary } from './hutch-launcher.mjs'
 import { cleanup, exe, json, mac, pkg, probe, source, target } from './packaged-sidecars/common.mjs'
 import { nativeSdkEnvironment, runNativeSdkCommand } from './test-native-sdk-architecture.mjs'
@@ -14,8 +15,9 @@ import { verifyArchitectureDevkit } from './verify-architecture-devkit.mjs'
 import { parseHutchPragma, resolvePinnedHutchExecutable } from './verify-release-toolchain.mjs'
 
 // Exercise the expanded distribution and its ad hoc signatures on Mac.
-const channel = mac ? 'canary' : 'dev'
-const bundle = mac ? 'BunProbe-canary.app' : 'BunProbe-dev'
+const release = process.env.DIAGNOSTIC_RELEASE === '1'
+const channel = mac || release ? 'canary' : 'dev'
+const bundle = mac ? 'BunProbe-canary.app' : 'BunProbe-' + channel
 const contents = mac ? join(bundle, 'Contents') : bundle
 const args = ['--version', '', 'two words', '雪', 'a"b', 'C:\\back slash\\', '--', '--automation']
 
@@ -96,7 +98,16 @@ try {
 
   // Launch only the relocated bundle. The SDK projection, hooks and original assets are gone.
   const { os, arch } = manifest.target
-  renameSync(join(dir, 'build', channel + '-' + os + '-' + arch, bundle), join(temp, bundle))
+  if (!mac && release) {
+    const artifacts = join(dir, 'artifacts')
+    const archives = readdirSync(artifacts).filter(x => x.endsWith('.tar.zst'))
+    assert.equal(archives.length, 1)
+    const tar = join(dir, 'inner.tar')
+    execFileSync(join(root, manifest.layout.runtime.zigZstd), ['decompress','-i',join(artifacts, archives[0]),'-o',tar,'--no-timing'])
+    execFileSync(systemTarBinary(), ['-xf', 'inner.tar', '-C', '..'], {cwd: dir})
+  } else {
+    renameSync(join(dir, 'build', channel + '-' + os + '-' + arch, bundle), join(temp, bundle))
+  }
   await cleanup(dir)
   const resources = join(temp, contents, 'Resources')
   const bin = join(temp, contents, mac ? 'MacOS' : 'bin')
@@ -113,6 +124,13 @@ try {
   for (const file of ['main.js', 'app/bun/index.js']) assert.ok(!existsSync(join(resources, file)), 'Unexpected ' + file)
   const launchEnv = { ...process.env, PROBE_REPORT: report, ELECTROBUN_CONSOLE: '1' }
   if (mac) launchEnv.HOME = temp
+  if (release) {
+    for (const key of ['HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','USERPROFILE','APPDATA','LOCALAPPDATA']) {
+      launchEnv[key] = join(temp, key)
+      mkdirSync(launchEnv[key])
+    }
+    delete launchEnv.ELECTROBUN_CONSOLE
+  }
   await run(join(bin, 'launcher' + exe), args, temp, launchEnv,
     timeout ?? 30_000)
   const { executable, ...result } = json(report)
@@ -121,7 +139,7 @@ try {
     standalone: true, mainThread: false, version: bun, args, bunArgs: args,
     hook: token, asset: 'asset 雪 ' + token, windows: [],
   })
-  console.log('PASS packaged Bun AOT', bun, 'Electrobun', version, os, arch)
+  console.log('PASS packaged Bun AOT', bun, 'Electrobun', version, os, arch, channel)
 } finally {
   await cleanup(temp)
 }
