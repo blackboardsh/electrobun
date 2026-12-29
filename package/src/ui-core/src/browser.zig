@@ -689,6 +689,22 @@ export fn editorSelectionCount(id: u32) u32 {
     return @intCast(edit.secondary.items.len + 1);
 }
 
+// UTF-8 byte offsets only. As with fieldInfo, copy the pair before calling
+// again. Secondary ranges are stored in document order even for a reverse drag.
+var editor_selection: [2]u32 = undefined;
+export fn editorSelectionAt(id: u32, index: u32) ?*[2]u32 {
+    if (textInputFlags(id) != 1) return null;
+    const edit = ui.ix.editState(id) catch return null;
+    if (index > edit.secondary.items.len) return null;
+    if (index == 0) {
+        editor_selection = .{ edit.anchor, edit.caret };
+    } else {
+        const r = edit.secondary.items[index - 1];
+        editor_selection = if (r.reversed) .{ r.caret, r.anchor } else .{ r.anchor, r.caret };
+    }
+    return &editor_selection;
+}
+
 // Keep the original boolean ABI for independently cached browser hosts.
 export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool, alt: bool, linux_shortcuts: bool, committed: bool) bool {
     return dispatchEditKey(p, len, .{ .shift = shift, .ctrl = primary, .alt = alt, .linux_shortcuts = linux_shortcuts }, printable, committed);

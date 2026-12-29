@@ -44,6 +44,27 @@ function mount(text, attrs = '') {
   return {ui, copy, id, paint, load, key, undo, state, selection, bounds, pointer, click}
 }
 
+test('WASM editor exposes primary then secondary UTF-8 ranges with drag direction intact', {skip:!kit}, () => {
+  const {ui, id, key, state} = mount('β\nβ')
+  const range = index => {
+    const p = ui.editorSelectionAt(id, index)
+    assert.ok(p)
+    return [...new Uint32Array(ui.memory.buffer, p, 2)]
+  }
+  assert.ok(ui.setSelectionRange(id, 2, 0))
+  assert.deepEqual(range(0), [2, 0])
+  assert.equal(ui.editorSelectionAt(id, 1), 0)
+  key('d', {primary:true})
+  const before = state()
+  assert.deepEqual(range(0), [3, 5])
+  assert.deepEqual(range(1), [2, 0])
+  assert.equal(ui.editorSelectionAt(id, 2), 0)
+  assert.equal(ui.editorSelectionAt(0, 0), 0)
+  assert.deepEqual(state(), before)
+  const locked = mount('secret', 'readonly')
+  assert.equal(locked.ui.editorSelectionAt(locked.id, 0), 0)
+})
+
 test('WASM editor moves, selects, deletes and indents across CRLF as one line ending', {skip:!kit}, () => {
   const head = '  a🐇', tail = 'β\r\n\r\nend'
   const source = head + '\r\n' + tail
