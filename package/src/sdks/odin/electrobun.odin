@@ -9,6 +9,7 @@
 // `electrobun.createWindow(&core, options)`.
 package electrobun
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:c"
 import "core:dynlib"
@@ -1501,6 +1502,19 @@ valid_sidecar_string :: proc(s: string) -> bool {
 	return len(s) <= SIDECAR_REQUEST_LIMIT && !strings.contains(s, "\x00") && utf8.valid_string(s)
 }
 
+// July's core:encoding/json takes options by pointer, December's by value.
+// Keep writing into the caller's bounded buffer on both toolchains.
+@(private = "file")
+marshal_wire_json :: proc(builder: ^strings.Builder, value: any) -> json.Marshal_Error {
+	Options :: intrinsics.type_proc_parameter_type(type_of(json.marshal_to_builder), 2)
+	format := json.Marshal_Options{spec = .JSON}
+	when intrinsics.type_is_pointer(Options) {
+		return json.marshal_to_builder(builder, value, &format)
+	} else {
+		return json.marshal_to_builder(builder, value, format)
+	}
+}
+
 // Worker only. Core resolves a declared helper name and enforces the manifest.
 // The caller owns one handle on success and must release it exactly once.
 startSidecar :: proc(self: ^Core, options: SidecarOptions) -> (SidecarHandle, CoreStatus) {
@@ -1521,8 +1535,7 @@ startSidecar :: proc(self: ^Core, options: SidecarOptions) -> (SidecarHandle, Co
 	if alloc_err != nil { return 0, .Failed }
 	defer delete(storage)
 	builder := strings.builder_from_bytes(storage)
-	format := json.Marshal_Options{spec = .JSON}
-	if json.marshal_to_builder(&builder, options, &format) != nil { return 0, .InvalidArgument }
+	if marshal_wire_json(&builder, options) != nil { return 0, .InvalidArgument }
 
 	id: u64
 	status := core_status(self.symbols.electrobunSidecarStart(raw_data(storage), u32(len(builder.buf)), &id))
@@ -3980,8 +3993,7 @@ begin_webview_output :: proc(
 			return {}, .InvalidArgument
 		}
 		builder := strings.builder_from_bytes(page[:len(page)-1])
-		format := json.Marshal_Options{spec = .JSON}
-		if json.marshal_to_builder(&builder, p, &format) != nil { return {}, .Failed }
+		if marshal_wire_json(&builder, p) != nil { return {}, .Failed }
 		options = cstring(&page[0])
 	}
 	destination: cstring
@@ -4255,8 +4267,7 @@ showNotificationWithOptions :: proc(self: ^Core, options: InteractiveNotificatio
 	if alloc_err != nil { return .AllocationFailed }
 	defer delete(storage, self.allocator)
 	builder := strings.builder_from_bytes(storage[:MAX_BYTES])
-	format := json.Marshal_Options{spec = .JSON}
-	if json.marshal_to_builder(&builder, options, &format) != nil { return .InvalidNotification }
+	if marshal_wire_json(&builder, options) != nil { return .InvalidNotification }
 	storage[len(builder.buf)] = 0
 	if !self.symbols.showNotificationWithOptions(cstring(raw_data(storage))) { return .ElectrobunCoreFailure }
 	return .None

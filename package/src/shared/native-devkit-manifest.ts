@@ -1,5 +1,5 @@
 import { GO_VERSION } from "./go-version";
-import { ODIN_VERSION } from "./odin-version";
+import { odinReleaseForTarget } from "./odin-version";
 import { RUST_VERSION } from "./rust-version";
 import { ZIG_VERSION } from "./build-dependencies";
 import { BUN_VERSION } from "./bun-version";
@@ -244,8 +244,9 @@ export function createNativeDevkitManifest(options: {
 		COTTONTAIL_VERSION,
 		"Cottontail default version",
 	);
+	const odinRelease = odinReleaseForTarget(options.target);
 	const odinVersion = assertExactOdinRelease(
-		ODIN_VERSION,
+		odinRelease.version,
 		"Odin default version",
 	);
 
@@ -294,7 +295,7 @@ export function createNativeDevkitManifest(options: {
 					module: ELECTROBUN_GO_SDK_MODULE,
 				},
 				odin: {
-					...(options.target.os === "win" && options.target.arch === "arm64" ? { supported: false } : {}),
+					...(odinRelease.assetName === null ? { supported: false } : {}),
 					root: "odin-sdk/electrobun",
 					entrypoint: "odin-sdk/electrobun/electrobun.odin",
 					collection: "odin-sdk",

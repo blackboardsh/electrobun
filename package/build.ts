@@ -36,7 +36,7 @@ import {
 } from "./src/shared/cef-version";
 import { RUST_VERSION } from "./src/shared/rust-version";
 import { GO_VERSION } from "./src/shared/go-version";
-import { ODIN_VERSION } from "./src/shared/odin-version";
+import { odinReleaseForTarget } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
 import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTraceFlags } from "./scripts/native-wrapper-build.mjs";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
@@ -105,6 +105,7 @@ const IS_NPM_BUILD = args.npm || false;
 const CORE_ONLY_BUILD = args["core-only"] || false;
 const OS: "win" | "linux" | "macos" = getPlatform();
 const ARCH: "arm64" | "x64" = getArch();
+const { version: ODIN_VERSION, assetName: ODIN_ASSET } = odinReleaseForTarget({ os: OS, arch: ARCH });
 const HOST_ARCH = resolveBuildArch(arch());
 const ZIG_HOST_ARCH = zigCompilerHostArchitecture();
 const WINDOWS_TARGET = windowsBuildTarget(ARCH);
@@ -675,7 +676,7 @@ async function setup() {
 	if (!CORE_ONLY_BUILD) {
 		await vendorRust(); // static.rust-lang.org
 		await vendorGo(); // go.dev
-		if (!(OS === "win" && ARCH === "arm64")) await vendorOdin(); // No Windows ARM64 Odin toolchain.
+		if (ODIN_ASSET) await vendorOdin(ODIN_ASSET);
 	}
 	await vendorCEF(); // Spotify CDN (not GitHub)
 	await vendorWebview2();
@@ -1338,30 +1339,6 @@ async function vendorGo() {
 	}
 }
 
-function getOdinReleaseAssetName(): string {
-	// Official prebuilt releases: https://github.com/odin-lang/Odin/releases
-	// Coverage as of dev-2026-07a: macos-amd64/arm64, linux-amd64/arm64, windows-amd64.
-	// There is NO windows-arm64 prebuilt; Windows builds are x64-only (matching
-	// Electrobun's current Windows target policy).
-	if (OS === "macos") {
-		const odinArch = ARCH === "arm64" ? "arm64" : "amd64";
-		return `odin-macos-${odinArch}-${ODIN_VERSION}.tar.gz`;
-	}
-	if (OS === "linux") {
-		const odinArch = ARCH === "arm64" ? "arm64" : "amd64";
-		return `odin-linux-${odinArch}-${ODIN_VERSION}.tar.gz`;
-	}
-	if (OS === "win") {
-		if (ARCH === "arm64") {
-			throw new Error(
-				"Odin does not publish windows-arm64 prebuilt toolchains. Odin main processes are only supported on x64 Windows.",
-			);
-		}
-		return `odin-windows-amd64-${ODIN_VERSION}.zip`;
-	}
-	throw new Error(`Unsupported platform for Odin toolchain: ${OS}`);
-}
-
 async function verifyVendoredOdin() {
 	const versionOutput = runCaptured(PATH.odin.BIN, ["version"]).trim();
 	// Release binaries self-report the month build (e.g. "dev-2026-07-nightly:819fdc7")
@@ -1375,7 +1352,7 @@ async function verifyVendoredOdin() {
 	}
 }
 
-async function vendorOdin() {
+async function vendorOdin(assetName: string) {
 	const odinDir = join(process.cwd(), "vendors", "odin");
 	const odinVersionFile = join(odinDir, ".odin-version");
 
@@ -1390,20 +1367,15 @@ async function vendorOdin() {
 				`Odin version mismatch: vendored "${vendoredVersion}" vs expected "${ODIN_VERSION}"`,
 			);
 		} else {
-			try {
-				await verifyVendoredOdin();
-				writeFileSync(odinVersionFile, ODIN_VERSION);
-				return;
-			} catch {
-				console.log("Odin vendor directory found without a valid version stamp.");
-			}
+			// Same-month binaries can report identical version prefixes for
+			// distinct release tags, e.g. dev-2026-12 and dev-2026-12a.
+			console.log("Odin vendor directory found without an exact version stamp.");
 		}
 
 		console.log("Cleaning stale Odin toolchain and re-vendoring...");
 		await $`rm -rf ${odinDir}`;
 	}
 
-	const assetName = getOdinReleaseAssetName();
 	const tempArchive = join("vendors", assetName);
 	const tempExtractDir = join("vendors", "odin-extract-temp");
 	const odinUrl = `https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/${assetName}`;

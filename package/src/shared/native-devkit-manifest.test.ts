@@ -13,7 +13,7 @@ import {
 	type NativeDevkitManifest,
 } from "./native-devkit-manifest";
 import { GO_VERSION } from "./go-version";
-import { ODIN_VERSION } from "./odin-version";
+import { ODIN_VERSION, odinReleaseForTarget } from "./odin-version";
 import { RUST_VERSION } from "./rust-version";
 import { ZIG_VERSION } from "./build-dependencies";
 import { BUN_VERSION } from "./bun-version";
@@ -207,6 +207,20 @@ describe("native devkit manifest", () => {
 	it("marks Odin unsupported on Windows ARM64", () => {
 		const manifest = createNativeDevkitManifest({ productVersion: "2.0.3-beta.0", target: { os: "win", arch: "arm64" } });
 		expect(manifest.layout.sdks.odin.supported).toBe(false);
+		expect(odinReleaseForTarget(manifest.target).assetName).toBeNull();
+	});
+	it.each([
+		{ os: "macos", arch: "arm64", tag: "dev-2026-07a", asset: "odin-macos-arm64-dev-2026-07a.tar.gz" },
+		{ os: "macos", arch: "x64", tag: "dev-2026-07a", asset: "odin-macos-amd64-dev-2026-07a.tar.gz" },
+		{ os: "linux", arch: "arm64", tag: "dev-2026-12a", asset: "odin-linux-arm64-dev-2026-12a-christmas.tar.gz" },
+		{ os: "linux", arch: "x64", tag: "dev-2026-12a", asset: "odin-linux-amd64-dev-2026-12a-christmas.tar.gz" },
+		{ os: "win", arch: "x64", tag: "dev-2026-12a", asset: "odin-windows-amd64-dev-2026-12a-christmas.zip" },
+	] as const)("matches the upstream Odin archive and devkit pin for $os-$arch", ({ os, arch, tag, asset }) => {
+		const target = nativeDevkitTarget(os, arch);
+		const manifest = createNativeDevkitManifest({ productVersion: "2.0.9", target });
+		expect(odinReleaseForTarget(target)).toEqual({ version: tag, assetName: asset });
+		expect(manifest.toolchains.odin.defaultVersion).toBe(tag);
+		expect(manifest.layout.sdks.odin.supported).not.toBe(false);
 	});
 	it.each([
 		{ os: "macos", arch: "arm64" },

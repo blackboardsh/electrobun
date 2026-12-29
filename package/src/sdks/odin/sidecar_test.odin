@@ -102,6 +102,18 @@ sidecar_start_encodes_argv_and_environment_and_bounds_request :: proc(t: ^testin
 
 	denied, denied_status := startSidecar(&core, {name = "denied"})
 	testing.expect(t, denied_status == .Denied && denied == 0)
+	// Both compiler versions must fill the fixed buffer exactly and reject
+	// overflow without handing Core a truncated request.
+	room := len(sidecar_test_request) - len(`{"name":"helper","args":[""]}`)
+	payload := make([]byte, room + 1)
+	defer delete(payload)
+	for &c in payload { c = 'x' }
+	_, exact := startSidecar(&core, {name = "helper", args = []string{string(payload[:room])}})
+	testing.expect_value(t, exact, CoreStatus.Ok)
+	testing.expect_value(t, sidecar_test_len, len(sidecar_test_request))
+	testing.expect_value(t, string(sidecar_test_request[len(sidecar_test_request)-3:]), `"]}`)
+	_, overflow := startSidecar(&core, {name = "helper", args = []string{string(payload)}})
+	testing.expect_value(t, overflow, CoreStatus.InvalidArgument)
 	// Escaping the quotes pushes a valid UTF-8 string over the wire limit.
 	large := make([]byte, 33000)
 	defer delete(large)
@@ -114,7 +126,7 @@ sidecar_start_encodes_argv_and_environment_and_bounds_request :: proc(t: ^testin
 	testing.expect(t, !hasSidecarBindings(&core))
 	_, unavailable := startSidecar(&core, {name = "helper"})
 	testing.expect_value(t, unavailable, CoreStatus.Unavailable)
-	testing.expect_value(t, sidecar_test_starts, 2)
+	testing.expect_value(t, sidecar_test_starts, 3)
 }
 
 @(test)

@@ -256,15 +256,23 @@ Focused Odin graphics templates also exist: `odin-fluid-wgpu`,
 
 ## Toolchain
 
-Odin is pre-1.0 and ships monthly dev releases with breaking changes;
-Electrobun 2.0.7 defaults to **Odin dev-2026-07a** and guarantees the SDK only
-against that release. Override it exactly with `build.odin.version`. Hutch uses
-a system compiler only on an exact version match; otherwise it downloads the
-selected toolchain into
-`~/.hutch/toolchains/odin/<version>/<platform>` and reuses it across projects.
-The compiler is not bundled into the finished app. The pinned Apple Silicon
-compiler requires macOS 15 or later to run; the resulting application can still
-target macOS 14.
+Odin is pre-1.0 and its monthly dev releases can include breaking changes.
+Electrobun tests the SDK against these default compilers.
+
+- Linux x64, Linux ARM64 and Windows x64 use
+  [dev-2026-12a](https://github.com/odin-lang/Odin/releases/tag/dev-2026-12a).
+- Apple Silicon and Intel Macs use
+  [dev-2026-07a](https://github.com/odin-lang/Odin/releases/tag/dev-2026-07a).
+  December's release omits Intel Mac builds and raises the Apple Silicon
+  compiler's minimum OS. July keeps macOS 15 build hosts supported. Apps
+  still target macOS 14.
+
+To keep an existing project on July, set `build.odin.version` to
+`"dev-2026-07a"`. An explicit pin takes precedence over the platform default.
+Hutch downloads dated releases into `~/.hutch/toolchains/odin/<version>/<platform>`
+and reuses them across projects. The compiler stays out of the finished app.
+Rebuild any separately compiled Odin code when switching releases because
+December changed Odin's calling convention.
 
 Platform requirements: macOS needs the Xcode Command Line Tools, Linux needs
 `clang`, and Windows needs Visual Studio Build Tools (MSVC `link.exe`) plus
