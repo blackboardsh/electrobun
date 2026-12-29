@@ -161,8 +161,8 @@ notarization, patch generation, CEF, WGPU, and installer behavior come from
 `stable` is the canonical main release environment. Canary remains a separate
 release channel.
 
-Use Hutch **0.31.0-canary.2** for cross-architecture builds with Zig, Bun, or
-devkit-pinned Cottontail main processes.
+Use Hutch **0.31.0-canary.2** or later for cross-architecture builds with Zig,
+Bun without AOT, or devkit-pinned Cottontail main processes.
 `config`, `prepare`, and `sync` accept the same flag; `--arch x64` also works.
 Build tools run on the host architecture while the SDK and packaged app target
 the selected architecture. There is no cross-OS build option. `run`, `dev`,
@@ -240,7 +240,9 @@ building it again:
 hutch electrobun run --env=dev
 ```
 
-Main-process inspection is available for Cottontail and Bun:
+Main-process inspection is available for Cottontail and Bun without AOT.
+To debug a [Bun AOT app](/electrobun/apis/cli/build-configuration/#buildbunaot-experimental),
+disable `build.bun.aot` and rebuild before running the inspector.
 
 ```bash
 hutch electrobun run --inspect

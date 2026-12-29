@@ -41,9 +41,10 @@ also require that language's host toolchain and platform linker.
 
 ## Build Both Architectures on One OS
 
-Hutch **0.31.0-canary.2** supports `--arch=arm64` and `--arch=x64` for
-`config`, `prepare`, `sync`, and `build`, with **Zig, Bun, or pinned Cottontail
-main processes**. Cottontail cross builds require an exact runtime pin in the
+Hutch **0.31.0-canary.2** and later support `--arch=arm64` and `--arch=x64` for
+`config`, `prepare`, `sync`, and `build` with **Zig, Bun without AOT, or pinned
+Cottontail main processes**. Build [Bun AOT apps](/electrobun/apis/cli/build-configuration/#buildbunaot-experimental)
+on each target architecture. Cottontail cross builds require an exact runtime pin in the
 selected Electrobun devkit; local runtime overrides and legacy host-runtime
 fallbacks are supported only for native builds. Cross-architecture Rust, Go,
 Odin, and Flatpak builds are not supported.
@@ -72,7 +73,7 @@ at a time. Use separate checkouts for concurrent builds.
 Hutch keeps **build tools on the host architecture**: configuration, JavaScript
 bundling, the Zig compiler, compression, and patch generation run natively.
 The projected SDK and packaged launcher, core, and native libraries come from
-the **target architecture**. Bun and Cottontail apps package the selected
+the **target architecture**. Cross-built Bun and Cottontail apps package the selected
 target runtime while configuration and bundling use the host runtime. This
 does not require running the target app under Rosetta or another emulator.
 The selected Electrobun release must provide the necessary host tools and

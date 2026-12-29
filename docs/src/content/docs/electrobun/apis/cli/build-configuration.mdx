@@ -333,7 +333,7 @@ Hutch invokes the normal project build tool. It does not generate `build.zig`,
 Cargo manifests, Go modules, or a temporary GOPATH.
 
 Hutch defaults to the host operating system and architecture. With Hutch
-0.31.0-canary.2, Zig, Bun, and devkit-pinned Cottontail apps can select another
+0.31.0-canary.2 or later, Zig, Bun without AOT, and devkit-pinned Cottontail apps can select another
 architecture on the same OS with `hutch electrobun build --arch=x64` or
 `--arch=arm64`. Zig apps must use `b.standardTargetOptions(.{})` in `build.zig`
 and propagate its target to every compiled module and native dependency.
@@ -365,20 +365,30 @@ export default {
 } satisfies ElectrobunConfig;
 ```
 
-Hutch bundles the worker as usual, runs `postBuild`, then uses the app's
-pinned Bun to compile both entrypoints before packaging and signing.
+Hutch bundles the worker as usual, runs `postBuild`, then uses the selected
+Bun toolchain (by default, the devkit's pin) to compile both entrypoints
+before packaging and signing.
 You can still edit the staged worker during `postBuild`. Hutch removes
 `Resources/main.js` and `Resources/app/bun/index.js` after compilation.
 Views, copied assets and sidecars remain separate. In the built app,
 `Bun.isStandaloneExecutable` is true and `process.execPath` starts this app.
 
 - Build on the target OS and CPU. Cross-architecture builds and the
-  main-process inspector require the default Bun mode.
+  main-process inspector require the default Bun mode. Rebuild after
+  changing `aot` before using `hutch electrobun run`.
 - Bundle your dependencies. A nonempty `build.bun.external` list prevents
   AOT. Code loaded dynamically from disk, extra workers and paths relative
   to `import.meta.dir` need particular care. The entrypoints live in Bun's
-  virtual filesystem. Use a physical resource path for files copied with
-  `build.copy`.
+  virtual filesystem. For a file copied to `staged.txt` with `build.copy`,
+  use the SDK's physical resource path in the main process.
+
+  ```typescript
+  import { PATHS } from "electrobun/main";
+  import { join } from "node:path";
+
+  const asset = join(PATHS.RESOURCES_FOLDER, "app", "staged.txt");
+  ```
+
 - Measure startup, memory, executable size and sustained work in your own
   application. The best choice depends on the workload. See
   [Bun's AOT guide](https://bun.com/docs/compiler/aot) and

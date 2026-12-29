@@ -42,14 +42,15 @@ function project(dir, version, token) {
     appendFileSync(entry, '\\n;globalThis.postBuildProbe = "${token}";\\n')
   `)
   writeFileSync(join(dir, 'worker.ts'), `
-    import { app, Utils } from 'electrobun/main'
+    import { app, PATHS, Utils } from 'electrobun/main'
     import { readFileSync, writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
     setImmediate(() => {
       const result = {
         standalone: Bun.isStandaloneExecutable, mainThread: Bun.isMainThread,
         executable: process.execPath, version: Bun.version,
         args: process.argv.slice(2), bunArgs: Bun.argv.slice(2),
-        hook: globalThis.postBuildProbe, asset: readFileSync('../Resources/app/staged.txt', 'utf8'),
+        hook: globalThis.postBuildProbe, asset: readFileSync(join(PATHS.RESOURCES_FOLDER, 'app', 'staged.txt'), 'utf8'),
         windows: Utils.listWindowIds(),
       }
       app.on('before-quit', () => writeFileSync(process.env.PROBE_REPORT, JSON.stringify(result)))
