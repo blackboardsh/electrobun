@@ -215,6 +215,7 @@ export function thunder(host, graphics, tick, passes = false) {
       reset()
       if (host.closest('[inert]:not(.spark-pointer-passthrough)')) return
     }
+    if (passes && !renderer.ready()) return
     const scale = Math.min(devicePixelRatio, passes ? Math.sqrt(1e6/(w*h)) : 2, 2048 / Math.max(w,h))
     const width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale))
     if (width !== canvas.width) canvas.width = width

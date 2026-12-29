@@ -264,3 +264,63 @@ thunder(idle, null, null).dispose()
 assert.equal(idle.tabIndex, undefined)
 assert.equal(idle.onkeydown, undefined)
 console.log('Thunder regular-scene key masks, short taps, stalled frames, focus and cancellation passed')
+
+// Drive a programmable scene with a deterministic GPU stall. A resize would
+// clear the last capturable frame, so defer it along with the input sample.
+const events = []
+let sync = 0, waitResult
+const gl = {
+  LINK_STATUS: 1, ACTIVE_UNIFORMS: 2, FRAMEBUFFER_COMPLETE: 3, TEXTURE_3D: 4,
+  SYNC_GPU_COMMANDS_COMPLETE: 5, TIMEOUT_EXPIRED: 6, CONDITION_SATISFIED: 7,
+  disable: noop, createFramebuffer: noop, deleteFramebuffer: noop,
+  createProgram: noop, createShader: noop, shaderSource: noop, compileShader: noop,
+  attachShader: noop, deleteShader: noop, linkProgram: noop, deleteProgram: noop,
+  getProgramParameter: (_, param) => param === gl.LINK_STATUS ? true : 0,
+  useProgram: noop, viewport: noop, bindFramebuffer: noop,
+  checkFramebufferStatus: () => gl.FRAMEBUFFER_COMPLETE,
+  drawArrays: () => events.push('draw'),
+  fenceSync(condition, flags) {
+    assert.equal(condition, gl.SYNC_GPU_COMMANDS_COMPLETE)
+    assert.equal(flags, 0)
+    events.push('fence')
+    return ++sync
+  },
+  flush: () => events.push('flush'),
+  clientWaitSync(id, flags, timeout) {
+    assert.deepEqual([id, flags, timeout], [1, 0, 0])
+    events.push('poll')
+    return waitResult
+  },
+  deleteSync: id => events.push('delete ' + id),
+}
+const canvas = { style: {}, getContext: () => gl }
+document.createElement = () => canvas
+const passes = thunder(sceneHost, null, (...args) => { sample = args; return true }, true)
+const firstSample = tick()
+const setup = { op: 0, slot: 0, data: 'void main() {}' }
+passes.draw({ passes: [setup] })
+assert.deepEqual(events, [])
+const draw = { op: 4, slot: 0, args: [-1] }
+passes.draw({ passes: [draw, draw] })
+assert.deepEqual(events.splice(0), ['draw', 'draw', 'fence', 'flush'])
+// A setup-only submission must leave the outstanding draw fence intact.
+passes.draw({ passes: [setup] })
+assert.deepEqual(events, [])
+sceneHost.onpointerdown(point)
+sceneHost.onpointerup(point)
+sceneHost.clientWidth = 120
+waitResult = gl.TIMEOUT_EXPIRED
+assert.equal(tick(), firstSample)
+assert.equal(canvas.width, 100)
+assert.deepEqual(events.splice(0), ['poll'])
+waitResult = gl.CONDITION_SATISFIED
+const resumed = tick()
+assert.equal(resumed[0], .032)
+assert.deepEqual(resumed.slice(4, 7), [1, -.5, .5])
+assert.equal(canvas.width, 120)
+assert.deepEqual(events.splice(0), ['poll', 'delete 1'])
+assert.equal(tick()[4], 0)
+passes.draw({ passes: [draw] })
+passes.dispose()
+assert.deepEqual(events, ['draw', 'fence', 'flush', 'delete 2'])
+console.log('Thunder WebGL fence backpressure, deferred resize, input and disposal passed')

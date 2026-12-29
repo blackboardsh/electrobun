@@ -236,7 +236,21 @@ void main(){
       gl.generateMipmap(target.target)
     }
   }
+  // The worker can finish encoding another frame long before a software
+  // WebGL device has consumed the previous one. Poll without blocking the
+  // main thread so input stays responsive even under heavy fragment work.
+  let fence = null
+  function releaseFence() {
+    if (fence) gl.deleteSync(fence)
+    fence = null
+  }
   return {
+    ready() {
+      if (!fence) return true
+      if (gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED) return false
+      releaseFence()
+      return true
+    },
     draw({ passes }) {
       for (const [slot, t] of textures.entries())
         if (t?.target === T && (t.w !== canvas.width || t.h !== canvas.height))
@@ -255,8 +269,14 @@ void main(){
         }
       }
       values.clear()
+      if (draws) {
+        releaseFence()
+        fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+        gl.flush()
+      }
     },
     dispose() {
+      releaseFence()
       for (const t of textures) if (t) gl.deleteTexture(t.id)
       for (const p of programs) if (p) gl.deleteProgram(p.program)
       for (const item of instances)
