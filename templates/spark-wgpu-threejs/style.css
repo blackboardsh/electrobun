@@ -1,9 +1,26 @@
 body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
 main { padding: 0 18px; }
-.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
+.bar, .actions { display: flex; align-items: center; gap: 10px; }
+.bar { height: 68px; }
 h1 { margin: 0; flex: 1; font-size: 21px; }
 button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
 button:hover { background: #57508a; }
 button:active { background: #6760bc; }
+button.enabled { background: #5de4bd; color: #151629; }
+button.enabled:hover { background: #8df0d4; }
+button.enabled:active { background: #44cba5; }
 gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
 .hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
+@media (max-width: 700px) {
+  main { padding: 0 10px; }
+  .bar { position: relative; height: 60px; margin-bottom: 54px; gap: 6px; }
+  h1 { font-size: 17px; }
+  button { height: 44px; padding: 0 9px; }
+  .actions { position: absolute; top: 60px; left: 0; width: 100%; gap: 6px; }
+  .actions button { flex: 1; }
+  gpuview { height: calc(100vh - 158px); }
+}
+@media (max-width: 360px) {
+  h1 { font-size: 16px; }
+  button { font-size: 13px; padding: 0 6px; }
+}

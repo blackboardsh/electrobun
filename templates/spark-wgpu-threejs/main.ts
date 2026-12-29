@@ -1,5 +1,5 @@
 import { unpackLogo } from "./artwork"
-import { window, size as windowSize, text } from "electrobun"
+import { window, size as windowSize, signal, text } from "electrobun"
 import { pointerX, pointerY } from "electrobun/thunder"
 import * as T from "electrobun/thumper"
 
@@ -87,7 +87,7 @@ function labels(): void {
   const width = ["Small", "Medium", "Large"]
   text("rate", speed[rate])
   text("size", width[size])
-  text("gravity", gravityOn ? "Gravity on" : "Gravity off")
+  signal("gravityOn", gravityOn ? 1 : 0)
 }
 export function dropRate(): void {
   rate = (rate + 1) % rates.length

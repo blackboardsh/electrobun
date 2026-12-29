@@ -3,9 +3,11 @@
     <h1>Physics Playground</h1>
     <button onclick={dropRate}>{rate}</button>
     <button onclick={cubeSize}>{size}</button>
-    <button onclick={gravity}>{gravity}</button>
-    <button onclick={addBlock}>Add block</button>
-    <button onclick={reset}>Reset</button>
+    <div class="actions">
+      <button class:enabled={gravityOn} aria-pressed={gravityOn ? 'true' : 'false'} onclick={gravity}>{gravityOn ? 'Gravity on' : 'Gravity off'}</button>
+      <button onclick={addBlock}>Add block</button>
+      <button onclick={reset}>Reset</button>
+    </div>
   </div>
   <gpuview id="scene"></gpuview>
   <div class="hint">Drag a block and release to throw it</div>
