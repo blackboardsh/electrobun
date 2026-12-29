@@ -439,7 +439,8 @@ pub fn main(init: std.process.Init) !void {
             command = &[_][]const u8{main_binary_path};
         },
         .bun, .cottontail, .spark, .hop => {
-            const main_script = script: {
+            const main_script: ?[]const u8 = script: {
+                if (metadata.bun_aot) break :script null;
                 const spark = main_process == .spark or main_process == .hop;
                 if (spark) {
                     const lib = try std.fs.path.join(arena_alloc, &.{ exe_dir, switch (builtin.os.tag) {
@@ -464,7 +465,10 @@ pub fn main(init: std.process.Init) !void {
                 .macos, .linux, .windows => try std.fs.path.join(arena_alloc, &.{ exe_dir, runtime_name }),
                 else => @panic("Unsupported platform"),
             };
-            command = &[_][]const u8{ runtime_path, main_script };
+            command = if (main_script) |path|
+                &[_][]const u8{ runtime_path, path }
+            else
+                &[_][]const u8{runtime_path};
         },
     }
     const initial = try arguments.childArgv(

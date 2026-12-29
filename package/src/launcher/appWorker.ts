@@ -3,3 +3,11 @@
 export function startAppWorker(entrypoint: string) {
 	return new Worker(entrypoint, { argv: process.argv.slice(2) });
 }
+
+/** A standalone Bun host reports "bun" and a virtual script in argv.
+ * After setting LD_PRELOAD, restart the physical binary with just the app args. */
+export function preloadCommand(standalone: boolean, execPath: string, argv: string[]) {
+	return standalone
+		? { executable: execPath, args: argv.slice(2) }
+		: { executable: argv[0]!, args: argv.slice(1) };
+}

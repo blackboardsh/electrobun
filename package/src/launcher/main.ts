@@ -1,4 +1,4 @@
-import { startAppWorker } from "./appWorker";
+import { preloadCommand, startAppWorker } from "./appWorker";
 import { join, dirname, resolve } from "path";
 import { dlopen, suffix, ptr, toArrayBuffer } from "bun:ffi";
 import { existsSync, readFileSync, writeFileSync } from "fs";
@@ -6,8 +6,11 @@ import { tmpdir } from "os";
 import { spawn } from "child_process";
 import { isBuildEnvironment } from "../shared/naming";
 
-// Since main.js now runs from Resources, we need to find libraries in the MacOS directory
-const pathToMacOS = dirname(process.argv0);
+const standalone = typeof Bun !== "undefined" && Bun.isStandaloneExecutable === true;
+// A compiled entrypoint lives in Bun's virtual filesystem. Libraries and
+// resources are still installed alongside the physical application binary.
+const pathToMacOS = dirname(standalone ? process.execPath : process.argv0);
+const resourcesDir = join(pathToMacOS, "..", "Resources");
 const coreLibFileName =
 	process.platform === "win32"
 		? "ElectrobunCore.dll"
@@ -22,14 +25,7 @@ function main() {
 	let identifier = "";
 	let name = "";
 	try {
-		const pathToLauncherBin = process.argv0;
-		const pathToBinDir = dirname(pathToLauncherBin);
-		const versionJsonPath = join(
-			pathToBinDir,
-			"..",
-			"Resources",
-			"version.json",
-		);
+		const versionJsonPath = join(resourcesDir, "version.json");
 
 		if (existsSync(versionJsonPath)) {
 			const versionInfo = JSON.parse(readFileSync(versionJsonPath, "utf8"));
@@ -74,7 +70,8 @@ function main() {
 
 			// Try to re-exec ourselves with LD_PRELOAD set
 			const env = { ...process.env, LD_PRELOAD: existingCefLibs.join(":") };
-			const child = spawn(process.argv[0]!, process.argv.slice(1), {
+			const command = preloadCommand(standalone, process.execPath, process.argv);
+			const child = spawn(command.executable, command.args, {
 				env,
 				stdio: "inherit",
 			});
@@ -126,19 +123,15 @@ function main() {
 		}
 	}
 
-	// todo (yoav): as the debug launcher, get the relative path a different way, so dev builds can be shared and executed
-	// from different locations
-	const pathToLauncherBin = process.argv0;
-	const pathToBinDir = dirname(pathToLauncherBin);
-
-	const resourcesDir = join(pathToBinDir, "..", "Resources");
 	const asarPath = join(resourcesDir, "app.asar");
-	const appFolderPath = join(resourcesDir, "app");
 
 	let appEntrypointPath: string;
 
-	// Check if ASAR archive exists
-	if (existsSync(asarPath)) {
+	if (standalone) {
+		// Hutch supplies this second entrypoint only when compiling the app.
+		// ASAR may still contain assets, but the worker runs from the executable.
+		appEntrypointPath = join(import.meta.dir, "app", "bun", "index.js");
+	} else if (existsSync(asarPath)) {
 		console.log(`[LAUNCHER] Loading app code from ASAR: ${asarPath}`);
 
 		// Load ASAR functions via FFI
@@ -238,7 +231,7 @@ ${fileData.toString("utf8")}
 	} else {
 		// Fallback to flat file system (for non-ASAR builds)
 		console.log(`[LAUNCHER] Loading app code from flat files`);
-		appEntrypointPath = join(appFolderPath, "bun", "index.js");
+		appEntrypointPath = join(resourcesDir, "app", "bun", "index.js");
 	}
 
 	// Register signal handlers on the main thread to prevent default termination.

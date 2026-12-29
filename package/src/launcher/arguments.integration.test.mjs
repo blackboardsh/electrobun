@@ -5,6 +5,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { preloadCommand } from "./appWorker.ts";
 
 // Run against a freshly built launcher using ELECTROBUN_TEST_LAUNCHER. A copied
 // Node binary independently records the argv and stdin received by each runtime shape;
@@ -28,25 +29,40 @@ const reportScript = `
   }), { mode: 0o600 });
 `;
 
-const channels = ["dev", "canary"];
-for (const [mainProcess, channel, fast] of ["zig", "rust", "go", "odin", "bun", "cottontail", "spark", "hop"]
-  .flatMap(runtime => channels.flatMap(channel => (runtime === "spark" ? [false, true] : [false]).map(fast => [runtime, channel, fast])))) {
-  test(`${channel} launcher forwards exact arguments and stdin to ${mainProcess}${fast ? " releaseFast" : ""}, including launches without input`, {
+test("Linux LD_PRELOAD restarts the standalone binary without its virtual main.js", () => {
+  const executable = "/opt/Application/bin/bun";
+  assert.deepEqual(preloadCommand(true, executable, ["bun", "/$bunfs/root/main.js", ...applicationArgs]),
+    { executable, args: applicationArgs });
+  for (const runtime of ["bun", "cottontail"]) {
+    const script = "/opt/Application/Resources/main.js";
+    assert.deepEqual(preloadCommand(false, executable, [runtime, script, ...applicationArgs]),
+      { executable: runtime, args: [script, ...applicationArgs] });
+  }
+});
+
+const variants = [
+  ...["zig", "rust", "go", "odin", "bun", "cottontail", "spark", "hop"].map(mainProcess => ({ mainProcess })),
+  { mainProcess: "spark", fast: true },
+  { mainProcess: "bun", aot: true },
+];
+for (const channel of ["dev", "canary"]) for (const { mainProcess, fast, aot } of variants) {
+  test(`${channel} launcher forwards exact arguments and stdin to ${mainProcess}${fast ? " releaseFast" : aot ? " AOT" : ""}, including launches without input`, {
     skip: !launcher, timeout: 60_000,
   }, async () => {
     const directory = await mkdtemp(join(tmpdir(), "electrobun arguments é "));
     try {
       const bin = join(directory, "bin");
       const resources = join(directory, "Resources");
-      const isScript = mainProcess === "bun" || mainProcess === "cottontail" || (mainProcess === "spark" || mainProcess === "hop");
+      const isScript = !aot && ["bun", "cottontail", "spark", "hop"].includes(mainProcess);
+      const metadata = aot ? { mainProcess, bunAotVersion: 1 } : { mainProcess };
       await Promise.all([mkdir(bin), mkdir(resources)]);
       await Promise.all([
         copyFile(launcher, join(bin, `launcher${extension}`)),
-        copyFile(process.execPath, join(bin, `${isScript ? mainProcess : "main"}${extension}`)),
-        writeFile(join(resources, "build.json"), JSON.stringify({ mainProcess })),
+        copyFile(process.execPath, join(bin, `${isScript || aot ? mainProcess : "main"}${extension}`)),
+        writeFile(join(resources, "build.json"), JSON.stringify(metadata)),
         // This unmanaged fixture must never register an installed application.
         writeFile(join(resources, "version.json"), JSON.stringify({ channel })),
-        writeFile(join(resources, "main.js"), reportScript),
+        isScript && writeFile(join(resources, "main.js"), reportScript),
       ]);
       const env = {
         ...process.env,
