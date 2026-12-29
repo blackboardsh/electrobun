@@ -6,6 +6,7 @@
 #include <string_view>
 
 @interface EBGPUViewController ()
+@property(nonatomic, copy) dispatch_block_t pendingFrame;
 - (void)didDrawWithDelay:(int32_t)delay backend:(int32_t)backend;
 @end
 
@@ -55,6 +56,9 @@
     error.textAlignment = NSTextAlignmentCenter;
     error.text = @"Unable to display Spark.";
     [self.view addSubview:error];
+    dispatch_block_t completion = self.pendingFrame;
+    self.pendingFrame = nil;
+    if (completion) completion();
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
@@ -120,6 +124,16 @@
     [_timer invalidate];
     _timer = nil;
     _link.paused = NO;
+}
+
+- (void)afterNextFrame:(dispatch_block_t)completion {
+    NSAssert(NSThread.isMainThread, @"Register frame callbacks on the main thread");
+    if (completion && self.isViewLoaded && (!_surface || _surface.hidden)) {
+        completion();
+        return;
+    }
+    self.pendingFrame = completion;
+    if (completion) [self wake];
 }
 
 - (void)didDrawWithDelay:(int32_t)delay backend:(int32_t)backend {
@@ -363,14 +377,22 @@ struct EBScrollMotion {
         if ((delta.x || delta.y) && !ebgpu_continue_scroll(_host, _origin.x, _origin.y, delta.x, delta.y))
             [self stopScrolling];
     }
+    EBGPUViewController *controller = _controller;
+    dispatch_block_t completion = controller.pendingFrame;
+    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    BOOL synchronize = completion && !layer.presentsWithTransaction;
+    if (completion) controller.pendingFrame = nil;
+    if (synchronize) layer.presentsWithTransaction = YES;
     int32_t delay = ebgpu_frame(_host);
+    if (synchronize) layer.presentsWithTransaction = NO;
     if (delay >= -1 && _ax) {
         _axDirty = !(UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning());
         if (!_axDirty) [_ax read:_host forView:self announce:YES];
     }
     if (delay >= -1 && !_contact) [self syncKeyboard:NO];
     if (delay >= -1 && _motion.active()) delay = 0;
-    [_controller didDrawWithDelay:delay backend:ebgpu_backend(_host)];
+    [controller didDrawWithDelay:delay backend:ebgpu_backend(_host)];
+    if (completion) completion();
 }
 
 - (void)stopScrolling {

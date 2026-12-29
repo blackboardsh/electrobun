@@ -20,17 +20,24 @@ static bool destroyed, drag, scrollable, sceneActive;
 void ebgpu_active(EBGPUHost *h, bool active) { assert(h == &host); sceneActive = active; }
 static int continuations;
 static int mode, calls, backend, delay = -1;
+static __weak CAMetalLayer *surfaceLayer;
+static bool synchronizedFrame;
 static CGSize viewport;
 static CGFloat scale;
 
 EBGPUHost *ebgpu_create(void *handle, const char *dir) {
     assert([(__bridge id)handle isKindOfClass:CAMetalLayer.class]);
+    surfaceLayer = (__bridge CAMetalLayer *)handle;
     assert([@(dir) hasSuffix:@"/spark"]);
     return &host;
 }
 void ebgpu_destroy(EBGPUHost *h) { assert(h == &host && !destroyed); destroyed = true; }
 void ebgpu_resize(EBGPUHost *, double x, double y, double s) { viewport = {x, y}; scale = s; }
-int32_t ebgpu_frame(EBGPUHost *) { calls++; return delay; }
+int32_t ebgpu_frame(EBGPUHost *) {
+    calls++;
+    synchronizedFrame = surfaceLayer.presentsWithTransaction;
+    return delay;
+}
 int32_t ebgpu_backend(EBGPUHost *) { return backend; }
 static std::vector<uint8_t> semantics;
 static unsigned reads, preferenceChanges;
@@ -197,7 +204,38 @@ static CADisplayLink *testFrames(EBGPUViewController *controller, EBGPUSurface *
     assert(!link.paused);
     delay = -1;
     [view drawFrame:link];
-    assert(link.paused);
+    assert(link.paused && !synchronizedFrame);
+
+    // A resumed, unchanged document returns idle without another paint.
+    // Even then a one-shot cover must clear after reconciliation, and
+    // pausing/resuming must not incur an ongoing display-link cost.
+    [controller suspend:nil];
+    int before = calls;
+    __block int revealed = 0;
+    [controller afterNextFrame:^{
+        assert(calls == before + 1 && sceneActive);
+        ++revealed;
+    }];
+    assert(!revealed);
+    [controller resume:nil];
+    link = [controller valueForKey:@"link"];
+    assert(link && !link.paused && !revealed);
+    [view drawFrame:link];
+    assert(revealed == 1 && link.paused && synchronizedFrame);
+    assert(!surfaceLayer.presentsWithTransaction);
+    [controller wake];
+    [view drawFrame:link];
+    assert(revealed == 1 && !synchronizedFrame);
+
+    [controller afterNextFrame:^{ assert(false); }];
+    assert(!link.paused);
+    [controller afterNextFrame:nil];
+    [view drawFrame:link];
+    assert(!synchronizedFrame && link.paused);
+    [controller afterNextFrame:^{ assert(false); }];
+    [controller afterNextFrame:^{ ++revealed; }];
+    [view drawFrame:link];
+    assert(revealed == 2 && synchronizedFrame);
     return link;
 }
 
@@ -594,9 +632,14 @@ int main() {
 
         testComposition(view, link);
         testAccessibility(view, link);
+        __block int failures = 0;
+        [controller afterNextFrame:^{ assert(view.hidden); ++failures; }];
         delay = -2;
         [view drawFrame:link];
         assert(view.hidden && controller.rendererBackend == 0 && ![controller valueForKey:@"link"]);
+        assert(failures == 1);
+        [controller afterNextFrame:^{ ++failures; }];
+        assert(failures == 2);
     }
     assert(destroyed);
     puts("Spark UIKit frame scheduling, scaling, gestures and text input passed");

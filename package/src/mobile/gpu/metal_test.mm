@@ -64,6 +64,14 @@ static void hardware(MobileTestLayer *layer) {
     assert(componentMetalRasterRegions(device, side, side, pixels, sizeof pixels, nullptr, 0) == sizeof pixels);
     assert(layer.sublayers.firstObject.contents);
     layer.unavailable = NO;
+#if TARGET_OS_IOS || TARGET_OS_MACCATALYST
+    // A host can opt in for one frame to sync a UIKit overlay transition.
+    [CATransaction begin];
+    layer.presentsWithTransaction = YES;
+    assert(draw() && !layer.sublayers.count);
+    layer.presentsWithTransaction = NO;
+    [CATransaction commit];
+#endif
     assert(draw() && !layer.sublayers.count);
     assert(layer.result.width == side && layer.result.height == side);
     // Read the lower right corner to verify the physical size and 2x scale.

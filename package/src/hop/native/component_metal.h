@@ -523,8 +523,19 @@ struct MetalUI {
             }];
 #endif
         }
-        [cmd presentDrawable:surface];
-        [cmd commit];
+#if TARGET_OS_IOS || TARGET_OS_MACCATALYST
+        if (uiLayer.presentsWithTransaction) {
+            // Opt-in UIKit updates must be committed with the new drawable.
+            // presentDrawable: would present asynchronously outside this transaction.
+            [cmd commit];
+            [cmd waitUntilScheduled];
+            [surface present];
+        } else
+#endif
+        {
+            [cmd presentDrawable:surface];
+            [cmd commit];
+        }
         // Leave the previous bitmap visible through acquisition and encoding.
         if (uiBitmap) clearBitmap();
         frames++;
