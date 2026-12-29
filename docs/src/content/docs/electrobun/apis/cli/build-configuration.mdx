@@ -344,8 +344,8 @@ Rust, Go, and Odin still require builds on their target architecture. See
 
 Set `build.bun.aot` to `true` to compile the Bun bootstrap and application
 worker into one executable. The default is `false`. Use Electrobun
-`2.0.9-beta.64` and Hutch `0.32.0-canary.14` or later with Bun 1.5 or newer.
-Earlier Hutch versions can ignore the option.
+`2.0.9-beta.64` and Hutch `0.32.0-canary.15` or later with Bun 1.5 or newer.
+Hutch versions before `0.32.0-canary.14` can ignore the option.
 
 This example keeps development builds debuggable and opts into AOT for
 canary builds. Test a canary with `hutch electrobun build --env=canary`.
@@ -376,6 +376,10 @@ Views, copied assets and sidecars remain separate. In the built app,
 - Build on the target OS and CPU. Cross-architecture builds and the
   main-process inspector require the default Bun mode. Rebuild after
   changing `aot` before using `hutch electrobun run`.
+- Pass runtime settings explicitly. Bun AOT skips automatic loading of
+  `.env` and `bunfig.toml` in the launch directory. Bun also replaces direct
+  reads of `process.env.NODE_ENV` at compile time. Hutch selects development
+  for dev builds and production for canary and stable builds.
 - Bundle your dependencies. A nonempty `build.bun.external` list prevents
   AOT. Code loaded dynamically from disk, extra workers and paths relative
   to `import.meta.dir` need particular care. The entrypoints live in Bun's
@@ -864,7 +868,7 @@ by default. Set `HUTCH_RUNTIME=cottontail` to use experimental Cottontail for ho
 | Hook | Timing |
 | --- | --- |
 | `preBuild` | Before any application build work. |
-| `postBuild` | After main process, views, copied assets, and Carrot output are built. |
+| `postBuild` | After the main process, views, copied assets, and Carrot output are staged. With `build.bun.aot`, this runs before the final Bun compile. |
 | `postWrap` | After a non-dev release wrapper is assembled, before final packaging/signing. |
 | `postPackage` | After dev output or all release artifacts are complete. |
 

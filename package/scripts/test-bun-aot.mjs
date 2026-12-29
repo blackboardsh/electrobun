@@ -45,7 +45,7 @@ function project(dir, version, token, contents) {
     setImmediate(() => {
       const result = {
         standalone: Bun.isStandaloneExecutable, mainThread: Bun.isMainThread,
-        executable: process.execPath, version: Bun.version,
+        executable: process.execPath, version: Bun.version, mode: process.env.NODE_ENV,
         args: process.argv.slice(2), bunArgs: Bun.argv.slice(2),
         hook: globalThis.postBuildProbe, asset: readFileSync(join(PATHS.RESOURCES_FOLDER, 'app', 'staged.txt'), 'utf8'),
         windows: Utils.listWindowIds(),
@@ -124,7 +124,9 @@ async function exercise(channel) {
     assert.equal(metadata.electrobunVersion, version)
     assert.equal(metadata.runtimeVersions.bun, bun)
     for (const file of ['main.js', 'app/bun/index.js']) assert.ok(!existsSync(join(resources, file)), 'Unexpected ' + file)
-    const launchEnv = { ...process.env, PROBE_REPORT: report }
+    // A direct NODE_ENV read is baked in by the compiler, even when the
+    // launching process supplies a different runtime value.
+    const launchEnv = { ...process.env, PROBE_REPORT: report, NODE_ENV: 'runtime-probe' }
     if (channel === 'dev') {
       launchEnv.ELECTROBUN_CONSOLE = '1'
     } else {
@@ -140,6 +142,7 @@ async function exercise(channel) {
     assert.equal(realpathSync(executable), realpathSync(join(bin, 'bun' + exe)))
     assert.deepEqual(result, {
       standalone: true, mainThread: false, version: bun, args, bunArgs: args,
+      mode: channel === 'dev' ? 'development' : 'production',
       hook: token, asset: 'asset 雪 ' + token, windows: [],
     })
     console.log('PASS packaged Bun AOT', bun, 'Electrobun', version, os, arch, channel)
