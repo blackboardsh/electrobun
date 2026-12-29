@@ -38,6 +38,13 @@ const probe = `
     signal("thirdX",bricks[2].x)
     signal("secondX",bricks[1].x)
   }
+  export function inspectArt():void {
+    signal("brick",tiles[0].handle())
+    signal("bunny",buns[0].handle())
+    signal("ground",islands[0].rock.handle())
+    signal("heart",heartsArt[1].handle())
+    signal("title",title.handle())
+  }
   export function collectExtra():void { coins=105 }
 `
 const sky = await run('babylon', probe)
@@ -84,6 +91,17 @@ assert.equal(state().lives,3)
 sky('reset')
 assert.ok(ticks(99,2).lives<3,'walking into a sprout damages the player')
 
+// Stop on the first brick row, then clear the higher route in one jump.
+sky('reset')
+ticks(25,2)
+ticks(28,18)
+const launchSpot = ticks(18)
+assert.equal(launchSpot.y,107)
+ticks(32,18)
+const upper = ticks(13,2)
+assert.equal(upper.y,59)
+assert.equal(upper.coins,launchSpot.coins+3,'collect the entire first high trail')
+
 // A complete perfect-health line. Drop the jump at the middle flag on
 // the first run, and verify the same location is safe after respawn.
 const presses=[25,121,227,282,323,382,487,543,585,665,719,779,827,885,946]
@@ -105,6 +123,31 @@ assert.equal(ticks(70).y,start.y,'win finishes the leap at the flag')
 tick(32768)
 assert.deepEqual(state(),start)
 console.log('Sky Hop controls, bricks, single rewards, stomps, damage, checkpoint, finish and replay passed')
+
+// Measure the rendered quads, independent of texture resolution and camera math.
+const art = Object.fromEntries(sky('inspectArt').map(c => [c.name,c.value]))
+for (const [w,h,columns] of [[960,484,32],[390,788,16]]) {
+  const { draws } = sky('frame',[1/60,w/h,0,0,0,0,0,0,w,h,0,w*2,h*2]).find(c => c.kind==='frame').value
+  function box(name) {
+    for(let i=0;i<draws.length;i+=48) if(draws[i+45]===art[name]) {
+      const width=Math.abs(draws[i])*w/2, height=Math.abs(draws[i+5])*h/2
+      const x=((1+draws[i+12])*w-width)/2, y=((1-draws[i+13])*h-height)/2
+      return { x,y,width,height }
+    }
+    assert.fail(`Missing ${name} at ${w}×${h}`)
+  }
+  const brick=box('brick'), bunny=box('bunny'), heart=box('heart')
+  assert.ok(brick.width*columns <= w+.01,`Show at least ${columns} tiles at ${w}×${h}`)
+  assert.ok(Math.abs(brick.width-brick.height)<.01,'tiles stay square')
+  assert.ok(bunny.height<=2*brick.height,'bunny stays within two tile heights')
+  assert.ok(Math.abs(bunny.y+bunny.height-box('ground').y)<1,'bunny stands on the ground')
+  assert.ok(heart.width>=12,'health stays readable')
+  for(const sprite of [brick,bunny,heart,box('title')]) {
+    assert.ok(sprite.x>=0 && sprite.y>=0 && sprite.x+sprite.width<=w && sprite.y+sprite.height<=h,
+      `Keep the starting scene in view at ${w}×${h}`)
+  }
+}
+console.log('Sky Hop desktop and portrait framing passed')
 
 // Recompile the two edits suggested at the top of main.ts. Exercise the
 // same key input and check the actual level data used for collisions.

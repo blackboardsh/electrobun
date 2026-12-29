@@ -68,9 +68,9 @@ function mix(a: u32, b: u32, amt: i32): u32 {
 }
 
 export function sky(): Texture {
-  const a = new Art(1,208)
-  for(let y=0; y<208; ++y) {
-    const c = y < 68 ? mix(0x3273de,0x56deff,y*256/68) : mix(0x56deff,0xfff5d2,min(y-68,76)*256/76)
+  const a = new Art(1,320)
+  for(let y=0; y<320; ++y) {
+    const c = y < 114 ? mix(0x2561cf,0x52d8ff,y*256/114) : mix(0x52d8ff,0xfff5d2,min(y-114,96)*256/96)
     a.rect(0,y,1,1,c)
   }
   return a.texture()
@@ -83,11 +83,82 @@ function puff(a: Art, x: i32, y: i32, radius: i32): void {
 }
 
 // Each plane wraps seamlessly. Different scrolling speeds give the valley depth.
-export const PERIOD = 576
+export const PERIOD = 864
+export const MILL = 389
+
+// Thin streamers in the upper sky. Stagger the layers on tall screens.
+export function cirrus(): Texture {
+  const a = new Art(PERIOD,134)
+  for(let i=0;i<32;i++) {
+    const x=a.rand(PERIOD), y=8+a.rand(118)
+    if(i%4==0) a.sparkle(x,y,1,0xe6faff)
+    else a.rect(x,y,a.rand(12)+1,1,0xc4f6ff,132)
+  }
+  for(let i=0;i<6;i++) {
+    const x=74+i*141, y=32+a.rand(72)
+    for(let j=0;j<5;j++) {
+      const r=6+a.rand(13)
+      a.oval(x+j*8,y-r/3,r,r/2,0xd0f6ff,145)
+    }
+    a.rect(x-25,y,83,2,0xedfdff,182)
+    a.rect(x-17,y+3,36,1,0xc3eeff,156)
+    a.rect(x+39,y+2,26,1,0xc3eeff,156)
+  }
+  return a.texture()
+}
+
+// A pale disc with bands of translucent sunlight behind the passing clouds.
+export function sun(): Texture {
+  const a = new Art(128,128)
+  for(let r=63;r>=18;r--) a.oval(64,64,r,r,0xfff9b1,u8((64-r)*2))
+  a.oval(64,64,23,23,0xfff5a6,148)
+  a.oval(64,64,21,21,0xfff8cc)
+  a.oval(64,62,19,19,0xfffff1)
+  a.rect(14,76,87,1,0xfff9cf,200)
+  a.rect(58,80,57,2,0xfff9cf,182)
+  return a.texture()
+}
+
+export function balloon(): Texture {
+  const a = new Art(34,48)
+  for(let j=0;j<34;j++) {
+    const d=f32(j-14)/16
+    const r=j<20 ? i32(16.0*Mathf.sqrt(1-d*d)) : 15-(j-20)*4/5
+    a.rect(16-r,j,2*r+1,1,0xbc4667)
+    a.rect(16-r+1,j,2*r-2,1,0xff7961)
+    a.rect(16-r/2,j,r,1,0xfff4bd)
+    a.rect(16+r/4,j,r/4,1,0xffc57e)
+    if(j<16) a.rect(18-r,j,2,1,0xffb890)
+  }
+  a.rect(11,33,11,2,0xae4d6b)
+  a.rect(12,35,1,6,0xa35c74)
+  a.rect(20,35,1,6,0xa35c74)
+  a.rect(12,40,9,6,0x985578)
+  a.rect(11,40,11,2,0xffbf6e)
+  a.rect(13,42,5,3,0xf18459)
+  return a.texture()
+}
+
+// Turquoise shallows, deep blue reflections and glints of sunlight.
+export function lake(): Texture {
+  const a = new Art(PERIOD,96)
+  for(let y=0;y<96;y++) {
+    const c=y<24 ? mix(0x42e2f4,0x2272ce,y*256/24) : mix(0x2272ce,0x393791,(y-24)*256/72)
+    a.rect(0,y,PERIOD,1,c)
+  }
+  a.rect(0,0,PERIOD,2,0xbefffa)
+  for(let i=0;i<370;i++) {
+    const x=a.rand(PERIOD), y=1+a.rand(94)
+    a.rect(x,y,3+a.rand(21),1,y<14?0xc4fbff:0x6eb9ff,u8(172-y))
+    if(i%22==0) a.sparkle(x,y,1,0xd2fbff)
+  }
+  return a.texture()
+}
+
 export function clouds(): Texture {
   const a = new Art(PERIOD,208)
-  for (let i=0; i<7; i++) {
-    const x = 42+i*82, y = 32+a.rand(65), k = 6+a.rand(9)
+  for (let i=0; i<10; i++) {
+    const x = 42+i*86, y = 32+a.rand(65), k = 6+a.rand(9)
     puff(a,x+k,y-3,k)
     puff(a,x,y-k/2,k+2)
     puff(a,x-k,y,k-1)
@@ -106,7 +177,7 @@ export function clouds(): Texture {
     else a.rect(x,y,1+a.rand(12),1,0xc2faff,145)
   }
   // A bank of bright, sunlit clouds at the horizon.
-  for (let i=0; i<26; i++) puff(a,i*23,125+a.rand(12),18+a.rand(14))
+  for (let i=0; i<39; i++) puff(a,i*23,125+a.rand(12),18+a.rand(14))
   a.rect(0,145,PERIOD,63,0xbceafb)
   return a.texture()
 }
@@ -118,9 +189,12 @@ function ridge(a: Art, x: i32, base: i32, h: i32, dark: u32, mid: u32, light: u3
     a.rect(x-w,base-h+i,2*w+1,1,dark)
     a.rect(x-w,base-h+i,w+split+1,1,mid)
     a.rect(x-w,base-h+i,w/2+split/2+1,1,light)
-    if (i<h/4 && (i < 4 || i*4 < h-a.rand(h/2))) {
-      a.rect(x-w,base-h+i,w+1,1,0xe3fffd)
-      a.rect(x,base-h+i,w+1,1,0xbeecff)
+    // Uneven snow line with ridges on the sunlit and shaded slopes.
+    if (i<h/3) {
+      for(let k=-w;k<=w;k++) {
+        const edge=h/6+abs(k%11)-abs(k%5)+abs(k)/5
+        if(i<=edge) a.rect(x+k,base-h+i,1,1,k<split ? 0xe3fffd : 0xbeecff)
+      }
     }
     if (i>h/3 && a.rand(3)==0) a.rect(x-w+2+a.rand(w),base-h+i,3,1,light)
   }
@@ -150,46 +224,50 @@ function fir(a: Art, x: i32, bottom: i32, height: i32, shade: u32, light: u32): 
 }
 
 export function valley(): Texture {
-  const a = new Art(PERIOD,208)
+  const a = new Art(PERIOD,244)
   for (let x=0; x<PERIOD; ++x) {
     const d = f32(x)*6.283185/f32(PERIOD)
     const y = 146+i32(Mathf.sin(d*3)*13+Mathf.sin(d*6)*4)
-    a.rect(x,y,1,208-y,0x2d99bb)
+    a.rect(x,y,1,244-y,0x2d99bb)
     if(x%4 == 0) fir(a,x,y+3,10+a.rand(13),0x328bbb,0x3ebdc4)
   }
   for (let x=0; x<PERIOD; ++x) {
     const d = f32(x)*6.283185/f32(PERIOD)
     const y = 163+i32(Mathf.sin(d*4-2)*17+Mathf.sin(d*8)*3)
-    a.rect(x,y,1,208-y,0x16689c)
+    a.rect(x,y,1,244-y,0x16689c)
     if (x%5 == 0) fir(a,x,y+3,10+a.rand(22),0x1b68a3,0x158d9a)
   }
   // The windmill on the sunny side of the valley.
-  for (let x=195; x<340; ++x) {
-    const y = 119+(x-264)*(x-264)/125
-    a.rect(x,y,1,208-y,0x198ea0)
+  for (let x=MILL-69; x<MILL+76; ++x) {
+    const y = 119+(x-MILL)*(x-MILL)/125
+    a.rect(x,y,1,244-y,0x218fa5)
     a.rect(x,y,1,9,0x44bc80)
     a.rect(x,y,1,4,0xace658)
     if (a.rand(4)==0) a.rect(x,y-1,1,1,0xe6ff7b)
   }
+  for(let i=0;i<16;i++) {
+    const dx = (i%2==0?1:-1)*(34+i*2)
+    fir(a,MILL+dx,122+dx*dx/125,11+a.rand(16),0x198299,0x28ada2)
+  }
   for (let k=0; k<34; k++) {
     const w = 7+k/7
-    a.rect(264-w,87+k,w*2,1,0xb48896)
-    a.rect(264-w+1,87+k,w*2-5,1,0xf9ce9b)
-    a.rect(264-w+1,87+k,w,1,0xfff6cd)
+    a.rect(MILL-w,87+k,w*2,1,0xb48896)
+    a.rect(MILL-w+1,87+k,w*2-5,1,0xf9ce9b)
+    a.rect(MILL-w+1,87+k,w,1,0xfff6cd)
   }
-  a.rect(252,90,24,2,0x985973)
+  a.rect(MILL-12,90,24,2,0x985973)
   for (let i=0; i<14; i++) {
-    a.rect(264-i,76+i,2*i+1,1,0xc74062)
-    a.rect(264-i,76+i,i+1,1,0xff7551)
+    a.rect(MILL-i,76+i,2*i+1,1,0xc74062)
+    a.rect(MILL-i,76+i,i+1,1,0xff7551)
   }
-  a.rect(264,71,1,6,0x6c446d)
-  a.rect(265,71,8,3,0xf13953)
-  a.rect(269,72,5,3,0xff7757)
-  a.rect(261,111,6,9,0x81486b)
-  a.oval(264,111,3,3,0x81486b)
-  a.rect(262,98,4,6,0x68567c)
+  a.rect(MILL,71,1,6,0x6c446d)
+  a.rect(MILL+1,71,8,3,0xf13953)
+  a.rect(MILL+5,72,5,3,0xff7757)
+  a.rect(MILL-3,111,6,9,0x81486b)
+  a.oval(MILL,111,3,3,0x81486b)
+  a.rect(MILL-2,98,4,6,0x68567c)
   for(let i=0; i<7; i++) {
-    const x = 232 + i*10, y = 119 + (x-264)*(x-264)/125
+    const x = MILL-32 + i*10, y = 119 + (x-MILL)*(x-MILL)/125
     a.rect(x,y-4,2,6,0xd58462)
     a.rect(x,y-4,2,1,0xfff2b3)
     if(i<6)a.rect(x,y-2,10,1,0xfbc080)
@@ -236,6 +314,7 @@ export function island(width: i32, height: i32, seed: i32): Texture {
       x+=w
     }
   }
+  if(!floating && height>54) viaduct(a)
   for(let x=1; x<width-3; x+=5) {
     const dip = a.rand(6)
     a.rect(x,3,4,6+dip,0x402554)
@@ -244,7 +323,7 @@ export function island(width: i32, height: i32, seed: i32): Texture {
     a.rect(x,1,4,3+dip,0x88d524)
     a.rect(x,1,2,2+dip,0xbdf53a)
     if(!floating && dip==5) {
-      const length = 3+a.rand(13)
+      const length = 6+a.rand(20)
       a.rect(x,10,1,length,0x14715e)
       for(let k=0; k<length; k+=3) a.rect(x-1+a.rand(2),10+k,2,2,0x48ad47)
     }
@@ -253,6 +332,30 @@ export function island(width: i32, height: i32, seed: i32): Texture {
   a.rect(2,0,width-4,2,0xf2ff89)
   for(let x=3; x<width-6; x+=6) a.rect(x,2+a.rand(2),1+a.rand(4),1,0x97d62e)
   return a.texture()
+}
+
+// Round stone arches under the turf. The valley shows through each opening.
+function viaduct(a:Art):void {
+  const n = a.w/96
+  for(let i=0;i<n;i++) {
+    const cx = (i*2+1)*a.w/(n*2)
+    const cy = a.h-10
+    a.oval(cx,cy,34,34,0x361f51)
+    a.oval(cx,cy,32,32,0x99506d)
+    a.oval(cx,cy+2,32,32,0x793e66)
+    a.oval(cx,cy,25,25,0x362258)
+    a.oval(cx,cy,22,22,0,0)
+    a.rect(cx-22,cy,45,10,0,0)
+    for(let k=-5;k<=5;k++) {
+      const angle=f32(k)*.28
+      for(let r=26;r<=32;r++) {
+        a.rect(cx+i32(Mathf.sin(angle)*f32(r)),cy-i32(Mathf.cos(angle)*f32(r)),1,2,0x42254f)
+      }
+    }
+    a.rect(cx-4,cy-35,9,11,0x412851)
+    a.rect(cx-3,cy-34,7,9,0xac5762)
+    a.rect(cx-3,cy-34,7,2,0xeb836d)
+  }
 }
 
 export function meadow(w: i32, seed: i32): Texture {
@@ -311,9 +414,9 @@ export function block(kind: i32): Texture {
 
 export function coin(frame: i32): Texture {
   const a = new Art(12,14)
-  const r = 5-abs(frame-3)*4/3
+  const r = 5-abs(frame-3)
   a.oval(5,7,r,6,0x8b3e2c)
-  a.oval(5,6,r,6,0xf28c08)
+  a.oval(5,6,r,6,0xc86415)
   a.oval(5,6,r,5,0xffdb22)
   a.oval(5,4,max(1,r-1),3,0xfff377)
   a.oval(5,6,max(1,r-2),4,0xf9960e)

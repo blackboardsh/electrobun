@@ -1,5 +1,5 @@
 import { window, size as windowSize, text } from "electrobun"
-import { Key, keyDown, pointerX, IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
+import { Key, keyDown, pointerX, pixelHeight, IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
 import * as art from "./artwork"
 
 // Try changing GRAVITY to 360 for a floaty jump, then press Run.
@@ -26,9 +26,14 @@ const TILE = 16, FLOOR = 164, CHECKPOINT = 68*TILE, FINISH = 139*TILE
 const WORLD = FINISH+112
 // Thunder textures are up to 2048 pixels across. Split long islands at a tile seam.
 const ISLAND_COLUMNS = 2048 / TILE
-const H: f32 = 208
+// Keep the same jumps and tile coordinates at every size. On phones, reveal
+// more sky and water so there's still room to see the next landing.
+const VIEW_HEIGHT: f32 = 320
+const VIEW_COLUMNS = 19
+const WATER = FLOOR+65
 const STEP: f32 = 1.0/120
-let width: f32 = 384, camera: f32 = 0
+let width: f32 = 608, height: f32 = VIEW_HEIGHT, camera: f32 = 0
+let pixels: f32 = 1, originY: f32 = 0
 let x: f32 = 0, y: f32 = 0, vx: f32 = 0, vy: f32 = 0
 let onGround = true, facing = 1, hearts = 3, coins = 0, total = 0
 let checkpoint = false, won = false, out = false, ready = true
@@ -41,7 +46,7 @@ class Island {
   rock: Texture
   grass: Texture
   constructor(public x: i32, public top: i32, public w: i32, public ledge: bool) {
-    this.rock = art.island(w,ledge?18:208-top,x)
+    this.rock = art.island(w,ledge?18:WATER+6-top,x)
     this.grass = art.meadow(w,x)
   }
 }
@@ -165,6 +170,18 @@ function level():void {
   patrol(132,134)
   ledge(135,3,127)
   trail(136,3,106,6)
+
+  // Leap from the brick rows to reach the five high coin trails.
+  ledge(13,3,59)
+  trail(13,3,41,5)
+  ledge(31,3,56)
+  trail(31,3,38,5)
+  ledge(64,3,46)
+  trail(64,3,28,5)
+  ledge(83,3,56)
+  trail(83,3,38,5)
+  ledge(99,3,58)
+  trail(99,3,40,5)
 }
 
 function say(s:string, seconds:f32=2.2):void { text("goal",s);message=seconds }
@@ -312,7 +329,7 @@ function move(dt:f32,dir:i32,holding:bool):void {
       y=bottom+17;vy=14;hit(b)
     } else floorAt(f32(b.top),old)
   }
-  if(y>H+23) {hurt(true,0);return}
+  if(y>f32(WATER+2)) {hurt(true,0);return}
   for(let i=0;i<rings.length;i++) {
     const r=rings[i]
     if(r.taken || Mathf.abs(x-f32(r.x))>11 || Mathf.abs(y-9-f32(r.y))>15) continue
@@ -381,17 +398,20 @@ function tick(dt:f32,dir:i32,held:bool):void {
 
 
 // Draw in painter's order. The GPU reuses one quad and the immutable textures.
-// Snap the unrotated sprites to the pixel grid, including camera translation.
+// Snap the camera once per layer to preserve shared edges between tiles.
 const pass = new RenderPass(0x75cbea)
 const vertices=new Float32Array(44), indices=new Uint32Array(6)
 const quad=new IndexedGeometry(vertices,indices)
 const m=new Float32Array(16)
 const title=art.title()
 const sky=art.sky(), clouds=art.clouds(), peaks=art.peaks(), valley=art.valley(), sails=art.sails()
+const highClouds=art.cirrus(), sun=art.sun(), balloon=art.balloon(), lake=art.lake()
 const spark=art.fleck(true), dust=art.fleck(false), shadow=art.shadow()
 const tiles:Texture[]=[],buns:Texture[]=[],enemies:Texture[]=[],gold:Texture[]=[],digits:Texture[]=[]
 const flags:Texture[]=[art.pennant(false),art.pennant(true)]
 const heartsArt:Texture[]=[art.heart(false),art.heart(true)]
+
+function snap(v:f32):f32 { return Mathf.round(v*pixels)/pixels }
 
 function draw(tex:Texture,px:f32,py:f32,flip:bool=false,angle:f32=0,tint:u32=0xffffff,w:f32=0,h:f32=0):void {
   if(w==0) w=f32(tex.width)
@@ -399,24 +419,31 @@ function draw(tex:Texture,px:f32,py:f32,flip:bool=false,angle:f32=0,tint:u32=0xf
   if(px < -w || px > width) return
   const c=angle==0?f32(1):Mathf.cos(angle),s=angle==0?f32(0):Mathf.sin(angle)
   const sx:f32=(flip?-w:w)
-  m[0]=c*sx*2/width;m[1]=-s*sx*2/H
-  m[4]=-s*h*2/width;m[5]=-c*h*2/H
-  m[12]=(Mathf.round(px)*2+w)/width-1
-  m[13]=1-(Mathf.round(py)*2+h)/H
+  m[0]=c*sx*2/width;m[1]=-s*sx*2/height
+  m[4]=-s*h*2/width;m[5]=-c*h*2/height
+  m[12]=(px*2+w)/width-1
+  m[13]=1-((py+originY)*2+h)/height
   pass.draw(quad,m, tint, true, null, null, tex, 1, true)
 }
 
-function repeat(tex:Texture,at:f32):void {
-  for(let px=f32(-Mathf.round(at%f32(art.PERIOD)));px<width;px+=f32(art.PERIOD)) {
-    draw(tex,px,0)
-    if(tex===valley)draw(sails,px+237,62,false,time*.77)
+function repeat(tex:Texture,at:f32,top:f32=0):void {
+  for(let px=-snap(at%f32(art.PERIOD));px<width;px+=f32(art.PERIOD)) {
+    draw(tex,px,top)
+    if(tex===valley)draw(sails,px+f32(art.MILL)-27,62,false,time*.77)
   }
 }
 function paint():void {
-  const offset=Mathf.round(camera)
-  draw(sky,0,0,false,0,0xffffff,width,H)
-  repeat(clouds,camera*.10+time*2.8)
-  repeat(peaks,camera*.21)
+  const offset=snap(camera)
+  // Follow unusually high jumps when a remix lowers gravity.
+  const baseline=snap(Mathf.max(height*.73,f32(FLOOR)+42-y))
+  originY=0
+  draw(sky,0,0,false,0,0xffffff,width,height)
+  draw(sun,width*.88-64,baseline*.65-144)
+  for(let top:f32=0;top<baseline-132;top+=134) repeat(highClouds,camera*.06+time*1.8+top*.6,top)
+  draw(balloon,width*.09-camera*.075,height*.26+Mathf.sin(time*.8)*4)
+  originY=baseline-f32(FLOOR)
+  repeat(clouds,camera*.10+time*2.8,-26)
+  repeat(peaks,camera*.21,-15)
   repeat(valley,camera*.40)
   for(let i=0;i<islands.length;i++) {
     const a=islands[i]
@@ -444,33 +471,42 @@ function paint():void {
   for(let i=0;i<bugs.length;i++) {
     const e=bugs[i]
     if(e.flat>.25) continue
-    draw(shadow,e.x-offset-8,f32(e.floor-2))
-    draw(enemies[e.flat>0?2:i32(time*8)%2],e.x-offset-10,f32(e.floor-20),e.v>0)
+    const feet=snap(e.x)-offset
+    draw(shadow,feet-8,f32(e.floor-2))
+    draw(enemies[e.flat>0?2:i32(time*8)%2],feet-10,f32(e.floor-20),e.v>0)
   }
-  if(onGround)draw(shadow,x-offset-8,y-2)
+  const hero=snap(x)-offset
+  if(onGround)draw(shadow,hero-8,y-2)
   if(immunity<=0 || i32(immunity*14)%2==0) {
     const pose=!onGround?(vy<0?3:4):Mathf.abs(vx)>10?1+i32(stride/11)%2:time%3.1>3.0?5:0
     const squash=Mathf.max(0,land)*46
-    draw(buns[pose],x-offset-14-squash*.5,y-28+squash,facing<0,0,0xffffff,28+squash,28-squash)
+    draw(buns[pose],hero-14-squash*.5,snap(y)-28+squash,facing<0,0,0xffffff,28+squash,28-squash)
   }
   for(let i=0;i<particles.length;i++) {
     const p=particles[i]
     if(p.life>0) draw(p.star?spark:dust,p.x-offset-3,p.y-3,false,0,p.color)
   }
-  if (ready) {
-    const scale = Mathf.min(1,(width-20)/192)
-    draw(title,width*.5-96*scale,18+Mathf.sin(time*2)*2,false,0,0xffffff,192*scale,42*scale)
+  const waterHeight=height-originY-f32(WATER)
+  for(let px=-snap((camera*.55+time*5)%f32(art.PERIOD));px<width;px+=f32(art.PERIOD)) {
+    draw(lake,px,f32(WATER),false,0,0xffffff,f32(art.PERIOD),Mathf.max(78,waterHeight))
   }
-  for(let i=0;i<3;i++) draw(heartsArt[hearts>i?1:0],11+f32(i)*16,11)
-  // A longer coin trail can push an edited level beyond 99 coins.
+  originY=0
+  if (ready) {
+    const scale = Mathf.min(1.32,width/300)
+    draw(title,width*.5-96*scale,snap(height*.095+Mathf.sin(time*2)*2),false,0,0xffffff,192*scale,42*scale)
+  }
+  // Keep the counters readable independently of the world zoom.
+  const hud=Mathf.min(1.5,Mathf.max(1.2,width/410))
+  for(let i=0;i<3;i++) draw(heartsArt[hearts>i?1:0],(10+f32(i)*16)*hud,10*hud,false,0,0xffffff,14*hud,13*hud)
+  // Make room for a third digit on a perfect run.
   let divisor=10
-  let px:f32=width-30
-  while(coins/divisor>=10) { divisor*=10; px-=9 }
-  draw(gold[3],px-15,10)
+  let px:f32=width-30*hud
+  while(coins/divisor>=10) { divisor*=10; px-=9*hud }
+  draw(gold[3],px-15*hud,10*hud,false,0,0xffffff,12*hud,14*hud)
   while(divisor>0) {
-    draw(digits[(coins/divisor)%10],px,9)
+    draw(digits[(coins/divisor)%10],px,9*hud,false,0,0xffffff,10*hud,15*hud)
     divisor/=10
-    px+=9
+    px+=9*hud
   }
   pass.present()
 }
@@ -501,7 +537,22 @@ export function start():void {
 }
 
 export function frame(dt:f32,aspect:f32,dx:f32,dy:f32,pressed:i32):void {
-  width=Mathf.max(104,Mathf.min(f32(WORLD),H*aspect))
+  aspect=Mathf.max(.25,aspect)
+  height=Mathf.max(VIEW_HEIGHT, f32(VIEW_COLUMNS*TILE)/aspect)
+  // Prefer whole physical pixels per texel when this needs only a small zoom.
+  const backing=pixelHeight()
+  pixels=backing>0?backing/height:1
+  const whole=Mathf.round(pixels)
+  if(whole>0 && Mathf.abs(whole-pixels)<pixels*.08) {
+    pixels=whole
+    if(backing>0) height=backing/pixels
+  }
+  const nextWidth=height*aspect
+  // Keep the hero in the frame when rotating a phone or resizing a window.
+  if(width!=nextWidth) {
+    width=nextWidth
+    camera=Mathf.max(0,Mathf.min(f32(WORLD)-width,x-width*.34))
+  }
   const r=keyDown(Key.R)
   if(r&&!resetHeld)reset()
   resetHeld=r
