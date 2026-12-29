@@ -62,10 +62,9 @@ will vary by app.
 #### Component Studio on beta.65
 
 In our [Component Studio benchmark](https://github.com/blackboardsh/electrobun/actions/runs/52556508292),
-Spark AOT reduced median edit time on all six hosts. The largest change was
-on Linux ARM64, from **9.60 to 1.74 ms**. Bundles grew by **0.18–1.07 MiB**.
-Startup varied. The first click was acknowledged about 21 ms sooner on
-Windows ARM64 and a little later on both Macs.
+Spark AOT reduced median edit time on Linux ARM64 from **9.60 to 1.74 ms**.
+Bundles grew by **0.18–1.07 MiB** across the six hosts. The first click was
+acknowledged about 21 ms sooner on Windows ARM64 and a little later on both Macs.
 
 Each cell shows **`releaseSmall` → `releaseFast`**. Compare the two modes
 within each row because the input driver differs by platform.
@@ -83,10 +82,15 @@ We used software rendering and uncompressed development builds. After one
 warm-up per mode, we ran each workload eight times per mode, alternating
 which went first. The table shows medians across launches.
 
-First click includes startup and driver setup through the app’s first reply.
+First click measures time from launch to the app’s reply, including driver setup.
 Edit p50 and p95 are the median and 95th percentile of 20 insertions per
 launch in a 2,000-line document. Each edit ends when the app verifies the
 text and acknowledges it. These timings exclude display latency.
+
+A [second run](https://github.com/blackboardsh/electrobun/actions/runs/52556501771)
+with the same beta.65 binaries and four launches per mode again showed an
+**82%** drop in median edit time on Linux ARM64 (9.87 → 1.77 ms). Smaller
+differences varied. On Linux x64 the repeat measured 0.44 → 0.45 ms.
 
 ## Experimental Bun ahead-of-time compilation
 
