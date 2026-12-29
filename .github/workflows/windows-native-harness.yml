@@ -1,4 +1,4 @@
-name: Windows native C++ harness diagnostic
+name: Windows AOT executable path diagnostic
 
 on:
   workflow_dispatch:
@@ -29,20 +29,15 @@ permissions:
   contents: read
 
 jobs:
-  core-architecture:
-    if: inputs.core_architecture
-    uses: ./.github/workflows/windows-core-sync.yml
-    with:
-      ref: ${{ github.sha }}
-      compare: true
-
-  native-harness:
+  check:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.runners == 'windows-x64' && '[{"runner":"windows-2025","arch":"x64"}]' || inputs.runners == 'windows-arm64' && '[{"runner":"windows-11-arm","arch":"arm64"}]' || '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        arch: [x64,arm64]
+    runs-on: ${{ matrix.arch == 'x64' && 'namespace-profile-win-x64' || 'windows-11-arm' }}
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.arch == 'x64' && '1' || '0' }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,37 +46,14 @@ jobs:
         with:
           node-version: '24.22.1'
           architecture: ${{ matrix.arch }}
-      - name: Verify native Windows host
-        shell: pwsh
+          package-manager-cache: false
+      - name: Verify native path on the default desktop TEMP
+        shell: node scripts/ci-desktop-shell.mjs {0} 140
+        run: node scripts/verify-windows-path.mjs default
+      - name: Verify tagged path check with isolation
+        shell: node scripts/ci-desktop-shell.mjs {0} 140
         env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-          if ($actual -ne $env:EXPECTED_ARCH) { throw "Expected native $env:EXPECTED_ARCH Windows host, got $actual" }
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
-      - name: Test diagnostic and MSVC environment contracts
-        run: node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs
-      - name: Test Windows signing certificate lifecycle
-        if: inputs.signing && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
-        env:
-          ELECTROBUN_WINDOWS_SIGNING_PWSH: ${{ matrix.arch == 'arm64' && '1' || '0' }}
-        run: node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs
-      - name: Compile and run native C++ harnesses
-        working-directory: package
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          ELECTROBUN_NATIVE_HARNESS_LOG_DIR: ${{ runner.temp }}/electrobun-native-harness
-        run: node scripts/test-windows-native-harness.mjs
-      - name: Exercise Windows UI handlers and timer replacement
-        working-directory: package
-        run: node scripts/test-windows-ui-native.js
-      - name: Retain native harness diagnostics
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: windows-native-harness-${{ matrix.arch }}
-          retention-days: 14
-          path: ${{ runner.temp }}/electrobun-native-harness/**
-          if-no-files-found: warn
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
+        run: node scripts/verify-windows-path.mjs runner
