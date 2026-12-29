@@ -185,14 +185,14 @@ extern "C" bool thunderOverlayRequestFrame(unsigned slot) {
     requestFrame(sceneViews[slot]);
     return true;
 }
-static void pointer(void *view, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
+static void pointer(void *view, uint32_t kind, double x, double y, double button, double scroll, uint32_t mods) {
     SceneScope scope(view ? slotForView(view) : currentSlot);
     if (currentSlot >= sceneSlots) return;
     if (kind == 3) sceneInput().wheel -= scroll;
     if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
     auto &state = metalScene();
     if (kind == 1 && button == 0) {
-        if (view && !thunderOverlayEnabled()) sceneInput().press(x, y);
+        if (view && !thunderOverlayEnabled()) sceneInput().press(x, y, mods);
         state.dragging = true;
     } else if (kind == 0 && state.dragging) { state.dx += x-state.x0; state.dy += y-state.lastY; }
     else if (kind == 2) state.dragging = false;

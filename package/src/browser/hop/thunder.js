@@ -127,7 +127,7 @@ export function thunder(host, graphics, tick, passes = false) {
   if (!tick) return renderer
   let frame, last = 0, dx = 0, dy = 0, drag
   let pointerX = 0, pointerY = 0, keys = 0
-  let pressX = 0, pressY = 0
+  let pressX = 0, pressY = 0, pressShift = 0
   const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')
   let pressedKeys = 0, wheel = 0, secondary = false, press = false, secondaryPress = false
   if (passes) {
@@ -179,6 +179,9 @@ export function thunder(host, graphics, tick, passes = false) {
     press = true
     pressX = pointerX
     pressY = pointerY
+    // Shift may already be held when the scene receives focus. Sample the
+    // modifier with the press, even if keyup beats the next accepted frame.
+    pressShift = e.shiftKey ? keyMask.Shift : 0
     secondary = passes && (e.button === 2 || e.altKey)
     secondaryPress = secondary
     drag = e
@@ -219,8 +222,10 @@ export function thunder(host, graphics, tick, passes = false) {
     // A busy worker can reject several frames. Deliver even a complete tap
     // at its original position once the guest accepts the next input sample.
     const tap = press && !drag
+    const sampledKeys = keys | pressedKeys
     if (tick(Math.min(passes ? .1 : .05,(now-last)/1000), w/h, dx, dy, +(!!drag || press),
-        tap ? pressX : pointerX, tap ? pressY : pointerY, keys | pressedKeys, w, h,
+        tap ? pressX : pointerX, tap ? pressY : pointerY,
+        press ? (sampledKeys & ~keyMask.Shift) | pressShift : sampledKeys, w, h,
         +!!reducedMotion?.matches, width, height, wheel, +(secondary || secondaryPress))) {
       last = now
       dx = dy = wheel = pressedKeys = 0

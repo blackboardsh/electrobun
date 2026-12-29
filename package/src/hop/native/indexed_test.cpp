@@ -71,18 +71,27 @@ int main() {
     assert(sceneKey(&primary, 13, 0, 1, 0, "", "w"));
     assert(sceneKey(&primary, 15, 0, 1, 0, "", "r"));
     assert(sceneKey(&primary, 15, 0, 0, 0, "", "r"));
-    sceneInput().press(25, 75);
+    // A Shift-click can focus the view without a preceding Shift key event.
+    sceneInput().press(25, 75, 1);
     assert(sceneInput().sampleButton(false));
     assert(thunderInput(0) == -.5f && thunderInput(1) == -.5f);
-    assert(thunderInput(2) == (32 | 32768));
+    assert(thunderInput(2) == (32 | 2048 | 32768));
     sceneInput().clearPresses();
     assert(!sceneInput().sampleButton(false));
     assert(thunderInput(0) == .5f && thunderInput(1) == .5f && thunderInput(2) == 32);
     assert(sceneKey(&primary, 13, 0, 1, 1, "", "w"));
     assert(sceneKey(&primary, 13, 8, 0, 0, "", "W"));
     assert(!thunderInput(2));
-    sceneInput().press(25, 75);
+    // A later keydown cannot change a pending click. A continuing drag
+    // observes the live keyboard again on the next frame.
+    sceneInput().press(25, 75, 14);
+    assert(sceneKey(&primary, 56, 1, 1, 0, "", "Shift"));
     assert(sceneInput().sampleButton(true) && thunderInput(0) == .5f);
+    assert(!thunderInput(2));
+    sceneInput().clearPresses();
+    assert(sceneInput().sampleButton(true) && thunderInput(2) == 2048);
+    assert(sceneKey(&primary, 56, 0, 0, 0, "", "Shift"));
+    sceneInput().press(25, 75, 1);
     assert(sceneKey(&primary, 15, 0, 1, 0, "", "r"));
     assert(!releaseSceneControls(pressed, dx, dy));
     assert(!sceneInput().sampleButton(false) && !thunderInput(2));

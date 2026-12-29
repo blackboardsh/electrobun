@@ -1,6 +1,6 @@
 import { window, size as windowSize, signal } from "electrobun"
+import { IndexedGeometry, Texture, RenderPass, Key, keyDown, pointerX, pointerY, surfaceHeight } from "electrobun/thunder"
 const W = 1024, H = 640
-import { IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
 
 // One retained quad. Only the RGBA texture changes when the scene changes.
 const positions = new Float32Array(4 * 11)
@@ -42,17 +42,62 @@ export function start(): void {
   setup()
 }
 
-let centerX: f32 = -.7, centerY: f32 = 0, scale: f32 = 2.75
+const initialScale: f64 = 2.75, zoomStep: f64 = .65
+let centerX: f64 = -.7, centerY: f64 = 0, scale = initialScale
 let count = 0
 function setup(): void { signal("count", count) }
 export function palette(): void { count++; setup() }
-export function zoom(): void { scale = Mathf.max(.00012,scale*.65) }
-export function reset(): void { scale = 2.75; centerX = -.7; centerY = 0; count = 0; setup() }
+export function zoom(): void { zoomAt(0, 0, false) }
+export function reset(): void {
+  active = false
+  scale = initialScale; centerX = -.7; centerY = 0; count = 0
+  setup()
+}
 
-function color(cx: f32, cy: f32): u32 {
-  const y2 = cy*cy, x = cx - f32(.25), q = x*x+y2
+// Keep the same point of the fractal under the pointer as the scale changes.
+function zoomAt(x: f64, y: f64, out: bool): void {
+  const next = out ? Math.min(initialScale * 4, scale / zoomStep) : Math.max(.00012, scale * zoomStep)
+  centerX += x * (scale - next)
+  centerY += y * (scale - next)
+  scale = next
+}
+
+let active = false, dragging = false, zoomOut = false
+let anchorX: f64 = 0, anchorY: f64 = 0
+let pendingX: f32 = 0, pendingY: f32 = 0
+
+function gesture(aspect: f32, dx: f32, dy: f32, down: bool): void {
+  if (!active) {
+    if (!down) return
+    active = true
+    dragging = false
+    pendingX = pendingY = 0
+    // A quick tap can be delivered after the pointer and Shift have moved on.
+    anchorX = f64(pointerX()) * aspect * .5
+    anchorY = f64(pointerY()) * .5
+    zoomOut = keyDown(Key.Shift)
+  }
+  // Keep the first few pixels of movement so a drag pans by its full distance.
+  pendingX += dx
+  pendingY += dy
+  if (pendingX*pendingX + pendingY*pendingY >= 4*4) dragging = true
+  if (dragging) {
+    const height = surfaceHeight()
+    const step = scale / (height > 0 ? height : f32(H))
+    centerX -= pendingX * step
+    centerY += pendingY * step
+    pendingX = pendingY = 0
+  }
+  if (!down) {
+    if (!dragging) zoomAt(anchorX, anchorY, zoomOut)
+    active = false
+  }
+}
+
+function color(cx: f64, cy: f64): u32 {
+  const y2 = cy*cy, x = cx - .25, q = x*x+y2
   if (q*(q+x) < .25*y2 || (cx+1)*(cx+1)+y2 < .0625) return 0x15152b
-  let a: f32 = 0, b: f32 = 0
+  let a: f64 = 0, b: f64 = 0
   for (let k = 0; k < 60; k++) {
     const u = a*a, v = b*b
     if (u+v > 4) {
@@ -66,12 +111,11 @@ function color(cx: f32, cy: f32): u32 {
   return 0x15152b
 }
 
-let lastX:f32 = 0, lastY:f32 = 0, lastAspect:f32 = 0, lastScale:f32 = 0
+let lastX: f64 = 0, lastY: f64 = 0, lastAspect: f32 = 0, lastScale: f64 = 0
 let lastPalette = -1, row = H
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
-  centerX -= dx*.0016*scale
-  centerY += dy*.0016*scale
+  gesture(aspect, dx, dy, pressed != 0)
   // Draw a fast preview on motion, then refine in strips without blocking input.
   const preview = lastX != centerX || lastY != centerY || lastScale != scale ||
     lastAspect != aspect || lastPalette != count
@@ -80,9 +124,9 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   const stride = preview ? 4 : 1
   const end = preview ? H : min(H, row+64)
   for (let j = preview ? 0 : row; j < end; j += stride) {
-    const y = centerY + (.5 - (f32(j)+.5)/f32(H))*scale
+    const y = centerY + (.5 - (f64(j)+.5)/H)*scale
     for (let i = 0; i < W; i += stride) {
-      const c = color(centerX + ((f32(i)+.5)/f32(W)-.5)*scale*aspect,y)
+      const c = color(centerX + ((f64(i)+.5)/W-.5)*scale*aspect,y)
       const rgba = 0xff000000 | (c>>16) | (c&0xff00) | (c<<16)
       for (let k = 0; k < stride; k++) words[j*W+i+k] = rgba
     }

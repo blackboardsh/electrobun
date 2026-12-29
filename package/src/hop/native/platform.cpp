@@ -261,14 +261,14 @@ extern "C" bool thunderUpload(const void *data, uint32_t n) {
     state.count = n;
     return true;
 }
-static void pointer(void *view, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
+static void pointer(void *view, uint32_t kind, double x, double y, double button, double scroll, uint32_t mods) {
     SceneScope scope(view ? slotForView(view) : currentSlot);
     if (currentSlot >= sceneSlots) return;
     if (kind == 3) sceneInput().wheel -= scroll;
     if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
     auto &state = target();
     if (kind == 1 && button == 0) {
-        if (view) sceneInput().press(x, y);
+        if (view) sceneInput().press(x, y, mods);
         state.pressed = true;
     }
     if (kind == 0 && state.pressed) {

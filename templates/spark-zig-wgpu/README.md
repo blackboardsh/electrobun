@@ -1,6 +1,6 @@
 # Mandelbrot · Spark
 
-Drag to pan across the fractal.
+Click a point to zoom in or Shift+click to zoom out. The point stays under the cursor. Drag to pan across the fractal.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

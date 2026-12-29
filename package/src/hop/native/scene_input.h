@@ -5,6 +5,7 @@
 // The native wrapper supplies top-left logical coordinates and either a
 // macOS virtual key or a DOM-style key name on Windows and Linux.
 using SceneKey = uint32_t (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const char *, const char *);
+static constexpr uint32_t sceneShift = 2048;
 struct SceneInput {
     bool moved;
     double x, y, width, height;
@@ -14,20 +15,27 @@ struct SceneInput {
 
     // An independent scene can receive both edges between display ticks.
     // Keep taps separate from held controls until the next guest frame.
-    uint32_t pressedKeys = 0;
+    uint32_t pressedKeys = 0, pressShift = 0;
     bool primaryPress = false, usePressPosition = false;
     double pressX = 0, pressY = 0;
-    void press(double px, double py) {
+    void press(double px, double py, uint32_t mods) {
         primaryPress = true;
+        // Shift may already be down when the click gives this view focus.
+        pressShift = (mods & 1u) ? sceneShift : 0;
         pressX = px;
         pressY = py;
+    }
+    uint32_t sampleKeys() const {
+        const auto bits = keys | pressedKeys;
+        // The first sample belongs to the click, even if Shift changed since.
+        return primaryPress ? (bits & ~sceneShift) | pressShift : bits;
     }
     bool sampleButton(bool held) {
         usePressPosition = primaryPress && !held;
         return held || primaryPress;
     }
     void clearPresses() {
-        pressedKeys = 0;
+        pressedKeys = pressShift = 0;
         primaryPress = usePressPosition = false;
     }
 };
@@ -75,7 +83,7 @@ extern "C" float thunderInput(int32_t channel) {
 #elif !defined(__APPLE__)
     if (channel == 10) return 1; // Packaged SPIR-V
 #endif
-    if (channel == 2) return float(sceneInput().keys | sceneInput().pressedKeys);
+    if (channel == 2) return float(sceneInput().sampleKeys());
     if (channel == 3) return float(sceneInput().width);
     if (channel == 4) return float(sceneInput().height);
     // Channel 5 is served by the shared system appearance observer in gpuInput.
@@ -104,7 +112,7 @@ static uint32_t sceneKey(void *view, uint32_t code, uint32_t mods, uint32_t down
     else {
         [[maybe_unused]] static const char letters[] = "wasdqe olgrn";
         [[maybe_unused]] static const uint32_t macCodes[] = {13,0,1,2,12,14,56,31,37,5,15,45};
-        if (key && !strcmp(key,"Shift")) bit=2048;
+        if (key && !strcmp(key,"Shift")) bit=sceneShift;
         else {
             unsigned i=0;
             for (;i<12;i++) {

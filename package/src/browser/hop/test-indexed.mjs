@@ -197,6 +197,21 @@ for (const [index, name] of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 
   assert.equal(tick()[7], 0)
 }
 const point = { clientX: 35, clientY: 25, button: 0, pointerId: 1 }
+// A modifier held before focus has no keydown. Keep it with the first tap
+// across backpressure without leaving a synthetic Shift stuck on the scene.
+sceneHost.onpointerdown({ ...point, shiftKey: true })
+sceneHost.onpointerup(point)
+assert.deepEqual(tick(false).slice(4, 8), [1, -.5, .5, 2048])
+assert.deepEqual(tick().slice(4, 8), [1, -.5, .5, 2048])
+assert.equal(tick()[7], 0)
+// A late modifier applies to subsequent drag samples only.
+sceneHost.onpointerdown({ ...point, shiftKey: false })
+key('Shift', true)
+assert.equal(tick()[7], 0)
+assert.equal(tick()[7], 2048)
+key('Shift', false)
+sceneHost.onpointerup(point)
+assert.equal(tick()[7], 0)
 sceneHost.onpointerdown(point)
 sceneHost.onpointerup({ ...point, type: 'pointerup' })
 sceneHost.onlostpointercapture({ ...point, type: 'lostpointercapture' })
