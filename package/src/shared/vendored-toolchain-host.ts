@@ -35,3 +35,24 @@ export function verifyGoToolchain(output: string, version: string, host: Toolcha
 		throw new Error(`Vendored Go mismatch: expected go${version} for ${expectedHost}, got ${actual?.[1] ?? "unknown version"} for ${actual?.[2] ?? "unknown host"}`);
 	}
 }
+
+// Different release tags (e.g. dev-2026-12 and dev-2026-12a) can share
+// the same month in the compiler's "odin version" output.
+export function verifyOdinToolchain(output: string, version: string): void {
+	const month = version.replace(/[a-z]$/, "");
+	if (output.match(/\bdev-\d{4}-\d{2}(?!\d)/)?.[0] !== month) {
+		throw new Error(`Vendored Odin mismatch: expected ${version}, got ${output.trim()}`);
+	}
+}
+
+export function canReuseOdinToolchain(version: string, readStamp: () => string, probe: () => string): boolean {
+	try {
+		if (readStamp().trim() !== version) return false;
+		verifyOdinToolchain(probe(), version);
+		return true;
+	} catch {
+		// An unreadable stamp or broken executable is a cache miss. A freshly
+		// downloaded replacement must still pass verification before stamping.
+		return false;
+	}
+}

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./vendored-toolchain-host";
+import { canReuseOdinToolchain, goHostTuple, rustHostTriple, verifyGoToolchain, verifyOdinToolchain, verifyRustToolchain } from "./vendored-toolchain-host";
 
 const rustReport = (host: string, version = "1.88.0") =>
 	`rustc ${version} (6b00bc388 2025-06-23)\r\nbinary: rustc\r\nhost: ${host}\r\nrelease: ${version}\r\nLLVM version: 20.1.5\r\n`;
@@ -40,4 +40,18 @@ test("compiler downloads use the host architecture across supported operating sy
 			expect(goHostTuple(host)).toEqual({ goOS, goArch: arch === "arm64" ? "arm64" : "amd64" });
 		}
 	}
+});
+
+test("Odin cache needs both the exact release stamp and a runnable matching compiler", () => {
+	const tag = "dev-2026-12a";
+	const probe = () => "odin version dev-2026-12-nightly:abc123\r\n";
+	const broken = () => { throw new Error("cannot read cache"); };
+	expect(canReuseOdinToolchain(tag, () => tag + "\n", probe)).toBe(true);
+	expect(canReuseOdinToolchain(tag, () => "dev-2026-12", probe)).toBe(false);
+	expect(canReuseOdinToolchain(tag, broken, probe)).toBe(false);
+	expect(canReuseOdinToolchain(tag, () => tag, broken)).toBe(false);
+	expect(canReuseOdinToolchain(tag, () => tag, () => "dev-2026-07-nightly:abc123")).toBe(false);
+	expect(() => verifyOdinToolchain("dev-2026-07-nightly:819fdc7", "dev-2026-07a")).not.toThrow();
+	expect(() => verifyOdinToolchain("dev-2026-120", tag)).toThrow(/Odin mismatch/);
+	expect(() => verifyOdinToolchain("", tag)).toThrow(/Odin mismatch/);
 });

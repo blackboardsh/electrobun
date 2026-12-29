@@ -40,7 +40,7 @@ import { odinReleaseForTarget } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
 import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTraceFlags } from "./scripts/native-wrapper-build.mjs";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
-import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
+import { canReuseOdinToolchain, goHostTuple, rustHostTriple, verifyGoToolchain, verifyOdinToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
 import { findVisualStudioInstallation } from "./scripts/windows-msvc-environment.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
@@ -1340,41 +1340,14 @@ async function vendorGo() {
 	}
 }
 
-async function verifyVendoredOdin() {
-	const versionOutput = runCaptured(PATH.odin.BIN, ["version"]).trim();
-	// Release binaries self-report the month build (e.g. "dev-2026-07-nightly:819fdc7")
-	// rather than the release tag ("dev-2026-07a"), so match on the month prefix.
-	// The exact pinned tag is tracked via the .odin-version stamp file.
-	const expectedPrefix = ODIN_VERSION.replace(/[a-z]$/, "");
-	if (!versionOutput.includes(expectedPrefix)) {
-		throw new Error(
-			`Vendored Odin version mismatch: expected ${ODIN_VERSION} (${expectedPrefix}*), got "${versionOutput}"`,
-		);
-	}
-}
-
 async function vendorOdin(assetName: string) {
 	const odinDir = join(process.cwd(), "vendors", "odin");
 	const odinVersionFile = join(odinDir, ".odin-version");
 
+	const probe = () => runCaptured(PATH.odin.BIN, ["version"]);
 	if (existsSync(PATH.odin.BIN)) {
-		if (existsSync(odinVersionFile)) {
-			const vendoredVersion = readFileSync(odinVersionFile, "utf-8").trim();
-			if (vendoredVersion === ODIN_VERSION) {
-				await verifyVendoredOdin();
-				return;
-			}
-			console.log(
-				`Odin version mismatch: vendored "${vendoredVersion}" vs expected "${ODIN_VERSION}"`,
-			);
-		} else {
-			// Same-month binaries can report identical version prefixes for
-			// distinct release tags, e.g. dev-2026-12 and dev-2026-12a.
-			console.log("Odin vendor directory found without an exact version stamp.");
-		}
-
-		console.log("Cleaning stale Odin toolchain and re-vendoring...");
-		await $`rm -rf ${odinDir}`;
+		if (canReuseOdinToolchain(ODIN_VERSION, () => readFileSync(odinVersionFile, "utf-8"), probe)) return;
+		console.log("Replacing stale or unusable cached Odin toolchain...");
 	}
 
 	const tempArchive = join("vendors", assetName);
@@ -1411,7 +1384,7 @@ async function vendorOdin(assetName: string) {
 			chmodSync(PATH.odin.BIN, 0o755);
 		}
 
-		await verifyVendoredOdin();
+		verifyOdinToolchain(probe(), ODIN_VERSION);
 		writeFileSync(odinVersionFile, ODIN_VERSION);
 		console.log("✓ Odin toolchain vendored successfully");
 	} catch (error) {
