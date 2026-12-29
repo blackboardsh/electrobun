@@ -253,8 +253,10 @@ rebuilds it when watched source files change. Press Ctrl+C to stop it.
 
 ## Toolchain
 
-Electrobun defaults to Go 1.26.10. Override it exactly with
-`build.go.version`; Hutch uses an exact matching system compiler when supported
+Electrobun defaults to Go 1.27.5. The SDK and starter still declare Go 1.26.0
+in `go.mod`, so existing projects can keep that language version. To select
+an exact compiler version, set `build.go.version`.
+Hutch uses an exact matching system compiler when supported
 or downloads it under `~/.hutch/toolchains/go/<version>/<platform>`. Builds
 target the host OS and architecture only — cross-compilation is not
 supported yet, so use native runners per platform. Because of cgo you need

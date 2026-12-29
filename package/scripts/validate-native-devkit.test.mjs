@@ -402,35 +402,30 @@ test("rejects simultaneous Go manifest and module drift", () => {
 	}
 });
 
-test("rejects malformed or unsupported Go SDK language baselines", () => {
-	const malformed = fixture();
-	const malformedRoot = makeCore(malformed);
-	writeFileSync(
-		join(malformedRoot, malformed.layout.sdks.go.manifest),
-		"module electrobun\n\ngo next\n",
-	);
-	try {
-		assert.throws(
-			() => validateNativeDevkitManifest({ coreRoot: malformedRoot, ...expected }),
-			/must declare a valid Go language version/,
-		);
-	} finally {
-		rmSync(malformedRoot, { recursive: true, force: true });
-	}
+test("checks the Go SDK language baseline against the devkit compiler", (t) => {
+	const manifest = fixture();
+	const coreRoot = makeCore(manifest);
+	t.after(() => rmSync(coreRoot, { recursive: true, force: true }));
 
-	const tooNew = fixture();
-	const tooNewRoot = makeCore(tooNew);
-	writeFileSync(
-		join(tooNewRoot, tooNew.layout.sdks.go.manifest),
-		"module electrobun\n\ngo 1.27.0\n",
+	const compiler = manifest.toolchains.go.defaultVersion;
+	const [major, minor, patch] = compiler.split(".").map(Number);
+	const setBaseline = (version) => writeFileSync(
+		join(coreRoot, manifest.layout.sdks.go.manifest),
+		`module electrobun\n\ngo ${version}\n`,
 	);
-	try {
-		assert.throws(
-			() => validateNativeDevkitManifest({ coreRoot: tooNewRoot, ...expected }),
-		/requires Go 1\.27\.0, newer than toolchains\.go\.defaultVersion 1\.26\.10/,
-		);
-	} finally {
-		rmSync(tooNewRoot, { recursive: true, force: true });
+	const validate = () => validateNativeDevkitManifest({ coreRoot, ...expected });
+
+	setBaseline("next");
+	assert.throws(validate, /must declare a valid Go language version/);
+
+	setBaseline(compiler);
+	assert.doesNotThrow(validate);
+
+	for (const version of [`${major}.${minor}.${patch + 1}`, `${major}.${minor + 1}.0`]) {
+		setBaseline(version);
+		assert.throws(validate, (error) => error.message.includes(
+			`requires Go ${version}, newer than toolchains.go.defaultVersion ${compiler}`,
+		));
 	}
 });
 

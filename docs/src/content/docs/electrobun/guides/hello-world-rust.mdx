@@ -300,9 +300,9 @@ source files change. Press Ctrl+C to stop it.
 
 ## Toolchain
 
-Electrobun defaults to Rust 1.99.1. Override it exactly with
-`build.rust.version`; Hutch uses an exact matching system compiler when
-supported or downloads the toolchain under
+Electrobun defaults to Rust 1.101.0. The SDK and starters use the 2021 edition.
+To select an exact compiler version, set `build.rust.version`. Hutch uses an
+exact matching system compiler when supported or downloads the toolchain under
 `~/.hutch/toolchains/rust/<version>/<platform>`.
 Builds target the host OS and architecture only — cross-compilation is not
 supported yet, so use native runners per platform. On Windows, Rust builds
