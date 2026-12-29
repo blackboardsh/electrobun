@@ -27,8 +27,16 @@ Set keyboard hints on the focused GPU UI control. For example, an email address 
 
 - `inputmode` takes precedence over `type`. Choose `text`, `numeric`, `decimal`, `tel`, `email`, `url` or `search`. Use `none` to request hardware input without the software keyboard. Provide a visible submit button for keypads that lack Return.
 - `enterkeyhint` requests a label such as `next`, `go`, `done`, `send` or `search`. Handle the resulting Enter key or form submission in the app to advance focus or send a message.
-- `autocomplete` supplies content hints such as `username`, `email`, `one-time-code`, `current-password` and `new-password`. Use `type="password"` for secure entry. The surface implements `UIKeyInput`. Full [Password AutoFill](https://developer.apple.com/documentation/security/enabling-password-autofill-on-a-text-input-view) for a custom view requires `UITextInput`.
+- `autocomplete` supplies content hints such as `username`, `email`, `one-time-code`, `current-password` and `new-password`. Use `type="password"` for secure entry. Test [Password AutoFill](https://developer.apple.com/documentation/security/enabling-password-autofill-on-a-text-input-view) separately on a device.
 - Capitalization, autocorrection and spelling checks default to off. Opt in for prose. Secure fields, code editors and terminals keep these features off.
+
+## Text composition
+
+UIKit keyboards can build a candidate over multiple keystrokes, for example while converting Japanese kana to kanji. GPU UI renders the tentative text in ordinary fields. Handle the committed input event for edits. While composing, UIKit handles candidate navigation and Escape cancels the draft. A change of focus or suspension discards an unfinished candidate.
+
+The `UITextInput` document exposes only the current candidate. It never mirrors committed field contents, passwords or terminal scrollback. Password and `data-private` controls take committed text directly. Native text selection handles and corrections that require reading surrounding content are unavailable.
+
+For a terminal, use `<textarea readonly data-gpu-terminal="true"></textarea>` and handle `App.key(name, value, flags)`. The host keeps tentative text out of the viewport and the PTY. A commit arrives once with an empty key name and a UTF-8 value. The app remains responsible for safe paste handling and forwarding committed text to the PTY.
 
 ## Accessibility
 
@@ -40,4 +48,4 @@ The host follows Reduce Motion changes while the app is open. GPU UI settles CSS
 
 The file headers of `controller_test.mm` and `metal_test.mm` give reproducible local commands. One exercises the UIKit controller with a recording engine, the other submits to a Metal layer and checks pixels and fallback. Verify a real linked application on Simulator and hardware before distribution.
 
-The current input bridge handles committed text and named keys. Marked-text composition, native selection handles and Dynamic Type need more work. Check focus order, spoken labels and activation with VoiceOver on a device. The host supplies no network session, account storage or remote terminal service. Use the [push SDK](../notifications/README.md) separately for apps that support notifications.
+Check candidate placement with an international keyboard, key repeat with a hardware keyboard, and focus order, spoken labels and activation with VoiceOver on a device. Dynamic Type needs more work. The host supplies no network session, account storage or remote terminal service. Use the [push SDK](../notifications/README.md) separately for apps that support notifications.

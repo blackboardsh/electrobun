@@ -2,6 +2,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include "engine.h"
 #import "EBGPUAccessibility.h"
+#import "EBGPUTextInput.h"
 #include <string_view>
 
 @interface EBGPUViewController ()
@@ -10,7 +11,7 @@
 
 // The view owns the native state and is the display link target. Keep the
 // controller weak so it can invalidate the link and release the view.
-@interface EBGPUSurface : UIView <UIKeyInput, EBGPUAXHost>
+@interface EBGPUSurface : EBGPUTextInput <EBGPUAXHost>
 - (instancetype)initWithController:(EBGPUViewController *)controller;
 - (void)drawFrame:(CADisplayLink *)link;
 - (void)cancelContact;
@@ -100,6 +101,7 @@
     [_link invalidate];
     _link = nil;
     [_surface cancelContact];
+    [_surface cancelComposition];
 }
 
 - (void)dealloc {
@@ -203,7 +205,6 @@ struct EBScrollMotion {
 
 @implementation EBGPUSurface {
     __weak EBGPUViewController *_controller;
-    EBGPUHost *_host;
     EBGPUAXMirror *_ax;
     BOOL _axDirty;
     CGSize _viewport;
@@ -367,6 +368,7 @@ struct EBScrollMotion {
     _origin = _previous = [_contact locationInView:self];
     _dragging = _scrolling = NO;
     if (_braking) return;
+    [self cancelComposition];
     ebgpu_pointer(_host, EBGPU_DOWN, _origin.x, _origin.y, 0, 0);
     _dragging = _contact.type != UITouchTypeDirect || ebgpu_dragging(_host);
     [_controller wake];
@@ -423,6 +425,7 @@ struct EBScrollMotion {
 }
 
 - (void)syncKeyboard:(BOOL)tapped {
+    [self syncComposition];
     EBGPUKeyboardTraits hints;
     int32_t mode = ebgpu_keyboard_traits(_host, &hints);
     // Two ordinary text fields can require different keyboards. Keep this
@@ -438,8 +441,6 @@ struct EBScrollMotion {
 }
 
 - (BOOL)canBecomeFirstResponder { return _keyboard != 0; }
-// Only Spark knows the backing text. Always forward deletes to its selection.
-- (BOOL)hasText { return _keyboard != 0; }
 - (BOOL)isSecureTextEntry { return _keyboard == 2; }
 - (UIView *)inputView {
     // inputmode=none still accepts hardware keys.
@@ -501,23 +502,8 @@ struct EBScrollMotion {
 - (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
 - (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
 
-- (void)deleteBackward {
+- (void)inputChanged {
     [self stopScrolling];
-    ebgpu_key(_host, "Backspace", "", 0);
-    [_controller wake];
-}
-
-- (void)insertText:(NSString *)text {
-    [self stopScrolling];
-    if ([text isEqualToString:@"\n"] || [text isEqualToString:@"\r"] || [text isEqualToString:@"\r\n"]) {
-        ebgpu_key(_host, "Enter", "", 0);
-    } else if ([text isEqualToString:@"\t"]) {
-        ebgpu_key(_host, "Tab", "", 0);
-    } else {
-        const char *bytes = text.UTF8String;
-        if (!bytes || !*bytes || strlen(bytes) != [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return;
-        ebgpu_key(_host, "", bytes, 0);
-    }
     [_controller wake];
 }
 
@@ -549,6 +535,17 @@ static NSString *namedKey(UIKey *key) {
         NSString *name = namedKey(key);
         if (!name.length) continue;
         UIKeyModifierFlags flags = key.modifierFlags;
+        if (self.markedTextRange) {
+            // Arrows, Return, Backspace and Tab can all drive an IME.
+            // Let UIKit handle those before converting them to PTY keys.
+            if ([name isEqualToString:@"Escape"]) {
+                [self cancelComposition];
+                [remaining removeObject:press];
+                continue;
+            }
+            if (!(flags & UIKeyModifierControl)) continue;
+            [self cancelComposition];
+        }
         uint32_t mods = (flags & UIKeyModifierShift ? 1 : 0) | (flags & UIKeyModifierControl ? 2 : 0)
             | (flags & UIKeyModifierAlternate ? 4 : 0) | (flags & UIKeyModifierCommand ? 8 : 0);
         ebgpu_key(_host, name.UTF8String, "", mods);

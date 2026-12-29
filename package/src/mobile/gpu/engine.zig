@@ -19,6 +19,7 @@ const Host = struct {
     presenter: submission.State = .{},
     application: App,
     accessibility: eb.a11y.Cache = .{},
+    ime: eb.ime.Session = .{},
     backend: submission.Backend = .pending,
     invalidated: bool = true,
     before_press: u32 = 0,
@@ -94,6 +95,7 @@ export fn ebgpu_create(layer: *anyopaque, directory: [*:0]const u8) ?*Host {
 }
 
 export fn ebgpu_destroy(h: *Host) void {
+    h.ime.reset(h.ui.ix.gpa);
     h.accessibility.deinit(alloc);
     h.application.deinit();
     h.presenter.deinit();
@@ -215,7 +217,7 @@ export fn ebgpu_keyboard(h: *Host) i32 {
     const doc = h.ui.doc;
     const id = doc.focused;
     if (id == 0 or !doc.isAlive(id) or doc.getAttribute(id, "disabled") != null) return 0;
-    if (doc.getAttribute(id, "data-gpu-terminal") != null) return 4;
+    if (doc.getAttribute(id, "data-gpu-terminal") != null and !eb.layout.isPassword(doc, id)) return 4;
     if (!eb.layout.isTextInput(doc, id) or doc.getAttribute(id, "readonly") != null) return 0;
     if (eb.layout.isPassword(doc, id)) return 2;
     if (std.ascii.eqlIgnoreCase(doc.getAttribute(id, "type") orelse "", "email")) return 3;
@@ -271,6 +273,54 @@ export fn ebgpu_keyboard_traits(h: *Host, out: *KeyboardTraits) i32 {
     if (doc.getAttribute(id, "spellcheck")) |value| hint(&out.spellcheck, if (value.len == 0) "true" else value);
     return mode;
 }
+
+export fn ebgpu_ime_focus(h: *Host) u64 {
+    if (h.failed) return 0;
+    const mode = ebgpu_keyboard(h);
+    const doc = h.ui.doc;
+    if (mode == 0 or mode == 2 or doc.getAttribute(doc.focused, "data-private") != null or
+        std.ascii.eqlIgnoreCase(doc.getAttribute(doc.focused, "aria-disabled") orelse "", "true")) return 0;
+    return h.ui.ix.focus_serial;
+}
+
+export fn ebgpu_ime_active(h: *Host, owner: u64) bool {
+    return owner != 0 and owner == ebgpu_ime_focus(h) and h.ime.active(&h.ui.ix);
+}
+
+fn imeTerminal(ctx: *anyopaque, input: eb.ime.NativeInput.Event) eb.ime.NativeInput.Result {
+    const h: *Host = @ptrCast(@alignCast(ctx));
+    if (@hasDecl(App, "key") and input == .text) _ = h.application.key("", input.text, 0);
+    return .handled;
+}
+
+export fn ebgpu_ime_edit(h: *Host, owner: u64, action: u32, text: [*:0]const u8, start: usize, len: usize) bool {
+    if (h.failed or owner == 0 or action > 2) return false;
+    const ix = &h.ui.ix;
+    if (owner != ebgpu_ime_focus(h)) {
+        // A delayed callback for a recycled field must not affect its successor.
+        if (h.ime.owner) |token| if (token.serial == owner) {
+            if (h.ime.active(ix)) ix.cancelComposition();
+            h.ime.reset(ix.gpa);
+        };
+        return false;
+    }
+    const bytes = std.mem.span(text);
+    if (action != 1 and !h.ime.active(ix)) {
+        h.ime.reset(ix.gpa);
+        return false;
+    }
+    const filter: ?eb.ime.NativeInput = if (ebgpu_keyboard(h) == 4) .{ .context = h, .send = imeTerminal } else null;
+    h.ime.deliver(ix, filter, action, bytes, .{ .utf16 = .{ .start = start, .len = len } }, .{});
+    return action != 1 or h.ime.active(ix);
+}
+
+export fn ebgpu_ime_caret(h: *Host, rect: *[4]f64) bool {
+    if (ebgpu_ime_focus(h) == 0) return false;
+    const bounds = h.ui.ix.caretBounds(h.ui.doc.focused) orelse return false;
+    rect.* = .{ bounds.x, bounds.y, bounds.w, bounds.h };
+    return true;
+}
+
 export fn ebgpu_key(h: *Host, named: [*:0]const u8, value: [*:0]const u8, flags: u32) void {
     if (h.failed) return;
     const ix = &h.ui.ix;

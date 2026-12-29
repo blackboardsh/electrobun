@@ -21,6 +21,7 @@ pub const wgpu = @import("render/wgpu.zig");
 pub const gpu = @import("render/gpu.zig");
 pub const patch = @import("patch.zig");
 pub const events = @import("events.zig");
+pub const ime = @import("host/ime.zig");
 pub const terminal_input = @import("terminal_input.zig");
 pub const anim = @import("anim.zig");
 pub const reactive = @import("reactive.zig");

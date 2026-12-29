@@ -44,6 +44,16 @@ typedef struct {
     char autocapitalize[16], autocorrect[8], spellcheck[8];
 } EBGPUKeyboardTraits;
 int32_t ebgpu_keyboard_traits(EBGPUHost *host, EBGPUKeyboardTraits *traits);
+// The composition owner changes on every focus transition, even if the
+// controls have identical keyboard traits. Private controls return zero.
+uint64_t ebgpu_ime_focus(EBGPUHost *host);
+bool ebgpu_ime_active(EBGPUHost *host, uint64_t owner);
+// Selection offsets count UTF-16 units within the mark. The host retains no
+// pointers to UIKit strings. Empty draft cancels, confirm accepts the draft.
+enum { EBGPU_IME_COMMIT, EBGPU_IME_MARK, EBGPU_IME_CONFIRM };
+bool ebgpu_ime_edit(EBGPUHost *host, uint64_t owner, uint32_t action,
+                    const char *text, size_t location, size_t length);
+bool ebgpu_ime_caret(EBGPUHost *host, double rect[4]);
 #ifdef __cplusplus
 }
 #endif

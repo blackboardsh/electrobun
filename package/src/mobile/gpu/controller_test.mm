@@ -66,6 +66,35 @@ void ebgpu_key(EBGPUHost *, const char *k, const char *t, uint32_t mods) { keys.
 int32_t ebgpu_keyboard(EBGPUHost *) { return mode; }
 static EBGPUKeyboardTraits hints = {};
 int32_t ebgpu_keyboard_traits(EBGPUHost *, EBGPUKeyboardTraits *out) { *out = hints; return mode; }
+static uint64_t owner = 1;
+static std::string draft;
+static NSRange cursor;
+uint64_t ebgpu_ime_focus(EBGPUHost *) { return mode && mode != 2 ? owner : 0; }
+bool ebgpu_ime_active(EBGPUHost *h, uint64_t token) {
+    return token && token == ebgpu_ime_focus(h) && !draft.empty();
+}
+bool ebgpu_ime_edit(EBGPUHost *h, uint64_t token, uint32_t action, const char *text, size_t loc, size_t len) {
+    if (!token || token != ebgpu_ime_focus(h)) {
+        draft.clear();
+        return false;
+    }
+    if (action == EBGPU_IME_MARK) {
+        draft = text;
+        cursor = NSMakeRange(loc, len);
+        return !draft.empty();
+    }
+    assert(!draft.empty());
+    keys.push_back({"commit", action == EBGPU_IME_CONFIRM ? draft : text, 0});
+    draft.clear();
+    return true;
+}
+bool ebgpu_ime_caret(EBGPUHost *, double rect[4]) {
+    rect[0] = 36;
+    rect[1] = 85;
+    rect[2] = 0;
+    rect[3] = 17;
+    return true;
+}
 
 @interface TestTouch : NSObject
 @property(nonatomic) CGPoint point;
@@ -349,6 +378,70 @@ static void testAccessibility(EBGPUSurface *view, CADisplayLink *link) {
     assert(view.accessibilityElements.count==0);
 }
 
+static void testComposition(EBGPUSurface *view, CADisplayLink *link) {
+    keys.clear();
+    assert(mode == 4 && [view conformsToProtocol:@protocol(UITextInput)]);
+    assert(view.tokenizer && !view.markedTextRange && view.selectedTextRange.empty);
+    [view setMarkedText:@"🐇ねこ" selectedRange:NSMakeRange(2, 2)];
+    assert(draft == "🐇ねこ" && NSEqualRanges(cursor, NSMakeRange(2, 2)));
+    assert([[view textInRange:view.selectedTextRange] isEqualToString:@"ねこ"]);
+    assert([[view textInRange:view.markedTextRange] isEqualToString:@"🐇ねこ"]);
+    assert(CGRectEqualToRect([view firstRectForRange:view.markedTextRange], CGRectMake(36,85,1,17)));
+    assert([view offsetFromPosition:view.beginningOfDocument toPosition:view.endOfDocument] == 4);
+    assert(![view positionFromPosition:view.beginningOfDocument offset:1]); // surrogate
+    assert(![view positionFromPosition:view.beginningOfDocument offset:NSIntegerMax]);
+    UITextRange *old = view.markedTextRange;
+    [view replaceRange:view.selectedTextRange withText:@"猫"];
+    assert(draft == "🐇猫" && NSEqualRanges(cursor, NSMakeRange(3, 0)));
+    [view replaceRange:old withText:@"stale"];
+    assert(![view textInRange:old] && keys.empty());
+    [view unmarkText];
+    [view unmarkText];
+    assert(!view.markedTextRange && keys.size() == 1 && keys.back().text == "🐇猫");
+    assert([[view textInRange:view.selectedTextRange] isEqualToString:@""]);
+    [view setMarkedText:@"に" selectedRange:NSMakeRange(1, 0)];
+    [view setMarkedText:@"にほん" selectedRange:NSMakeRange(3, 0)];
+    [view insertText:@"日本"];
+    [view unmarkText];
+    assert(keys.size() == 2 && keys.back().text == "日本");
+
+    [view setMarkedText:@"a👩‍🚀" selectedRange:NSMakeRange(NSNotFound, 5)];
+    [view deleteBackward];
+    assert(draft == "a" && cursor.location == 1);
+    [view deleteBackward];
+    assert(!view.markedTextRange && draft.empty() && keys.size() == 2);
+    [view setMarkedText:@"test" selectedRange:NSMakeRange(1, 2)];
+    [view deleteBackward];
+    assert(draft == "tt");
+    TestPress *escape = [TestPress new];
+    escape.keyCode = UIKeyboardHIDUsageKeyboardRightArrow;
+    [view pressesBegan:[NSSet setWithObject:(UIPress *)escape] withEvent:nil];
+    assert(keys.size() == 2 && draft == "tt");
+    escape.keyCode = UIKeyboardHIDUsageKeyboardEscape;
+    [view pressesBegan:[NSSet setWithObject:(UIPress *)escape] withEvent:nil];
+    assert(!view.markedTextRange && draft.empty() && keys.size() == 2);
+    [view setMarkedText:@"不要" selectedRange:NSMakeRange(2, 0)];
+    old = view.markedTextRange;
+    ++owner; // identical traits, different control
+    assert(![view textInRange:old] && !view.markedTextRange);
+    [view drawFrame:link];
+    [view replaceRange:old withText:@"stale"];
+    [view unmarkText];
+    assert(keys.size() == 2 && draft.empty());
+
+    [view setMarkedText:@"not for a password" selectedRange:NSMakeRange(0, 0)];
+    mode = 2;
+    [view insertText:@"late result"];
+    [view drawFrame:link];
+    [view setMarkedText:@"private" selectedRange:NSMakeRange(0, 0)];
+    assert(!view.markedTextRange && keys.size() == 2 && draft.empty());
+    [view insertText:@"a"];
+    assert(keys.size() == 3 && keys.back().text == "a");
+    assert([[view textInRange:view.selectedTextRange] isEqualToString:@""]);
+    mode = 4;
+    [view drawFrame:link];
+}
+
 int main() {
     @autoreleasepool {
         EBGPUViewController *controller = [EBGPUViewController new];
@@ -413,6 +506,7 @@ int main() {
         assert(keys.size() == 6 && keys[4].key == "c" && keys[4].mods == 2);
         assert(keys[5].key == "ArrowLeft" && keys[5].mods == 9);
 
+        testComposition(view, link);
         testAccessibility(view, link);
         delay = -2;
         [view drawFrame:link];

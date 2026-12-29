@@ -1,7 +1,7 @@
 //! Native text input is delivered separately from key bindings. The
-//! engine indexes UTF-8 bytes. Only AppKit speaks in UTF-16 ranges.
+//! engine indexes UTF-8 bytes. AppKit and UIKit speak in UTF-16 ranges.
 const std = @import("std");
-const NativeInput = @import("../capi.zig").NativeInput;
+pub const NativeInput = @import("input.zig").NativeInput;
 const layout = @import("../layout.zig");
 const Interaction = @import("../events.zig").Interaction;
 const none = std.math.maxInt(isize);
