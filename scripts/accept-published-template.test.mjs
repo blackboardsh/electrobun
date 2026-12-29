@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { BUN_VERSION } from "../package/src/shared/bun-version.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, parse } from "node:path";
 import { tmpdir } from "node:os";
@@ -19,12 +20,15 @@ test("acceptance rejects a stale channel or mismatched toolchain instead of test
 });
 
 test("app report must prove every check and belong to this launch", () => {
-	const report = { token: "this-launch", ok: true, runtime: "bun", runtimeVersion: "1.4.4", checks: requiredChecks };
+	const report = { token: "this-launch", ok: true, runtime: "bun", runtimeVersion: BUN_VERSION, checks: requiredChecks };
 	validateReport(report, "this-launch");
 	assert.throws(() => validateReport(report, "another-launch"));
 	assert.throws(() => validateReport({ ...report, ok: false, error: "SQL failed" }, "this-launch"), /SQL failed/);
 	assert.throws(() => validateReport({ ...report, runtime: "cottontail" }, "this-launch"), /must run with Bun/);
 	assert.throws(() => validateReport({ ...report, runtimeVersion: undefined }, "this-launch"), /runtime version missing/);
+	for (const runtimeVersion of ["1.4.4", "bad"]) {
+		assert.throws(() => validateReport({ ...report, runtimeVersion }, "this-launch"), /pinned Bun version/);
+	}
 	for (const check of requiredChecks) {
 		assert.throws(() => validateReport({ ...report, checks: requiredChecks.filter(c => c !== check) }, "this-launch"));
 	}

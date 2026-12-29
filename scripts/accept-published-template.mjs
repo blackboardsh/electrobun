@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { npmInvocation, validateRunnerPlatform } from "../npm/scripts/accept-published-bootstrap.mjs";
+import { BUN_VERSION } from "../package/src/shared/bun-version.ts";
 import { parseStrictSemVer } from "../package/src/shared/strict-semver.js";
 import { systemTarBinary } from "../package/scripts/windows-tar.mjs";
 import { parseHutchPragma, pinPublishedTemplateConfig, releaseChannel } from "./publish-templates.mjs";
@@ -31,6 +32,7 @@ export function validateReport(report, token) {
 	assert.equal(report.ok, true, report.error ?? "app failed");
 	assert.equal(report.runtime, "bun", "acceptance fixture must run with Bun");
 	assert.ok(typeof report.runtimeVersion === "string" && report.runtimeVersion.length > 0, "Bun runtime version missing");
+	assert.equal(report.runtimeVersion, BUN_VERSION, "published app must use the release's pinned Bun version");
 	for (const check of requiredChecks) assert.ok(report.checks?.includes(check), `missing ${check}`);
 }
 
