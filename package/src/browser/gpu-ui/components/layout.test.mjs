@@ -212,6 +212,33 @@ test('auto-height scrolling, filtered rows and the difference between 0% and 0px
   assert.equal(content('list')[3], 70)
 })
 
+test('disabled buttons block mouse, touch and semantic activation through nested labels', () => {
+  const calls = []
+  const {ui, copy} = surface(wasm, font, id => calls.push(id), () => {})
+  for (const [i,name] of ['page','icon','hold'].entries()) assert.ok(ui.handler(...copy(name),i+1))
+  const disabled = ui.number(...copy('disabled'),1)
+  assert.ok(ui.mount(...copy(`
+    <button type="button" disabled={disabled} onclick={page} onlongpress={hold}>
+      <span id="icon" onclick={icon}>First page</span>
+    </button>
+  `), ...copy('body{margin:0}button{width:160px;height:48px;text-align:left}span{display:block;width:80px;height:24px}')))
+  assert.ok(ui.frame(240,120,1))
+  const icon = ui.findViewById(...copy('icon'))
+  assert.equal(ui.hitTest(24,24),icon)
+  for (const input of [ui.pointerInput,ui.touchInput]) {
+    input(1,24,24,0,0,0,0,1)
+    assert.equal(ui.touchHold(1.5,false),-1)
+    input(2,24,24,0,0,0,0,1.6)
+  }
+  ui.semanticAction(icon,0,0,0)
+  assert.deepEqual(calls,[])
+  ui.set(disabled,0)
+  assert.ok(ui.frame(240,120,1))
+  ui.touchInput(1,24,24,0,0,0,0,2)
+  ui.touchInput(2,24,24,0,0,0,0,2.1)
+  assert.deepEqual(calls,[2,1])
+})
+
 test('touch holds dispatch once, preserve taps, and yield to a swipe in the same list', () => {
   const calls = []
   const {ui, copy} = surface(wasm, font, id => calls.push(id), () => {})

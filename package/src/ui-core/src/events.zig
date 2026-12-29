@@ -34,6 +34,7 @@ test {
     _ = @import("modal_test.zig");
     _ = @import("refresh_test.zig");
     _ = @import("long_press_test.zig");
+    _ = @import("disabled_button_test.zig");
     _ = @import("patch.zig"); // Retained listener lifetime across a drag.
 }
 
@@ -1563,18 +1564,19 @@ pub const Interaction = struct {
                 }
             }
         }
-        // The external-image action is part of a text control. Dispatch its
-        // pointer pair, but never move focus, select, drag or bubble a click.
-        const image_button = button == 0 and target != null_id and ix.doc.node(target).tag == ix.doc.atoms.textarea and
-            ix.imageHit(target, x, y, .button) != null;
+        // Preserve raw pointer events and hover. A press that starts on a
+        // disabled button (including its icon or text) must not become a
+        // click if the button is enabled before release.
+        const passive = button == 0 and (ix.inDisabledButton(target) or
+            (target != null_id and ix.doc.node(target).tag == ix.doc.atoms.textarea and ix.imageHit(target, x, y, .button) != null));
         ix.updateHover(target);
-        ix.down_target = if (button == 0 and !image_button) target else null_id;
+        ix.down_target = if (button == 0 and !passive) target else null_id;
         ix.task_press = null;
         var ev = Event{ .type = .pointerdown, .target = target, .x = x, .y = y, .button = button, .buttons = ix.buttons, .mods = mods };
         const proceed = ix.dispatch(&ev);
         prevented.* = !proceed;
-        if (!proceed or image_button) ix.notifyDrag(null);
-        if (image_button) {
+        if (!proceed or passive) ix.notifyDrag(null);
+        if (passive) {
             ix.last_click_target = null_id;
             ix.drag_select = null_id;
             return;
@@ -1809,6 +1811,15 @@ pub const Interaction = struct {
         ix.click(click_target, x, y, mods, ix.click_count);
     }
 
+    fn inDisabledButton(ix: *const Interaction, target: NodeId) bool {
+        const w = &ix.doc.atoms;
+        var id = target;
+        while (ix.doc.get(id)) |n| : (id = n.parent) {
+            if (n.tag == w.button and n.hasAttr(w.disabled)) return true;
+        }
+        return false;
+    }
+
     /// Synthesize a click (also used for keyboard activation).
     pub fn click(ix: *Interaction, target: NodeId, x: f32, y: f32, mods: Modifiers, count: u32) void {
         ix.dispatchClick(target, x, y, mods, count, null);
@@ -1816,6 +1827,12 @@ pub const Interaction = struct {
 
     fn dispatchClick(ix: *Interaction, target: NodeId, x: f32, y: f32, mods: Modifiers, count: u32, task: ?TaskPress) void {
         if (!ix.modal.allows(ix.doc, target)) return;
+        // Also covers keyboard, label and accessibility activation and
+        // controls disabled during a press. Leave explicit dispatch alone.
+        if (ix.inDisabledButton(target)) {
+            ix.last_click_target = null_id;
+            return;
+        }
         var ev = Event{ .type = .click, .target = target, .x = x, .y = y, .mods = mods, .detail = count };
         if (count == 2) {
             var dbl = Event{ .type = .dblclick, .target = target, .x = x, .y = y, .mods = mods, .detail = 2 };
