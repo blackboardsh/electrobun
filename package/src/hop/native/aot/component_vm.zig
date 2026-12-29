@@ -27,10 +27,18 @@ pub const Vm = struct {
         return initAot(a, path);
     }
     pub fn initAot(a: Allocator, path: []const u8) !Vm {
+        return create(a, false, path);
+    }
+    /// The component is compiled into the application. Each VM still owns
+    /// independent guest state and linear memory.
+    pub fn initStatic(a: Allocator) !Vm {
+        return create(a, true, "");
+    }
+    fn create(a: Allocator, comptime linked: bool, path: []const u8) !Vm {
         const s = try a.create(State);
         errdefer a.destroy(s);
         s.* = .{ .engine = try zw.Engine.init(a, .{}), .module = undefined, .guest = undefined };
-        s.module = try s.engine.compile(path);
+        s.module = if (linked) try s.engine.linked() else try s.engine.compile(path);
         errdefer s.module.deinit();
         var linker = zw.Linker.init(&s.engine);
         linker.user = s;

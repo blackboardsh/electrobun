@@ -1,13 +1,21 @@
-//! Load only a trusted, platform-specific Spark library from the installed bundle.
-//! The OS executes library initializers on load. This is not a sandbox or a
-//! loader for downloaded code. Calls to a given instance must be serialized.
+//! Bind a trusted, statically linked Spark guest or a library from an installed
+//! desktop bundle. Calls to a given instance must be serialized.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 const windows = @import("builtin").os.tag == .windows;
+const ios = @import("builtin").os.tag == .ios or @import("builtin").os.tag == .maccatalyst;
+
+// Match desktop's lookup interface, resolving all five symbols at link time.
+const StaticLibrary = struct {
+    fn lookup(_: StaticLibrary, comptime T: type, comptime name: [:0]const u8) ?T {
+        return @extern(T, .{ .name = name });
+    }
+};
+
 // Zig's std.DynLib has no Windows loader. Limit dependent DLL search to
 // the private library directory and System32, never the current directory.
-const Library = if (!windows) std.DynLib else struct {
+const Library = if (ios) void else if (!windows) std.DynLib else struct {
     const win = std.os.windows;
     extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?win.HANDLE, u32) callconv(.winapi) ?win.HMODULE;
     extern "kernel32" fn GetProcAddress(win.HMODULE, [*:0]const u8) callconv(.winapi) ?win.FARPROC;
@@ -84,9 +92,18 @@ pub const Engine = struct {
         return .{ .alloc = a };
     }
     pub fn compile(e: *const Engine, path: []const u8) !Module {
+        if (ios) return error.DynamicLibraryUnsupported;
         if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidLibraryPath;
         var lib = if (windows) try Library.open(e.alloc, path) else try Library.open(path);
         errdefer lib.close();
+        var module = try e.bind(&lib);
+        module.lib = lib;
+        return module;
+    }
+    pub fn linked(e: *const Engine) !Module {
+        return e.bind(StaticLibrary{});
+    }
+    fn bind(e: *const Engine, lib: anytype) !Module {
         const entries = lib.lookup(Entries, "spark_aot_v1_entries") orelse return error.InvalidSparkLibrary;
         const open = lib.lookup(Open, "spark_aot_v1_open") orelse return error.InvalidSparkLibrary;
         const close = lib.lookup(Close, "spark_aot_v1_close") orelse return error.InvalidSparkLibrary;
@@ -94,12 +111,12 @@ pub const Engine = struct {
         const read = lib.lookup(MemoryFn, "spark_aot_v1_memory") orelse return error.InvalidSparkLibrary;
         const incoming = try getEntries(e.alloc, entries, true);
         errdefer e.alloc.free(incoming.items);
-        return .{ .alloc = e.alloc, .lib = lib, .open = open, .close = close, .call = call, .read = read, .incoming = incoming, .outgoing = try getEntries(e.alloc, entries, false) };
+        return .{ .alloc = e.alloc, .open = open, .close = close, .call = call, .read = read, .incoming = incoming, .outgoing = try getEntries(e.alloc, entries, false) };
     }
 };
 pub const Module = struct {
     alloc: Allocator,
-    lib: Library,
+    lib: ?Library = null,
     open: Open,
     close: Close,
     call: Call,
@@ -115,7 +132,9 @@ pub const Module = struct {
     pub fn deinit(m: *Module) void {
         m.alloc.free(m.incoming.items);
         m.alloc.free(m.outgoing.items);
-        m.lib.close();
+        if (!ios) {
+            if (m.lib) |*lib| lib.close();
+        }
         m.* = undefined;
     }
 };

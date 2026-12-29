@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { boundMemory, compile } from './compile.mjs'
+import { boundMemory, compile, iosDeploymentTarget } from './compile.mjs'
 
 const fixture = fileURLToPath(new URL('../fixture/component-vm/fixture.wasm', import.meta.url))
 const allocation = (min, max) => 'wasm_rt_allocate_memory(&instance->w2c_memory, ' + min + ', ' + max + ', 0, 65536);'
@@ -26,6 +27,14 @@ test('reject an invalid target or archive and respect offline mode before downlo
   try {
     const options = { wasm: fixture, out: join(dir, 'out'), target: 'macos-arm64' }
     await assert.rejects(compile({ ...options, target: 'arm64-windows' }), /Usage/)
+    await assert.rejects(compile({ ...options, target: 'ios-x64', component: true }), /Usage/)
+    await assert.rejects(compile({ ...options, target: 'ios-arm64' }), /require --component/)
+    await assert.rejects(compile({ ...options, static: true }), /require --component/)
+    await assert.rejects(compile({ ...options, target: 'linux-arm64', component: true, static: true }), /Mac Catalyst or macOS/)
+    process.env.IPHONEOS_DEPLOYMENT_TARGET = '17'
+    assert.equal(iosDeploymentTarget(), '17.0')
+    process.env.IPHONEOS_DEPLOYMENT_TARGET = '17.0-simulator'
+    await assert.rejects(compile({ ...options, target: 'ios-arm64', component: true }), /IPHONEOS_DEPLOYMENT_TARGET/)
     await assert.rejects(compile({ ...options, out: fixture }), /overwrite/)
     await assert.rejects(compile({ ...options, wabt: fixture }), /SHA-256/)
     process.env.SPARK_AOT_CACHE = dir
@@ -33,11 +42,50 @@ test('reject an invalid target or archive and respect offline mode before downlo
     delete process.env.SPARK_WABT_ARCHIVE
     await assert.rejects(compile(options), /Offline Spark AOT/)
   } finally {
-    for (const key of ['SPARK_AOT_CACHE', 'DASH_RELEASE_OFFLINE', 'SPARK_WABT_ARCHIVE']) {
+    for (const key of ['SPARK_AOT_CACHE', 'DASH_RELEASE_OFFLINE', 'SPARK_WABT_ARCHIVE', 'IPHONEOS_DEPLOYMENT_TARGET']) {
       if (prior[key] === undefined) delete process.env[key]
       else process.env[key] = prior[key]
     }
     rmSync(dir, { recursive:true, force:true })
+  }
+})
+test('link a static component for iPhone, Simulator and Mac Catalyst and run it natively on macOS', {
+  skip: process.platform !== 'darwin' || process.env.SPARK_AOT_STATIC !== '1',
+}, async () => {
+  const minimum = iosDeploymentTarget()
+  const dir = mkdtempSync(join(tmpdir(), 'spark static build '))
+  const zig = process.env.ZIG_BINARY || process.env.ZIG || 'zig'
+  const source = fileURLToPath(new URL('./static-test.zig', import.meta.url))
+  try {
+    for (const [target, platform, platformId, triple] of [
+      ['ios-arm64', 'ios', 2, 'aarch64-ios.' + minimum],
+      ['ios-simulator-arm64', 'ios-simulator', 7, 'aarch64-ios.' + minimum + '-simulator'],
+      ['maccatalyst-arm64', 'mac-catalyst', 6, 'aarch64-maccatalyst.' + minimum],
+    ]) {
+      const out = join(dir, 'guest.a')
+      const host = join(dir, 'host.o')
+      const linked = join(dir, 'linked.o')
+      await compile({ wasm: fixture, out, target, component: true })
+      const lib = readFileSync(out)
+      assert.equal(lib.subarray(0, 8).toString(), '!<arch>\n')
+      assert.ok(!lib.includes(readFileSync(fixture)))
+      const headers = execFileSync('xcrun', ['otool', '-l', out], { encoding: 'utf8' })
+      const platforms = [...headers.matchAll(/^\s*platform\s+(\d+)/gm)].map(match => Number(match[1]))
+      // Mach-O LC_BUILD_VERSION distinguishes Apple platforms even on the same CPU.
+      assert.deepEqual([...new Set(platforms)], [platformId])
+      execFileSync(zig, ['build-obj', source, '-target', triple, '-O', 'ReleaseSmall', '-lc', '-femit-bin=' + host])
+      // A relocatable link exercises the complete bridge without an iOS SDK.
+      execFileSync('xcrun', ['ld', '-r', '-arch', 'arm64', '-platform_version', platform, minimum, minimum,
+        host, out, '-o', linked])
+      const symbols = execFileSync('xcrun', ['nm', linked], { encoding: 'utf8' })
+      assert.match(symbols, / T _spark_aot_v1_call/)
+      assert.doesNotMatch(symbols, / U _(spark_aot_|dlopen|dlclose|dlsym)/)
+    }
+    const out = join(dir, 'native.a')
+    await compile({ wasm: fixture, out, target: 'macos-' + process.arch, component: true, static: true })
+    execFileSync(zig, ['test', source, out, '-lc'], { stdio: 'inherit' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 test('cross-compile one library per desktop, strip symbols and omit original Wasm', {

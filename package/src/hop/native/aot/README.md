@@ -1,4 +1,4 @@
-# Spark desktop AOT compiler
+# Spark AOT compiler
 
 Hutch invokes this build helper for `build.spark.optimize: "releaseFast"`.
 It runs on the developer's build machine and produces one stripped, native
@@ -22,10 +22,36 @@ node compile.mjs --wasm path/to/main.wasm --target linux-arm64 \
   --out build/guest.so --zig /absolute/path/to/zig
 ```
 
-Targets are `macos-arm64`, `macos-x64`, `linux-arm64`, `linux-x64`,
+Desktop targets are `macos-arm64`, `macos-x64`, `linux-arm64`, `linux-x64`,
 `windows-arm64` and `windows-x64`. Use `--component` only for UI components
 that cannot import the desktop APIs. The caller supplies the final library
 name and signs the application after packaging.
+
+## Statically linked Apple components
+
+For iOS, compile a trusted component into a static archive and link it into
+the application executable. Build a separate archive for each platform.
+
+```sh
+node compile.mjs --component --wasm path/to/dash.wasm \
+  --target ios-arm64 --out build/iphoneos/guest.a
+node compile.mjs --component --wasm path/to/dash.wasm \
+  --target ios-simulator-arm64 --out build/iphonesimulator/guest.a
+node compile.mjs --component --wasm path/to/dash.wasm \
+  --target maccatalyst-arm64 --out build/maccatalyst/guest.a
+```
+
+The default minimum iOS version is 16.0. Set `IPHONEOS_DEPLOYMENT_TARGET`
+to match the app. Zig uses its bundled Darwin headers to compile the guest.
+The final app link and signing require Xcode and the target SDK. To test
+the same static path on a Mac, use `--target macos-arm64 --component --static`
+or substitute `macos-x64` on Intel. Desktop builds otherwise keep their
+existing shared libraries.
+
+Call `try Vm.initStatic(allocator)` from `aot/component_vm.zig`. Link a single
+guest archive per executable. Each VM gets independent memory and state.
+iOS excludes the dynamic loader and JIT. The app needs no guest Wasm file
+or guest library at runtime.
 
 ## Download cache and offline builds
 
@@ -58,10 +84,13 @@ the portable translator. No installed wasm2c executable is required.
 ```sh
 node --test compile.test.mjs
 SPARK_AOT_CROSS=1 node --test compile.test.mjs
+SPARK_AOT_STATIC=1 node --test compile.test.mjs
 node test-bridge.mjs
 ```
 
 The second command checks binary architecture, guest identity, removal of
-local symbols and absence of the original Wasm on all six targets. The last
-command executes the bridge on the current OS. Repeat with
+local symbols and absence of the original Wasm on all six desktop targets.
+The third command uses the Mac command line tools to link all three Apple targets
+as relocatable objects, check bridge symbols and run the static fixture on
+macOS. The last command executes the desktop bridge on the current OS. Repeat with
 `SPARK_WABT_WASI_ARCHIVE` set to cover the portable path.

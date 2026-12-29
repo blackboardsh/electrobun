@@ -1,4 +1,4 @@
-// Build a standalone, stripped native guest. Only run on trusted project input.
+// Build a native guest library. Only run on trusted project input.
 // The selected compiler runs on the build host; Zig targets the requested OS.
 import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
@@ -120,14 +120,35 @@ export function boundMemory(source, component) {
     'wasm_rt_allocate_memory(&instance->w2c_memory, ' + initial + ', ' + Math.min(limit, maximum) + ', 0, 65536);')
 }
 
-export async function compile({ wasm, out, target, component = false, zig = process.env.ZIG_BINARY || process.env.ZIG || 'zig', wabt = process.env.SPARK_WABT_ARCHIVE }) {
-  if (!wasm || !out || !/^(macos|linux|windows)-(arm64|x64)$/.test(target))
-    throw Error('Usage: compile.mjs --wasm FILE --out LIB --target <macos|linux|windows>-<arm64|x64> [--zig PATH] [--wabt ARCHIVE] [--component]')
+// Zig 0.17 bundles the Darwin headers but only adds them to the include
+// search path automatically for macOS. The archive uses libc, no frameworks.
+function darwinHeaders(zig) {
+  const env = execFileSync(zig, ['env'], { encoding: 'utf8', windowsHide: true })
+  const lib = env.match(/^\s*\.lib_dir = ("(?:[^"\\]|\\.)*"),/m)
+  if (!lib) throw Error('Cannot locate the Zig Darwin headers for iOS')
+  return join(JSON.parse(lib[1]), 'libc/include/any-darwin-any')
+}
+
+export function iosDeploymentTarget() {
+  const minimum = process.env.IPHONEOS_DEPLOYMENT_TARGET || '16.0'
+  if (!/^\d+(?:\.\d+){0,2}$/.test(minimum)) throw Error('Invalid IPHONEOS_DEPLOYMENT_TARGET')
+  // Zig needs at least the major and minor components.
+  return minimum.includes('.') ? minimum : minimum + '.0'
+}
+
+export async function compile({ wasm, out, target, component = false, static: staticLink = false, zig = process.env.ZIG_BINARY || process.env.ZIG || 'zig', wabt = process.env.SPARK_WABT_ARCHIVE }) {
+  const ios = target === 'ios-arm64' || target === 'ios-simulator-arm64' || target === 'maccatalyst-arm64'
+  if (!wasm || !out || (!ios && !/^(macos|linux|windows)-(arm64|x64)$/.test(target)))
+    throw Error('Usage: compile.mjs --wasm FILE --out LIB --target <macos|linux|windows>-<arm64|x64> or <ios|ios-simulator|maccatalyst>-arm64 [--zig PATH] [--wabt ARCHIVE] [--component] [--static]')
   if (resolve(wasm) === resolve(out)) throw Error('Spark output would overwrite the input Wasm')
+  const staticGuest = ios || staticLink
   const [os, arch] = target.split('-')
-  const triple = (arch === 'arm64' ? 'aarch64-' : 'x86_64-') +
-    ({ macos: 'macos.12.0', linux: 'linux-gnu.2.28', windows: 'windows-gnu' })[os]
-  const file = 'guest' + ({ macos: '.dylib', linux: '.so', windows: '.dll' })[os]
+  if (staticGuest && (!component || (!ios && os !== 'macos')))
+    throw Error('Static Spark guests require --component and an iOS, Mac Catalyst or macOS target')
+  const triple = ios ? 'aarch64-' + os + '.' + iosDeploymentTarget() + (target === 'ios-simulator-arm64' ? '-simulator' : '')
+    : (arch === 'arm64' ? 'aarch64-' : 'x86_64-') +
+      ({ macos: 'macos.12.0', linux: 'linux-gnu.2.28', windows: 'windows-gnu' })[os]
+  const file = staticGuest ? 'guest.a' : 'guest' + ({ macos: '.dylib', linux: '.so', windows: '.dll' })[os]
   const bytes = readFileSync(wasm)
   if (!WebAssembly.validate(bytes)) throw Error('Invalid Spark guest Wasm')
   const dir = mkdtempSync(join(tmpdir(), 'spark-aot-'))
@@ -141,17 +162,31 @@ export async function compile({ wasm, out, target, component = false, zig = proc
     writeFileSync(join(dir, 'identity.c'), '#ifdef _WIN32\n__declspec(dllexport)\n#else\n__attribute__((visibility("default")))\n#endif\n' +
       'const char* spark_aot_v1_identity(void) { return "spark-guest-sha256:' + digest(bytes) + '"; }\n')
     const rt = 'wabt/share/wabt/wasm2c'
-    run(dir, isAbsolute(zig) || !/[\\/]/.test(zig) ? zig : resolve(zig), [
-      'cc', '-target', triple, '-std=gnu11', '-shared', '-s', '-fvisibility=hidden', '-O2',
-      // Zig strips debug information with -s but Mach-O still retains
-      // local compiler symbols unless the linker also discards locals.
-      ...(os === 'macos' ? ['-Wl,-x'] : []),
+    const compiler = isAbsolute(zig) || !/[\\/]/.test(zig) ? zig : resolve(zig)
+    const flags = [
+      '-std=gnu11', '-fvisibility=hidden',
       '-ffp-contract=off', '-fno-strict-aliasing', '-DWASM_RT_USE_SEGUE=0',
       '-DWASM_RT_STACK_DEPTH_COUNT=1', '-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1',
       '-DWASM_RT_USE_MMAP=0', '-DWASM_RT_SKIP_SIGNAL_RECOVERY=1',
-      '-Iwabt/include', '-I' + rt, 'app.c', 'bridge.c', 'identity.c',
-      rt + '/wasm-rt-impl.c', rt + '/wasm-rt-mem-impl.c', rt + '/wasm-rt-exceptions-impl.c', '-o', file,
-    ])
+      '-Iwabt/include', '-I' + rt,
+    ]
+    const sources = ['app.c', 'bridge.c', 'identity.c',
+      rt + '/wasm-rt-impl.c', rt + '/wasm-rt-mem-impl.c', rt + '/wasm-rt-exceptions-impl.c']
+    if (staticGuest) {
+      run(dir, compiler, [
+        'build-lib', '-target', triple, '-lc', '-O', 'ReleaseFast', '-fstrip', '-femit-bin=' + file,
+        ...(ios ? ['-isystem', darwinHeaders(compiler)] : []),
+        '-cflags', ...flags, '--', ...sources,
+      ])
+    } else {
+      run(dir, compiler, [
+        'cc', '-target', triple, '-shared', '-s', '-O2',
+        // Zig strips debug information with -s but Mach-O still retains
+        // local compiler symbols unless the linker also discards locals.
+        ...(os === 'macos' ? ['-Wl,-x'] : []),
+        ...flags, ...sources, '-o', file,
+      ])
+    }
     mkdirSync(dirname(out), { recursive: true })
     copyFileSync(join(dir, file), out)
   } finally {
@@ -161,7 +196,7 @@ export async function compile({ wasm, out, target, component = false, zig = proc
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
   const { values } = parseArgs({ options: {
     wasm: { type: 'string' }, target: { type: 'string' }, out: { type: 'string' },
-    zig: { type: 'string' }, wabt: { type: 'string' }, component: { type: 'boolean' },
+    zig: { type: 'string' }, wabt: { type: 'string' }, component: { type: 'boolean' }, static: { type: 'boolean' },
   } })
   await compile(values)
 }
