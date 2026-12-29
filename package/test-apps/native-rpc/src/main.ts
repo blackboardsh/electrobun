@@ -87,7 +87,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
               createWindow();
             } else {
               const debug = assertNativeOnly();
-              writeResult({ ok: true, pid: process.pid, renderer, completed, debug });
+              writeResult({ ok: true, pid: process.pid, renderer, completed, debug, standalone: Bun.isStandaloneExecutable === true });
               const finish = setInterval(() => {
                 if (!existsSync(finishPath)) return;
                 clearInterval(finish);

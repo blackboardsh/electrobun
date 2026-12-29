@@ -807,7 +807,7 @@ for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32",
 	}
 	assertArray(commands.find(command => command.label === "Release checks")!.args,
 		["scripts/check-release.ts", "release-vm"], `${target} retains full release VM checks`);
-	assert(commands.find(command => command.args[0] === "test:native-rpc")?.env?.ELECTROBUN_NATIVE_RPC_MAINS === "bun", `${target} retains Bun renderer RPC`);
+	assert(commands.find(command => command.args[0] === "test:native-rpc")?.env?.ELECTROBUN_NATIVE_RPC_MAINS === "bun,bun-aot", `${target} runs Bun renderer RPC in both runtime modes`);
 }
 
 assert(parseVmTestArgs(["--architecture-only", "--reuse-devkit"]).architectureOnly, "Explicit architecture mode reuses the current release devkit");
@@ -838,6 +838,9 @@ for (const [platform, arch] of [["linux", "arm64"], ["darwin", "x64"], ["win32",
 	assert(failures.length === commands.length, `${target} every blocked stage is reported as failure`);
 	const gpuBuild = commands.find(command => command.args.includes("--build-only"))!;
 	assert(gpuBuild.args.includes("--with=bun:system,bun:cef"), `${target} builds only two Bun GPU fixtures against release outputs`);
+	const rpc = commands.find(command => command.args[0] === "scripts/test-native-rpc.mjs");
+	assert(rpc?.env?.ELECTROBUN_NATIVE_RPC_MAINS === "bun,bun-aot" && rpc.env.ELECTROBUN_NATIVE_RPC_RENDERERS === "native,cef",
+		`${target} runs native and CEF RPC with interpreted and compiled Bun`);
 	const linuxCefChecks = commands.filter(command => command.args[0] === linuxCefScript);
 	assert(linuxCefChecks.length === (platform === "linux" ? 1 : 0), `${target} schedules the Linux-only CEF fixture`);
 	if (platform === "linux") {

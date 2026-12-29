@@ -19,7 +19,7 @@ const version = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8
 const pragma = readFileSync(join(packageRoot, "hutch.config.ts"), "utf8").split(/\r?\n/, 1)[0];
 assert.match(pragma, /^\/\/ @hutch cli=\S+ cottontail=\S+$/);
 const mains = (process.env.ELECTROBUN_NATIVE_RPC_MAINS || "bun,cottontail").split(",");
-assert.ok(mains.length > 0 && mains.every(main => ["bun", "cottontail"].includes(main)));
+assert.ok(mains.length > 0 && mains.every(main => ["bun", "bun-aot", "cottontail"].includes(main)));
 const renderers = (process.env.ELECTROBUN_NATIVE_RPC_RENDERERS || "native,cef").split(",");
 assert.ok(renderers.length > 0 && renderers.every(renderer => ["native", "cef"].includes(renderer)));
 const root = mkdtempSync(join(tmpdir(), "electrobun-native-rpc-"));
@@ -100,7 +100,8 @@ try {
       ELECTROBUN_CEF_REMOTE_DEBUGGING_PORT: "0",
       ELECTROBUN_NATIVE_RPC_SDK_VERSION: version,
       ELECTROBUN_NATIVE_RPC_RENDERER: renderer,
-      ELECTROBUN_NATIVE_RPC_MAIN: main,
+      ELECTROBUN_NATIVE_RPC_MAIN: main === "bun-aot" ? "bun" : main,
+      ELECTROBUN_NATIVE_RPC_AOT: main === "bun-aot" ? "1" : "0",
       ELECTROBUN_NATIVE_RPC_NAME: `NativeRpc-${randomBytes(6).toString("hex")}`,
       ELECTROBUN_NATIVE_RPC_RESULT: resultPath,
     };
@@ -125,6 +126,7 @@ try {
       assert.equal(result.ok, true, `${label}: ${result.message ?? "fixture failed"}`);
       assert.deepEqual(result.completed, [0, 1, 2], "Initial page, navigation, and recreated view must all complete");
       assert.equal(result.renderer, renderer);
+      if (main !== "cottontail") assert.equal(result.standalone, main === "bun-aot", label + " used the wrong Bun runtime mode");
       assert.equal(result.debug.socketListenerStarted, false);
       assert.equal(result.debug.socketPort, 0);
       assert.equal(result.debug.connections, 0);

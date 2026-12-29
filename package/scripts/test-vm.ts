@@ -173,7 +173,7 @@ export function createArchitectureTestCommands({
 	}, {
 		label: "Bun native and CEF startup, RPC and shutdown",
 		command: "node", args: ["scripts/test-native-rpc.mjs"], cwd: packageDir,
-		env: { ...environment, ELECTROBUN_NATIVE_RPC_MAINS: "bun", ELECTROBUN_NATIVE_RPC_RENDERERS: "native,cef" },
+		env: { ...environment, ELECTROBUN_NATIVE_RPC_MAINS: "bun,bun-aot", ELECTROBUN_NATIVE_RPC_RENDERERS: "native,cef" },
 		requires: verifyLabel,
 	}, {
 		label: "Native SDK architecture and callback boundaries",
@@ -553,7 +553,7 @@ export function createVmTestCommands({
 			command: hutchBinary,
 			args: ["test:native-rpc"],
 			cwd: packageDir,
-			env: { ...kitchenEnv, ...(excludeCottontail ? { ELECTROBUN_NATIVE_RPC_MAINS: "bun" } : {}) },
+			env: { ...kitchenEnv, ...(excludeCottontail ? { ELECTROBUN_NATIVE_RPC_MAINS: "bun,bun-aot" } : {}) },
 			requires: releaseVerifyLabel,
 		},
 		...javascriptRuntimes.map((mainProcess) => ({

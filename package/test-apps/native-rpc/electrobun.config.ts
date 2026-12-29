@@ -9,7 +9,7 @@ export default {
   runtime: { rpcTransport: "native", exitOnLastWindowClosed: false },
   build: {
     mainProcess,
-    bun: { entrypoint: "src/main.ts" },
+    bun: { entrypoint: "src/main.ts", aot: process.env.ELECTROBUN_NATIVE_RPC_AOT === "1" },
     cottontail: { entrypoint: "src/main.ts" },
     views: { main: { entrypoint: "src/view.ts" } },
     copy: { "src/index.html": "views/main/index.html" },
