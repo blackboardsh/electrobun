@@ -657,6 +657,14 @@ jobs:
           python3 -u package/src/core/test-sidecar-owner.py package/dist/launcher \
             package/dist/libElectrobunSidecars.${{ runner.os == 'macOS' && 'dylib' || 'so' }}
 
+      - name: Test packaged Bun AOT launcher and worker
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-bun-aot.mjs') != ''
+        timeout-minutes: 8
+        shell: node scripts/ci-desktop-shell.mjs {0} 450
+        env:
+          HUTCH_NO_UPDATE_CHECK: '1'
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
+
       # build-target.py tests the worker itself on each native host. Exercise
       # the packaged supervisor, guest handles, signing and app teardown here.
       - name: Test packaged Spark sidecars in both optimization modes
