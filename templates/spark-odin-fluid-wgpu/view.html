@@ -1,23 +1,36 @@
 <main>
-  <div class="bar">
+  <header>
     <div class="identity"><h1>Neon Fluid Lab</h1><span>{tool} · Drag to paint</span></div>
-    <div class="hud">{fps} FPS　 144 × 72　 {active} ACTIVE</div>
-    <button onclick={pause}>{pause}</button><button onclick={reset}>Reset</button>
-  </div>
+    <span class="cells">{active} active cells</span><span class="fps">{fps} FPS</span>
+    <button onclick={pause}>{pauseLabel}</button><button onclick={reset}>Reset</button>
+  </header>
   <gpuview id="scene"></gpuview>
-  <div class="dock">
-    <div class="tools">
-      <button onclick={ink}>Ink</button><button onclick={vortex}>Vortex</button>
-      <button onclick={heat}>Heat</button><button onclick={erase}>Erase</button>
-      <button onclick={palette}>{palette}</button>
+  <footer>
+    <div class="toolbar">
+      <div class="tools">
+        <button onclick={ink} class:selected={Ink}>Ink</button>
+        <button onclick={vortex} class:selected={Vortex}>Vortex</button>
+        <button onclick={heat} class:selected={Heat}>Heat</button>
+        <button onclick={erase} class:selected={Erase}>Erase</button>
+        <button onclick={palette} class="palette">{paletteLabel}</button>
+      </div>
+      <div class="quality">
+        <span>Resolution</span><span class="grid">{width} × {height}</span>
+        <input type="range" id="resolution" aria-label="Simulation resolution" min="0" max="6" step="1" value={level} oninput={resolution}>
+        <button onclick={auto} class:selected={automatic} aria-label="Auto resolution, target 24 FPS">Auto 24+</button>
+      </div>
     </div>
-    <div class="tools">
-      <div class="control"><span>Hue {hue}</span><input type="range" id="hue" min="0" max="100" value="54" oninput={tune}></div>
-      <div class="control"><span>Radius {radius}</span><input type="range" id="radius" min="2" max="18" value="8" oninput={tune}></div>
-      <div class="control"><span>Force {force}</span><input type="range" id="force" min="5" max="100" value="68" oninput={tune}></div>
-      <div class="control"><span>Swirl {swirl}</span><input type="range" id="swirl" min="0" max="100" value="42" oninput={tune}></div>
-      <div class="control"><span>Viscosity {viscosity}</span><input type="range" id="viscosity" min="0" max="100" value="12" oninput={tune}></div>
-      <div class="control"><span>Fade {fade}</span><input type="range" id="fade" min="0" max="100" value="18" oninput={tune}></div>
+    <div class="settings">
+      <div class="row">
+        <div class="control"><span>Hue {hue}</span><input type="range" id="hue" aria-label="Hue" min="0" max="100" value="54" oninput={tune}></div>
+        <div class="control"><span>Radius {radius}</span><input type="range" id="radius" aria-label="Radius" min="2" max="18" value="8" oninput={tune}></div>
+        <div class="control"><span>Force {force}</span><input type="range" id="force" aria-label="Force" min="5" max="100" value="68" oninput={tune}></div>
+      </div>
+      <div class="row">
+        <div class="control"><span>Swirl {swirl}</span><input type="range" id="swirl" aria-label="Swirl" min="0" max="100" value="42" oninput={tune}></div>
+        <div class="control"><span>Viscosity {viscosity}</span><input type="range" id="viscosity" aria-label="Viscosity" min="0" max="100" value="12" oninput={tune}></div>
+        <div class="control"><span>Fade {fade}</span><input type="range" id="fade" aria-label="Fade" min="0" max="100" value="18" oninput={tune}></div>
+      </div>
     </div>
-  </div>
+  </footer>
 </main>

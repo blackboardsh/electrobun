@@ -1,63 +1,74 @@
-const W = 144, H = 72
 import { window, text, signal, size, value } from "electrobun"
-import { IndexedGeometry, Texture, RenderPass, pointerX, pointerY } from "electrobun/thunder"
+import { IndexedGeometry, RenderPass, pointerX, pointerY } from "electrobun/thunder"
 
-// One retained quad. Only the RGBA texture changes with the simulation.
-const positions = new Float32Array(4 * 11)
-const indices = new Uint32Array(6)
-const quad = new IndexedGeometry(positions, indices)
+// One vertex per cell lets Thunder interpolate dye at display resolution.
+// The interpreter has a per-call fuel budget. Both paths stay below the
+// 65,536 vertex limit and reuse their storage when switching resolutions.
+const levels: StaticArray<i32> = isDefined(SPARK_NATIVE)
+  ? [72, 96, 128, 160, 176, 192, 216]
+  : [120, 160, 192, 224, 264, 304, 352]
+const largest = levels[levels.length-1]
+const capacity = largest * largest / 2
+let level = 3, automatic = true, shape: f32 = 2
+let W = levels[level], H = W / 2
+const vertices = new ArrayBuffer(capacity * 11 * 4)
+const indices = new ArrayBuffer(capacity * 6 * 4)
 const mvp = new Float32Array(16)
 const pass = new RenderPass()
-const pixels = new Uint8Array(W * H * 4)
-const texture = new Texture(W, H, pixels)
-
-function setupQuad(): void {
-  for (let i = 0; i < 4; i++) {
-    const p = i * 11
-    const u = f32(i % 2), v = f32(i / 2)
-    positions[p] = 2 * u - 1
-    positions[p + 1] = 1 - 2 * v
-    positions[p + 2] = .5
-    positions[p + 3] = positions[p + 4] = positions[p + 5] = positions[p + 8] = 1
-    positions[p + 9] = u
-    positions[p + 10] = v
-    mvp[i * 5] = 1
+function makeMesh(): IndexedGeometry {
+  return new IndexedGeometry(Float32Array.wrap(vertices, 0, W*H*11),
+    Uint32Array.wrap(indices, 0, (W-1)*(H-1)*6))
+}
+let mesh = makeMesh()
+function layout(): void {
+  const points = mesh.vertices, triangles = mesh.indices
+  let n = 0
+  for (let j = 0; j < H; j++) for (let k = 0; k < W; k++) {
+    const i = j*W+k, p = 11*i
+    unchecked(points[p] = 2*f32(k)/f32(W-1)-1)
+    unchecked(points[p+1] = 1-2*f32(j)/f32(H-1))
+    unchecked(points[p+2] = .5)
+    unchecked(points[p+8] = 1)
+    if (j == H-1 || k == W-1) continue
+    unchecked(triangles[n++] = i)
+    unchecked(triangles[n++] = i+W)
+    unchecked(triangles[n++] = i+1)
+    unchecked(triangles[n++] = i+1)
+    unchecked(triangles[n++] = i+W)
+    unchecked(triangles[n++] = i+W+1)
   }
-  indices[0] = 0; indices[1] = 2; indices[2] = 1
-  indices[3] = 1; indices[4] = 2; indices[5] = 3
+  signal("width", W); signal("height", H)
+  signal("level", level)
 }
 
-const words = Uint32Array.wrap(pixels.buffer)
-
-function present(changed: bool): void {
-  if (changed) texture.dispose()
-  pass.draw(quad, mvp, 0xffffffff, true, null, null, texture)
-  pass.present()
+// Contiguous six-float cells. Keep the owning arrays alive across frames.
+@unmanaged class Cell {
+  x: f32
+  y: f32
+  r: f32
+  g: f32
+  b: f32
+  heat: f32
 }
-
-const N = W*H
-class Field {
-  x: Float32Array = new Float32Array(N)
-  y: Float32Array = new Float32Array(N)
-  r: Float32Array = new Float32Array(N)
-  g: Float32Array = new Float32Array(N)
-  b: Float32Array = new Float32Array(N)
-  heat: Float32Array = new Float32Array(N)
-  clear(): void {
-    this.x.fill(0); this.y.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); this.heat.fill(0)
-  }
+@inline
+function cell(field: StaticArray<f32>, i: i32): Cell {
+  return changetype<Cell>(changetype<usize>(field) + i*24)
 }
-let front = new Field(), back = new Field()
-const pressure = new Float32Array(N), divergence = new Float32Array(N), curl = new Float32Array(N)
+let front = new StaticArray<f32>(capacity*6), back = new StaticArray<f32>(capacity*6)
+const pressure = new StaticArray<f32>(capacity)
+const divergence = new StaticArray<f32>(capacity)
+const curl = new StaticArray<f32>(capacity)
 let tool = 0, colors = 0, paused = false, frames = 0, elapsed: f32 = 0
 let radius = 8, force = 68, swirl = 42, viscosity = 12, fade = 18, hue = 54
 const palettes = ["Aurora", "Plasma", "Ember", "Ultraviolet"]
 const names = ["Ink","Vortex","Heat","Erase"]
 
 function controls(): void {
-  text("palette", palettes[colors])
+  signal("automatic", automatic ? 1 : 0)
+  for (let i = 0; i < 4; i++) signal(names[i], i == tool ? 1 : 0)
+  text("paletteLabel", palettes[colors])
   text("tool", names[tool])
-  text("pause", paused ? "Resume" : "Pause")
+  text("pauseLabel", paused ? "Resume" : "Pause")
   signal("radius", radius); signal("force", force); signal("swirl", swirl)
   signal("viscosity", viscosity); signal("fade", fade); signal("hue", hue)
 }
@@ -65,7 +76,7 @@ export function ink(): void { tool=0; controls() }
 export function vortex(): void { tool=1; controls() }
 export function heat(): void { tool=2; controls() }
 export function erase(): void { tool=3; controls() }
-export function pause(): void { paused=!paused; controls() }
+export function pause(): void { paused=!paused; dragging=false; restartSamples(); controls() }
 export function palette(): void { colors=(colors+1)%4; controls() }
 export function tune(): void {
   radius=clampField("radius",2,18,radius)
@@ -82,32 +93,109 @@ function clampField(key:string, low:i32, high:i32, fallback:i32):i32 {
   return v.length ? max(low,min(high,I32.parseInt(v))) : fallback
 }
 
-// The original Fluid Lab uses normalized input. Here velocities are in
-// cells per second and the texture's Y axis points down.
+let slow = 0, fast = 0, settle = 0, cooldown: f32 = 0
+function restartSamples(): void {
+  elapsed = 0; frames = 0; slow = 0; fast = 0; settle = 3
+}
+export function resolution(): void {
+  level = clampField("resolution", 0, levels.length-1, level)
+  automatic = false
+  restartSamples()
+  signal("automatic", 0); signal("level", level)
+}
+export function auto(): void {
+  automatic = !automatic
+  cooldown = 0
+  restartSamples()
+  signal("automatic", automatic ? 1 : 0)
+}
+
+// Use the interval between accepted frames, before clamping simulation dt.
+// Some hosts cap this at 50 ms. A single missed frame or wake-up should
+// never change the grid. Require sustained headroom before trying more work.
+function measure(dt: f32): void {
+  if (!(dt > 0 && dt < .15)) { restartSamples(); return }
+  if (settle > 0) { settle--; return }
+  elapsed += dt; frames++
+  if (elapsed < .55) return
+  const fps = f32(frames)/elapsed
+  text("fps", fps <= 20.01 ? "≤20" : i32(Mathf.round(fps)).toString())
+  cooldown = Mathf.max(0, cooldown - elapsed)
+  elapsed = 0; frames = 0
+  if (!automatic) return
+  slow = fps < 23.99 ? slow+1 : 0
+  fast = fps >= 36 && cooldown <= 0 ? fast+1 : 0
+  if ((slow >= 2 || fps <= 20.01) && level > 0) {
+    // A whole window at the host's cap can mean a much slower interpreter.
+    level = max(0, level - (isDefined(SPARK_NATIVE) && fps <= 20.01 ? 2 : 1))
+    cooldown = 8
+    restartSamples()
+  } else if (fast >= 2 && level < levels.length-1) {
+    level++
+    restartSamples()
+  }
+}
+
+// Shared bilinear interpolation for semi-Lagrangian transport and resizes.
+@inline
+function sample(src: StaticArray<f32>, dst: Cell, x: f32, y: f32): void {
+  const p = i32(x)+W*i32(y), u = x-f32(i32(x)), v = y-f32(i32(y))
+  const a = cell(src,p), b = cell(src,p+1), c = cell(src,p+W), d = cell(src,p+W+1)
+  const wa:f32 = (1-u)*(1-v), wb = u*(1-v), wc:f32 = (1-u)*v, wd = u*v
+  dst.x = a.x*wa+b.x*wb+c.x*wc+d.x*wd
+  dst.y = a.y*wa+b.y*wb+c.y*wc+d.y*wd
+  dst.r = a.r*wa+b.r*wb+c.r*wc+d.r*wd
+  dst.g = a.g*wa+b.g*wb+c.g*wc+d.g*wd
+  dst.b = a.b*wa+b.b*wb+c.b*wc+d.b*wd
+  dst.heat = a.heat*wa+b.heat*wb+c.heat*wc+d.heat*wd
+}
+
+function resize(w: i32, h: i32): void {
+  const sx = f32(W-1)/f32(w-1), sy = f32(H-1)/f32(h-1)
+  back.fill(0)
+  for (let j = 1; j < h-1; j++) for (let k = 1; k < w-1; k++) {
+    const dst = cell(back,j*w+k)
+    sample(front,dst,f32(k)*sx,f32(j)*sy)
+    dst.x /= sx; dst.y /= sy
+  }
+  const old = front; front = back; back = old
+  back.fill(0); pressure.fill(0); curl.fill(0)
+  W = w; H = h
+  mesh.dispose()
+  mesh = makeMesh()
+  layout()
+  restartSamples()
+}
+
+// Pointer positions are normalized. Velocities are in cells per second,
+// and the brush radius scales with the grid's shorter dimension.
 function component(h:f32, offset:f32, saturation:f32):f32 {
   const k = (h*6+offset)%6
   return 1-saturation*Mathf.max(0,Mathf.min(1,Mathf.min(k,4-k)))
 }
 function stroke(x:f32, y:f32, dx:f32, dy:f32, kind:i32, h:f32, r:f32, power:f32): void {
-  let sat:f32=.76
+  let sat:f32=.88
   if(colors==0) h=h*.58+.36
   else if(colors==1) { h=h*.34+.80; sat=.88 }
   else if(colors==2) { h=h*.16+.01; sat=.92 }
   else { h=h*.24+.68; sat=.80 }
   const cr=component(h,5,sat), cg=component(h,3,sat), cb=component(h,1,sat)
-  const steps = min(32,max(1,i32(Mathf.ceil(Mathf.sqrt(dx*dx*144*144+dy*dy*72*72)))))
-  for (let step=1; step<=steps; step++) {
-    const t=f32(step)/f32(steps)-1
-    const px:f32=1+(x+t*dx)*141, py:f32=1+(y+t*dy)*69
+  const w = f32(W-3), hgt = f32(H-3)
+  r *= f32(min(W,H))/72
+  const distance = Mathf.sqrt(dx*dx*w*w + dy*dy*hgt*hgt)
+  const steps = min(32, max(1, i32(Mathf.ceil(distance/Mathf.max(1,r*.45)))))
+  for (let step = 1; step <= steps; step++) {
+    const t = f32(step)/f32(steps)-1
+    const px:f32 = 1+(x+t*dx)*w, py:f32 = 1+(y+t*dy)*hgt
     for(let j=max(1,i32(py-r));j<=min(H-2,i32(py+r));j++)
       for(let i=max(1,i32(px-r));i<=min(W-2,i32(px+r));i++) {
         const u=f32(i)-px, v=f32(j)-py, d=Mathf.sqrt(u*u+v*v)
         if(d>=r) continue
-        const id=j*W+i, f:f32=(1-d/r)*(1-d/r)
+        const a = cell(front,j*W+i), f:f32=(1-d/r)*(1-d/r)
         if(kind==3) {
           const keep:f32=1-f*.92
-          front.x[id]*=keep; front.y[id]*=keep; front.heat[id]*=keep
-          front.r[id]*=keep; front.g[id]*=keep; front.b[id]*=keep
+          a.x*=keep; a.y*=keep; a.heat*=keep
+          a.r*=keep; a.g*=keep; a.b*=keep
           continue
         }
         let ax=dx*power*52, ay=dy*power*52, dye:f32=.5+power*1.7
@@ -115,89 +203,112 @@ function stroke(x:f32, y:f32, dx:f32, dy:f32, kind:i32, h:f32, r:f32, power:f32)
           const spin:f32=(.7+power*2.2)/Mathf.max(.7,d)
           ax=ax*.25+spin*v; ay=ay*.25-spin*u; dye=.8
         } else if(kind==2) {
-          ax*=.2; ay=-.55-power*1.8; front.heat[id]+=f
+          ax*=.2; ay=-.55-power*1.8; a.heat+=f
         }
-        front.x[id]=Mathf.max(-432,Mathf.min(432,front.x[id]+ax*f*144))
-        front.y[id]=Mathf.max(-216,Mathf.min(216,front.y[id]+ay*f*72))
-        front.r[id]=Mathf.min(8,front.r[id]+f*(kind==2?1+cr*.3:dye*cr))
-        front.g[id]=Mathf.min(8,front.g[id]+f*(kind==2 ? .1+cg*.25:dye*cg))
-        front.b[id]=Mathf.min(8,front.b[id]+f*cb*(kind==2 ? .12:dye))
+        a.x=Mathf.max(-3*w,Mathf.min(3*w,a.x+ax*f*w))
+        a.y=Mathf.max(-3*hgt,Mathf.min(3*hgt,a.y+ay*f*hgt))
+        a.r=Mathf.min(8,a.r+f*(kind==2?1+cr*.3:dye*cr))
+        a.g=Mathf.min(8,a.g+f*(kind==2 ? .1+cg*.25:dye*cg))
+        a.b=Mathf.min(8,a.b+f*cb*(kind==2 ? .12:dye))
       }
   }
 }
-let clock:f32=0, prevX:f32=0, prevY:f32=0, dragging=false
+let clock:f32=0, prevX:f32=0, prevY:f32=0, dragging=false, dirty=true
 export function reset(): void {
-  front.clear(); back.clear(); pressure.fill(0)
-  paused=false; clock=0; frames=0; elapsed=0; controls()
-  signal("fps",0); signal("active",0)
-  stroke(.34,.74,.012,-.018,0,.10,7,.42)
-  stroke(.48,.68,-.015,-.012,1,.48,10,.46)
-  stroke(.61,.78,.008,-.024,2,.82,8,.38)
-  stroke(.70,.63,-.014,.008,0,.66,6,.34)
+  front.fill(0); back.fill(0); pressure.fill(0)
+  paused=false; dragging=false; dirty=true; clock=0; restartSamples(); controls()
+  text("fps","--"); signal("active",0)
+  stroke(.25,.58,.024,-.018,0,.10,13,.42)
+  stroke(.43,.43,-.015,-.012,1,.48,16,.34)
+  stroke(.59,.72,.008,-.024,2,.82,12,.38)
+  stroke(.73,.42,-.024,.018,0,.78,13,.34)
 }
 export function start(): void {
   window("Neon Fluid Lab")
   size(1180,760)
-  setupQuad()
+  for (let i=0; i<4; i++) mvp[i*5] = 1
+  layout()
   reset()
 }
 
-@inline
-function sample(f:Float32Array, i:i32, s:f32, t:f32):f32 {
-  return unchecked((f[i]*(1-s)+f[i+1]*s)*(1-t)+(f[i+W]*(1-s)+f[i+W+1]*s)*t)
-}
-@inline
-function channel(x:f32):u32 { return u32(x*255/(.52+x)) }
-
 function step(dt:f32):void {
   clock+=dt
-  const t=clock*.16
-  stroke(.5+Mathf.sin(t*1.7)*.12,.92,Mathf.cos(t*1.3)*.0008,-.0025,0,f32(hue)/100+Mathf.sin(t)*.09,3.5,.13)
+  const t=clock*.55
+  stroke(.43+Mathf.sin(t*1.7)*.16,.88,Mathf.cos(t*1.3)*.006,-.011,0,f32(hue)/100+Mathf.sin(t)*.25,5,.14)
+  stroke(.65+Mathf.cos(t*1.4)*.15,.14,Mathf.sin(t*1.8)*.007,.009,0,f32(hue)/100-Mathf.cos(t)*.42,5,.13)
   const a=front,b=back, loss:f32=Mathf.exp(-dt*f32(fade)*.028), mu:f32=f32(viscosity)*.002
-  for(let j=1;j<H-1;j++) for(let k=1;k<W-1;k++){
-    const i=j*W+k
-    const x=Mathf.max(0,Mathf.min(f32(W)-1.001,f32(k)-unchecked(a.x[i])*dt))
-    const y=Mathf.max(0,Mathf.min(f32(H)-1.001,f32(j)-unchecked(a.y[i])*dt))
-    const p=i32(x)+W*i32(y), s=x-f32(i32(x)), v=y-f32(i32(y))
-    unchecked(b.r[i]=sample(a.r,p,s,v)*loss)
-    unchecked(b.g[i]=sample(a.g,p,s,v)*loss)
-    unchecked(b.b[i]=sample(a.b,p,s,v)*loss)
-    unchecked(b.heat[i]=sample(a.heat,p,s,v)*.978)
-    unchecked(b.x[i]=sample(a.x,p,s,v)*(.998-4*mu)+mu*(a.x[i-1]+a.x[i+1]+a.x[i-W]+a.x[i+W]))
-    unchecked(b.y[i]=sample(a.y,p,s,v)*(.998-4*mu)+mu*(a.y[i-1]+a.y[i+1]+a.y[i-W]+a.y[i+W])-b.heat[i]*dt*54)
+  const w = W, h = H, buoyancy = dt*f32(h)*.75
+  for(let j=1;j<h-1;j++) for(let k=1;k<w-1;k++) {
+    const i=j*w+k, here=cell(a,i), next=cell(b,i)
+    const x=Mathf.max(0,Mathf.min(f32(w)-1.001,f32(k)-here.x*dt))
+    const y=Mathf.max(0,Mathf.min(f32(h)-1.001,f32(j)-here.y*dt))
+    sample(a,next,x,y)
+    next.r*=loss; next.g*=loss; next.b*=loss; next.heat*=.978
+    const left=cell(a,i-1), right=cell(a,i+1), up=cell(a,i-w), down=cell(a,i+w)
+    next.x=next.x*(.998-4*mu)+mu*(left.x+right.x+up.x+down.x)
+    next.y=next.y*(.998-4*mu)+mu*(left.y+right.y+up.y+down.y)-next.heat*buoyancy
   }
-  for(let i=W+1;i<N-W-1;i++) {
-    unchecked(divergence[i]=.5*(b.x[i+1]-b.x[i-1]+b.y[i+W]-b.y[i-W]))
-    unchecked(curl[i]=.5*(b.y[i+1]-b.y[i-1]-b.x[i+W]+b.x[i-W]))
+  for(let j=1;j<h-1;j++) for(let i=j*w+1;i<(j+1)*w-1;i++) {
+    const left=cell(b,i-1), right=cell(b,i+1), up=cell(b,i-w), down=cell(b,i+w)
+    unchecked(divergence[i]=.5*(right.x-left.x+down.y-up.y))
+    unchecked(curl[i]=.5*(right.y-left.y-down.x+up.x))
   }
-  for(let n=0;n<8;n++) for(let j=1;j<H-1;j++) {
-    for(let i=j*W+1;i<(j+1)*W-1;i++)
-      unchecked(pressure[i]=(pressure[i-1]+pressure[i+1]+pressure[i-W]+pressure[i+W]-divergence[i])*.25)
+  for(let n=0;n<6;n++) for(let j=1;j<h-1;j++) {
+    for(let i=j*w+1;i<(j+1)*w-1;i++)
+      unchecked(pressure[i]=(pressure[i-1]+pressure[i+1]+pressure[i-w]+pressure[i+w]-divergence[i])*.25)
   }
-  let active=0
-  for(let j=1;j<H-1;j++) for(let i=j*W+1;i<(j+1)*W-1;i++){
+  for(let j=1;j<h-1;j++) for(let i=j*w+1;i<(j+1)*w-1;i++){
     const x=unchecked(Mathf.abs(curl[i+1])-Mathf.abs(curl[i-1]))
-    const y=unchecked(Mathf.abs(curl[i+W])-Mathf.abs(curl[i-W]))
+    const y=unchecked(Mathf.abs(curl[i+w])-Mathf.abs(curl[i-w]))
     const f=unchecked(dt*f32(swirl)*.18*curl[i]/Mathf.sqrt(x*x+y*y+.00001))
-    unchecked(b.x[i]+=f*y-.5*(pressure[i+1]-pressure[i-1]))
-    unchecked(b.y[i]-=f*x+.5*(pressure[i+W]-pressure[i-W]))
-    const r=unchecked(b.r[i]),g=unchecked(b.g[i]),blue=unchecked(b.b[i])
-    if (r+g+blue>.06) active++
-    unchecked(words[i]=0xff000000 | max(5,channel(r)) | (max(7,channel(g))<<8) | (max(11,channel(blue))<<16))
+    const next = cell(b,i)
+    unchecked(next.x+=f*y-.5*(pressure[i+1]-pressure[i-1]))
+    unchecked(next.y-=f*x+.5*(pressure[i+w]-pressure[i-w]))
   }
   front=b; back=a
-  if(elapsed>=.5){
-    signal("fps",Mathf.round(f32(frames)/elapsed)); signal("active",active)
-    elapsed=0; frames=0
-  }
 }
+
+function present(): void {
+  if (dirty) {
+    let active = 0
+    const points = mesh.vertices
+    for(let i=0;i<W*H;i++){
+      const a = cell(front,i), p = i*11
+      if (a.r+a.g+a.b>.06) active++
+      // A common exposure preserves the hue in bright, overlapping plumes.
+      const gain:f32 = 1.2/(.11+Mathf.max(a.r,Mathf.max(a.g,a.b)))
+      unchecked(points[p+3]=Mathf.max(.020,a.r*gain))
+      unchecked(points[p+4]=Mathf.max(.027,a.g*gain))
+      unchecked(points[p+5]=Mathf.max(.043,a.b*gain))
+    }
+    if (!frames || paused) signal("active",active)
+    mesh.dispose()
+    dirty = false
+  }
+  pass.draw(mesh,mvp,0xffffff,true)
+  pass.present()
+}
+
 export function frame(dt:f32, aspect:f32, dx:f32, dy:f32, down:i32):void {
-  if (!paused) {
+  if (!paused) measure(dt)
+  // Keep round brushes on portrait and landscape surfaces without
+  // rebuilding on every pixel of a live window resize.
+  if (aspect > 0 && (aspect < shape*.85 || aspect > shape*1.18))
+    shape = Mathf.max(.32,Mathf.min(4,aspect))
+  const cells = levels[level]*levels[level]/2
+  const w = i32(Mathf.sqrt(f32(cells)*shape)), h = cells/w
+  const resized = w!=W || h!=H
+  if (resized) {
+    resize(w,h)
+    if (!clock && !paused) reset()
+    dirty = true
+  }
+  if (!paused && dt > 0 && dt < .15) {
     const x:f32=(1+pointerX())*.5, y:f32=(1-pointerY())*.5
     if (down) stroke(x,y,dragging?x-prevX:0,dragging?y-prevY:0,tool,f32(hue)/100,f32(radius),f32(force)/100)
     prevX=x; prevY=y; dragging=down!=0
-    elapsed+=dt; frames++
-    step(Mathf.min(.04,dt))
-  }
-  present(!paused)
+    if (!resized) step(Mathf.min(.04,dt))
+    dirty = true
+  } else dragging = false
+  present()
 }
