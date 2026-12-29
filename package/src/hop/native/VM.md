@@ -32,7 +32,7 @@ this directory with `c++ -std=c++17 software_test.cpp -o /tmp/hop-raster && /tmp
 
 Start in the Electrobun checkout. The matching Git branch for Electrobun,
 Hutch and Dash Cloud is `hop/thunder-vm`. Only Electrobun is needed for the
-direct smoke test. Use Zig 0.17.0, Git, Python 3.9 or newer, Node 24 and npm.
+direct smoke test. Use Zig 0.17.1, Git, Python 3.9 or newer, Node 24 and npm.
 The build uses ZIG, then zig on PATH, then package/vendors/zig. Git fetches
 the pinned zwasm source and, on Linux targets, the Vulkan headers into an
 ignored build directory. The Windows ARM64 build applies the zwasm probe's

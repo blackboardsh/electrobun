@@ -1,6 +1,6 @@
 # Spark browser prototype
 
-Run from the Electrobun checkout with Zig 0.17.0 and Node 24. Set ZIG to the absolute path to Zig if the pinned vendor toolchain is outside the worktree.
+Run from the Electrobun checkout with Zig 0.17.1 and Node 24. Set ZIG to the absolute path to Zig if the pinned vendor toolchain is outside the worktree.
 
 ```sh
 package/src/ui-core/build-browser.sh

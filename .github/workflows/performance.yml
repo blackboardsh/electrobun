@@ -147,7 +147,7 @@ jobs:
           architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
@@ -196,7 +196,7 @@ jobs:
           node-version: '24.22.1'
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       - name: Compare two revisions with the same native timer harness
         working-directory: package
         env:
@@ -257,7 +257,7 @@ jobs:
           if-no-files-found: error
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       - name: Test app measurements and Metal timing parser
         run: python3 -B -m unittest discover -s package/scripts/perf/app
       - name: Test packaged WebView measurement contracts

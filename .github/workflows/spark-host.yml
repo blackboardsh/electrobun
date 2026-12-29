@@ -27,7 +27,7 @@ jobs:
           node-version: 24
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       - name: Check Spark host without a desktop
         run: sh package/src/hop/native/test-linux.sh
       - name: Run the compiled guest through the native AOT bridge
@@ -90,7 +90,7 @@ jobs:
           architecture: ${{ matrix.arch }}
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       - name: Verify native socket delivery
         run: node package/src/hop/native/test-sockets.mjs
       - name: Check offline WebView2 partitions

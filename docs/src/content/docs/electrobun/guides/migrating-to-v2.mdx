@@ -181,8 +181,8 @@ change that choice. Use `HUTCH_RUNTIME=cottontail` for workflows that explicitly
 require Cottontail; putting `cottontail=...` in the version pragma does not
 select it.
 
-The updated Zig SDK requires Zig `0.17.0`. Update an older explicit
-`build.zig.version` pin along with the devkit.
+The devkit defaults to Zig `0.17.1`. If your project sets
+`build.zig.version`, it keeps that version until you update the pin.
 
 ## Configuration: what changed
 

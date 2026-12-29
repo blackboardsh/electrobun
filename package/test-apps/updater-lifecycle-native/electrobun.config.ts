@@ -26,7 +26,7 @@ export default {
   runtime: { exitOnLastWindowClosed: false },
   build: {
     mainProcess: "zig",
-    zig: { version: "0.17.0" },
+    zig: { version: "0.17.1" },
     buildFolder: "build",
     artifactFolder: "artifacts",
     copy: {

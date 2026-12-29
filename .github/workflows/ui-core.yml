@@ -73,7 +73,7 @@ jobs:
       # below, avoiding GitHub's release-tag cache scope and remote transfer.
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: ${{ !startsWith(runner.name, 'nsc-runner-') }}
 
       - name: Reuse Namespace UI compiler work

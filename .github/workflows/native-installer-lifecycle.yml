@@ -66,13 +66,13 @@ jobs:
           node-version: '24.22.1'
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: false
       - name: Verify native runner and pinned compiler
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
-          node -e 'const { execFileSync } = require("node:child_process"); if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected ${process.env.EXPECTED_ARCH}, got ${process.arch}`); if (execFileSync("zig", ["version"], { encoding: "utf8" }).trim() !== "0.17.0") throw new Error("Unexpected Zig version")'
+          node -e 'const { execFileSync } = require("node:child_process"); if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected ${process.env.EXPECTED_ARCH}, got ${process.arch}`); if (execFileSync("zig", ["version"], { encoding: "utf8" }).trim() !== "0.17.1") throw new Error("Unexpected Zig version")'
       - name: Install Linux desktop fixture dependencies
         if: runner.os == 'Linux'
         shell: bash

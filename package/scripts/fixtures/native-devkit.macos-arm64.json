@@ -20,7 +20,7 @@
 	},
 	"toolchains": {
 		"zig": {
-			"defaultVersion": "0.17.0"
+			"defaultVersion": "0.17.1"
 		},
 		"rust": {
 			"defaultVersion": "1.101.0"

@@ -110,7 +110,7 @@ summary are advisory and never skip validation.
 ## Spark RPC timeout scheduler on macOS
 
 From `package`, compare working sources against a trusted local Git revision
-with the polling scheduler. Use Node 24, Xcode command line tools and Zig 0.17.0
+with the polling scheduler. Use Node 24, Xcode command line tools and Zig 0.17.1
 in `vendors/zig/zig` or pass `--zig /path/to/zig`.
 
 ```sh

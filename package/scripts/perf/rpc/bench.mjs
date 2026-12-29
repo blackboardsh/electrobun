@@ -8,6 +8,7 @@ import { cpus, release, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { ZIG_VERSION } from "../../../src/shared/build-dependencies.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
 const native = "src/hop/native";
@@ -121,7 +122,7 @@ function benchmark({ baseline, rounds, zig }) {
   const control = revision(baseline);
   const head = revision("HEAD");
   const version = run(zig, ["version"]).toString().trim();
-  if (version !== "0.17.0") throw Error("Expected Zig 0.17.0, got " + version);
+  if (version !== ZIG_VERSION) throw Error(`Expected Zig ${ZIG_VERSION}, got ${version}`);
   const temp = mkdtempSync(join(tmpdir(), "spark-rpc-"));
   try {
     const deployment = run("sw_vers", ["-productVersion"]).toString().trim();

@@ -70,7 +70,7 @@ jobs:
           channel: canary
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           # Keep compiler archives cached, but avoid restoring interrupted
           # Windows test build caches.
           use-cache: ${{ runner.os != 'Windows' }}

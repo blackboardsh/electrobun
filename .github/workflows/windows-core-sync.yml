@@ -54,7 +54,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         if: steps.mode.outputs.stage == 'true'
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: false
       - name: Test synchronization package contracts
         if: steps.mode.outputs.stage == 'true'
@@ -89,7 +89,7 @@ jobs:
           architecture: arm64
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: false
       - uses: actions/download-artifact@v7
         with:

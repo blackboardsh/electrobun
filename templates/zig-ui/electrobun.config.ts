@@ -9,7 +9,7 @@ export default {
 	build: {
 		mainProcess: "zig",
 		zig: {
-			version: "0.17.0",
+			version: "0.17.1",
 		},
 		// bundleWGPU ships Dawn and the Electrobun UI engine; no webview needed
 		mac: {

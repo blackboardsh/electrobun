@@ -1,13 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { identity, checkInstall, verifyCompiler } from './cache.mjs'
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ZIG_VERSION } from '../../../package/src/shared/build-dependencies.ts'
+test('the managed cache uses the devkit Zig pin',()=>{
+  const config = readFileSync(new URL('electrobun.config.ts',import.meta.url),'utf8')
+  assert.equal(config.match(/zig:\s*\{\s*version:\s*"([^"]+)"/)?.[1], ZIG_VERSION)
+})
 test('Zig cache partitions host and compiler without a release tag',()=>{
   const keys = new Set()
   for (const os of ['Linux','macOS','Windows']) for (const arch of ['ARM64','X64']) {
-    for (const version of ['0.17.0','0.18.0']) keys.add(identity(version,os,arch).key)
+    for (const version of ['0.17.0',ZIG_VERSION]) keys.add(identity(version,os,arch).key)
   }
   assert.equal(keys.size,12)
   assert.equal(identity('0.17.0','Windows','ARM64').relative,'toolchains/zig/0.17.0/windows-arm64')

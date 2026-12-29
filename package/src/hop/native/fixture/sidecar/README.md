@@ -1,7 +1,7 @@
 # Packaged sidecar smoke
 
 Run from the repository root with a freshly built or verified native devkit, Node 24,
-the matching Hutch engine, pinned Bun and Zig 0.17.0. The devkit must contain the
+the matching Hutch engine, pinned Bun and Zig 0.17.1. The devkit must contain the
 Spark worker, sidecar supervisor, both Spark runners and the JavaScript and Zig SDKs.
 Use the regular desktop test environment with a GUI session. Hutch needs its
 usual toolchain cache or network access to resolve missing tools.

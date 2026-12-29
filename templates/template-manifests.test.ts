@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { ZIG_VERSION } from "../package/src/shared/build-dependencies";
 import { desktopTemplateIds, mobileOnlyTemplateIds } from "./desktop-catalog.mjs";
 import { checkStudioStyles, studioStyles } from "./studio-styles.mjs";
 
@@ -538,6 +539,13 @@ describe("Electrobun template package boundaries", () => {
 		expect(threeSource).toContain('import * as three from "three";');
 	});
 
+	test("Zig templates pin the devkit compiler", () => {
+		for (const name of ["zig-ui", "zig-wgpu"]) {
+			const config = readFileSync(join(templatesRoot, name, "electrobun.config.ts"), "utf8");
+			expect(config.match(/\bzig:\s*\{[\s\S]*?version:\s*"([^"]+)"/)?.[1]).toBe(ZIG_VERSION);
+		}
+	});
+
 	test("Zig WGPU owns its Zig 0.17 build graph", () => {
 		const templateRoot = join(templatesRoot, "zig-wgpu");
 		const buildPath = join(templateRoot, "build.zig");
@@ -557,7 +565,6 @@ describe("Electrobun template package boundaries", () => {
 			join(templateRoot, "electrobun.config.ts"),
 			"utf8",
 		);
-		expect(config).toMatch(/\bzig:\s*\{[\s\S]*?version:\s*"0\.17\.0"/);
 		expect(config).not.toContain('entrypoint: "src/zig/main.zig"');
 	});
 

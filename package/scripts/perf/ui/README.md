@@ -1,7 +1,7 @@
 # Headless GPU UI benchmark
 
 From `package`, run `node scripts/perf/ui/bench.mjs --samples 60 > ui.json`.
-Use `--zig /path/to/zig`, `ZIG_BINARY`, `ZIG` or the vendored Zig 0.17.0. macOS
+Use `--zig /path/to/zig`, `ZIG_BINARY`, `ZIG` or the vendored Zig 0.17.1. macOS
 needs the Xcode SDK. Linux and Windows use the portable text backend. On
 macOS set `ELECTROBUN_UI_PORTABLE_TEXT=1` to measure that path separately.
 Keep system fonts, OS, display scale scenarios, toolchain and hardware fixed

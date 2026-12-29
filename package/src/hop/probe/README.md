@@ -7,9 +7,9 @@ retesting with representative compute-heavy apps.
 
 ## Reproduce
 
-Tested on macOS ARM64 with Git, Node, CMake, Ninja, Apple command line tools,
-Electrobun's Zig 0.17.0 and installed dependencies in ../../browser/hop.
-The pinned zwasm source declares Zig 0.17.1. Recheck compatibility on upgrades.
+On macOS ARM64, use Git, Node, CMake, Ninja, Apple command line tools,
+Electrobun's Zig 0.17.1 and installed dependencies in ../../browser/hop.
+The pinned zwasm source declares the same Zig version. Recheck compatibility on upgrades.
 
 ```sh
 ZIG=/absolute/path/to/zig MATRIX=1 ./run.sh

@@ -14,7 +14,7 @@ meter. Keep untrusted modules in an isolated execution environment.
 
 ## Local use
 
-Use the project's pinned Zig (tested with 0.17.0), a current Node, Bun or
+Use the project's pinned Zig (0.17.1), a current Node, Bun or
 Cottontail runtime, and `tar` on PATH. This example runs from this folder.
 
 ```sh

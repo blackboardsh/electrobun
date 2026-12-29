@@ -183,7 +183,7 @@ export default {
   build: {
     mainProcess: "zig",
     zig: {
-      version: "0.17.0",
+      version: "0.17.1",
     },
     copy: {
       "src/mainview/index.html": "views/mainview/index.html",
@@ -297,11 +297,11 @@ fn index(core: *electrobun.Core) !u32 {
 
 ## Toolchain
 
-Electrobun defaults to Zig **0.17.0**. Override it exactly with
-`build.zig.version`. Hutch uses a system Zig only on an exact version match;
-otherwise it downloads the selected toolchain into
-`~/.hutch/toolchains/zig/<version>/<platform>` and reuses it across projects. The
-compiler is not bundled into the finished app.
+Electrobun defaults to Zig **0.17.1**. Set `build.zig.version` to pin an exact
+version. Hutch keeps managed compilers in
+`~/.hutch/toolchains/zig/<version>/<platform>` and reuses them across projects.
+For Zig 0.17.0 and 0.17.1, Hutch uses a private copy to apply its TLS policy
+without modifying your system compiler. The compiler stays out of the finished app.
 
 Zig apps can build ARM64 or x64 artifacts for the host operating system with
 `--arch=arm64` or `--arch=x64`. See [same-OS cross builds](/electrobun/guides/cross-platform-development/#build-both-architectures-on-one-os)

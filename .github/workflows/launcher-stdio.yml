@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
       - name: Build the launcher and matching sidecar supervisor
         run: |
           (cd package/src/launcher && zig build -Doptimize=ReleaseSafe --summary all)
@@ -91,7 +91,7 @@ jobs:
           node-version: '24.22.1'
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
           use-cache: false
       - name: Verify native runner and pinned compiler
         env:
@@ -99,7 +99,7 @@ jobs:
         run: |
           node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected ${process.env.EXPECTED_ARCH}, got ${process.arch}`)'
           if ($LASTEXITCODE -ne 0) { throw "Runner architecture mismatch" }
-          if ((zig version).Trim() -ne '0.17.0') { throw "Unexpected Zig version" }
+          if ((zig version).Trim() -ne '0.17.1') { throw "Unexpected Zig version" }
       - name: Build and test native launcher
         # Lifecycle mode exercises the verified source-version launcher in its devkit.
         if: ${{ !inputs.windows_updater_lifecycle }}
