@@ -139,7 +139,8 @@ async function exercise(channel) {
     await run(join(bin, 'launcher' + exe), args, temp, launchEnv,
       timeout ?? 30_000)
     const { executable, ...result } = json(report)
-    assert.equal(realpathSync(executable), realpathSync(join(bin, 'bun' + exe)))
+    // Windows TEMP may use an 8.3 alias while Bun returns the long image path.
+    assert.equal(realpathSync.native(executable), realpathSync.native(join(bin, 'bun' + exe)))
     assert.deepEqual(result, {
       standalone: true, mainThread: false, version: bun, args, bunArgs: args,
       mode: channel === 'dev' ? 'development' : 'production',

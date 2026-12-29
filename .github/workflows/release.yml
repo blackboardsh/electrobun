@@ -663,6 +663,11 @@ jobs:
         shell: node scripts/ci-desktop-shell.mjs {0} 450
         env:
           HUTCH_NO_UPDATE_CHECK: '1'
+          # Match the VM diagnostics workspace, including for tags whose
+          # launcher probe compares a Windows short TEMP path to a long one.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
 
       # build-target.py tests the worker itself on each native host. Exercise
