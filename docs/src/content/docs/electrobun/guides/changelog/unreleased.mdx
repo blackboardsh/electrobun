@@ -4,6 +4,26 @@ title: "Unreleased"
 
 Changes since [v2.0.8](/electrobun/guides/changelog/v2-0-8/).
 
+## Runtime and toolchain updates
+
+[Electrobun 2.0.9-beta.65](https://github.com/blackboardsh/electrobun/releases/tag/v2.0.9-beta.65)
+updates the bundled runtimes, default compilers and paired Hutch CLI.
+The CEF and Chromium versions apply only to apps that bundle CEF.
+
+| Component | 2.0.9-beta.63 | 2.0.9-beta.65 |
+| --- | --- | --- |
+| CEF | `156.0.7+g47dbc1d` | `158.0.7+g8900448` |
+| Chromium | `156.0.8078.17` | `158.0.8127.108` |
+| Bun | `1.4.4` | `1.5.0` |
+| Zig | `0.17.0` | `0.17.1` |
+| Go | `1.26.10` | `1.27.5` |
+| Rust | `1.99.1` | `1.101.0` |
+| Odin (Linux ARM64 and x64, Windows x64) | `dev-2026-07a` | `dev-2026-12a` |
+| Hutch CLI | `0.32.0-canary.13` | `0.32.0-canary.16` |
+
+On macOS, Odin stays at `dev-2026-07a` to support Intel Macs and macOS 15
+build hosts. Odin does not provide a native Windows ARM64 compiler.
+
 ## Spark and GPU UI
 
 [**Spark**](/electrobun/guides/hello-world-spark/) compiles an AssemblyScript
