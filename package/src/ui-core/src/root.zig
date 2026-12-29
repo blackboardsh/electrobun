@@ -16,6 +16,7 @@ pub const dynlib = @import("platform/dynlib.zig");
 pub const system_preferences = @import("system_preferences.zig");
 pub const cpu = @import("render/cpu.zig");
 pub const damage = @import("render/damage.zig");
+pub const frame_profile = @import("host/frame_profile.zig");
 pub const wgpu = @import("render/wgpu.zig");
 pub const gpu = @import("render/gpu.zig");
 pub const patch = @import("patch.zig");
@@ -40,7 +41,10 @@ pub const ui = @import("ui.zig");
 const fuzz_test = @import("fuzz_test.zig");
 pub const Ui = ui.Ui;
 pub const host_macos = if (@import("builtin").os.tag == .macos) @import("host/macos.zig") else struct {};
-pub const coretext = if (@import("builtin").os.tag == .macos) @import("text/coretext.zig") else struct {};
+pub const coretext = switch (@import("builtin").os.tag) {
+    .macos, .ios, .maccatalyst => @import("text/coretext.zig"),
+    else => struct {},
+};
 pub const css_tokenizer = @import("css/tokenizer.zig");
 pub const css_values = @import("css/values.zig");
 pub const css_properties = @import("css/properties.zig");

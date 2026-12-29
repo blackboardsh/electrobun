@@ -4,14 +4,15 @@ Electrobun's Zig UI engine lays out a subset of HTML and CSS with fine-grained
 reactivity. Desktop apps can render directly to GPU surfaces. TypeScript uses
 the C ABI through FFI. Zig can compile the engine directly into the app.
 
-Spark OS and the experimental mobile hosts run the engine as WebAssembly.
-Mobile apps use a system webview to host this renderer or to display a local
-HTML interface. GPU UI surfaces expose a semantic tree for assistive controls.
+The experimental [native iOS host](../mobile/gpu/) compiles the engine into
+the app and submits its frames directly to Metal. Spark OS and the mobile
+webview hosts can run the engine as WebAssembly. GPU UI surfaces expose a
+semantic tree for assistive controls.
 See [layout comparisons and accessibility checks](PARITY.md) for coverage and
 remaining work.
 
 The engine is experimental on macOS, Windows, and Linux (X11), on x64 and
-ARM64. macOS uses system text/image services; Windows and Linux use portable
+ARM64. macOS and iOS use system text and image services. Windows and Linux use portable
 Zig implementations. Linux has no native Wayland host or native accessibility
 bridge yet, and its WGPU surfaces commonly do not support transparency. The
 portable text backend does not yet implement bidirectional reordering,
@@ -27,14 +28,14 @@ See [GPU UI comparisons and acceptance tests](PARITY.md) for responsive layout c
 | DOM | `dom.zig`, `html.zig` | retained tree, u32 ids, dirty bits, forgiving HTML5-ish parser |
 | CSS | `css/*.zig`, `style.zig`, `ua.css` | selectors L4 subset (`:is/:where/:not/:has`, nth), nesting, `@layer`, `@media` (incl. range syntax), `@supports`, `@property`, `@keyframes`, `var()`, `calc/min/max/clamp`, oklch/lab/hsl colors — enough for Tailwind v4 output |
 | Layout | `layout.zig`, `inline.zig`, `grid.zig` | block (margin collapsing), inline formatting (wrapping, baselines, ellipsis, line-clamp), flexbox (full §9 algorithm), grid (tracks, fr, minmax, repeat/auto-fill, placement), absolute/fixed, replaced elements, per-node layout caching |
-| Text | `text/*.zig` | CoreText on macOS; portable OpenType shaping/rasterization on Windows/Linux; font fallback, supported color emoji |
+| Text | `text/*.zig` | CoreText on macOS and iOS, portable OpenType shaping/rasterization on Windows/Linux, font fallback and supported color emoji |
 | Paint | `paint.zig` | stacking contexts/z-index, clips, transforms, opacity/filter layers, shadows, gradients (linear/radial/conic), borders (per-side, dashed/dotted), decorations, hit regions |
-| Render | `render/gpu.zig` + `ui.wgsl`, `render/cpu.zig` | instanced SDF quads on Dawn; CPU twin with identical math for tests / headless / fallback; backdrop-filter, blur |
+| Render | `render/gpu.zig` + `ui.wgsl`, `render/cpu.zig` | Instanced SDF quads on Dawn or an external presenter such as Metal on iOS. The CPU renderer uses the same math for tests, headless rendering and fallback. |
 | Input | `events.zig` | hit testing, hover/active/focus(-visible/-within), bubbling, wheel scroll, Tab order, form-control behaviors, select popups, text editing with undo, IME composition |
 | Motion | `anim.zig` | CSS transitions (interruptible, reversal shortening), `@keyframes`, velocity-preserving springs |
 | Reactivity | `reactive.zig`, `template.zig`, `app.zig` | signals/computeds/effects in the core; HTML templates with `{expr}`, `if/else`, keyed `each`, `bind:value`, components + slots; comptime-bound Zig apps |
 | A11y | `a11y.zig` | semantic tree → NSAccessibility (macOS) or UI Automation (Windows); tree inspection on every platform |
-| Media | `images.zig`, `svg.zig` | macOS uses ImageIO and CoreGraphics. Windows and Linux use portable PNG, JPEG, GIF and BMP decoders plus an SVG rasterizer. WebP previews use ImageIO on macOS and require an installed WebP codec for Windows Imaging Component on Windows or system libwebp on Linux. Animated images show their first frame. |
+| Media | `images.zig`, `svg.zig` | macOS and iOS use ImageIO and CoreGraphics, including WebP previews. Windows and Linux use portable PNG, JPEG, GIF and BMP decoders plus an SVG rasterizer. WebP previews require an installed WebP codec for Windows Imaging Component on Windows or system libwebp on Linux. Animated images show their first frame. |
 | ABI | `capi.zig`, `host/electrobun.zig` | `ebui_*` functions, batched command buffer, event queue; host for Electrobun WGPU views |
 | Components | `components/electrobun.css` | `eb-*` design system (buttons, inputs, switch, tabs, cards, dialogs, menus, toasts, tables …) — plain CSS, also works in browsers |
 

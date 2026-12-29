@@ -69,7 +69,7 @@ test "dirty transfers, clean exposures and device recovery preserve the entire f
     var state: device.State = .{};
     defer state.deinit();
     var target: Target = .{};
-    var counters: ui.host_electrobun.frame_profile.Counters = .{};
+    var counters: ui.frame_profile.Counters = .{};
     const first = (try state.draw(&target, engine, width, height, 1, upload, &counters, .skip)).?;
     try expect(first.bytes == size and first.backend == .cpu and target.matches);
     try engine.doc.setStyleProperty(cell, "background-color", "#ff3300");
@@ -89,7 +89,8 @@ test "dirty transfers, clean exposures and device recovery preserve the entire f
     const gpu = (try state.draw(&target, engine, width, height, 1, upload, &counters, .skip)).?;
     gpu.record(&counters);
     try expect(gpu.backend != .cpu and counters.gpu == 1 and state.surface.image == null);
-    try expect(counters.metal == @intFromBool(@import("builtin").os.tag == .macos));
+    const os = @import("builtin").os.tag;
+    try expect(counters.metal == @intFromBool(os == .macos or os == .ios));
     target.fail_gpu = true;
     const recovery = (try state.draw(&target, engine, width, height, 1, upload, null, .skip)).?;
     try expect(recovery.bytes == size and recovery.backend == .cpu and target.matches);
@@ -126,7 +127,7 @@ test "a new software destination receives all pixels after a transient GPU bitma
         // replaces that destination with a blank software surface.
         @memset(&target.pixels, 0);
         target.fail_gpu = true;
-        var counters: ui.host_electrobun.frame_profile.Counters = .{};
+        var counters: ui.frame_profile.Counters = .{};
         const recovery = (try state.draw(&target, engine, width, height, 1, upload, &counters, .skip)) orelse return error.MissedRecovery;
         try expect(target.cpu and target.matches and recovery.bytes == size);
         // Count the full transfer, but only the actual CPU paint work.

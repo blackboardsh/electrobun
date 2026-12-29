@@ -1,15 +1,23 @@
 #pragma once
+#import <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <Cocoa/Cocoa.h>
+#include <dlfcn.h>
+#else
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#endif
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
-#include <dlfcn.h>
 #include "software.h"
 #include "component_backdrop.h"
 
 static CALayer *bitmapLayer(CAMetalLayer *parent) {
     CALayer *bitmap = [CALayer layer];
     bitmap.frame = parent.bounds;
+#if TARGET_OS_OSX
     bitmap.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+#endif
     [parent addSublayer:bitmap];
     return bitmap;
 }
@@ -292,15 +300,20 @@ struct MetalUI {
         return true;
     }
 
-    bool thunderUIInit(void *view) {
-        auto handle = (void *(*)(void *))dlsym(RTLD_DEFAULT, "wgpuViewGetNativeHandle");
-        if (!handle) return false;
-        uiLayer = (__bridge CAMetalLayer *)handle(view);
+    bool attachLayer(CAMetalLayer *layer) {
+        uiLayer = layer;
         if (!uiLayer) return false;
         if (forceSoftware() || !uiLayer.device || !initMetalUI())
             uiBitmap = bitmapLayer(uiLayer);
         return true;
     }
+
+#if TARGET_OS_OSX
+    bool thunderUIInit(void *view) {
+        auto handle = (void *(*)(void *))dlsym(RTLD_DEFAULT, "wgpuViewGetNativeHandle");
+        return handle && attachLayer((__bridge CAMetalLayer *)handle(view));
+    }
+#endif
 
     void thunderAtlas(unsigned i,unsigned x,unsigned y,unsigned w,unsigned h,const void *bytes) {
         if (i >= 3 || x+w > maps[i].width || y+h > maps[i].height) return;

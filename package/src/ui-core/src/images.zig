@@ -1,6 +1,6 @@
 //! Image store shared by layout (natural sizes), painting and both
 //! renderers. Decoding and SVG rasterization use the platform (ImageIO /
-//! CoreGraphics on macOS) so they add no code size.
+//! CoreGraphics on macOS and iOS) so they add no code size.
 const std = @import("std");
 const builtin = @import("builtin");
 const dom = @import("dom.zig");
@@ -8,32 +8,20 @@ const geom = @import("geom.zig");
 const svg = @import("svg.zig");
 
 const Allocator = std.mem.Allocator;
-const platform = if (builtin.os.tag == .macos) @import("platform/image_mac.zig") else struct {
-    pub fn decode(gpa: Allocator, data: []const u8) ?Decoded {
-        _ = gpa;
-        _ = data;
-        return null;
-    }
-    pub fn rasterizeSvg(gpa: Allocator, pic: *const svg.Picture, w: u32, h: u32) ?[]u8 {
-        _ = gpa;
-        _ = pic;
-        _ = w;
-        _ = h;
-        return null;
-    }
-};
+const ios = builtin.os.tag == .ios or builtin.os.tag == .maccatalyst;
+const image_apple = @import("platform/image_mac.zig");
 
 pub const Decoded = @import("image/common.zig").Decoded;
 
 const image_portable = @import("platform/image_portable.zig");
 pub const webp = @import("image/webp.zig");
 
-/// Decode encoded image bytes: ImageIO on macOS (unless
+/// Decode encoded image bytes: ImageIO on iOS and on macOS (unless
 /// ELECTROBUN_UI_PORTABLE_IMAGES=1), the pure-Zig decoders elsewhere.
 /// WebP always uses the operating system or system libwebp.
 pub fn decodeBytes(gpa: Allocator, data: []const u8) ?Decoded {
     if (webp.isWebP(data)) return (webp.inspect(data) catch return null).decode(gpa) catch null;
-    if (builtin.os.tag == .macos and !usePortableDecoders()) return platform.decode(gpa, data);
+    if (ios or (builtin.os.tag == .macos and !usePortableDecoders())) return image_apple.decode(gpa, data);
     return image_portable.decode(gpa, data);
 }
 
@@ -43,10 +31,10 @@ fn usePortableDecoders() bool {
 }
 
 /// Rasterize an SVG picture to premultiplied RGBA8: the pure-Zig rasterizer
-/// everywhere, CoreGraphics on macOS unless ELECTROBUN_UI_PORTABLE_SVG=1
+/// everywhere, CoreGraphics on iOS and on macOS unless ELECTROBUN_UI_PORTABLE_SVG=1
 /// (a runtime switch so source-level consumers need no build options).
 pub fn rasterizeSvg(gpa: Allocator, pic: *const svg.Picture, w: u32, h: u32) ?[]u8 {
-    if (builtin.os.tag == .macos and !usePortableSvg()) return @import("platform/image_mac.zig").rasterizeSvg(gpa, pic, w, h);
+    if (ios or (builtin.os.tag == .macos and !usePortableSvg())) return image_apple.rasterizeSvg(gpa, pic, w, h);
     return @import("platform/svg_portable.zig").rasterizeSvg(gpa, pic, w, h);
 }
 

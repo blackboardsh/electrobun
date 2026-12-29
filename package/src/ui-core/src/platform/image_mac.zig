@@ -1,4 +1,4 @@
-//! ImageIO decoding and CoreGraphics SVG rasterization (macOS).
+//! ImageIO decoding and CoreGraphics SVG rasterization (macOS and iOS).
 const std = @import("std");
 const svg = @import("../svg.zig");
 const images = @import("../images.zig");
@@ -146,8 +146,8 @@ pub fn rasterizeSvg(gpa: Allocator, pic: *const svg.Picture, w: u32, h: u32) ?[]
             const c = st.toF32();
             CGContextSetRGBStrokeColor(ctx, c[0], c[1], c[2], c[3]);
             CGContextSetLineWidth(ctx, shape.stroke_width);
-            CGContextSetLineCap(ctx, @intFromEnum(shape.cap));
-            CGContextSetLineJoin(ctx, @intFromEnum(shape.join));
+            CGContextSetLineCap(ctx, @backingInt(shape.cap));
+            CGContextSetLineJoin(ctx, @backingInt(shape.join));
             CGContextStrokePath(ctx);
         };
         CGContextRestoreGState(ctx);

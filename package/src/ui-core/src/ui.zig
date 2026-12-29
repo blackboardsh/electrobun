@@ -15,16 +15,18 @@ const images = @import("images.zig");
 const geom = @import("geom.zig");
 
 const Allocator = std.mem.Allocator;
+const ios = builtin.os.tag == .ios or builtin.os.tag == .maccatalyst;
 
 pub const Options = struct {
     /// text backend; null = platform default
     fonts: ?font.Backend = null,
 };
 
-/// CoreText on macOS; the pure-Zig portable backend elsewhere. Set
+/// CoreText on iOS and macOS, the pure-Zig portable backend elsewhere. Set
 /// ELECTROBUN_UI_PORTABLE_TEXT=1 to use the portable backend on macOS too.
 pub fn defaultFonts(gpa: Allocator) !font.Backend {
-    if (builtin.os.tag == .macos and !envFlag("ELECTROBUN_UI_PORTABLE_TEXT")) return @import("text/coretext.zig").CoreTextBackend.create(gpa);
+    if (ios or (builtin.os.tag == .macos and !envFlag("ELECTROBUN_UI_PORTABLE_TEXT")))
+        return @import("text/coretext.zig").CoreTextBackend.create(gpa);
     return @import("text/portable.zig").PortableBackend.create(gpa, .{});
 }
 
@@ -1755,7 +1757,7 @@ test "editor search selection, replace all, undo and redo" {
     try std.testing.expectEqual([2]u32{ 1, 5 }, e.selection());
     try std.testing.expectEqualStrings("Replaced 2", try ui.ix.editorCommand(id, .all, "🐇", "b", false, 100, &status));
     try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
-    const primary: events.Modifiers = if (@import("builtin").os.tag == .macos) .{ .meta = true } else .{ .ctrl = true };
+    const primary: events.Modifiers = if (builtin.os.tag.isDarwin()) .{ .meta = true } else .{ .ctrl = true };
     ui.ix.keyDown("z", primary);
     try std.testing.expectEqualStrings("a🐇 a🐇", ui.ix.value(id));
     try std.testing.expectEqual([2]u32{ 1, 5 }, e.selection());
@@ -2791,6 +2793,44 @@ test "pointer shapes follow text runs, links, disabled fields, hover rules and d
     try t.expectEqual(events.Cursor.default, ix.cursor);
     ix.pointerMove(3, 162, .{});
     try t.expectEqual(events.Cursor.default, ix.cursor);
+}
+
+test "CoreText at 3x supplies both native GPU atlases and the CPU fallback" {
+    if (!ios and builtin.os.tag != .macos) return error.SkipZigTest;
+    if (builtin.os.tag == .macos and envFlag("ELECTROBUN_UI_PORTABLE_TEXT")) return error.SkipZigTest;
+    const t = std.testing;
+    const ui = try Ui.create(t.allocator, .{});
+    defer ui.destroy();
+    try ui.setHtml("<body style='margin:0;font-family:system-ui;font-size:20px;color:black'>A👋</body>");
+    ui.resize(96, 40, 3);
+    ui.setTransparent(true);
+    _ = try ui.update();
+
+    const Atlas = struct {
+        var heights = [_]u32{ 0, 0 };
+        fn upload(kind: u32, _: u32, _: u32, _: u32, h: u32, _: [*]const u8) callconv(.c) void {
+            if (kind < heights.len) heights[kind] = h;
+        }
+    };
+    var gpu = @import("render/gpu.zig").Renderer.initBrowser(t.allocator, ui.fonts);
+    defer gpu.deinitSinglePass();
+    gpu.atlas_upload = Atlas.upload;
+    gpu.configureNativeFrame(&ui.images, 288, 120);
+    _ = try gpu.browserFrame(&ui.dl, 288, 120, 3);
+    for (Atlas.heights) |height| try t.expect(height > 30);
+
+    var surface = @import("render/damage.zig").Surface.init(t.allocator);
+    defer surface.reset();
+    const image = try surface.draw(ui, 288, 120, 3);
+    var black = false;
+    var color = false;
+    for (0..image.px.len / 4) |i| {
+        const px = image.px[i * 4 ..][0..4];
+        if (px[3] < 128) continue;
+        if (px[0] == 0 and px[1] == 0 and px[2] == 0) black = true;
+        if (px[0] != px[2]) color = true;
+    }
+    try t.expect(black and color);
 }
 
 test "minified image-rendering auto integrates thin strokes in CPU and GPU draws" {

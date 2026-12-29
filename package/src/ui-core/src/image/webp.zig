@@ -149,7 +149,7 @@ fn onCanvas(gpa: A, size: Size, frame: Frame, img: Decoded) Error!Decoded {
 
 fn still(gpa: A, data: S, size: Size) Error!Decoded {
     switch (builtin.os.tag) {
-        .macos => {
+        .macos, .ios, .maccatalyst => {
             const img = @import("../platform/image_mac.zig").decodeImpl(gpa, data, false) orelse return invalid;
             if (img.w == size.w and img.h == size.h) return img;
             gpa.free(img.px);

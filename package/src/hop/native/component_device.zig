@@ -5,7 +5,7 @@ const std = @import("std");
 const eb = @import("electrobun_ui");
 const alloc = std.heap.c_allocator;
 const os = @import("builtin").os.tag;
-const Counters = eb.host_electrobun.frame_profile.Counters;
+const Counters = eb.frame_profile.Counters;
 
 pub const Device = opaque {
     pub fn create(index: u32, view: *anyopaque) ?*Device {
@@ -44,7 +44,7 @@ pub const Device = opaque {
     }
 };
 
-const prefix = if (os == .macos) "componentMetal" else "componentNative";
+const prefix = if (hardware == .metal) "componentMetal" else "componentNative";
 const deviceCreate = @extern(*const fn (u32, *anyopaque) callconv(.c) ?*Device, .{ .name = prefix ++ "Create" });
 const deviceDestroy = @extern(*const fn (*Device) callconv(.c) void, .{ .name = prefix ++ "Destroy" });
 const deviceSoftware = @extern(*const fn (*Device) callconv(.c) bool, .{ .name = prefix ++ "Software" });
@@ -55,7 +55,7 @@ const deviceRender = @extern(*const fn (*Device, u32, u32, f32, [*]const u8, usi
 // uploaded to a native GPU surface for presentation.
 pub const Backend = enum { pending, metal, cpu, d3d12, opengl };
 const hardware: Backend = switch (os) {
-    .macos => .metal,
+    .macos, .ios, .maccatalyst => .metal,
     .windows => .d3d12,
     .linux => .opengl,
     else => @compileError("unsupported native UI target"),

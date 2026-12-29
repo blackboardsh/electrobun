@@ -37,7 +37,7 @@ struct ComponentBitmap {
 
     size_t renderRegions(CALayer *parent, unsigned w, unsigned h,
                          const uint8_t *rgba, size_t len, const uint32_t (*regions)[4], size_t count,
-                         bool adaptive = false) {
+                         bool adaptive = false, bool topDown = false) {
         if (!parent || !rgba || !w || !h || w>65536 || h>65536 || len!=size_t(w)*h*4 ||
             !regions || !count) return 0;
         const CGRect box=parent.bounds;
@@ -91,11 +91,12 @@ struct ComponentBitmap {
                 if (!image) {complete=false;break;}
                 CALayer *tile;
                 if (rebuild) {
-                    // Local CALayer coordinates are bottom-up. Pixel data is
-                    // top-down, just like the single-image presentation path.
+                    // UIKit and the pixel data both start at the top left.
+                    // The desktop presenters use bottom-up CALayer coordinates.
                     const CGFloat sx=box.size.width/w, sy=box.size.height/h;
                     tile=[CALayer layer];
-                    tile.frame=CGRectMake(box.origin.x+x*sx,box.origin.y+(h-y-th)*sy,tw*sx,th*sy);
+                    const unsigned rowY=topDown ? y : h-y-th;
+                    tile.frame=CGRectMake(box.origin.x+x*sx,box.origin.y+rowY*sy,tw*sx,th*sy);
                     tile.edgeAntialiasingMask=0;
                     [grid addObject:tile];
                 } else tile=tiles[i*cols+j];

@@ -3,7 +3,7 @@ const t = std.testing;
 const Ui = @import("ui.zig").Ui;
 const MockBackend = @import("text/font.zig").MockBackend;
 const search = @import("editor_search.zig");
-const primary: @import("events.zig").Modifiers = if (@import("builtin").os.tag == .macos) .{ .meta = true } else .{ .ctrl = true };
+const primary: @import("events.zig").Modifiers = if (@import("builtin").os.tag.isDarwin()) .{ .meta = true } else .{ .ctrl = true };
 
 fn makeUi(html: []const u8) !*Ui {
     const ui = try Ui.create(t.allocator, .{ .fonts = try MockBackend.create(t.allocator) });
@@ -543,9 +543,8 @@ test "editor keyboard word selection, deletion, line boundaries and undo follow 
     ix.resetEditor(id);
     ix.focus(id, true);
     const e = try ix.editState(id);
-    const mac = @import("builtin").os.tag == .macos;
-    const word: @import("events.zig").Modifiers = if (mac) .{ .alt = true } else .{ .ctrl = true };
-    if (mac) ix.keyDown("ArrowRight", primary) else ix.keyDown("End", .{});
+    const word: @import("events.zig").Modifiers = if (primary.meta) .{ .alt = true } else .{ .ctrl = true };
+    if (primary.meta) ix.keyDown("ArrowRight", primary) else ix.keyDown("End", .{});
     try t.expectEqual(10, e.caret);
     var extend = word;
     extend.shift = true;
@@ -556,7 +555,7 @@ test "editor keyboard word selection, deletion, line boundaries and undo follow 
     try t.expectEqualStrings("alpha \r\nsecond", ix.value(id));
     ix.keyDown("z", primary);
     try t.expectEqualStrings(src, ix.value(id));
-    if (mac) {
+    if (primary.meta) {
         ix.keyDown("Backspace", primary);
         try t.expectEqualStrings("\r\nsecond", ix.value(id));
         ix.keyDown("z", primary);

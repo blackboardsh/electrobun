@@ -2,6 +2,7 @@
 //! dispatch (target + bubbling), scrolling, keyboard focus navigation, form
 //! control default actions and text editing for <input>/<textarea>.
 const std = @import("std");
+const builtin = @import("builtin");
 const dom = @import("dom.zig");
 const geom = @import("geom.zig");
 const style_mod = @import("style.zig");
@@ -113,18 +114,22 @@ pub const Modifiers = packed struct(u8) {
     _pad: u2 = 0,
 
     fn wordMotion(m: Modifiers) bool {
-        if (@import("builtin").os.tag == .macos) return m.alt;
+        if (builtin.os.tag.isDarwin()) return m.alt;
         // Browsers also accept Ctrl shortcuts on a Mac. Command always
         // takes precedence over word motion when both are held.
         return !m.meta and (m.ctrl or (m.mac_shortcuts and m.alt));
     }
 
-    /// the platform's primary shortcut modifier (cmd on macOS, ctrl elsewhere)
+    fn lineMotion(m: Modifiers) bool {
+        return m.meta and (builtin.os.tag.isDarwin() or builtin.cpu.arch.isWasm());
+    }
+
+    /// The platform's primary shortcut modifier (Command on macOS and iOS).
     pub fn primary(m: Modifiers) bool {
         // Wasm receives the actual DOM modifier bits. Its target OS
         // (WASI) cannot tell us whether the browser runs on macOS.
-        if (@import("builtin").target.cpu.arch.isWasm()) return m.meta or m.ctrl;
-        return if (@import("builtin").os.tag == .macos) m.meta else m.ctrl;
+        if (builtin.cpu.arch.isWasm()) return m.meta or m.ctrl;
+        return if (builtin.os.tag.isDarwin()) m.meta else m.ctrl;
     }
 };
 
@@ -3372,7 +3377,7 @@ pub const Interaction = struct {
         const anchor = if (range.reversed) range.caret else range.anchor;
         const caret = if (range.reversed) range.anchor else range.caret;
         const collapse = !mods.shift and anchor != caret;
-        const line_mod = (@import("builtin").os.tag == .macos or @import("builtin").target.cpu.arch.isWasm()) and mods.meta;
+        const line_mod = mods.lineMotion();
         const word = mods.wordMotion();
         const multiline = ix.doc.node(id).tag == ix.doc.atoms.textarea;
         const page = move == .page_up or move == .page_down;
@@ -3403,7 +3408,7 @@ pub const Interaction = struct {
         if (vertical and !mods.meta and !ix.editorRowsReady(id, e)) return;
         if (ix.visualMarkdown(id)) {
             if (e.composing != null) return;
-            const line = (@import("builtin").os.tag == .macos or @import("builtin").target.cpu.arch.isWasm()) and mods.meta;
+            const line = mods.lineMotion();
             const word = mods.wordMotion();
             const direction: ?visual_md.Move = switch (move) {
                 .left => if (line) .home else if (word) .word_left else .left,
@@ -4507,7 +4512,7 @@ pub const Interaction = struct {
         const readonly = doc.node(id).hasAttr(doc.atoms.readonly);
         const text = e.text.items;
         const word = mods.wordMotion();
-        const line_mod = (@import("builtin").os.tag == .macos or @import("builtin").target.cpu.arch.isWasm()) and mods.meta;
+        const line_mod = mods.lineMotion();
         if (mods.primary() and !mods.alt and !mods.shift and eqKey(key, "/") and ix.codeEditor(id)) {
             return ix.lineCommand(id, e, true, false, false);
         }
