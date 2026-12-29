@@ -80,6 +80,14 @@ function main() {
 		}
 	}
 
+	const coreSymbols = {
+		electrobun_core_prepare_js_host: { args: [], returns: "bool" },
+		electrobun_core_run_main_thread: {
+			args: ["cstring", "cstring", "cstring", "i32"],
+			returns: "i32",
+		},
+		electrobun_core_last_error: { args: [], returns: "cstring" },
+	} as const;
 	let lib;
 	try {
 		// Set LD_LIBRARY_PATH if not already set
@@ -88,16 +96,7 @@ function main() {
 				`.${process.env["LD_LIBRARY_PATH"] ? ":" + process.env["LD_LIBRARY_PATH"] : ""}`;
 		}
 
-		lib = dlopen(coreLibPath, {
-			electrobun_core_run_main_thread: {
-				args: ["cstring", "cstring", "cstring", "i32"],
-				returns: "i32",
-			},
-			electrobun_core_last_error: {
-				args: [],
-				returns: "cstring",
-			},
-		});
+		lib = dlopen(coreLibPath, coreSymbols);
 	} catch (error) {
 		console.error(
 			`[LAUNCHER] Failed to load ElectrobunCore: ${(error as Error).message}`,
@@ -105,16 +104,7 @@ function main() {
 
 		// Try with absolute path as fallback
 		try {
-			lib = dlopen(absoluteCoreLibPath, {
-				electrobun_core_run_main_thread: {
-					args: ["cstring", "cstring", "cstring", "i32"],
-					returns: "i32",
-				},
-				electrobun_core_last_error: {
-					args: [],
-					returns: "cstring",
-				},
-			});
+			lib = dlopen(absoluteCoreLibPath, coreSymbols);
 		} catch (absError) {
 			console.error(
 				`[LAUNCHER] Core library loading failed. Try running: ldd ${coreLibPath}`,
@@ -240,6 +230,12 @@ ${fileData.toString("utf8")}
 	process.on("SIGINT", () => {});
 	process.on("SIGTERM", () => {});
 
+	// A worker can request its first window before we enter the event loop.
+	if (!lib.symbols.electrobun_core_prepare_js_host()) {
+		const coreError = lib.symbols.electrobun_core_last_error();
+		console.error(`[LAUNCHER] Failed to prepare UI thread: ${coreError || "Unknown error"}`);
+		process.exit(1);
+	}
 	startAppWorker(appEntrypointPath);
 
 	const runStatus = lib.symbols.electrobun_core_run_main_thread(

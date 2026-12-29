@@ -18,7 +18,6 @@ if (process.platform !== "win32") {
   const env = msvcEnvironment({ arch });
   const temporaryRoot = realpathSync(tmpdir());
   const directory = mkdtempSync(join(temporaryRoot, "electrobun-browser-behavior-native-"));
-  const executable = join(directory, "browser-behavior-regression.exe");
   function run(command, args, environment, timeout) {
     // Bun's Windows spawnSync can retain its working-directory handle. Keep
     // that handle out of the disposable fixture so cleanup can remove it.
@@ -29,11 +28,23 @@ if (process.platform !== "win32") {
     assert.equal(result.status, 0, `${command} failed:\n${result.stdout || ""}${result.stderr || ""}`);
     return `${result.stdout || ""}${result.stderr || ""}`;
   }
-  try {
+  function compile(name, source) {
+    const executable = join(directory, name + ".exe");
     run("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT", "/DNOMINMAX", "/UNDEBUG",
-      join(packageRoot, "src/native/shared/windows_browser_behavior_test.cpp"),
-      `/Fo${join(directory, "browser-behavior-regression.obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
-    const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
+      join(packageRoot, source), `/Fo${join(directory, name + ".obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
+    return executable;
+  }
+  try {
+    const testEnv = { ...env, LOCALAPPDATA: join(directory, "appdata") };
+    const dispatcher = compile("dispatcher-startup", "src/native/win/dispatcher_startup_test.cpp");
+    // Each process starts without a dispatcher. Bound hangs in both native calls and shutdown.
+    for (const mode of ["direct", "worker"]) {
+      const log = run(dispatcher, [wrapper, mode], testEnv, 20_000);
+      assert.ok(log.includes(`PASS: ${mode} dispatcher startup`), log);
+      console.log(log);
+    }
+    const executable = compile("browser-behavior-regression", "src/native/shared/windows_browser_behavior_test.cpp");
+    const output = run(executable, [wrapper], testEnv, 120_000);
     assert.match(output, /PASS: Ctrl-held host navigation and real WebView2 popup routing/);
     assert.match(output, /PASS: real hiddenInset maximization respects monitor work area/);
     console.log(output);

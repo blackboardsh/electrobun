@@ -3086,28 +3086,28 @@ public:
 
 class MainThreadDispatcher {
 private:
-    static HWND g_messageWindow;
-    static DWORD g_messageThreadId;
+    inline static std::atomic<HWND> g_messageWindow{nullptr};
 
 public:
     static void initialize(HWND hwnd) {
-        g_messageWindow = hwnd;
-        g_messageThreadId = hwnd ? GetWindowThreadProcessId(hwnd, nullptr) : 0;
+        g_mainThreadId.store(GetCurrentThreadId());
+        g_messageWindow.store(hwnd, std::memory_order_release);
     }
 
     static bool is_main_thread() {
-        return g_messageThreadId != 0 && GetCurrentThreadId() == g_messageThreadId;
+        return GetCurrentThreadId() == g_mainThreadId.load();
     }
 
     static HWND message_window() {
-        return g_messageWindow;
+        return g_messageWindow.load(std::memory_order_acquire);
     }
     
     template<typename Func>
     static auto dispatch_sync(Func&& func) -> decltype(func()) {
         using ReturnType = decltype(func());
 
-        if (is_main_thread() || !g_messageWindow) {
+        const HWND window = message_window();
+        if (!window || is_main_thread()) {
             return func();
         }
         const double queuedAt = uiHostDebug() ? uiMonotonicSeconds() : 0;
@@ -3127,7 +3127,7 @@ public:
             });
             
             if (!PostMessage(
-                    g_messageWindow,
+                    window,
                     WM_EXECUTE_SYNC_BLOCK,
                     0,
                     reinterpret_cast<LPARAM>(task))) {
@@ -3149,7 +3149,7 @@ public:
             });
             
             if (!PostMessage(
-                    g_messageWindow,
+                    window,
                     WM_EXECUTE_SYNC_BLOCK,
                     0,
                     reinterpret_cast<LPARAM>(task))) {
@@ -3168,13 +3168,14 @@ public:
     
     template<typename Func>
     static bool dispatch_async(Func&& func) {
-        if (!g_messageWindow) {
+        const HWND window = message_window();
+        if (!window) {
             func();
             return true;
         }
         auto task = new std::function<void()>(std::forward<Func>(func));
         if (!PostMessage(
-                g_messageWindow,
+                window,
                 WM_EXECUTE_ASYNC_BLOCK,
                 0,
                 reinterpret_cast<LPARAM>(task))) {
@@ -3184,9 +3185,6 @@ public:
         return true;
     }
 };
-
-HWND MainThreadDispatcher::g_messageWindow = NULL;
-DWORD MainThreadDispatcher::g_messageThreadId = 0;
 
 static void destroyClosingCEFBrowserWindow(CefRefPtr<CefBrowser> browser) {
     const HWND child = browser->GetHost()->GetWindowHandle();
@@ -9242,9 +9240,38 @@ BOOL WINAPI ConsoleControlHandler(DWORD dwCtrlType) {
 
 extern "C" {
 
+// The JS host must publish the dispatcher before spawning its app worker.
+// An HWND created inline on a worker cannot receive synchronous messages
+// from the UI thread while that worker is waiting for dispatch_sync.
+ELECTROBUN_EXPORT bool prepareMainThreadDispatcher() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        configurePerMonitorDpiAwareness();
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = MessageWindowProc;
+        wc.hInstance = g_hInstanceDll;
+        wc.lpszClassName = L"MessageWindowClass";
+        if (!RegisterClassW(&wc)) {
+            WNDCLASSW existing = {};
+            if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS ||
+                !GetClassInfoW(wc.hInstance, wc.lpszClassName, &existing) ||
+                existing.lpfnWndProc != wc.lpfnWndProc) return;
+        }
+        const HWND window = CreateWindowW(wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                          HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        if (!window) return;
+        g_saveAs.initialize(window);
+        MainThreadDispatcher::initialize(window);
+    });
+    return MainThreadDispatcher::message_window() && MainThreadDispatcher::is_main_thread();
+}
+
 ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, const char* channel) {
-    configurePerMonitorDpiAwareness();
-    g_mainThreadId = GetCurrentThreadId();
+    // Native SDKs may enter the loop directly, without the JS bootstrap.
+    if (!prepareMainThreadDispatcher()) {
+        std::cerr << "Could not initialize the Windows UI dispatcher on the event loop thread" << std::endl;
+        _exit(EXIT_FAILURE);
+    }
 
     // Store identifier, name, and channel globally for use in CEF initialization
     if (identifier && identifier[0]) {
@@ -9263,27 +9290,6 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     if (!SetConsoleCtrlHandler(ConsoleControlHandler, TRUE)) {
         std::cout << "[CEF] Warning: Failed to set console control handler" << std::endl;
     }
-    
-    // Create a hidden message-only window for dispatching
-    WNDCLASSW wc = {0};
-    wc.lpfnWndProc = MessageWindowProc;
-    wc.hInstance = g_hInstanceDll;
-    wc.lpszClassName = L"MessageWindowClass";
-    RegisterClassW(&wc);
-    
-    HWND messageWindow = CreateWindowW(
-        L"MessageWindowClass",
-        L"",
-        0, 0, 0, 0, 0,
-        HWND_MESSAGE, // This makes it a message-only window
-        NULL, 
-        g_hInstanceDll,
-        NULL
-    );
-    
-    // Initialize the dispatcher
-    MainThreadDispatcher::initialize(messageWindow);
-    g_saveAs.initialize(messageWindow);
     
     // Initialize CEF if available
     if (isCEFAvailable()) {
