@@ -93,6 +93,8 @@ export interface NativeDevkitManifest {
 	schemaVersion: typeof NATIVE_DEVKIT_SCHEMA_VERSION;
 	/** The POSIX launcher and optional supervisor implement this ownership protocol. */
 	sidecarOwnerVersion?: 1;
+	/** The launcher supports an ahead-of-time compiled Bun main process. */
+	bunAotVersion?: 1;
 	product: {
 		name: "electrobun";
 		version: string;
@@ -227,10 +229,14 @@ export function createNativeDevkitManifest(options: {
 	productVersion: string;
 	target: NativeDevkitManifest["target"];
 	sidecarOwnerVersion?: 1;
+	bunAotVersion?: 1;
 }): NativeDevkitManifest {
 	if (options.sidecarOwnerVersion !== undefined &&
 		(options.target.os === "win" || options.sidecarOwnerVersion !== 1)) {
 		throw new Error("Unsupported POSIX sidecar owner protocol");
+	}
+	if (options.bunAotVersion !== undefined && options.bunAotVersion !== 1) {
+		throw new Error("Unsupported bunAotVersion");
 	}
 	const productVersion = assertStrictSemVer(
 		options.productVersion,
@@ -253,6 +259,7 @@ export function createNativeDevkitManifest(options: {
 	return {
 		schemaVersion: NATIVE_DEVKIT_SCHEMA_VERSION,
 		...(options.sidecarOwnerVersion && { sidecarOwnerVersion: options.sidecarOwnerVersion }),
+		...(options.bunAotVersion && { bunAotVersion: options.bunAotVersion }),
 		product: {
 			name: "electrobun",
 			version: productVersion,

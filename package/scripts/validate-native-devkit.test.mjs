@@ -106,6 +106,25 @@ test("validates an exact devkit contract and every declared path", () => {
 	}
 });
 
+test("accepts legacy kits and validates an explicit Bun AOT protocol", (t) => {
+	const manifest = fixture();
+	const coreRoot = makeCore(manifest);
+	t.after(() => rmSync(coreRoot, { recursive: true, force: true }));
+	const validate = () => validateNativeDevkitManifest({ coreRoot, ...expected });
+	assert.equal(validate().bunAotVersion, undefined);
+
+	const writeVersion = (bunAotVersion) => writeFileSync(
+		join(coreRoot, NATIVE_DEVKIT_MANIFEST_FILENAME),
+		JSON.stringify({ ...manifest, bunAotVersion }),
+	);
+	writeVersion(1);
+	assert.deepEqual(validate(), { ...manifest, bunAotVersion: 1 });
+	for (const value of [null, false, true, "1", 0, -1, 1.5, 2, {}, []]) {
+		writeVersion(value);
+		assert.throws(validate, /bunAotVersion/);
+	}
+});
+
 test("a paired devkit must ship its POSIX supervisor and declare the supported version", (t) => {
 	const manifest = fixture();
 	manifest.sidecarOwnerVersion = 1;

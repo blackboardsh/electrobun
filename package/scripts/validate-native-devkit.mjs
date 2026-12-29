@@ -172,6 +172,9 @@ export function validateNativeDevkitManifest(options) {
 	if (manifest.schemaVersion !== 1) {
 		fail(`schemaVersion must be 1, got ${JSON.stringify(manifest.schemaVersion)}`);
 	}
+	if (manifest.bunAotVersion !== undefined && manifest.bunAotVersion !== 1) {
+		fail("unsupported bunAotVersion");
+	}
 
 	const product = object(manifest.product, "product");
 	if (product.name !== "electrobun") fail('product.name must be "electrobun"');

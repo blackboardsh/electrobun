@@ -98,6 +98,34 @@ function manifestPaths(manifest: NativeDevkitManifest): string[] {
 }
 
 describe("native devkit manifest", () => {
+	it("adds the Bun AOT capability only to supporting launchers on every target", () => {
+		for (const os of ["macos", "linux", "win"] as const) {
+			for (const arch of ["arm64", "x64"] as const) {
+				const options = {
+					productVersion: "2.0.9",
+					target: { os, arch },
+					...(os !== "win" && { sidecarOwnerVersion: 1 as const }),
+				};
+				const base = createNativeDevkitManifest(options);
+				expect(base).not.toHaveProperty("bunAotVersion");
+				const kit = createNativeDevkitManifest({ ...options, bunAotVersion: 1 });
+				expect(JSON.parse(serializeNativeDevkitManifest(kit))).toEqual({
+					...base,
+					bunAotVersion: 1,
+				});
+			}
+		}
+	});
+
+	it("refuses to generate an unsupported Bun AOT protocol", () => {
+		expect(() => createNativeDevkitManifest({
+			productVersion: "2.0.9",
+			target: { os: "linux", arch: "x64" },
+			// @ts-expect-error Exercise an invalid caller without TypeScript checking.
+			bunAotVersion: 2,
+		})).toThrow(/bunAotVersion/);
+	});
+
 	it("declares the paired sidecar protocol only for matching POSIX builds", () => {
 		for (const { target } of targets) {
 			const options = { productVersion: "2.0.0", target };
