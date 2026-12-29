@@ -35,16 +35,24 @@ static void onClose(uint32_t id) {
 // Inspect the queue without dispatching the worker's request. The real event
 // loop must pick up work submitted before startEventLoop is called.
 static void waitForRequest() {
+    HWND target = nullptr;
+    while ((target = FindWindowExW(HWND_MESSAGE, target, L"MessageWindowClass", nullptr))) {
+        DWORD pid = 0;
+        const DWORD owner = GetWindowThreadProcessId(target, &pid);
+        if (pid == GetCurrentProcessId() && owner == uiThread) break;
+    }
+    check(target != nullptr, "dispatcher missing from UI thread");
+    constexpr UINT syncBlock = WM_USER + 1; // WM_EXECUTE_SYNC_BLOCK
     const auto deadline = GetTickCount64() + 5000;
     MSG message{};
-    while (!PeekMessageW(&message, nullptr, WM_USER, WM_APP - 1, PM_NOREMOVE)) {
+    while (!PeekMessageW(&message, target, syncBlock, syncBlock, PM_NOREMOVE)) {
         const auto now = GetTickCount64();
         check(now < deadline, "worker never queued window creation");
         const auto wait = MsgWaitForMultipleObjects(0, nullptr, FALSE,
             static_cast<DWORD>(deadline - now), QS_POSTMESSAGE);
         check(wait == WAIT_OBJECT_0, "timed out waiting for UI dispatch");
     }
-    check(GetWindowThreadProcessId(message.hwnd, nullptr) == uiThread, "request queued to wrong thread");
+    check(message.hwnd == target, "request queued to wrong window");
 }
 
 int wmain(int argc, wchar_t** argv) {
