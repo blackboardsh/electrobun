@@ -3041,6 +3041,25 @@ fn mainThreadExitCode(default_code: c_int) c_int {
     return preserveRelaunchCode(if (pending == no_pending_exit_code) default_code else @intCast(pending));
 }
 
+// The JS launcher and its worker both use Core. Finish loading the process
+// library on the UI thread before either can register worker callbacks.
+export fn electrobun_core_prepare_js_host() bool {
+    clearLastError();
+    if (!ensureNativeWrapperLoaded()) return false;
+    if (builtin.os.tag == .windows) {
+        const PrepareDispatcher = *const fn () callconv(.c) bool;
+        const prepare = lookupOptionalNativeSymbol(PrepareDispatcher, "prepareMainThreadDispatcher") orelse {
+            setLastError("Native wrapper is missing prepareMainThreadDispatcher", .{});
+            return false;
+        };
+        if (!prepare()) {
+            setLastError("Failed to prepare the Windows UI dispatcher", .{});
+            return false;
+        }
+    }
+    return true;
+}
+
 export fn electrobun_core_run_main_thread(
     identifier: [*:0]const u8,
     name: [*:0]const u8,

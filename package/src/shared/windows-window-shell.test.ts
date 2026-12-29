@@ -20,6 +20,10 @@ function sourceBetween(start: string, end: string) {
 
 describe("Windows per-monitor DPI and window shell", () => {
 	it("selects PMv2 before creating the event-loop HWND", () => {
+		const setup = sourceBetween(
+			"ELECTROBUN_EXPORT bool prepareMainThreadDispatcher(",
+			"ELECTROBUN_EXPORT void startEventLoop(",
+		);
 		const eventLoop = sourceBetween(
 			"ELECTROBUN_EXPORT void startEventLoop(",
 			"ELECTROBUN_EXPORT void stopEventLoop()",
@@ -27,8 +31,10 @@ describe("Windows per-monitor DPI and window shell", () => {
 
 		expect(windowsWrapper).toContain("SetProcessDpiAwarenessContext");
 		expect(windowsWrapper).toContain("SetThreadDpiAwarenessContext");
-		expect(eventLoop.indexOf("configurePerMonitorDpiAwareness()"))
-			.toBeLessThan(eventLoop.indexOf("CreateWindow"));
+		expect(eventLoop).toContain("prepareMainThreadDispatcher()");
+		const configure = setup.indexOf("configurePerMonitorDpiAwareness()");
+		expect(configure).toBeGreaterThanOrEqual(0);
+		expect(configure).toBeLessThan(setup.indexOf("CreateWindowW("));
 	});
 
 	it("accepts the suggested per-monitor rectangle on DPI changes", () => {
