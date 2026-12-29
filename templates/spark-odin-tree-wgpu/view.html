@@ -1,10 +1,14 @@
 <main>
   <div class="bar">
     <h1>Tree Studio</h1>
-    <button onclick={grow}>Regrow</button>
-    <button onclick={species}>Species</button>
-    <button onclick={season}>Season</button>
+    <span class="seed">{seedLabel}</span>
+    <div class="actions">
+      <button title="Switch species" onclick={species}>{treeName}</button>
+      <button title="Switch season" onclick={season}>{seasonName}</button>
+      <button onclick={nextSeed}>New seed</button>
+      <button class="primary" onclick={grow}>Regrow</button>
+    </div>
   </div>
   <gpuview id="scene"></gpuview>
-  <div class="hint">Drag to adjust the wind</div>
+  <div class="hint"><span>Drag to adjust the wind</span><span>{windLabel}</span></div>
 </main>

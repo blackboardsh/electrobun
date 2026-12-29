@@ -1,9 +1,28 @@
-body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
-main { padding: 0 18px; }
-.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
+body { margin: 0; background: #100e22; color: #faf9ff; font-family: Roboto, sans-serif; }
+main { padding: 0 16px; }
+.bar, .actions { display: flex; align-items: center; gap: 8px; }
+.bar { height: 68px; }
 h1 { margin: 0; flex: 1; font-size: 21px; }
-button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
-button:hover { background: #57508a; }
-button:active { background: #6760bc; }
+button { background: #302b53; color: #eceaff; height: 38px; padding: 0 16px; border: 0; border-radius: 12px; font-size: 14px; }
+button:hover { background: #453f72; }
+button:active { background: #595091; }
+button.jump { color: #071f34; background: #77f5ef; }
+button.jump:hover { background: #b1fffa; }
+button.jump:active { background: #36ccd7; }
+button.reset { color: #c1bde4; background: #211d3b; }
+button.reset:hover { background: #332e50; }
 gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
-.hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
+.hint { text-align: center; margin-top: 13px; font-size: 14px; color: #bfbddd; }
+@media (max-width: 640px) {
+  main { padding: 0 10px; }
+  .bar { height: 60px; position: relative; margin-bottom: 54px; }
+  h1 { font-size: 18px; }
+  .actions { position: absolute; top: 60px; left: 0; width: 100%; gap: 6px; }
+  .actions button { flex: 1; padding: 0 4px; height: 44px; }
+  gpuview { height: calc(100vh - 158px); }
+  .hint { font-size: 13px; }
+}
+@media (max-width: 360px) {
+  button { font-size: 13px; }
+  .hint { font-size: 12px; }
+}

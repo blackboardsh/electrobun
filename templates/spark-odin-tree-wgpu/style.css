@@ -1,9 +1,28 @@
-body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
-main { padding: 0 18px; }
-.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
-h1 { margin: 0; flex: 1; font-size: 21px; }
-button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
-button:hover { background: #57508a; }
-button:active { background: #6760bc; }
-gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
-.hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
+body { margin: 0; background: #142b25; color: #f4f6e9; font-family: Roboto, sans-serif; }
+.bar, .actions, .hint { display: flex; align-items: center; }
+.bar { height: 66px; padding: 0 20px; gap: 16px; }
+h1 { margin: 0; font-size: 22px; }
+.seed { flex: 1; color: #b6cabd; font-size: 14px; }
+.actions { gap: 8px; }
+button { height: 36px; padding: 0 14px; font-size: 14px; border: 1px solid #456154; border-radius: 8px; color: #f4f6e9; background: #233f34; }
+button:hover { background: #305344; }
+button:active { background: #3b6854; }
+button.primary { color: #173528; background: #d5edab; border: 0; }
+button.primary:hover { background: #e1f9b6; }
+button.primary:active { background: #bad78b; }
+gpuview { display: block; width: 100vw; height: calc(100vh - 108px); }
+.hint { justify-content: space-between; height: 42px; padding: 0 20px; color: #c7dacb; font-size: 14px; }
+@media (max-width: 710px) {
+  .bar { position: relative; height: 54px; margin-bottom: 55px; padding: 0 12px; }
+  h1 { flex: 1; font-size: 19px; }
+  .seed { flex: 0; min-width: 78px; text-align: right; white-space: nowrap; }
+  .actions { position: absolute; top: 54px; left: 10px; width: calc(100vw - 20px); gap: 6px; }
+  button { flex: 1; height: 44px; padding: 0; font-size: 14px; }
+  gpuview { height: calc(100vh - 151px); }
+  .hint { padding: 0 12px; font-size: 13px; }
+}
+@media (max-width: 370px) {
+  .actions { gap: 4px; }
+  button { font-size: 12px; }
+  .hint { font-size: 12px; }
+}
