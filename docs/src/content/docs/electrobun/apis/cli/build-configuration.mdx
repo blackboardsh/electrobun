@@ -340,6 +340,50 @@ and propagate its target to every compiled module and native dependency.
 Rust, Go, and Odin still require builds on their target architecture. See
 [Cross-Platform Development](/electrobun/guides/cross-platform-development/#build-both-architectures-on-one-os).
 
+## `build.bun.aot` (experimental)
+
+Set `build.bun.aot` to `true` to compile the Bun bootstrap and application
+worker into one executable. The default is `false`. Use Electrobun
+`2.0.9-beta.64` and Hutch `0.32.0-canary.14` or later with Bun 1.5 or newer.
+Earlier Hutch versions can ignore the option.
+
+This example keeps development builds debuggable and opts into AOT for
+canary builds. Test a canary with `hutch electrobun build --env=canary`.
+
+```typescript
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+  app: { name: "Desk", identifier: "com.example.desk", version: "1.0.0" },
+  build: {
+    mainProcess: "bun",
+    bun: {
+      entrypoint: "src/bun/index.ts",
+      aot: process.env.ELECTROBUN_BUILD_ENV === "canary",
+    },
+  },
+} satisfies ElectrobunConfig;
+```
+
+Hutch bundles the worker as usual, runs `postBuild`, then uses the app's
+pinned Bun to compile both entrypoints before packaging and signing.
+You can still edit the staged worker during `postBuild`. Hutch removes
+`Resources/main.js` and `Resources/app/bun/index.js` after compilation.
+Views, copied assets and sidecars remain separate. In the built app,
+`Bun.isStandaloneExecutable` is true and `process.execPath` starts this app.
+
+- Build on the target OS and CPU. Cross-architecture builds and the
+  main-process inspector require the default Bun mode.
+- Bundle your dependencies. A nonempty `build.bun.external` list prevents
+  AOT. Code loaded dynamically from disk, extra workers and paths relative
+  to `import.meta.dir` need particular care. The entrypoints live in Bun's
+  virtual filesystem. Use a physical resource path for files copied with
+  `build.copy`.
+- Measure startup, memory, executable size and sustained work in your own
+  application. The best choice depends on the workload. See
+  [Bun's AOT guide](https://bun.com/docs/compiler/aot) and
+  [compatibility notes](https://bun.com/docs/compiler/compatibility).
+
 ## `build.sidecars`
 
 Declare named helpers in a desktop app with Electrobun `2.0.9-beta.58`
@@ -440,8 +484,9 @@ the bundle. It does not apply to Bun main processes.
 ## JavaScript Bundling
 
 Hutch owns the output path, platform, and base format for Cottontail, Bun, and
-view bundles. The following serializable options are currently forwarded to
-Cottontail's build API:
+view bundles. With the Bun build helper, `dev` selects development mode and
+`canary` and `stable` select production mode. The following options are
+forwarded to the selected build helper.
 
 | Option | Type | Applies to |
 | --- | --- | --- |

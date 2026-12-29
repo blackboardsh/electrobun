@@ -275,6 +275,14 @@ export interface ElectrobunConfig {
 			 * @default "src/bun/index.ts"
 			 */
 			entrypoint?: string;
+			/**
+			 * Experimental. Compile the Bun launcher and app worker together
+			 * after postBuild. Requires Bun 1.5+, a matching Electrobun devkit
+			 * and the host architecture. Incompatible with external packages
+			 * and the main-process inspector. Applies to the Bun app only.
+			 * @default false
+			 */
+			aot?: boolean;
 		} & BundlerOptions;
 
 		/**
