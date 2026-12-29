@@ -9245,6 +9245,8 @@ extern "C" {
 ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, const char* channel) {
     configurePerMonitorDpiAwareness();
     g_mainThreadId = GetCurrentThreadId();
+    if (GetEnvironmentVariableA("EB_CONTROL_DELAY", nullptr, 0)) Sleep(250);
+
 
     // Store identifier, name, and channel globally for use in CEF initialization
     if (identifier && identifier[0]) {
@@ -9283,6 +9285,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     
     // Initialize the dispatcher
     MainThreadDispatcher::initialize(messageWindow);
+    fprintf(stderr, "[WINORDER] dispatcher tid=%lu owner=%lu tick=%llu\n", GetCurrentThreadId(), GetWindowThreadProcessId(messageWindow,nullptr), GetTickCount64()); fflush(stderr);
     g_saveAs.initialize(messageWindow);
     
     // Initialize CEF if available
@@ -9512,6 +9515,7 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                          bool transparent,
                          bool sandbox) {
 
+    fprintf(stderr,"[WINORDER] entering webview tid=%lu main=%lu tick=%llu\n", GetCurrentThreadId(), g_mainThreadId.load(), GetTickCount64()); fflush(stderr);
     const auto options = electrobun::takeWebviewInit();
     const bool startTransparent = options.startTransparent;
     const bool startPassthrough = options.startPassthrough;
@@ -13402,9 +13406,11 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
             free(data);
         }
 
+        fprintf(stderr, "[WINORDER] created HWND tid=%lu owner=%lu main=%lu tick=%llu\n",GetCurrentThreadId(), GetWindowThreadProcessId(hwnd,nullptr), g_mainThreadId.load(), GetTickCount64()); fflush(stderr);
         return hwnd;
     });
 
+    if (GetEnvironmentVariableA("EB_CONTROL_DELAY", nullptr, 0) && GetWindowThreadProcessId(hwnd,nullptr)==GetCurrentThreadId()) Sleep(400);
     return hwnd;
 }
 
@@ -13525,7 +13531,9 @@ ELECTROBUN_EXPORT void setWindowTitle(NSWindow *window, const char *title) {
     }
     
     // Dispatch to main thread to ensure thread safety
+    fprintf(stderr, "[WINORDER] requesting title tid=%lu owner=%lu main=%lu tick=%llu\n", GetCurrentThreadId(), GetWindowThreadProcessId(hwnd,nullptr), g_mainThreadId.load(), GetTickCount64()); fflush(stderr);
     MainThreadDispatcher::dispatch_sync([=]() {
+        fprintf(stderr, "[WINORDER] applying title tid=%lu owner=%lu main=%lu tick=%llu\n", GetCurrentThreadId(), GetWindowThreadProcessId(hwnd,nullptr), g_mainThreadId.load(), GetTickCount64()); fflush(stderr);
         const std::string_view utf8Title = title ? std::string_view(title) : std::string_view();
         if (!electrobun::setWindowTextUtf8(hwnd, utf8Title)) {
             DWORD error = GetLastError();

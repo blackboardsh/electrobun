@@ -24,7 +24,8 @@ const renderers = (process.env.ELECTROBUN_NATIVE_RPC_RENDERERS || "native,cef").
 assert.ok(renderers.length > 0 && renderers.every(renderer => ["native", "cef"].includes(renderer)));
 const root = mkdtempSync(join(tmpdir(), "electrobun-native-rpc-"));
 const buildTimeout = 180_000;
-const runTimeout = 100_000;
+const forced = process.env.EB_CONTROL_DELAY === '1';
+const runTimeout = forced ? 16_000 : 100_000;
 let success = false;
 
 function launch(command, args, { cwd, env, log, timeout }) {
@@ -122,9 +123,10 @@ try {
     console.log("BUNDLE29", JSON.stringify({ label, renderer, main, bytes: statSync(bun).size, buildMs }));
     projects.push({ label, project, main, resultPath, environment, launcher });
   }
-  for (let trial = -1; trial < 8; trial++) {
+  for (let trial = -1; trial < (forced ? 0 : renderer === "native" ? 15 : 8); trial++) {
   for (const {label, project, main, resultPath, environment, launcher} of (trial % 2 ? [...projects].reverse() : projects)) {
     for (const f of [resultPath, resultPath+".finish"]) rmSync(f, { force: true });
+    appendFileSync(join(project,"app.log"),"\ntrial "+trial+" "+label+"\n");
     const started = Date.now();
     const app = launch(launcher, [], {
       cwd: dirname(launcher), env: environment, log: join(project, "app.log"), timeout: runTimeout,
@@ -160,6 +162,6 @@ try {
   }
   success = true;
 } finally {
-  if (success && process.env.ELECTROBUN_NATIVE_RPC_KEEP !== "1") rmSync(root, { recursive: true, force: true });
+  if (success && process.env.ELECTROBUN_NATIVE_RPC_KEEP === "0") rmSync(root, { recursive: true, force: true });
   else console.log(`[native-rpc] Preserved diagnostics: ${root}`);
 }

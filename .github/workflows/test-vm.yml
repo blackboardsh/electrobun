@@ -76,7 +76,8 @@ jobs:
         # also fails on the hosted macOS 26 Intel image (IconServices).
         # Related runner graphics issue:
         # https://github.com/actions/runner-images/issues/14751
-        include: ${{ fromJSON((inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{"runner":"macos-15-intel","arch":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.macos_window_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || inputs.windows_arm_only && '[{"runner":"windows-11-arm","arch":"arm64"}]' || (inputs.windows_native_ui_only || inputs.windows_gpu_only) && '[{"runner":"windows-2022","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.linux_updater_only && '[{"runner":"ubuntu-24.04","arch":"x64"}]' || inputs.primary_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"windows-2022","arch":"x64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"},{"runner":"windows-2022","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
+        include:
+          - { runner: windows-2022, arch: x64 }
     # Keep logical matrix targets stable for test selection and artifact names.
     # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
     runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-vm-v1' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-vm-v1' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm;overrides.cache-tag=electrobun-macos-arm64-native-v2' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-native-v2' || matrix.runner }}
@@ -308,35 +309,17 @@ jobs:
           EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
           EXPECTED_APP_COTTONTAIL_VERSION: '0.7.9-canary.1'
         run: node package/scripts/verify-release-toolchain.mjs --bun-only
-      - name: Verify relocated standalone Bun app
-        if: always() && !cancelled() && steps.verified.outcome == 'success'
-        shell: node scripts/ci-desktop-shell.mjs {0} 480
-        timeout-minutes: 9
-        env:
-          HUTCH_NO_UPDATE_CHECK: '1'
-        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
-      - name: Check the canary payload and production launcher
-        if: always() && !cancelled() && steps.verified.outcome == 'success'
-        shell: node scripts/ci-desktop-shell.mjs {0} 480
-        timeout-minutes: 9
-        env:
-          HUTCH_NO_UPDATE_CHECK: '1'
-          DIAGNOSTIC_RELEASE: '1'
-        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
-      - name: Exercise Bun and AOT WebViews on GTK and CEF
-        if: always() && !cancelled() && steps.verified.outcome == 'success' && runner.os == 'Linux'
-        shell: bash
+      - name: Delay desktop dispatcher before the first window
+        if: always() && !cancelled() && steps.verified.outcome == 'success' && runner.os != 'Linux'
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 2100
+        timeout-minutes: 36
         working-directory: package
         env:
-          LIBGL_ALWAYS_SOFTWARE: '1'
-          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
           HUTCH_NO_UPDATE_CHECK: '1'
           ELECTROBUN_NATIVE_RPC_MAINS: 'bun,bun-aot'
-        run: |
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
-            openbox > "$RUNNER_TEMP/openbox.log" 2>&1 &
-            node scripts/test-native-rpc.mjs
-          '
+          ELECTROBUN_NATIVE_RPC_RENDERERS: 'native'
+          EB_CONTROL_DELAY: '1'
+        run: node scripts/test-native-rpc.mjs
       - name: Exercise Bun and AOT WebViews on macOS and Windows
         if: always() && !cancelled() && steps.verified.outcome == 'success' && runner.os != 'Linux'
         shell: node ../scripts/ci-desktop-shell.mjs {0} 2100
@@ -347,7 +330,7 @@ jobs:
           ELECTROBUN_NATIVE_RPC_MAINS: 'bun,bun-aot'
         run: node scripts/test-native-rpc.mjs
       - name: Retain failure logs
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: preflight-${{ matrix.runner }}

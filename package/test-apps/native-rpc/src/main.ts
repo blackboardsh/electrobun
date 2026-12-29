@@ -7,6 +7,7 @@ import { BURST_COUNT, LARGE_PAYLOAD, type NativeRPC } from "./schema";
 const resultPath = process.env.ELECTROBUN_NATIVE_RPC_RESULT!;
 const finishPath = `${resultPath}.finish`;
 const renderer = process.env.ELECTROBUN_NATIVE_RPC_RENDERER as "native" | "cef";
+console.error("[WINORDER] fixture starting");
 const core = dlopen(join(process.cwd(), process.platform === "win32" ? "ElectrobunCore.dll" : `libElectrobunCore.${suffix}`), {
   getHostTransportDebugJSON: { args: [], returns: "ptr" },
   freeCoreString: { args: ["ptr"], returns: "void" },
@@ -124,6 +125,7 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
 return rpc;
 }
 function createWindow() {
+  console.error("[WINORDER] constructing", generation);
   win = new BrowserWindow({
     // RPC transports belong to one view. Closing an earlier view retires its
     // transport asynchronously, so a recreated view needs a fresh RPC object.
@@ -140,4 +142,6 @@ try {
   check(BuildConfig.getSync().runtime?.rpcTransport === "native", "Built fixture lost runtime.rpcTransport");
   createWindow();
   windowTime = Date.now();
+  console.error("[WINORDER] created");
+  setTimeout(() => console.error("[WINORDER] worker first timer"), 0);
 } catch (error) { fail(error); }
