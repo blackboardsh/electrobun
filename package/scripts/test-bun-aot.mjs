@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readdirSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -14,14 +14,9 @@ import { nativeSdkEnvironment, runNativeSdkCommand } from './test-native-sdk-arc
 import { verifyArchitectureDevkit } from './verify-architecture-devkit.mjs'
 import { parseHutchPragma, resolvePinnedHutchExecutable } from './verify-release-toolchain.mjs'
 
-// Exercise the expanded distribution and its ad hoc signatures on Mac.
-const release = process.env.DIAGNOSTIC_RELEASE === '1'
-const channel = mac || release ? 'canary' : 'dev'
-const bundle = mac ? 'BunProbe-canary.app' : 'BunProbe-' + channel
-const contents = mac ? join(bundle, 'Contents') : bundle
 const args = ['--version', '', 'two words', '雪', 'a"b', 'C:\\back slash\\', '--', '--automation']
 
-function project(dir, version, token) {
+function project(dir, version, token, contents) {
   // Omit mainProcess to exercise the default Bun path.
   const config = {
     app: { name: 'BunProbe', identifier: 'org.electrobun.aot.' + token, version: '0.0.1' },
@@ -74,72 +69,86 @@ const timeout = values['timeout-ms'] === undefined ? undefined : Number(values['
 if (timeout !== undefined) assert.ok(Number.isInteger(timeout) && timeout > 0 && timeout <= 2 ** 31 - 1, 'Invalid --timeout-ms')
 const { root, manifest, version } = verifyArchitectureDevkit(positionals[0], target)
 const hutch = values.hutch ? resolve(values.hutch) : pinnedHutch()
-const temp = mkdtempSync(join(tmpdir(), 'Bun AOT 雪 '))
-const log = join(temp, 'probe.log')
-const report = join(temp, 'result.json')
-const token = randomUUID()
 
-async function run(command, args, cwd, env, timeoutMs) {
-  const { signal, exitCode, output } = await runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
-  assert.equal(signal, null, command + ' terminated by signal')
-  assert.equal(exitCode, 0, command + ' failed')
-  assert.doesNotMatch(output, /\[waitForShutdownComplete\] Timed out/)
-}
+async function exercise(channel) {
+  const bundle = mac ? 'BunProbe-canary.app' : 'BunProbe-' + channel
+  const contents = mac ? join(bundle, 'Contents') : bundle
+  const temp = mkdtempSync(join(tmpdir(), 'Bun AOT 雪 '))
+  const log = join(temp, 'probe.log')
+  const report = join(temp, 'result.json')
+  const token = randomUUID()
 
-try {
-  const dir = join(temp, 'project')
-  mkdirSync(dir)
-  project(dir, version, token)
-  const env = nativeSdkEnvironment(process.env, root)
-  env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
-  env.HUTCH_BINARY = hutch
-  if (mac) env.ELECTROBUN_DEVELOPER_ID = '-'
-  await run(hutch, ['electrobun', 'build', '--env=' + channel], dir, env, timeout ?? 300_000)
-
-  // Launch only the relocated bundle. The SDK projection, hooks and original assets are gone.
-  const { os, arch } = manifest.target
-  if (!mac && release) {
-    const artifacts = join(dir, 'artifacts')
-    const archives = readdirSync(artifacts).filter(x => x.endsWith('.tar.zst'))
-    assert.equal(archives.length, 1)
-    const tar = join(dir, 'inner.tar')
-    execFileSync(join(root, manifest.layout.runtime.zigZstd), ['decompress','-i',join(artifacts, archives[0]),'-o',tar,'--no-timing'])
-    execFileSync(systemTarBinary(), ['-xf', 'inner.tar', '-C', '..'], {cwd: dir})
-  } else {
-    renameSync(join(dir, 'build', channel + '-' + os + '-' + arch, bundle), join(temp, bundle))
+  async function run(command, args, cwd, env, timeoutMs) {
+    const { signal, exitCode, output } = await runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
+    assert.equal(signal, null, command + ' terminated by signal')
+    assert.equal(exitCode, 0, command + ' failed')
+    assert.doesNotMatch(output, /\[waitForShutdownComplete\] Timed out/)
   }
-  await cleanup(dir)
-  const resources = join(temp, contents, 'Resources')
-  const bin = join(temp, contents, mac ? 'MacOS' : 'bin')
-  if (mac) {
-    execFileSync('codesign', ['--verify', '--strict', '--deep', join(temp, bundle)])
-    execFileSync('codesign', ['--verify', '--strict', join(bin, 'bun')])
-  }
-  const metadata = json(join(resources, 'build.json'))
-  const bun = manifest.toolchains.bun.defaultVersion
-  assert.equal(metadata.bunAotVersion, 1)
-  assert.equal(metadata.mainProcess, 'bun')
-  assert.equal(metadata.electrobunVersion, version)
-  assert.equal(metadata.runtimeVersions.bun, bun)
-  for (const file of ['main.js', 'app/bun/index.js']) assert.ok(!existsSync(join(resources, file)), 'Unexpected ' + file)
-  const launchEnv = { ...process.env, PROBE_REPORT: report, ELECTROBUN_CONSOLE: '1' }
-  if (mac) launchEnv.HOME = temp
-  if (release) {
-    for (const key of ['HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','USERPROFILE','APPDATA','LOCALAPPDATA']) {
-      launchEnv[key] = join(temp, key)
-      mkdirSync(launchEnv[key])
+
+  try {
+    const dir = join(temp, 'project')
+    mkdirSync(dir)
+    project(dir, version, token, contents)
+    const env = nativeSdkEnvironment(process.env, root)
+    env.HUTCH_ELECTROBUN_TARGET_ARCH = process.arch
+    env.HUTCH_BINARY = hutch
+    if (mac) env.ELECTROBUN_DEVELOPER_ID = '-'
+    await run(hutch, ['electrobun', 'build', '--env=' + channel], dir, env, timeout ?? 300_000)
+
+    // Launch only the relocated bundle. The SDK projection, hooks and original assets are gone.
+    const { os, arch } = manifest.target
+    if (mac || channel === 'dev') {
+      renameSync(join(dir, 'build', channel + '-' + os + '-' + arch, bundle), join(temp, bundle))
+    } else {
+      // Exercise the actual update archive. Older Windows tar builds lose Unicode
+      // in argv, so pass the parent directory through cwd on extraction too.
+      const artifacts = join(dir, 'artifacts')
+      const archives = readdirSync(artifacts).filter(name => name.endsWith('.tar.zst'))
+      assert.equal(archives.length, 1)
+      const zstd = join(root, manifest.layout.runtime.zigZstd)
+      await run(zstd, ['decompress', '-i', join(artifacts, archives[0]), '-o', 'inner.tar', '--no-timing'],
+        dir, env, timeout ?? 30_000)
+      await run(systemTarBinary(), ['-xf', 'inner.tar', '-C', '..'], dir, env, timeout ?? 30_000)
     }
-    delete launchEnv.ELECTROBUN_CONSOLE
+    await cleanup(dir)
+    const resources = join(temp, contents, 'Resources')
+    const bin = join(temp, contents, mac ? 'MacOS' : 'bin')
+    if (mac) {
+      execFileSync('codesign', ['--verify', '--strict', '--deep', join(temp, bundle)])
+      execFileSync('codesign', ['--verify', '--strict', join(bin, 'bun')])
+    }
+    const metadata = json(join(resources, 'build.json'))
+    const bun = manifest.toolchains.bun.defaultVersion
+    assert.equal(metadata.bunAotVersion, 1)
+    assert.equal(metadata.mainProcess, 'bun')
+    assert.equal(metadata.electrobunVersion, version)
+    assert.equal(metadata.runtimeVersions.bun, bun)
+    for (const file of ['main.js', 'app/bun/index.js']) assert.ok(!existsSync(join(resources, file)), 'Unexpected ' + file)
+    const launchEnv = { ...process.env, PROBE_REPORT: report }
+    if (channel === 'dev') {
+      launchEnv.ELECTROBUN_CONSOLE = '1'
+    } else {
+      delete launchEnv.ELECTROBUN_CONSOLE
+      for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
+        launchEnv[key] = join(temp, key)
+        mkdirSync(launchEnv[key])
+      }
+    }
+    await run(join(bin, 'launcher' + exe), args, temp, launchEnv,
+      timeout ?? 30_000)
+    const { executable, ...result } = json(report)
+    assert.equal(realpathSync(executable), realpathSync(join(bin, 'bun' + exe)))
+    assert.deepEqual(result, {
+      standalone: true, mainThread: false, version: bun, args, bunArgs: args,
+      hook: token, asset: 'asset 雪 ' + token, windows: [],
+    })
+    console.log('PASS packaged Bun AOT', bun, 'Electrobun', version, os, arch, channel)
+  } finally {
+    await cleanup(temp)
   }
-  await run(join(bin, 'launcher' + exe), args, temp, launchEnv,
-    timeout ?? 30_000)
-  const { executable, ...result } = json(report)
-  assert.equal(realpathSync(executable), realpathSync(join(bin, 'bun' + exe)))
-  assert.deepEqual(result, {
-    standalone: true, mainThread: false, version: bun, args, bunArgs: args,
-    hook: token, asset: 'asset 雪 ' + token, windows: [],
-  })
-  console.log('PASS packaged Bun AOT', bun, 'Electrobun', version, os, arch, channel)
-} finally {
-  await cleanup(temp)
 }
+
+// macOS uses an expanded ad hoc signed canary. On Linux and Windows also
+// verify the dev launcher, which forwards arguments through a console.
+if (!mac) await exercise('dev')
+await exercise('canary')
