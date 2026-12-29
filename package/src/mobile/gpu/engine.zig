@@ -6,6 +6,12 @@ const submission = @import("component_device");
 const App = @import("mobile_app").App;
 const alloc = std.heap.c_allocator;
 
+fn monotonic() ?f64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return null;
+    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
+}
+
 // The iOS application owns fatal-error reporting, not Zig's CLI IO backend.
 pub const panic = std.debug.FullPanic(fatal);
 fn fatal(msg: []const u8, _: ?usize) noreturn {
@@ -43,9 +49,7 @@ const Host = struct {
     fn frame(h: *Host) !i32 {
         const ui = h.ui;
         if (ui.width <= 0 or ui.height <= 0) return -1;
-        var ts: std.c.timespec = undefined;
-        if (std.c.clock_gettime(.MONOTONIC, &ts) == 0)
-            ui.tick(@as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9);
+        if (monotonic()) |now| ui.tick(now);
         var paint = h.invalidated;
         var more = false;
         // A layout observer can update the guest. Commit only the final display
@@ -53,7 +57,9 @@ const Host = struct {
         for (0..4) |_| {
             try h.application.reconcile();
             if (try ui.update()) paint = true;
-            more = try h.application.afterLayout();
+            const held = ui.ix.hold.advance(&ui.ix, ui.now);
+            if (held) h.pressed = false;
+            more = try h.application.afterLayout() or held;
             if (!more) break;
         }
         if (paint) {
@@ -69,7 +75,9 @@ const Host = struct {
         }
         if (more or ui.wantsFrames()) return 0;
         const wake = if (@hasDecl(App, "delay")) h.application.delay() else null;
-        if (ui.caretBlinkDelay()) |delay| return @intCast(if (wake) |ms| @min(delay, ms) else delay);
+        var input = ui.caretBlinkDelay();
+        if (ui.ix.hold.delay(ui.now)) |ms| input = @min(ms, input orelse ms);
+        if (input) |delay| return @intCast(if (wake) |ms| @min(delay, ms) else delay);
         if (wake) |ms| return @intCast(@min(ms, std.math.maxInt(i32)));
         return -1;
     }
@@ -166,6 +174,20 @@ export fn ebgpu_reduce_motion(h: *Host, reduced: bool) bool {
 }
 export fn ebgpu_preferred_text_scale(h: *Host, scale: f64) bool {
     return !h.failed and h.ui.setPreferredTextScale(@floatCast(scale));
+}
+
+export fn ebgpu_long_press(h: *Host, kind: i32) bool {
+    if (h.failed) return false;
+    const ix = &h.ui.ix;
+    if (kind == 0) return h.pressed and ix.hold.arm(ix, monotonic() orelse return false);
+    if (kind == 2) {
+        _ = ix.hold.advance(ix, monotonic() orelse h.ui.now);
+        if (ix.hold.consumed) {
+            h.pressed = false;
+            ix.pointerLeaveWindow();
+        }
+    }
+    return ix.hold.consumed;
 }
 
 export fn ebgpu_pull(h: *Host, kind: i32, px: f64, py: f64) bool {

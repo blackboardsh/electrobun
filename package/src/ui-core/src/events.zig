@@ -33,6 +33,7 @@ test {
     _ = @import("outside_test.zig");
     _ = @import("modal_test.zig");
     _ = @import("refresh_test.zig");
+    _ = @import("long_press_test.zig");
     _ = @import("patch.zig"); // Retained listener lifetime across a drag.
 }
 
@@ -77,6 +78,7 @@ pub const EventType = enum(u6) {
     pointercancel,
     cancel,
     refresh,
+    longpress,
 
     pub fn isOutside(t: EventType) bool {
         return t == .pointerdownoutside or t == .focusoutside;
@@ -84,7 +86,7 @@ pub const EventType = enum(u6) {
 
     pub fn bubbles(t: EventType) bool {
         return switch (t) {
-            .refresh, .cancel, .pointerenter, .pointerleave, .focus, .blur, .scroll, .toggle, .resize, .pointerdownoutside, .focusoutside => false,
+            .longpress, .refresh, .cancel, .pointerenter, .pointerleave, .focus, .blur, .scroll, .toggle, .resize, .pointerdownoutside, .focusoutside => false,
             else => true,
         };
     }
@@ -489,6 +491,7 @@ pub const Interaction = struct {
     host: Host = .{},
     modal: @import("modal.zig").Dialogs = .{},
     pull: @import("refresh.zig").Gesture = .{},
+    hold: @import("long_press.zig").Hold = .{},
     /// Called only when a keyboard movement needs new editor row geometry
     /// before the next frame. Painting stays with the normal update.
     prepare_editor_layout: ?*const fn (*Interaction) bool = null,
@@ -587,6 +590,7 @@ pub const Interaction = struct {
     }
 
     pub fn removeListener(ix: *Interaction, id: u32) void {
+        if (ix.hold.listener == id) ix.hold.cancel(ix);
         for (ix.outside_listeners.items) |*l| {
             if (l.id == id) {
                 l.id = 0;
@@ -604,6 +608,7 @@ pub const Interaction = struct {
 
     /// Remove all listeners of a node (when it is destroyed).
     pub fn removeNodeListeners(ix: *Interaction, node: NodeId) void {
+        if (ix.hold.target == node or ix.hold.down == node) ix.hold.cancel(ix);
         if (ix.pointer_capture == node) ix.cancelPress(0);
         if (ix.internal_drag.source == node) ix.cancelPress(0);
         if (ix.internal_drag.target == node) {
@@ -1493,6 +1498,7 @@ pub const Interaction = struct {
     fn beginPress(ix: *Interaction, x: f32, y: f32, button: u8, mods: Modifiers, prevented: *bool) void {
         const mask = buttonMask(button);
         if (mask == 0) return;
+        if (button == 0) ix.hold = .{} else ix.hold.cancel(ix);
         ix.cancelComposition();
         if (ix.capture_buttons) {
             ix.pointer_x = x;
@@ -1658,6 +1664,7 @@ pub const Interaction = struct {
     /// End a press without a release event or click (the gesture was taken
     /// over, e.g. by a window drag).
     pub fn cancelPress(ix: *Interaction, button: u8) void {
+        if (button == 0 and ix.hold.target != 0) ix.hold = .{};
         if (button == 0 and ix.hasScrollbarDrag()) {
             ix.bar_drag = null;
             ix.ignored_ups |= 1;
@@ -1686,6 +1693,7 @@ pub const Interaction = struct {
     }
 
     pub fn pointerUp(ix: *Interaction, x: f32, y: f32, button: u8, mods: Modifiers) void {
+        if (button == 0) ix.hold = .{};
         const mask = buttonMask(button);
         if (mask == 0) return;
         if (ix.ignored_ups & mask != 0) {
@@ -2030,6 +2038,7 @@ pub const Interaction = struct {
     }
 
     pub fn wheelTarget(ix: *Interaction, x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers) NodeId {
+        ix.hold.cancel(ix);
         const target = ix.hitTest(x, y);
         var ev = Event{ .type = .wheel, .target = target, .x = x, .y = y, .delta_x = dx, .delta_y = dy, .mods = mods };
         if (!ix.dispatch(&ev)) return null_id;
@@ -2070,6 +2079,7 @@ pub const Interaction = struct {
         const nx = std.math.clamp(x, 0, @max(0, cw - vw));
         const ny = std.math.clamp(y, 0, @max(0, ch - vh));
         if (nx == n.scroll_x and ny == n.scroll_y) return false;
+        if (ix.hold.target != 0 and ix.doc.isInclusiveAncestor(id, ix.hold.down)) ix.hold.cancel(ix);
         n.scroll_x = nx;
         n.scroll_y = ny;
         ix.doc.needs_paint = true;
@@ -2122,6 +2132,7 @@ pub const Interaction = struct {
                 }
             }
             if (did) {
+                if (ix.hold.target != 0 and ix.doc.isInclusiveAncestor(cur, ix.hold.down)) ix.hold.cancel(ix);
                 moved = cur;
                 ix.doc.needs_paint = true;
                 _ = ix.fire(.scroll, cur);
@@ -2228,6 +2239,7 @@ pub const Interaction = struct {
     /// Losing the entire surface has no destination inside the document.
     /// Ordinary focus changes use focusin to avoid firing between siblings.
     pub fn windowBlur(ix: *Interaction) void {
+        ix.hold.cancel(ix);
         if (ix.hasInternalDrag() or ix.hasPointerCapture() or ix.hasScrollbarDrag()) ix.cancelPress(0);
         ix.blur();
         ix.notifyOutside(.focusoutside, &.{ .type = .focusout, .target = null_id, .x = ix.pointer_x, .y = ix.pointer_y });

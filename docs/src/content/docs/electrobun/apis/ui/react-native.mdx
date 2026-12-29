@@ -31,8 +31,10 @@ Try them in [Component Studio](/electrobun/apis/ui/components/#try-component-stu
 | [RefreshControl](https://reactnative.dev/docs/refreshcontrol) | [Pull to refresh](/electrobun/apis/ui/components/#pull-to-refresh) uses `data-eb-refresh`, `onrefresh` and `aria-busy` on iOS and touch browsers running GPU UI. Provide a Refresh button for other input methods. |
 | [PanResponder](https://reactnative.dev/docs/panresponder) | Track [pointer events](/electrobun/apis/ui/events/#listening) for custom drags. Handle cancellation. The iOS host follows one touch at a time. |
 
-There is no built-in `hitSlop` or `onLongPress`. Increase the button's padding
-to enlarge the tap target. Give secondary actions a visible menu button.
+Use [`onlongpress`](/electrobun/apis/ui/components/#long-press) for a
+500 ms touch hold. Give secondary actions a visible menu button too.
+Increase the button's padding to enlarge the tap target. There is no
+built-in `hitSlop`.
 
 ## Keyboard and accessibility
 

@@ -2,7 +2,7 @@
 // compiler, browser chrome, application shell or PTY is started by this module.
 import { registerFace } from '../fonts.js'
 import { syncCursor } from '../cursor.js'
-import { createSurface } from '../../hop/runtime.js'
+import { createSurface, watchLongPress } from '../../hop/runtime.js'
 export { createWindowRenderer } from '../window.js'
 import { pipeline, reportRenderer } from '../webgpu.js'
 import { mountIme } from './ime.js'
@@ -322,7 +322,8 @@ export function mountUI(host, runtime, options) {
       if (!options.pointer?.(type,x,y,e)) {
         if (i === 1) pressed = e.pointerId
         if (e.pointerType === 'touch' && ui.touchInput) {
-          ui.touchInput(i,x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.timeStamp/1000)
+          ui.touchInput(i,x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,performance.now()/1000)
+          if (i === 1) watchLongPress(root,ui,e,invalidate)
         } else if (i === 0 && ui.movePointer) {
           const dirty = ui.movePointer(x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.timeStamp/1000)
           // Moving within a textarea (e.g. across a link) need not repaint.

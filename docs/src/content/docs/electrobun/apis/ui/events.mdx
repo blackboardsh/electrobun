@@ -31,6 +31,7 @@ Use `on*` props in JSX (Warren maps `onClick` to the `click` event) or
 | `pointerdown`, `pointerup`, `pointermove`, `pointerenter`, `pointerleave`, `pointerover`, `pointerout` | `mousedown`/`mouseup`/`mousemove`/... are aliases. |
 | `click`, `dblclick`, `contextmenu` | |
 | `wheel`, `scroll` | Wheel scrolls the innermost scroll container. |
+| `longpress` | [Hold for 500 ms](/electrobun/apis/ui/components/#long-press) on iOS or a touch browser running GPU UI. Consumes the tap and does not bubble. |
 | `keydown`, `keyup` | `key` uses DOM names (`"Enter"`, `"ArrowDown"`, `"a"`). |
 | `input`, `beforeinput`, `change` | `e.target.value` is current. |
 | `focus`, `blur`, `focusin`, `focusout` | |

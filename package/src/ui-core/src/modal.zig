@@ -120,6 +120,7 @@ pub const Dialogs = struct {
         const active = self.top();
         if (before == active) return false;
         doc.semantic_revision +%= 1;
+        ix.hold.cancel(ix);
         if (ix.popup != none) ix.closePopup();
         if (ix.buttons != 0) ix.cancelPress(0);
         if (restore != none and self.allows(doc, restore) and doc.isAlive(restore) and

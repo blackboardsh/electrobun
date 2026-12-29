@@ -217,7 +217,7 @@ struct EBScrollMotion {
     UIView *_silentInput;
     UITouch *_contact;
     CGPoint _origin, _previous;
-    BOOL _dragging, _scrolling, _braking, _watchingPull;
+    BOOL _dragging, _scrolling, _braking, _watchingPull, _watchingHold;
     EBScrollMotion _motion;
 }
 
@@ -230,6 +230,7 @@ struct EBScrollMotion {
 - (instancetype)initWithController:(EBGPUViewController *)controller {
     if ((self = [super initWithFrame:CGRectZero])) {
         _controller = controller;
+        self.multipleTouchEnabled = YES; // A second finger cancels an armed hold.
         NSString *resources = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"spark"];
         _host = ebgpu_create((__bridge void *)self.layer, resources.fileSystemRepresentation);
         if (!_host) return nil;
@@ -388,7 +389,10 @@ struct EBScrollMotion {
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (_contact) return;
+    if (_contact) {
+        if (_watchingHold) [self cancelContact];
+        return;
+    }
     _contact = touches.anyObject;
     // A tap to stop motion must not activate a control that slid under it.
     // If the finger keeps moving it can immediately start another swipe.
@@ -396,17 +400,20 @@ struct EBScrollMotion {
     [self stopScrolling];
     _motion.last = _contact.timestamp;
     _origin = _previous = [_contact locationInView:self];
-    _dragging = _scrolling = _watchingPull = NO;
+    _dragging = _scrolling = _watchingPull = _watchingHold = NO;
     if (_braking) return;
     [self cancelComposition];
     ebgpu_pointer(_host, EBGPU_DOWN, _origin.x, _origin.y, 0, 0);
     _dragging = _contact.type != UITouchTypeDirect || ebgpu_dragging(_host);
     _watchingPull = !_dragging && ebgpu_pull(_host, EBGPU_DOWN, _origin.x, _origin.y);
+    _watchingHold = !_dragging && ebgpu_long_press(_host, EBGPU_DOWN);
+    if (_watchingHold && touches.count > 1) [self cancelContact];
     [_controller wake];
 }
 
 - (void)moveTo:(CGPoint)point {
     if (CGPointEqualToPoint(point, _previous)) return;
+    if (_watchingHold && ebgpu_long_press(_host, EBGPU_MOVE)) return;
     if (_dragging) {
         ebgpu_pointer(_host, EBGPU_MOVE, point.x, point.y, 0, 0);
     } else {
@@ -416,6 +423,7 @@ struct EBScrollMotion {
             CGFloat dx = point.x - _origin.x, dy = point.y - _origin.y;
             if (dx * dx + dy * dy < 8 * 8) return;
             _scrolling = YES;
+            _watchingHold = NO;
             if (!_braking) ebgpu_pointer(_host, EBGPU_CANCEL, _origin.x, _origin.y, 0, 0);
         }
         if (_watchingPull) _watchingPull = ebgpu_pull(_host, EBGPU_MOVE, point.x, point.y);
@@ -437,6 +445,11 @@ struct EBScrollMotion {
     if (!_contact || ![touches containsObject:_contact]) return;
     CGPoint point = [_contact locationInView:self];
     [self moveTo:point];
+    if (_watchingHold && ebgpu_long_press(_host, EBGPU_UP)) {
+        _contact = nil;
+        [_controller wake];
+        return;
+    }
     if (_watchingPull) ebgpu_pull(_host, _scrolling ? EBGPU_UP : EBGPU_CANCEL, point.x, point.y);
     else if (_scrolling) _motion.release(_contact.timestamp, CACurrentMediaTime(), UIAccessibilityIsReduceMotionEnabled());
     _contact = nil;

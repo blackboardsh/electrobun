@@ -212,6 +212,43 @@ test('auto-height scrolling, filtered rows and the difference between 0% and 0px
   assert.equal(content('list')[3], 70)
 })
 
+test('touch holds dispatch once, preserve taps, and yield to a swipe in the same list', () => {
+  const calls = []
+  const {ui, copy} = surface(wasm, font, id => calls.push(id), () => {})
+  for (const [i,name] of ['tap','hold','reload'].entries()) assert.ok(ui.handler(...copy(name),i+1))
+  assert.ok(ui.mount(...copy(`
+    <div style="height:120px;overflow:auto" data-eb-refresh onrefresh={reload}>
+      <button style="width:160px;height:40px" onclick={tap} onlongpress={hold}>Inbox</button>
+    </div>
+  `), ...copy('body{margin:0}')))
+  const touch = (kind, seconds, y=20) => ui.touchInput(kind,30,y,0,0,0,0,seconds)
+  assert.ok(ui.frame(260,180,1))
+  touch(1,0)
+  touch(2,0.4)
+  assert.deepEqual(calls,[1])
+  touch(1,1)
+  assert.equal(ui.touchHold(1,false),500)
+  assert.equal(ui.touchHold(1.25,false),250)
+  assert.equal(ui.touchHold(1.5,false),0)
+  assert.deepEqual(calls,[1,2])
+  assert.equal(ui.touchHold(1.6,false),-1)
+  touch(0,1.7,100)
+  touch(2,1.8,100)
+  touch(1,2)
+  assert.equal(ui.touchHold(2.2,true),0) // second finger
+  touch(2,2.6)
+  assert.deepEqual(calls,[1,2])
+  touch(1,3)
+  touch(0,3.1,100)
+  assert.equal(ui.touchHold(3.6,false),-1)
+  touch(2,3.7,100)
+  assert.deepEqual(calls,[1,2,3])
+  // A release can be coalesced before the browser's timer is serviced.
+  touch(1,4)
+  touch(2,4.6)
+  assert.deepEqual(calls,[1,2,3,2])
+})
+
 test('Spark template modal handles Tab, Escape, backdrop taps and restoration in the WebAssembly renderer', () => {
   const calls = []
   const {ui, copy} = surface(wasm, font, id => calls.push(id), () => {})

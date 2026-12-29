@@ -259,14 +259,35 @@ export fn pointerInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: 
     active.rt.flush();
 }
 
-// Direct touches have a single owner. Only opted-in scrollports use this
-// recognizer; mouse, pen and all existing pointer handlers stay unchanged.
+// The host wakes once per armed contact. Return -1 when idle, 0 when
+// consumed, or the remaining delay in case the wake came early.
+export fn touchHold(seconds: f64, cancel: bool) i32 {
+    const ix = &ui.ix;
+    if (ix.hold.target == 0) return -1;
+    if (cancel or !std.math.isFinite(seconds)) {
+        ix.hold.cancel(ix);
+    } else if (!ix.hold.advance(ix, seconds)) {
+        return @intCast(ix.hold.delay(seconds) orelse return -1);
+    }
+    active.rt.flush();
+    return 0;
+}
+
+// Direct touches have a single owner. Mouse and pen use pointerInput.
 export fn touchInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: bool, meta: bool, seconds: f64) void {
     const ix = &ui.ix;
     if (kind == 1) {
         pointerInput(kind, x, y, shift, ctrl, alt, meta, seconds);
         active.touch_last = null;
         _ = ix.pull.watch(ix, x, y);
+        _ = ix.hold.arm(ix, ix.now);
+        return;
+    }
+    if (ix.hold.consumed and (kind == 0 or kind == 2)) {
+        if (kind == 2) {
+            ix.pointerLeaveWindow();
+            active.rt.flush();
+        }
         return;
     }
     if (ix.pull.id != 0 and (kind == 0 or kind == 2)) {
@@ -288,6 +309,14 @@ export fn touchInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: bo
             active.rt.flush();
             return;
         }
+    }
+    if (ix.hold.target != 0 and (kind == 0 or kind == 2)) {
+        if (ix.hold.moved(x, y)) {
+            ix.hold.cancel(ix);
+            active.rt.flush();
+            return;
+        }
+        if (kind == 2 and touchHold(seconds, false) == 0) return;
     }
     pointerInput(kind, x, y, shift, ctrl, alt, meta, seconds);
 }

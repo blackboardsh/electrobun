@@ -462,7 +462,7 @@ export function createSurface(runtime, root, dispatch = () => {}, invalidate) {
 
 function bindHandlers(compiled, html, ui, copy, handlers) {
   for (const match of html.matchAll(
-    /\bon(?:click|input|change|dblclick|cancel|refresh)\s*=\s*\{\s*(\w+)\s*\}/g,
+    /\bon(?:click|input|change|dblclick|cancel|refresh|longpress)\s*=\s*\{\s*(\w+)\s*\}/g,
   )) {
     const name = match[1],
       id = handlers.size + 1
@@ -493,12 +493,47 @@ function applySignal(ui, copy, signals, name, value) {
   } else ui.set(signals.get(name), value)
 }
 
+// Both GPU UI browser hosts share one wake per opted-in touch. Listen
+// outside the surface only while armed, so a second finger in another
+// pane cancels the original gesture too.
+export function watchLongPress(root, ui, event, repaint) {
+  const ms = ui.touchHold?.(performance.now()/1000,false)
+  if (!(ms > 0)) return
+  const owner = new AbortController(), {signal} = owner
+  let timer = setTimeout(wake,ms)
+  function stop() { clearTimeout(timer); owner.abort() }
+  function cancel() {
+    stop()
+    if (root.isConnected && ui.touchHold(0,true) === 0) repaint()
+  }
+  function wake() {
+    if (!root.isConnected || !root.getClientRects().length || document.hidden) return cancel()
+    const delay = ui.touchHold(performance.now()/1000,false)
+    if (delay > 0) timer = setTimeout(wake,delay)
+    else if (delay === 0) repaint()
+    else stop()
+  }
+  document.addEventListener('pointerdown',cancel,{capture:true,signal})
+  document.addEventListener('visibilitychange',cancel,{signal})
+  window.addEventListener('blur',cancel,{signal})
+  root.addEventListener('contextmenu',e=>{
+    if (e.pointerType && e.pointerType !== 'touch') return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+  },{capture:true,signal})
+  for (const type of ['pointerup','pointercancel','lostpointercapture'])
+    root.addEventListener(type,e=>{ if (e.pointerId === event.pointerId) stop() },{signal})
+}
+
 function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
   const keyboard = mobileInput?.(root, ui, copy, repaint, fail)
   let activeTouch
   const input = (kind, x = 0, y = 0, event) => {
     try {
-      if (event?.pointerType === 'touch' && ui.touchInput) ui.touchInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
+      if (event?.pointerType === 'touch' && ui.touchInput) {
+        ui.touchInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, performance.now()/1000)
+        if (kind === 1) watchLongPress(root,ui,event,repaint)
+      }
       else if (event && ui.pointerInput) ui.pointerInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
       else ui.input(kind, x, y)
       if (kind <= 3) syncCursor(root,ui)

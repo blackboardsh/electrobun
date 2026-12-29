@@ -77,6 +77,15 @@ bool ebgpu_continue_scroll(EBGPUHost *h, double x, double y, double dx, double d
 }
 void ebgpu_keyboard_inset(EBGPUHost *, double) {}
 bool ebgpu_dragging(EBGPUHost *) { return drag; }
+static bool holdTarget, holdFired;
+static int holdsArmed;
+bool ebgpu_long_press(EBGPUHost *, int32_t kind) {
+    if (kind == EBGPU_DOWN) {
+        if (holdTarget) ++holdsArmed;
+        return holdTarget;
+    }
+    return holdFired;
+}
 void ebgpu_key(EBGPUHost *, const char *k, const char *t, uint32_t mods) { keys.push_back({k, t, mods}); }
 int32_t ebgpu_keyboard(EBGPUHost *) { return mode; }
 static EBGPUKeyboardTraits hints = {};
@@ -202,6 +211,27 @@ static void testTouches(EBGPUViewController *controller, EBGPUSurface *view, CAD
     [view touchesEnded:touches withEvent:nil];
     assert(inputs.size() == 2 && inputs[0].kind == EBGPU_DOWN && inputs[1].kind == EBGPU_UP);
 
+    holdTarget = true;
+    assert(view.multipleTouchEnabled);
+    inputs.clear();
+    [view touchesBegan:touches withEvent:nil];
+    [view touchesEnded:touches withEvent:nil];
+    assert(holdsArmed == 1 && inputs.size() == 2 && inputs.back().kind == EBGPU_UP);
+    inputs.clear();
+    [view touchesBegan:touches withEvent:nil];
+    holdFired = true;
+    touch.point = {21, 90}; // after recognition, cannot transfer to scroll
+    [view touchesMoved:touches withEvent:nil];
+    [view touchesEnded:touches withEvent:nil];
+    assert(inputs.size() == 1 && inputs.front().kind == EBGPU_DOWN);
+    holdFired = false;
+    inputs.clear();
+    touch.point = {21, 38};
+    [view touchesBegan:touches withEvent:nil];
+    [view touchesBegan:[NSSet setWithObject:[TestTouch new]] withEvent:nil];
+    [view touchesEnded:touches withEvent:nil];
+    assert(inputs.size() == 2 && inputs.back().kind == EBGPU_CANCEL);
+
     inputs.clear();
     [view touchesBegan:touches withEvent:nil];
     touch.point = {21, 25};
@@ -227,6 +257,8 @@ static void testTouches(EBGPUViewController *controller, EBGPUSurface *view, CAD
     touch.point = {96, 16};
     [view touchesEnded:touches withEvent:nil];
     assert(inputs.size() == 4 && inputs[1].kind == EBGPU_MOVE && inputs[2].kind == EBGPU_MOVE && inputs[3].kind == EBGPU_UP);
+    assert(holdsArmed == 5); // captured controls never arm a hold
+    holdTarget = false;
 
     inputs.clear();
     [view touchesBegan:touches withEvent:nil];

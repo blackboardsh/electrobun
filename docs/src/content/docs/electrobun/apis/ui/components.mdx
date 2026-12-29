@@ -93,6 +93,23 @@ option or `ui.setDark()`), or force a scheme on any subtree with
 <button class="eb-btn icon" aria-label="Close">✕</button>
 ```
 
+### Long press
+
+On iOS and touch browsers running GPU UI, a short tap opens this project.
+Holding a finger still for 500 ms opens its menu once and consumes the tap.
+Provide a visible button for keyboard, mouse and screen reader users.
+
+```html
+<button onclick={openProject} onlongpress={showActions}>Project</button>
+<button onclick={showActions} aria-label="Project actions">…</button>
+```
+
+In a Spark component, use `.on("longpress", "showActions", projectId)` on
+the same view as the click handler. Only the nearest opted-in control
+receives the event. Scrolling, dragging, adding a second finger or
+opening a modal cancels the hold. Text fields and disabled controls
+never arm it. Mouse clicks and Enter or Space keep their usual behavior.
+
 ## Form controls
 
 ```html

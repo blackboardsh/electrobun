@@ -36,6 +36,9 @@ bool ebgpu_continue_scroll(EBGPUHost *host, double x, double y, double dx, doubl
 // Direct touch only. DOWN watches an opted-in viewport. The first MOVE
 // past slop chooses either a pull (true) or normal scroll (false).
 bool ebgpu_pull(EBGPUHost *host, int32_t kind, double x, double y);
+// Direct touch only. DOWN arms an opted-in long press. MOVE and UP report
+// whether the gesture has been consumed and must not scroll or tap.
+bool ebgpu_long_press(EBGPUHost *host, int32_t kind);
 void ebgpu_keyboard_inset(EBGPUHost *host, double points);
 bool ebgpu_dragging(EBGPUHost *host);
 // Named keys use DOM key values. Text commits carry UTF-8 in text and empty key.
