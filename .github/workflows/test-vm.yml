@@ -1,4 +1,4 @@
-name: Bun and CEF integration checks
+name: VM test matrix
 
 on:
   workflow_call:
@@ -65,11 +65,6 @@ env:
 
 permissions:
   contents: read
-
-concurrency:
-  group: test-vm-${{ github.ref }}${{ inputs.macos_window_only && '-macos-window' || inputs.windows_gpu_only && '-windows-gpu' || '' }}${{ inputs.disable_window_phase_sampling && '-no-phase-sampling' || '' }}
-  # Preserve diagnostics from every started matrix while iterating on failures.
-  cancel-in-progress: false
 
 jobs:
   test:
@@ -295,6 +290,10 @@ jobs:
           ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.runner == 'windows-11-arm' && 'github' || runner.environment == 'self-hosted' && matrix.runner == 'windows-2022' && 'namespace' || 'unsupported' }}
         run: |
           & ./scripts/prepare-windows-desktop.ps1
+      - name: Check Windows toolchain ZIP extraction
+        if: runner.os == 'Windows'
+        working-directory: package
+        run: node --test --test-name-pattern=ZIP scripts/windows-release-validation.test.mjs
       - name: Build native devkit and CEF from source
         working-directory: package
         run: hutch build.ts --release --core-only
