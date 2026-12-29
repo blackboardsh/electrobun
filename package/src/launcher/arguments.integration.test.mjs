@@ -4,9 +4,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { selectHutchBinary } from "../../scripts/hutch-launcher.mjs";
+import test from "node:test";
 
 // Run against a freshly built launcher using ELECTROBUN_TEST_LAUNCHER. A copied
 // Node binary independently records the argv and stdin received by each runtime shape;
@@ -163,6 +163,10 @@ test("Linux launcher forwards application arguments into the Bun Worker", {
       `),
       writeFile(core, `
         #include <stdint.h>
+        #include <stdbool.h>
+        bool electrobun_core_prepare_js_host(void) {
+          return true;
+        }
         int32_t electrobun_core_run_main_thread(const char *id, const char *name, const char *channel, int32_t flags) {
           return 0;
         }
@@ -175,7 +179,7 @@ test("Linux launcher forwards application arguments into the Bun Worker", {
     run("cc", ["-shared", "-fPIC", "-o", join(bin, "libElectrobunCore.so"), core]);
 
     const args = ["--hello", "myapp://open/a%20b", ...applicationArgs];
-    for (const channel of channels) {
+    for (const channel of ["dev", "canary"]) {
       // This unmanaged fixture must never register an installed application.
       await writeFile(join(resources, "version.json"), JSON.stringify({ channel }));
       for (const [name, inputs] of [["no application arguments", []], ["exact application arguments", args]]) {
