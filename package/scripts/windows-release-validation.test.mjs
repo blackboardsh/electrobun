@@ -30,16 +30,18 @@ test("Windows Zig compiler uses host architecture and rejects a stale emulated v
 test("all Windows ZIP toolchains use native tar with relative paths and checked exit status", () => {
   assert.match(build, /import \{ systemTarBinary \} from "\.\/scripts\/windows-tar\.mjs"/);
   assert.doesNotMatch(build, /Expand-Archive|ExtractToDirectory/);
-  for (const [start, end, extraction] of [
-    ["async function vendorZig()", "function getRustHostTriple()", 'runInherited(systemTarBinary(), ["-xf", "vendors/zig.zip", "-C", "vendors/zig-temp"])'],
-    ["async function vendorGo()", "function getOdinReleaseAssetName()", 'runInherited(systemTarBinary(), ["-xf", tempArchive, "-C", "vendors"])'],
-    ["async function vendorOdin()", "async function ", 'runInherited(systemTarBinary(), ["-xf", tempArchive, "-C", tempExtractDir])'],
+  for (const [name, extraction] of [
+    ["vendorZig", 'runInherited(systemTarBinary(), ["-xf", "vendors/zig.zip", "-C", "vendors/zig-temp"])'],
+    ["vendorGo", 'runInherited(systemTarBinary(), ["-xf", tempArchive, "-C", "vendors"])'],
+    ["vendorOdin", 'runInherited(systemTarBinary(), ["-xf", tempArchive, "-C", tempExtractDir])'],
   ]) {
-    const from = build.indexOf(start);
-    assert.ok(from >= 0);
-    const until = build.indexOf(end, from + start.length);
-    const vendor = build.slice(from, until < 0 ? undefined : until);
-    assert.ok(vendor.includes(extraction), `${start} must use the native ZIP extractor`);
+    // Scope each assertion to its own function, regardless of its parameters
+    // or the declaration that follows it.
+    const from = build.indexOf(`async function ${name}(`);
+    assert.ok(from >= 0, `missing ${name}`);
+    const until = build.indexOf("\n}", from);
+    assert.ok(until > from, `missing end of ${name}`);
+    assert.ok(build.slice(from, until).includes(extraction), `${name} must use the native ZIP extractor`);
   }
   const zig = build.slice(build.indexOf("async function vendorZig()"), build.indexOf("function getRustHostTriple()"));
   const mkdir = zig.indexOf("mkdir -p vendors/zig vendors/zig-temp");
