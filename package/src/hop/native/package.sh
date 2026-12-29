@@ -8,13 +8,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 host="$WORK/Hello Spark.app/Contents/MacOS"
 test -x "$host/hop"
 cache="${HUTCH_HOME:-$HOME/.hutch}"
+export HUTCH_RUNTIME=bun
+bun_version=$("$HUTCH_BIN/hutch-engine" -p 'process.versions.bun')
+[[ "$bun_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 stage=$(mktemp -d "$WORK/package.XXXXXX")
 export HUTCH_HOME="$stage/home"
 export HUTCH_ENGINE_BINARY="$HUTCH_BIN/hutch-engine"
 export HUTCH_ELECTROBUN_DEVKIT_ROOT="$stage/devkit"
 mkdir -p "$HUTCH_HOME/toolchains/bun" "$stage/app/src/hop"
 # Clone files on APFS. Do not link into the shared installation.
-cp -Rc "$cache/toolchains/bun/1.4.4" "$HUTCH_HOME/toolchains/bun/"
+# A matching system Bun can also satisfy the helper without a cached copy.
+if test -d "$cache/toolchains/bun/$bun_version"; then
+  cp -Rc "$cache/toolchains/bun/$bun_version" "$HUTCH_HOME/toolchains/bun/"
+fi
 cp -Rc "$cache/releases/electrobun/2.0.8-beta.17/macos-arm64" "$stage/devkit"
 cp "$WORK/launcher/bin/launcher" "$host/"* "$stage/devkit/"
 # Use the standalone runner, before the direct fixture sealed it as its main executable.
