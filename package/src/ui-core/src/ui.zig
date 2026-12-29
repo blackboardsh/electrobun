@@ -46,6 +46,9 @@ pub const Ui = struct {
     virtual_lists: @import("virtual_list.zig").Registry = .{},
     /// autofocus element inserted since the last update
     pending_autofocus: dom.NodeId = dom.null_id,
+    /// One-shot scroll requests can arrive in the same patch as new rows.
+    /// Clamp to the new content size, not the previous frame's bounds.
+    pending_scroll_top: std.array_hash_map.Auto(dom.NodeId, i32) = .empty,
     /// Hosts with a regular event pump can tick the blink clock themselves.
     host_ticks_caret: bool = false,
     ix: events.Interaction,
@@ -222,6 +225,8 @@ pub const Ui = struct {
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
         if (kind == .attribute and doc.node(node).tag == doc.atoms.textarea) ui.ix.imageAttributesChanged(node);
+        if (kind == .attribute and doc.node(node).hasAttr(doc.atoms.@"data-eb-modal"))
+            ui.ix.modal.track(ui.gpa, node) catch {};
         ui.virtual_lists.observe(ui, kind, node) catch {};
         if (kind != .inserted or ui.pending_autofocus != dom.null_id) return;
         // HTML autofocus: the first autofocus element in an inserted subtree
@@ -241,6 +246,7 @@ pub const Ui = struct {
         ui.pending_autofocus = dom.null_id;
         if (id == dom.null_id or ui.doc.get(id) == null) return;
         if (!ui.doc.isInclusiveAncestor(ui.doc.root, id)) return;
+        if (ui.ix.modal.ownsAutofocus(ui.doc, id)) return;
         ui.ix.focus(id, false);
     }
 
@@ -258,6 +264,7 @@ pub const Ui = struct {
 
     pub fn destroy(ui: *Ui) void {
         const gpa = ui.gpa;
+        ui.pending_scroll_top.deinit(gpa);
         ui.virtual_lists.deinit(gpa);
         ui.doc.deinit();
         ui.styles.deinit();
@@ -407,10 +414,18 @@ pub const Ui = struct {
         ui.applyAutofocus();
         const composited = try ui.prepareLayout(true);
         errdefer ui.doc.needs_paint = true;
+        while (ui.pending_scroll_top.pop()) |target| {
+            const n = ui.doc.get(target.key) orelse continue;
+            const top: f32 = @floatFromInt(target.value);
+            // Layout observations return integer pixels. Echoing one must
+            // never quantize a continuing fractional scroll gesture.
+            if (@round(n.scroll_y) != top) _ = ui.ix.scrollTo(target.key, n.scroll_x, top);
+        }
         if (try ui.virtual_lists.refresh(ui)) {
             _ = try ui.styles.update(ui.doc);
             try ui.layoutWithContainers();
         }
+        if (try ui.ix.modal.sync(&ui.ix)) _ = try ui.prepareLayout(false);
         ui.ix.afterLayout();
         // styles and layout now reference only live style data
         ui.doc.releaseRetired();

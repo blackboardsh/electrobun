@@ -1,4 +1,4 @@
-import { h, View, State, ReadSet, effects, pending, enter, Request, Event } from "./ui"
+import { h, modal, View, State, ReadSet, effects, pending, enter, Request, Event } from "./ui"
 import { lookup, packetLength, packetPointer, reconcile, reconcileUnchanged } from "./reconcile"
 
 function word(offset: usize): i32 { return load<i32>(packetPointer() + offset) }
@@ -77,6 +77,73 @@ function testVirtualRows(): void {
   assert(sizes.start == 1 && sizes.end == 3 && sizes.before == 20 && sizes.after == 20)
 }
 
+function testListNavigation(): void {
+  const viewport = new State()
+  const range = viewport.virtualList(100,47,100,20,240)
+  assert(range.start == 0 && range.top == 47)
+  assert(range.scrollToEnd() == 1900)
+  assert(range.scrollToIndex(20) == 400)
+  assert(range.scrollToIndex(20,0.5) == 360)
+  assert(range.scrollToIndex(20,1) == 320)
+  assert(range.scrollToIndex(20,0,32) == 368)
+  assert(range.scrollToIndex(0,1) == 0 && range.scrollToIndex(99) == 1900)
+  assert(range.scrollToIndex(-1) == 47 && range.scrollToIndex(100) == 47)
+  assert(h("div").scrollTop(range.scrollToIndex(20)).read("data-eb-scroll-top") == "400")
+  // The anchor follows the actual scroll position even when overscan covers row zero.
+  const anchor = range.anchor()
+  assert(anchor.index == 2 && anchor.inset == -7)
+  viewport.measureRow(0,47)
+  viewport.measureRow(2,140)
+  assert(range.restoreAnchor(anchor) == 74 && range.restoreAnchor(anchor,3) == 214)
+  assert(range.scrollToIndex(2,1) == 107)
+  assert(range.scrollToEnd() == 2047)
+  // Loading older messages must move the viewport and the measured indices.
+  range.update(100,74,100,20,240)
+  assert(range.prepend(3) == 134)
+  assert(range.anchor().index == 5 && range.anchor().inset == -7)
+  assert(!range.measure(3,47) && !range.measure(5,140))
+  assert(range.scrollToEnd() == 2107)
+  const beforeMeasure = range.anchor()
+  viewport.measureRow(0,39)
+  viewport.measureRow(1,5)
+  assert(range.restoreAnchor(beforeMeasure) == 138)
+  range.update(103,138,100,20,240)
+  assert(range.prepend(5) == 238 && !range.measure(8,47))
+  assert(range.scrollToIndex(10) == 231)
+  assert(range.prepend(0) == 238 && range.prepend(-1) == 238)
+  range.update(0,0,100,20,0)
+  assert(range.anchor().index == -1 && range.prepend(6) == 0)
+  assert(range.scrollToEnd() == 20)
+  range.update(i32.MAX_VALUE,0,100,20,0)
+  assert(!range.endReached(100))
+  assert(range.scrollToIndex(i32.MAX_VALUE-1) == i32.MAX_VALUE)
+  assert(range.scrollToEnd() == i32.MAX_VALUE)
+  assert(range.prepend(1) == 0)
+  assert(range.measure(i32.MAX_VALUE-1,41) && !range.measure(i32.MAX_VALUE-1,41))
+}
+
+function testListPagination(): void {
+  const range = new State().virtualList(0,0,100,20)
+  assert(!range.startReached() && !range.endReached())
+  range.update(20,30,100,20,400)
+  // The rendered buffer already covers both ends. Pagination uses visible distance.
+  assert(!range.startReached(29) && !range.endReached(269))
+  assert(range.startReached(30) && range.endReached(270))
+  assert(!range.startReached(30) && !range.endReached(270))
+  range.update(20,35,100,20,400)
+  assert(!range.startReached(30) && !range.endReached(270))
+  range.update(20,30,100,20,400)
+  assert(range.startReached(30) && !range.endReached(270))
+  range.update(22,30,100,20,400)
+  assert(!range.startReached(30) && range.endReached(310))
+  assert(range.prepend(2) == 70)
+  assert(range.startReached(70) && !range.endReached(310))
+  range.update(4,0,100,20,400)
+  assert(range.startReached() && range.endReached())
+  range.update(4,0,100,20,0)
+  assert(!range.startReached() && !range.endReached())
+}
+
 function retainedItem(owner: State, item: State, index: i32): View {
   rendered++
   const row = h("button","",owner.get("prefix")+item.get("label"))
@@ -141,7 +208,21 @@ function testRetainedRows(): void {
   assert(rendered == 76)
 }
 
+function testModal(): void {
+  const body = h("button","eb-btn","Done").attr("autofocus","").on("click","close")
+  const panel = modal("Edit profile",body,"requestClose")
+  assert(panel.read("aria-label") == "Edit profile" && panel.read("role") == "dialog")
+  assert(panel.read("aria-modal") == "true" && panel.read("tabindex") == "-1")
+  assert(panel.read("data-eb-modal") == "dismiss")
+  assert(panel.handlers![0].type == "cancel" && panel.handlers![0].action == "requestClose")
+  assert(panel.children![0].children![0] === body)
+  assert(modal("Save changes?",body,"close",false).read("data-eb-modal") == "manual")
+}
+
 export function test(): void {
+  testModal()
+  testListNavigation()
+  testListPagination()
   testRetainedRows()
   testVirtualRows()
   const root = h("div")

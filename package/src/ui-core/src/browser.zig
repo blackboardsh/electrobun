@@ -637,7 +637,7 @@ export fn editKeyWithModifiers(p: [*]u8, len: usize, bits: u32, printable: bool,
 
 fn dispatchEditKey(p: [*]u8, len: usize, mods: events.Modifiers, printable: bool, committed: bool) bool {
     defer a.free(p[0..@max(1, len)]);
-    if (!printable and hasInternalDrag() and std.mem.eql(u8, p[0..len], "Escape")) {
+    if (!printable and ((hasInternalDrag() and std.mem.eql(u8, p[0..len], "Escape")) or modalKey(p[0..len], mods))) {
         ui.ix.keyDown(p[0..len], mods);
         active.rt.flush();
         return true;
@@ -1151,12 +1151,19 @@ export fn patchResult(flags: u32) void {
     if (event.type == .keydown or event.type == .keyup) key_result |= flags & 3;
 }
 
+// Modal keyboard navigation belongs to the embedded UI. In particular,
+// browser Tab must not move focus to another DOM control at the same time.
+fn modalKey(key: []const u8, mods: events.Modifiers) bool {
+    return ui.ix.modal.top() != 0 and (std.mem.eql(u8, key, "Escape") or
+        (!mods.ctrl and !mods.alt and !mods.meta and std.mem.eql(u8, key, "Tab")));
+}
+
 // Route keys for non-editable controls too. Text/IME commits remain separate.
 export fn patchKey(p: [*]u8, len: usize, mods: u32, down: bool) u32 {
     defer a.free(p[0..@max(1, len)]);
     if (patch_event != null or len > 1024 or !std.unicode.utf8ValidateSlice(p[0..len])) return 0;
-    key_result = if (down and hasInternalDrag() and std.mem.eql(u8, p[0..len], "Escape")) 3 else 0;
     const modifiers = keyboardModifiers(mods);
+    key_result = if (down and ((hasInternalDrag() and std.mem.eql(u8, p[0..len], "Escape")) or modalKey(p[0..len], modifiers))) 3 else 0;
     if (down) ui.ix.dispatchKeyDown(p[0..len], modifiers, true) else ui.ix.keyUp(p[0..len], modifiers);
     active.rt.flush();
     return key_result;

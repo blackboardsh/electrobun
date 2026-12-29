@@ -1,6 +1,8 @@
 #import "EBGPUViewController.h"
 #import <QuartzCore/CAMetalLayer.h>
 #include "engine.h"
+#import "EBGPUAccessibility.h"
+#include <string_view>
 
 @interface EBGPUViewController ()
 - (void)didDrawWithDelay:(int32_t)delay backend:(int32_t)backend;
@@ -8,10 +10,11 @@
 
 // The view owns the native state and is the display link target. Keep the
 // controller weak so it can invalidate the link and release the view.
-@interface EBGPUSurface : UIView <UIKeyInput>
+@interface EBGPUSurface : UIView <UIKeyInput, EBGPUAXHost>
 - (instancetype)initWithController:(EBGPUViewController *)controller;
 - (void)drawFrame:(CADisplayLink *)link;
 - (void)cancelContact;
+- (void)stopScrolling;
 @end
 
 @implementation EBGPUViewController {
@@ -136,15 +139,82 @@
 }
 @end
 
+// Direct touches supply points and timestamps. Use UIKit's per-millisecond
+// deceleration rate and integrate over elapsed time, independent of refresh rate.
+struct EBScrollMotion {
+    CGPoint velocity = {};
+    double last = 0, until = 0;
+
+    static double decay() {
+        static const double rate = -1000 * log(UIScrollViewDecelerationRateNormal);
+        return rate;
+    }
+    bool active() const { return until > last; }
+
+    void sample(CGPoint delta, double time, bool moved) {
+        double dt = time - last;
+        last = time;
+        // A custom wheel handler or a scroll boundary owns this last delta.
+        if (!moved || dt <= 0 || dt > 0.08) {
+            velocity = {};
+            return;
+        }
+        // Smooth recent samples without carrying speed across a reversal.
+        double weight = delta.x * velocity.x + delta.y * velocity.y > 0 ? -expm1(-dt / 0.028) : 1;
+        velocity.x += (delta.x / dt - velocity.x) * weight;
+        velocity.y += (delta.y / dt - velocity.y) * weight;
+    }
+
+    void release(double time, double now, bool reducedMotion) {
+        // Discard sideways jitter on a predominantly one-axis swipe.
+        if (fabs(velocity.x) < fabs(velocity.y) * 0.25) velocity.x = 0;
+        if (fabs(velocity.y) < fabs(velocity.x) * 0.25) velocity.y = 0;
+        double speed = hypot(velocity.x, velocity.y);
+        if (reducedMotion || time < last || time - last > 0.065 || speed < 100) {
+            *this = {};
+            return;
+        }
+        if (speed > 4000) {
+            velocity.x *= 4000 / speed;
+            velocity.y *= 4000 / speed;
+            speed = 4000;
+        }
+        last = now;
+        until = now + log(speed / 10) / decay();
+    }
+
+    CGPoint advance(double now, bool reducedMotion) {
+        if (!active()) return {};
+        // Never replay missed frames after a stall or a suspended scene.
+        if (reducedMotion || now <= last || now - last > 0.1) {
+            *this = {};
+            return {};
+        }
+        double next = fmin(now, until);
+        double factor = exp(-decay() * (next - last));
+        double distance = (1 - factor) / decay();
+        CGPoint delta = {velocity.x * distance, velocity.y * distance};
+        velocity.x *= factor;
+        velocity.y *= factor;
+        last = next;
+        return delta;
+    }
+};
+
 @implementation EBGPUSurface {
     __weak EBGPUViewController *_controller;
     EBGPUHost *_host;
+    EBGPUAXMirror *_ax;
+    BOOL _axDirty;
     CGSize _viewport;
     CGFloat _scale;
     int32_t _keyboard;
+    EBGPUKeyboardTraits _hints;
+    UIView *_silentInput;
     UITouch *_contact;
     CGPoint _origin, _previous;
-    BOOL _dragging, _scrolling;
+    BOOL _dragging, _scrolling, _braking;
+    EBScrollMotion _motion;
 }
 
 + (Class)layerClass { return CAMetalLayer.class; }
@@ -155,6 +225,11 @@
         NSString *resources = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"spark"];
         _host = ebgpu_create((__bridge void *)self.layer, resources.fileSystemRepresentation);
         if (!_host) return nil;
+        ebgpu_reduce_motion(_host, UIAccessibilityIsReduceMotionEnabled());
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        for (NSString *name in @[UIAccessibilityReduceMotionStatusDidChangeNotification,
+                UIAccessibilityVoiceOverStatusDidChangeNotification, UIAccessibilitySwitchControlStatusDidChangeNotification])
+            [center addObserver:self selector:@selector(assistiveSettingsChanged:) name:name object:nil];
 
         // Scroll wheels and trackpads supply translations without a direct touch.
         UIPanGestureRecognizer *wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(wheel:)];
@@ -166,7 +241,70 @@
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     if (_host) ebgpu_destroy(_host);
+}
+
+- (void)assistiveSettingsChanged:(NSNotification *)notification {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self assistiveSettingsChanged:notification]; });
+        return;
+    }
+    if (ebgpu_reduce_motion(_host, UIAccessibilityIsReduceMotionEnabled())) [_controller wake];
+    if (!UIAccessibilityIsVoiceOverRunning() && !UIAccessibilityIsSwitchControlRunning() && _ax) {
+        _ax = nil;
+        ebgpu_accessibility_discard(_host);
+    }
+}
+
+- (BOOL)isAccessibilityElement { return NO; }
+
+- (NSArray *)accessibilityElements {
+    if (!_host || self.hidden || CGRectIsEmpty(self.bounds)) return @[];
+    if (!_ax) {
+        _ax = [EBGPUAXMirror new];
+        _axDirty = YES;
+    }
+    if (_axDirty) {
+        _axDirty = NO;
+        [_ax read:_host forView:self announce:NO];
+    }
+    return _ax.elements ?: @[];
+}
+
+- (BOOL)performAX:(EBGPUAXElement *)element action:(uint8_t)action {
+    if (!_ax || self.hidden) return NO;
+    if (_axDirty) [self accessibilityElements];
+    if (_ax.nodes[@(element.node)] != element ||
+        (element.accessibilityTraits & UIAccessibilityTraitNotEnabled)) return NO;
+    [self cancelContact];
+    if (!ebgpu_accessibility_action(_host,element.node,action)) return NO;
+    [self syncKeyboard:YES];
+    [_controller wake];
+    return YES;
+}
+
+- (BOOL)scrollAX:(EBGPUAXElement *)element direction:(UIAccessibilityScrollDirection)direction {
+    if (!_ax || self.hidden) return NO;
+    if (_axDirty) [self accessibilityElements];
+    if (_ax.nodes[@(element.node)] != element) return NO;
+    CGRect frame = element.accessibilityFrameInContainerSpace;
+    CGFloat dx = 0, dy = 0;
+    switch (direction) {
+        case UIAccessibilityScrollDirectionDown:
+        case UIAccessibilityScrollDirectionNext: dy = 1; break;
+        case UIAccessibilityScrollDirectionUp:
+        case UIAccessibilityScrollDirectionPrevious: dy = -1; break;
+        case UIAccessibilityScrollDirectionRight: dx = 1; break;
+        case UIAccessibilityScrollDirectionLeft: dx = -1; break;
+        default: return NO;
+    }
+    [self cancelContact];
+    BOOL moved = ebgpu_scroll(_host,CGRectGetMidX(frame),CGRectGetMidY(frame),
+        dx * _viewport.width * 0.8,dy * _viewport.height * 0.8);
+    [_controller wake];
+    if (moved) UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, nil);
+    return moved;
 }
 
 - (void)layoutSubviews {
@@ -180,19 +318,36 @@
     if (size.width <= 0 || size.height <= 0 || scale <= 0) return;
     self.contentScaleFactor = scale;
     ebgpu_resize(_host, size.width, size.height, scale);
+    CGFloat safeBottom = CGRectGetMaxY(self.superview.safeAreaLayoutGuide.layoutFrame);
+    ebgpu_keyboard_inset(_host, MAX(0, safeBottom - CGRectGetMaxY(self.frame)));
     [_controller wake];
 }
 
 - (void)drawFrame:(CADisplayLink *)link {
     link.paused = YES;
     if (_viewport.width <= 0 || _viewport.height <= 0 || _scale <= 0) return;
+    if (_motion.active()) {
+        CGPoint delta = _motion.advance(link.targetTimestamp, UIAccessibilityIsReduceMotionEnabled());
+        if ((delta.x || delta.y) && !ebgpu_continue_scroll(_host, _origin.x, _origin.y, delta.x, delta.y))
+            [self stopScrolling];
+    }
     int32_t delay = ebgpu_frame(_host);
+    if (delay >= -1 && _ax) {
+        _axDirty = !(UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning());
+        if (!_axDirty) [_ax read:_host forView:self announce:YES];
+    }
     if (delay >= -1 && !_contact) [self syncKeyboard:NO];
+    if (delay >= -1 && _motion.active()) delay = 0;
     [_controller didDrawWithDelay:delay backend:ebgpu_backend(_host)];
+}
+
+- (void)stopScrolling {
+    _motion = {};
 }
 
 - (void)wheel:(UIPanGestureRecognizer *)wheel {
     if (_contact) return;
+    [self stopScrolling];
     CGPoint point = [wheel locationInView:self];
     CGPoint delta = [wheel translationInView:self];
     [wheel setTranslation:CGPointZero inView:self];
@@ -204,8 +359,14 @@
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_contact) return;
     _contact = touches.anyObject;
+    // A tap to stop motion must not activate a control that slid under it.
+    // If the finger keeps moving it can immediately start another swipe.
+    _braking = _motion.active() && _contact.type == UITouchTypeDirect;
+    [self stopScrolling];
+    _motion.last = _contact.timestamp;
     _origin = _previous = [_contact locationInView:self];
-    _scrolling = NO;
+    _dragging = _scrolling = NO;
+    if (_braking) return;
     ebgpu_pointer(_host, EBGPU_DOWN, _origin.x, _origin.y, 0, 0);
     _dragging = _contact.type != UITouchTypeDirect || ebgpu_dragging(_host);
     [_controller wake];
@@ -222,9 +383,11 @@
             CGFloat dx = point.x - _origin.x, dy = point.y - _origin.y;
             if (dx * dx + dy * dy < 8 * 8) return;
             _scrolling = YES;
-            ebgpu_pointer(_host, EBGPU_CANCEL, _origin.x, _origin.y, 0, 0);
+            if (!_braking) ebgpu_pointer(_host, EBGPU_CANCEL, _origin.x, _origin.y, 0, 0);
         }
-        ebgpu_pointer(_host, EBGPU_SCROLL, _origin.x, _origin.y, _previous.x - point.x, _previous.y - point.y);
+        CGPoint delta = {_previous.x - point.x, _previous.y - point.y};
+        bool moved = ebgpu_scroll(_host, _origin.x, _origin.y, delta.x, delta.y);
+        _motion.sample(delta, _contact.timestamp, moved);
     }
     _previous = point;
     [_controller wake];
@@ -238,8 +401,9 @@
     if (!_contact || ![touches containsObject:_contact]) return;
     CGPoint point = [_contact locationInView:self];
     [self moveTo:point];
+    if (_scrolling) _motion.release(_contact.timestamp, CACurrentMediaTime(), UIAccessibilityIsReduceMotionEnabled());
     _contact = nil;
-    if (!_scrolling) {
+    if (!_scrolling && !_braking) {
         ebgpu_pointer(_host, EBGPU_UP, point.x, point.y, 0, 0);
         [self syncKeyboard:YES];
     }
@@ -247,9 +411,10 @@
 }
 
 - (void)cancelContact {
+    [self stopScrolling];
     if (!_contact) return;
     _contact = nil;
-    if (!_scrolling) ebgpu_pointer(_host, EBGPU_CANCEL, _previous.x, _previous.y, 0, 0);
+    if (!_scrolling && !_braking) ebgpu_pointer(_host, EBGPU_CANCEL, _previous.x, _previous.y, 0, 0);
     [_controller wake];
 }
 
@@ -258,10 +423,15 @@
 }
 
 - (void)syncKeyboard:(BOOL)tapped {
-    int32_t mode = ebgpu_keyboard(_host);
-    BOOL changed = mode != _keyboard;
+    EBGPUKeyboardTraits hints;
+    int32_t mode = ebgpu_keyboard_traits(_host, &hints);
+    // Two ordinary text fields can require different keyboards. Keep this
+    // responder and refresh its traits only when the focused hints change.
+    BOOL changed = mode != _keyboard || memcmp(&_hints, &hints, sizeof(hints)) != 0;
     if (!changed && !tapped) return;
+    if (mode != _keyboard) [self stopScrolling];
     _keyboard = mode;
+    _hints = hints;
     if (!mode) [self resignFirstResponder];
     else if (!self.isFirstResponder) [self becomeFirstResponder];
     else if (changed) [self reloadInputViews];
@@ -271,19 +441,74 @@
 // Only Spark knows the backing text. Always forward deletes to its selection.
 - (BOOL)hasText { return _keyboard != 0; }
 - (BOOL)isSecureTextEntry { return _keyboard == 2; }
-- (UIKeyboardType)keyboardType { return _keyboard == 3 ? UIKeyboardTypeEmailAddress : UIKeyboardTypeDefault; }
-- (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
-- (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
-- (UITextSpellCheckingType)spellCheckingType { return UITextSpellCheckingTypeNo; }
+- (UIView *)inputView {
+    // inputmode=none still accepts hardware keys.
+    if (std::string_view(_hints.inputmode) != "none") return nil;
+    if (!_silentInput) _silentInput = [[UIView alloc] initWithFrame:CGRectZero];
+    return _silentInput;
+}
+- (UIKeyboardType)keyboardType {
+    const std::string_view input(_hints.inputmode);
+    if (input == "numeric") return UIKeyboardTypeNumberPad;
+    if (input == "decimal") return UIKeyboardTypeDecimalPad;
+    if (input == "tel") return UIKeyboardTypePhonePad;
+    if (input == "url") return UIKeyboardTypeURL;
+    if (input == "search") return UIKeyboardTypeWebSearch;
+    if (input == "email") return UIKeyboardTypeEmailAddress;
+    return UIKeyboardTypeDefault;
+}
+- (UIReturnKeyType)returnKeyType {
+    const std::string_view hint(_hints.enterkeyhint);
+    if (hint == "next") return UIReturnKeyNext;
+    if (hint == "done") return UIReturnKeyDone;
+    if (hint == "go") return UIReturnKeyGo;
+    if (hint == "search") return UIReturnKeySearch;
+    if (hint == "send") return UIReturnKeySend;
+    return UIReturnKeyDefault;
+}
+- (UITextContentType)textContentType {
+    const std::string_view type(_hints.autocomplete);
+    if (type == "one-time-code") return UITextContentTypeOneTimeCode;
+    if (self.isSecureTextEntry) {
+        if (type == "current-password") return UITextContentTypePassword;
+        if (type == "new-password") return UITextContentTypeNewPassword;
+        return nil;
+    }
+    if (type == "username") return UITextContentTypeUsername;
+    if (type == "email") return UITextContentTypeEmailAddress;
+    if (type == "url") return UITextContentTypeURL;
+    if (type == "tel") return UITextContentTypeTelephoneNumber;
+    if (type == "name") return UITextContentTypeName;
+    if (type == "given-name") return UITextContentTypeGivenName;
+    if (type == "family-name") return UITextContentTypeFamilyName;
+    if (type == "organization") return UITextContentTypeOrganizationName;
+    if (type == "postal-code") return UITextContentTypePostalCode;
+    return nil;
+}
+- (UITextAutocapitalizationType)autocapitalizationType {
+    const std::string_view value(_hints.autocapitalize);
+    if (value == "words") return UITextAutocapitalizationTypeWords;
+    if (value == "characters") return UITextAutocapitalizationTypeAllCharacters;
+    if (value == "sentences" || value == "on") return UITextAutocapitalizationTypeSentences;
+    return UITextAutocapitalizationTypeNone;
+}
+- (UITextAutocorrectionType)autocorrectionType {
+    return std::string_view(_hints.autocorrect) == "on" ? UITextAutocorrectionTypeYes : UITextAutocorrectionTypeNo;
+}
+- (UITextSpellCheckingType)spellCheckingType {
+    return std::string_view(_hints.spellcheck) == "true" ? UITextSpellCheckingTypeYes : UITextSpellCheckingTypeNo;
+}
 - (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
 - (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
 
 - (void)deleteBackward {
+    [self stopScrolling];
     ebgpu_key(_host, "Backspace", "", 0);
     [_controller wake];
 }
 
 - (void)insertText:(NSString *)text {
+    [self stopScrolling];
     if ([text isEqualToString:@"\n"] || [text isEqualToString:@"\r"] || [text isEqualToString:@"\r\n"]) {
         ebgpu_key(_host, "Enter", "", 0);
     } else if ([text isEqualToString:@"\t"]) {
@@ -317,6 +542,7 @@ static NSString *namedKey(UIKey *key) {
 }
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self stopScrolling];
     NSMutableSet *remaining = presses.mutableCopy;
     for (UIPress *press in presses) {
         UIKey *key = press.key;

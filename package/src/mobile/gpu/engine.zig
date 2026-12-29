@@ -18,9 +18,11 @@ const Host = struct {
     device: *submission.Device,
     presenter: submission.State = .{},
     application: App,
+    accessibility: eb.a11y.Cache = .{},
     backend: submission.Backend = .pending,
     invalidated: bool = true,
     before_press: u32 = 0,
+    scroller: u32 = 0,
     pressed: bool = false,
     failed: bool = false,
 
@@ -65,7 +67,9 @@ const Host = struct {
             h.invalidated = false;
         }
         if (more or ui.wantsFrames()) return 0;
-        if (ui.caretBlinkDelay()) |delay| return @intCast(delay);
+        const wake = if (@hasDecl(App, "delay")) h.application.delay() else null;
+        if (ui.caretBlinkDelay()) |delay| return @intCast(if (wake) |ms| @min(delay, ms) else delay);
+        if (wake) |ms| return @intCast(@min(ms, std.math.maxInt(i32)));
         return -1;
     }
 };
@@ -90,6 +94,7 @@ export fn ebgpu_create(layer: *anyopaque, directory: [*:0]const u8) ?*Host {
 }
 
 export fn ebgpu_destroy(h: *Host) void {
+    h.accessibility.deinit(alloc);
     h.application.deinit();
     h.presenter.deinit();
     h.device.destroy();
@@ -121,8 +126,57 @@ export fn ebgpu_backend(h: *Host) i32 {
         else => 0,
     };
 }
+export fn ebgpu_keyboard_inset(h: *Host, points: f64) void {
+    if (h.failed or !std.math.isFinite(points)) return;
+    if (@hasDecl(App, "keyboardInset")) h.application.keyboardInset(@max(0, points)) catch |err| {
+        report(err);
+        h.failed = true;
+    };
+}
+
+export fn ebgpu_accessibility_read(h: *Host, packet: *?[*]const u8) usize {
+    packet.* = null;
+    if (h.failed or h.ui.width <= 0 or h.ui.height <= 0) return 0;
+    h.accessibility.clip_hidden = true;
+    if (!(h.accessibility.update(alloc, h.ui) catch {
+        // Clear stale controls on allocation failure. Retry on the next frame.
+        packet.* = &[_]u8{ 0, 0, 0, 0 };
+        return 4;
+    })) return 0;
+    packet.* = h.accessibility.bytes.items.ptr;
+    return h.accessibility.bytes.items.len;
+}
+export fn ebgpu_accessibility_discard(h: *Host) void {
+    h.accessibility.deinit(alloc);
+}
+export fn ebgpu_accessibility_action(h: *Host, id: u32, action: u8) bool {
+    if (h.failed or !h.ui.doc.isAlive(id) or action > @backingInt(eb.a11y.Action.decrement)) return false;
+    if (!h.ui.ix.modal.allows(h.ui.doc, id)) return false;
+    eb.a11y.perform(h.ui, id, @fromBackingInt(action), "");
+    return true;
+}
+export fn ebgpu_reduce_motion(h: *Host, reduced: bool) bool {
+    return !h.failed and h.ui.setReducedMotion(reduced);
+}
+
+export fn ebgpu_scroll(h: *Host, px: f64, py: f64, dx: f64, dy: f64) bool {
+    if (h.failed) return false;
+    h.scroller = 0;
+    if (@hasDecl(App, "pointer") and h.application.pointer(4, px, py, dx, dy)) return false;
+    h.scroller = h.ui.ix.wheelTarget(@floatCast(px), @floatCast(py), @floatCast(dx), @floatCast(dy), .{});
+    return h.scroller != 0;
+}
+
+export fn ebgpu_continue_scroll(h: *Host, px: f64, py: f64, dx: f64, dy: f64) bool {
+    if (h.failed or h.scroller == 0) return false;
+    if (h.ui.ix.continueScroll(h.scroller, @floatCast(px), @floatCast(py), @floatCast(dx), @floatCast(dy))) return true;
+    h.scroller = 0;
+    return false;
+}
+
 export fn ebgpu_pointer(h: *Host, kind: i32, px: f64, py: f64, dx: f64, dy: f64) void {
     if (h.failed) return;
+    if (@hasDecl(App, "pointer") and h.application.pointer(kind, px, py, dx, dy)) return;
     const ix = &h.ui.ix;
     const x: f32 = @floatCast(px);
     const y: f32 = @floatCast(py);
@@ -160,18 +214,69 @@ export fn ebgpu_dragging(h: *Host) bool {
 export fn ebgpu_keyboard(h: *Host) i32 {
     const doc = h.ui.doc;
     const id = doc.focused;
-    if (id == 0 or !doc.isAlive(id)) return 0;
+    if (id == 0 or !doc.isAlive(id) or doc.getAttribute(id, "disabled") != null) return 0;
     if (doc.getAttribute(id, "data-gpu-terminal") != null) return 4;
     if (!eb.layout.isTextInput(doc, id) or doc.getAttribute(id, "readonly") != null) return 0;
     if (eb.layout.isPassword(doc, id)) return 2;
-    if (std.mem.eql(u8, doc.getAttribute(id, "type") orelse "", "email")) return 3;
+    if (std.ascii.eqlIgnoreCase(doc.getAttribute(id, "type") orelse "", "email")) return 3;
     return 1;
+}
+// Matches EBGPUKeyboardTraits. Copy only recognized hint attributes and
+// do not retain document pointers while UIKit is handling a focus change.
+const KeyboardTraits = extern struct {
+    inputmode: [16]u8,
+    enterkeyhint: [16]u8,
+    autocomplete: [32]u8,
+    autocapitalize: [16]u8,
+    autocorrect: [8]u8,
+    spellcheck: [8]u8,
+};
+fn hint(dest: []u8, value: []const u8) void {
+    if (value.len >= dest.len or std.mem.indexOfScalar(u8, value, 0) != null) return;
+    _ = std.ascii.lowerString(dest, value);
+}
+fn keyboardLayout(kind: []const u8, input: []const u8) []const u8 {
+    for ([_][]const u8{ "numeric", "decimal", "email", "url", "tel", "search", "text", "none" }) |name| {
+        if (std.ascii.eqlIgnoreCase(input, name)) return name;
+    }
+    if (std.ascii.eqlIgnoreCase(kind, "number")) return "decimal";
+    for ([_][]const u8{ "email", "url", "tel", "search" }) |name| {
+        if (std.ascii.eqlIgnoreCase(kind, name)) return name;
+    }
+    return "text";
+}
+export fn ebgpu_keyboard_traits(h: *Host, out: *KeyboardTraits) i32 {
+    out.* = std.mem.zeroes(KeyboardTraits);
+    const mode = ebgpu_keyboard(h);
+    if (mode == 0 or mode == 4) return mode;
+    const doc = h.ui.doc;
+    const id = doc.focused;
+    const kind = doc.getAttribute(id, "type") orelse "";
+    const input = doc.getAttribute(id, "inputmode") orelse "";
+    hint(&out.inputmode, keyboardLayout(kind, input));
+    if (doc.getAttribute(id, "enterkeyhint")) |key| {
+        hint(&out.enterkeyhint, key);
+    } else if (std.ascii.eqlIgnoreCase(kind, "search")) hint(&out.enterkeyhint, "search");
+    if (doc.getAttribute(id, "data-code-editor") != null) return mode;
+    if (doc.getAttribute(id, "autocomplete")) |value| {
+        // HTML autocomplete may include section and shipping/billing prefixes.
+        var tokens = std.mem.tokenizeAny(u8, value, " \t\n\r\x0c");
+        var last: []const u8 = "";
+        while (tokens.next()) |token| last = token;
+        hint(&out.autocomplete, last);
+    }
+    if (mode == 2 or doc.getAttribute(id, "data-private") != null) return mode;
+    if (doc.getAttribute(id, "autocapitalize")) |value| hint(&out.autocapitalize, value);
+    if (doc.getAttribute(id, "autocorrect")) |value| hint(&out.autocorrect, value);
+    if (doc.getAttribute(id, "spellcheck")) |value| hint(&out.spellcheck, if (value.len == 0) "true" else value);
+    return mode;
 }
 export fn ebgpu_key(h: *Host, named: [*:0]const u8, value: [*:0]const u8, flags: u32) void {
     if (h.failed) return;
     const ix = &h.ui.ix;
     const mods: eb.events.Modifiers = .{ .shift = flags & 1 != 0, .ctrl = flags & 2 != 0, .alt = flags & 4 != 0, .meta = flags & 8 != 0, .mac_shortcuts = true };
     const key = std.mem.span(named);
+    if (@hasDecl(App, "key") and h.application.key(key, std.mem.span(value), flags)) return;
     if (key.len > 0) {
         ix.keyDown(key, mods);
         ix.keyUp(key, mods);

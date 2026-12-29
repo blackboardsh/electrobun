@@ -73,10 +73,11 @@ const seats = 2</textarea>
     <virtual-list id="eventsList" rows={events} row-height="30" aria-label="Sample build events" onchange={inspectEvent}></virtual-list>
     <div class="setting choices"><strong>{detail}</strong><span class="eb-badge">2,000 simulated events</span></div>
   </section>
-  <div class="eb-overlay" class:hide={dialogHidden}>
-    <div class="eb-dialog form" role="dialog" aria-label="Review pass">
+  <div class="eb-overlay" class:hide={dialogHidden} role="dialog" aria-modal="true"
+       aria-label="Review pass" tabindex="-1" data-eb-modal="dismiss" oncancel={closePreview}>
+    <div class="eb-dialog form">
       <h2>{session}</h2><strong>{name}</strong><span>{admission} · {notice}</span>
-      <button id="close" class="eb-btn" onclick={closePreview}>Back to controls</button>
+      <button id="close" autofocus class="eb-btn" onclick={closePreview}>Back to controls</button>
     </div>
   </div>
 </main>

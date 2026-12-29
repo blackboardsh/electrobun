@@ -31,6 +31,7 @@ test {
     _ = @import("capture_test.zig");
     _ = @import("textarea_resize_test.zig");
     _ = @import("outside_test.zig");
+    _ = @import("modal_test.zig");
     _ = @import("patch.zig"); // Retained listener lifetime across a drag.
 }
 
@@ -73,6 +74,7 @@ pub const EventType = enum(u6) {
     pointerdownoutside,
     focusoutside,
     pointercancel,
+    cancel,
 
     pub fn isOutside(t: EventType) bool {
         return t == .pointerdownoutside or t == .focusoutside;
@@ -80,7 +82,7 @@ pub const EventType = enum(u6) {
 
     pub fn bubbles(t: EventType) bool {
         return switch (t) {
-            .pointerenter, .pointerleave, .focus, .blur, .scroll, .toggle, .resize, .pointerdownoutside, .focusoutside => false,
+            .cancel, .pointerenter, .pointerleave, .focus, .blur, .scroll, .toggle, .resize, .pointerdownoutside, .focusoutside => false,
             else => true,
         };
     }
@@ -483,6 +485,7 @@ pub const Interaction = struct {
     L: *layout.Layout,
     dl: *paint.DisplayList,
     host: Host = .{},
+    modal: @import("modal.zig").Dialogs = .{},
     /// Called only when a keyboard movement needs new editor row geometry
     /// before the next frame. Painting stays with the normal update.
     prepare_editor_layout: ?*const fn (*Interaction) bool = null,
@@ -553,6 +556,7 @@ pub const Interaction = struct {
     }
 
     pub fn deinit(ix: *Interaction) void {
+        ix.modal.deinit(ix.gpa);
         ix.listeners.deinit(ix.gpa);
         ix.outside_listeners.deinit(ix.gpa);
         var it = ix.edits.valueIterator();
@@ -703,7 +707,7 @@ pub const Interaction = struct {
             if (n.kind == .document) break;
             path_buf[n_path] = cur;
             n_path += 1;
-            if (!ev.type.bubbles()) break;
+            if (!ev.type.bubbles() or cur == ix.modal.top()) break;
             cur = n.parent;
         }
         for (path_buf[0..n_path]) |id| {
@@ -770,7 +774,7 @@ pub const Interaction = struct {
         const key = ix.doc.interner.lookup("data-pointer-capture") orelse return null;
         var cur = target;
         while (ix.doc.get(cur)) |n| : (cur = n.parent) {
-            if (n.hasAttr(ix.doc.atoms.disabled)) return null;
+            if (cur == ix.modal.top() or n.hasAttr(ix.doc.atoms.disabled)) return null;
             if (n.getAttr(key)) |v| {
                 const buttons = std.mem.eql(u8, v, "buttons");
                 if (!buttons and !std.mem.eql(u8, v, "primary")) return null;
@@ -786,7 +790,7 @@ pub const Interaction = struct {
         if (ix.hasPointerCapture()) return ix.capture_buttons;
         if (ix.popup != null_id or ix.hasScrollbarDrag() or ix.buttons != 0) return false;
         if (ix.doc.interner.lookup("data-pointer-capture") == null) return false;
-        const region = ix.dl.regionAt(x, y, ix.doc);
+        const region = ix.liveRegionAt(x, y);
         if (region) |r| if (r.bar != .none or r.resize) return false;
         const target = if (region) |r| r.node else ix.bodyOrRoot();
         const capture = ix.captureHandle(target) orelse return false;
@@ -888,7 +892,7 @@ pub const Interaction = struct {
         const w = &doc.atoms;
         var cur = from;
         while (doc.get(cur)) |n| : (cur = n.parent) {
-            if (n.hasAttr(w.disabled)) return null_id;
+            if (cur == ix.modal.top() or n.hasAttr(w.disabled)) return null_id;
             if (n.getAttr(attr)) |v| {
                 if (std.ascii.eqlIgnoreCase(v, "true")) return cur;
                 // A decorative image may opt out of dragging itself while
@@ -903,6 +907,7 @@ pub const Interaction = struct {
 
     /// A retained endpoint can be detached or made inert between events.
     fn liveEndpoint(ix: *Interaction, id: NodeId) bool {
+        if (!ix.modal.allows(ix.doc, id)) return false;
         const inert = ix.doc.interner.lookup("inert");
         var cur = id;
         while (ix.doc.get(cur)) |n| : (cur = n.parent) {
@@ -1036,10 +1041,14 @@ pub const Interaction = struct {
         _ = ix.dragEvent(drag, .dragend, drag.source, null_id, effect);
     }
 
+    fn liveRegionAt(ix: *Interaction, x: f32, y: f32) ?*const paint.HitRegion {
+        const region = ix.dl.regionAt(x, y, ix.doc) orelse return null;
+        return if (ix.modal.allows(ix.doc, region.node)) region else null;
+    }
+
     pub fn hitTest(ix: *Interaction, x: f32, y: f32) NodeId {
         const hit = ix.dl.hitTestLive(x, y, ix.doc);
-        if (hit != null_id) return hit;
-        return ix.bodyOrRoot();
+        return ix.modal.scope(ix.doc, if (hit != null_id) hit else ix.bodyOrRoot());
     }
 
     pub fn hasScrollbarDrag(ix: *const Interaction) bool {
@@ -1252,6 +1261,7 @@ pub const Interaction = struct {
     }
 
     fn bodyOrRoot(ix: *Interaction) NodeId {
+        if (ix.modal.top() != null_id and ix.doc.isAlive(ix.modal.top())) return ix.modal.top();
         const root = ix.doc.documentElement();
         if (root == null_id) return null_id;
         var c = ix.doc.node(root).first_child;
@@ -1307,7 +1317,7 @@ pub const Interaction = struct {
             if (ix.hasPointerCapture()) ix.resolveCursor(ix.pointer_capture, .box);
             return;
         }
-        const region = ix.dl.regionAt(x, y, ix.doc);
+        const region = ix.liveRegionAt(x, y);
         const target = if (region) |h| h.node else ix.bodyOrRoot();
         const over = cursorHit(region);
         ix.updateHover(target);
@@ -1405,7 +1415,7 @@ pub const Interaction = struct {
     pub fn refreshCursor(ix: *Interaction) void {
         if (ix.hasPointerCapture()) return ix.resolveCursor(ix.pointer_capture, .box);
         if (ix.pointer_x < 0 or ix.pointer_y < 0) return;
-        const hit = ix.dl.regionAt(ix.pointer_x, ix.pointer_y, ix.doc);
+        const hit = ix.liveRegionAt(ix.pointer_x, ix.pointer_y);
         ix.resolveCursor(if (hit) |h| h.node else ix.bodyOrRoot(), cursorHit(hit));
     }
 
@@ -1519,7 +1529,7 @@ pub const Interaction = struct {
             }
         }
         if (button == 0) {
-            if (ix.dl.regionAt(x, y, ix.doc)) |region| {
+            if (ix.liveRegionAt(x, y)) |region| {
                 if (region.resize) {
                     const box = layout.boxOfNode(ix.doc.node(target)) orelse return ix.cancelPress(0);
                     const local = region.inv.apply(.{ .x = x, .y = y });
@@ -1577,7 +1587,7 @@ pub const Interaction = struct {
                 return;
             }
         }
-        if (!proceed) return;
+        if (!proceed or (target != null_id and target == ix.modal.top())) return;
         if (button == 0) {
             const source = ix.dragSource(target);
             // A draggable element in a title bar owns its primary press.
@@ -1737,6 +1747,13 @@ pub const Interaction = struct {
         // click goes to the nearest common ancestor of down and up targets
         const click_target = if (down == target) target else ix.commonAncestor(down, target);
         if (click_target == null_id) return;
+        // A drag out of the card or a release after touch cancellation is
+        // never a backdrop tap. A dismissed overlay consumes the whole tap.
+        if (click_target == ix.modal.top()) {
+            if (down == target and !std.mem.eql(u8, ix.doc.getAttribute(target, "data-eb-modal") orelse "", "manual"))
+                _ = ix.fire(.cancel, target);
+            return;
+        }
         if (press) |p| {
             if (target == down and p.valid(x, y, mods) and ix.markdownEnabled(target)) {
                 if (ix.markdownSpanAt(target, x, y)) |span| {
@@ -1787,6 +1804,7 @@ pub const Interaction = struct {
     }
 
     fn dispatchClick(ix: *Interaction, target: NodeId, x: f32, y: f32, mods: Modifiers, count: u32, task: ?TaskPress) void {
+        if (!ix.modal.allows(ix.doc, target)) return;
         var ev = Event{ .type = .click, .target = target, .x = x, .y = y, .mods = mods, .detail = count };
         if (count == 2) {
             var dbl = Event{ .type = .dblclick, .target = target, .x = x, .y = y, .mods = mods, .detail = 2 };
@@ -1998,9 +2016,20 @@ pub const Interaction = struct {
     }
 
     pub fn wheel(ix: *Interaction, x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers) void {
+        _ = ix.wheelMoved(x, y, dx, dy, mods);
+    }
+
+    /// Dispatch one wheel event. Momentum should only start or continue
+    /// when the default scroller moved. A custom wheel listener owns its
+    /// gesture and can cancel the default scroll with preventDefault.
+    pub fn wheelMoved(ix: *Interaction, x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers) bool {
+        return ix.wheelTarget(x, y, dx, dy, mods) != null_id;
+    }
+
+    pub fn wheelTarget(ix: *Interaction, x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers) NodeId {
         const target = ix.hitTest(x, y);
         var ev = Event{ .type = .wheel, .target = target, .x = x, .y = y, .delta_x = dx, .delta_y = dy, .mods = mods };
-        if (!ix.dispatch(&ev)) return;
+        if (!ix.dispatch(&ev)) return null_id;
         // shift+wheel scrolls horizontally
         var sx = dx;
         var sy = dy;
@@ -2008,7 +2037,19 @@ pub const Interaction = struct {
             sx = sy;
             sy = 0;
         }
-        _ = ix.scrollBy(target, sx, sy);
+        return ix.scrollByTarget(target, sx, sy);
+    }
+
+    /// Continue a native fling on the original scroller only. Never send
+    /// synthetic wheel events to a view that moved under the user's finger.
+    pub fn continueScroll(ix: *Interaction, id: NodeId, x: f32, y: f32, dx: f32, dy: f32) bool {
+        const n = ix.doc.get(id) orelse return false;
+        if (!ix.modal.allows(ix.doc, id) or !ix.doc.isInclusiveAncestor(id, ix.hitTest(x, y))) return false;
+        const st = style_mod.of(ix.doc, id);
+        const root = id == ix.doc.documentElement();
+        const sx = st.overflow_x == .scroll or st.overflow_x == .auto or (root and st.overflow_x == .visible);
+        const sy = st.overflow_y == .scroll or st.overflow_y == .auto or (root and st.overflow_y == .visible);
+        return ix.scrollTo(id, n.scroll_x + if (sx) dx else 0, n.scroll_y + if (sy) dy else 0);
     }
 
     /// Scroll only this container. Also clears offsets left behind when
@@ -2036,11 +2077,17 @@ pub const Interaction = struct {
 
     /// Scroll the nearest scrollable ancestor(s) of `from`. Returns true if anything moved.
     pub fn scrollBy(ix: *Interaction, from: NodeId, dx0: f32, dy0: f32) bool {
+        return ix.scrollByTarget(from, dx0, dy0) != null_id;
+    }
+
+    fn scrollByTarget(ix: *Interaction, from: NodeId, dx0: f32, dy0: f32) NodeId {
+        if (!ix.modal.allows(ix.doc, from)) return null_id;
         var dx = dx0;
         var dy = dy0;
         var cur = from;
-        var moved = false;
-        while (cur != null_id and (dx != 0 or dy != 0)) : (cur = ix.doc.node(cur).parent) {
+        var moved: NodeId = null_id;
+        const boundary = if (ix.doc.get(ix.modal.top())) |n| n.parent else null_id;
+        while (cur != null_id and cur != boundary and (dx != 0 or dy != 0)) : (cur = ix.doc.node(cur).parent) {
             const n = ix.doc.node(cur);
             if (n.kind != .element) continue;
             const st = style_mod.of(ix.doc, cur);
@@ -2072,14 +2119,14 @@ pub const Interaction = struct {
                 }
             }
             if (did) {
-                moved = true;
+                moved = cur;
                 ix.doc.needs_paint = true;
                 _ = ix.fire(.scroll, cur);
                 // scroll chaining stops at the first container that consumed it
                 break;
             }
         }
-        if (moved) ix.requestFrame();
+        if (moved != null_id) ix.requestFrame();
         return moved;
     }
 
@@ -2089,6 +2136,7 @@ pub const Interaction = struct {
 
     pub fn isFocusable(ix: *Interaction, id: NodeId) bool {
         const doc = ix.doc;
+        if (!ix.modal.allows(doc, id)) return false;
         const n = doc.node(id);
         if (n.kind != .element) return false;
         const w = &doc.atoms;
@@ -2126,6 +2174,7 @@ pub const Interaction = struct {
 
     pub fn focus(ix: *Interaction, id: NodeId, keyboard: bool) void {
         const doc = ix.doc;
+        if (id != null_id and !ix.modal.allows(doc, id)) return;
         if (doc.focused == id) {
             if (keyboard and id != null_id and !doc.node(id).state.focus_visible) {
                 var state = doc.node(id).state;
@@ -2228,9 +2277,10 @@ pub const Interaction = struct {
         defer list.deinit(ix.gpa);
         var groups: std.AutoHashMapUnmanaged(RadioGroup, usize) = .empty;
         defer groups.deinit(ix.gpa);
-        var cur = doc.root;
+        const scope = ix.modal.scope(doc, doc.root);
+        var cur = scope;
         var order: usize = 0;
-        while (cur != null_id) : (cur = doc.nextInTree(cur, doc.root)) {
+        while (cur != null_id) : (cur = doc.nextInTree(cur, scope)) {
             order += 1;
             if (doc.node(cur).kind != .element) continue;
             if (!ix.isFocusable(cur)) continue;
@@ -2274,7 +2324,7 @@ pub const Interaction = struct {
         if (doc.focused == list.items[next].id) ix.scrollIntoView(doc.focused);
     }
 
-    fn isRendered(ix: *Interaction, id: NodeId) bool {
+    pub fn isRendered(ix: *Interaction, id: NodeId) bool {
         var cur = id;
         while (cur != null_id and ix.doc.node(cur).kind == .element) : (cur = ix.doc.node(cur).parent) {
             if (style_mod.of(ix.doc, cur).display == .none) return false;
@@ -2295,6 +2345,7 @@ pub const Interaction = struct {
             const cb = layout.boxOfNode(doc.node(cur)) orelse break;
             x += cb.x;
             y += cb.y;
+            if (cur == ix.modal.top()) break;
             const parent = doc.node(cur).parent;
             if (parent == null_id or doc.node(parent).kind != .element) break;
             const pst = style_mod.of(doc, parent);
@@ -2374,6 +2425,10 @@ pub const Interaction = struct {
         };
         var ev = Event{ .type = .keydown, .target = target, .key = key, .mods = mods };
         if (!ix.dispatch(&ev)) return;
+        if (ix.modal.top() != null_id and std.mem.eql(u8, key, "Escape")) {
+            _ = ix.fire(.cancel, ix.modal.top());
+            return;
+        }
         if (browser_clipboard and mods.primary() and !mods.alt and
             (eqKey(key, "x") or eqKey(key, "c") or eqKey(key, "v"))) return;
         if (doc.focused != null_id and std.mem.eql(u8, key, "Tab") and !mods.ctrl and !mods.meta and !mods.alt and
@@ -2688,6 +2743,7 @@ pub const Interaction = struct {
     }
 
     pub fn openPopup(ix: *Interaction, sel: NodeId) void {
+        if (!ix.modal.allows(ix.doc, sel)) return;
         if (ix.popup != null_id) ix.closePopup();
         const doc = ix.doc;
         var list: std.ArrayList(NodeId) = .empty;
@@ -5889,7 +5945,10 @@ test "editor minimap click and drag preserve selection, horizontal scroll and ke
     try t.expectEqual(@as(f32, 24), n.scroll_x);
     try t.expectApproxEqAbs(g.scrollForY(y, g.thumb.h / 2), n.scroll_y, 0.01);
     const clicked = n.scroll_y;
-    ix.wheel(x, y, 0, -20, .{});
+    const scroller = ix.wheelTarget(x, y, 0, -10, .{});
+    try t.expectEqual(id, scroller);
+    try t.expect(ix.continueScroll(scroller, x, y, 0, -10));
+    try t.expect(!ix.continueScroll(scroller, -40, -40, 0, -10));
     try t.expectApproxEqAbs(clicked - 20, n.scroll_y, 0.01);
     const moved = minimap.geometry(ui.doc, id, ix.contentOrigin(id).?).?;
     const grab_y = moved.thumb.y + moved.thumb.h / 4;

@@ -16,7 +16,8 @@ struct Key { std::string key, text; uint32_t mods; };
 static std::vector<Input> inputs;
 static std::vector<Key> keys;
 static EBGPUHost host;
-static bool destroyed, drag;
+static bool destroyed, drag, scrollable;
+static int continuations;
 static int mode, calls, backend, delay = -1;
 static CGSize viewport;
 static CGFloat scale;
@@ -30,19 +31,59 @@ void ebgpu_destroy(EBGPUHost *h) { assert(h == &host && !destroyed); destroyed =
 void ebgpu_resize(EBGPUHost *, double x, double y, double s) { viewport = {x, y}; scale = s; }
 int32_t ebgpu_frame(EBGPUHost *) { calls++; return delay; }
 int32_t ebgpu_backend(EBGPUHost *) { return backend; }
+static std::vector<uint8_t> semantics;
+static unsigned reads, preferenceChanges;
+static uint32_t lastNode;
+static uint8_t lastAction;
+size_t ebgpu_accessibility_read(EBGPUHost *, const uint8_t **p) {
+    ++reads;
+    *p = semantics.data();
+    return semantics.size();
+}
+void ebgpu_accessibility_discard(EBGPUHost *) {}
+bool ebgpu_accessibility_action(EBGPUHost *, uint32_t node, uint8_t action) {
+    lastNode = node;
+    lastAction = action;
+    return true;
+}
+bool ebgpu_reduce_motion(EBGPUHost *, bool) { ++preferenceChanges; return true; }
 void ebgpu_pointer(EBGPUHost *, int32_t kind, double x, double y, double dx, double dy) {
     inputs.push_back({kind, x, y, dx, dy});
 }
+bool ebgpu_scroll(EBGPUHost *h, double x, double y, double dx, double dy) {
+    ebgpu_pointer(h, EBGPU_SCROLL, x, y, dx, dy);
+    return scrollable;
+}
+bool ebgpu_continue_scroll(EBGPUHost *h, double x, double y, double dx, double dy) {
+    ++continuations;
+    if (!scrollable) return false;
+    ebgpu_pointer(h, EBGPU_SCROLL, x, y, dx, dy);
+    return true;
+}
+void ebgpu_keyboard_inset(EBGPUHost *, double) {}
 bool ebgpu_dragging(EBGPUHost *) { return drag; }
 void ebgpu_key(EBGPUHost *, const char *k, const char *t, uint32_t mods) { keys.push_back({k, t, mods}); }
 int32_t ebgpu_keyboard(EBGPUHost *) { return mode; }
+static EBGPUKeyboardTraits hints = {};
+int32_t ebgpu_keyboard_traits(EBGPUHost *, EBGPUKeyboardTraits *out) { *out = hints; return mode; }
 
 @interface TestTouch : NSObject
 @property(nonatomic) CGPoint point;
 @property(nonatomic) UITouchType type;
+@property(nonatomic) NSTimeInterval timestamp;
 @end
 @implementation TestTouch
 - (CGPoint)locationInView:(UIView *)view { return _point; }
+@end
+
+// Give each frame a deterministic target time while exercising the real
+// display link's pause/wake path, without sleeping between samples.
+@interface TestFrame : NSObject
+@property(nonatomic, strong) CADisplayLink *link;
+@property(nonatomic) CFTimeInterval targetTimestamp;
+@end
+@implementation TestFrame
+- (void)setPaused:(BOOL)paused { _link.paused = paused; }
 @end
 
 @interface TestPress : NSObject
@@ -142,6 +183,172 @@ static void testTouches(EBGPUViewController *controller, EBGPUSurface *view, CAD
     assert(!timer.valid && ![controller valueForKey:@"link"]);
 }
 
+static void testMomentum(EBGPUViewController *controller, EBGPUSurface *view) {
+    auto launch = [] {
+        EBScrollMotion motion;
+        motion.sample({1, 40}, 0.02, true);
+        motion.release(0.03, 1, false);
+        return motion;
+    };
+    // A 120 Hz and a 60 Hz display should carry the same flick equally far.
+    auto distance = [&](double fps) {
+        EBScrollMotion motion = launch();
+        double total = 0;
+        for (int i = 1; motion.active() && i < 4 * fps; i++) {
+            CGPoint delta = motion.advance(1 + i / fps, false);
+            assert(delta.x == 0 && delta.y > 0);
+            total += delta.y;
+        }
+        assert(!motion.active() && motion.advance(6, false).y == 0);
+        return total;
+    };
+    assert(distance(60) > 0 && fabs(distance(60) - distance(120)) < 0.001);
+    EBScrollMotion motion = launch();
+    assert(motion.advance(1.02, true).y == 0 && !motion.active());
+    motion = launch();
+    assert(motion.advance(2, false).y == 0 && !motion.active());
+    motion.sample({0, 30}, 0.02, true);
+    motion.release(0.03, 1, true);
+    assert(!motion.active());
+    motion.sample({0, 30}, 0.02, true);
+    motion.release(0.3, 1, false);
+    assert(!motion.active()); // finger rested before lift
+
+    TestTouch *touch = [TestTouch new];
+    NSSet *touches = [NSSet setWithObject:touch];
+    TestFrame *frame = [TestFrame new];
+    [controller resume:nil];
+    frame.link = [controller valueForKey:@"link"];
+    delay = -1;
+    auto flick = [&] {
+        inputs.clear();
+        continuations = 0;
+        touch.point = {40, 160};
+        touch.timestamp = 10;
+        [view touchesBegan:touches withEvent:nil];
+        touch.point = {40, 120};
+        touch.timestamp += 0.02;
+        [view touchesEnded:touches withEvent:nil];
+        frame.targetTimestamp = CACurrentMediaTime();
+    };
+    auto tick = [&] {
+        frame.targetTimestamp += 1.0 / 60;
+        [view drawFrame:(CADisplayLink *)frame];
+    };
+    // Captured control drags and terminal/custom wheel handlers cannot coast.
+    drag = true;
+    flick();
+    tick();
+    assert(inputs.size() == 3 && inputs.back().kind == EBGPU_UP && frame.link.paused);
+    drag = false;
+    scrollable = false;
+    flick();
+    tick();
+    assert(inputs.size() == 3 && inputs.back().kind == EBGPU_SCROLL && frame.link.paused && !continuations);
+
+    scrollable = true;
+    flick();
+    tick();
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        assert(!frame.link.paused && inputs.size() == 4 && inputs.back().dy > 0 && inputs.back().y == 160);
+        // The original scroller reached its boundary or moved out from under
+        // the gesture. Do not dispatch a fresh wheel at another control.
+        scrollable = false;
+        tick();
+        assert(continuations == 2 && frame.link.paused && inputs.size() == 4 && ![controller valueForKey:@"timer"]);
+
+        scrollable = true;
+        flick();
+        [view touchesBegan:touches withEvent:nil];
+        [view touchesEnded:touches withEvent:nil];
+        tick();
+        assert(frame.link.paused && inputs.size() == 3); // stopping tap never clicks
+        flick();
+        [view insertText:@"x"];
+        keys.clear();
+        tick();
+        assert(frame.link.paused && inputs.size() == 3);
+        flick();
+        view.frame = CGRectMake(0, 0, 780, 180);
+        [view layoutIfNeeded];
+        tick();
+        assert(frame.link.paused && inputs.size() == 3);
+        view.frame = CGRectMake(0, 0, 780, 360);
+        [view layoutIfNeeded];
+        flick();
+        for (int i = 0; !frame.link.paused && i < 240; i++) tick();
+        assert(inputs.size() > 3 && frame.link.paused && ![controller valueForKey:@"timer"]);
+        flick();
+    } else {
+        assert(frame.link.paused && inputs.size() == 3);
+    }
+    [controller suspend:nil];
+    [controller resume:nil];
+    frame.link = [controller valueForKey:@"link"];
+    tick();
+    assert(frame.link.paused && inputs.size() == 3);
+    [controller suspend:nil];
+    scrollable = false;
+}
+
+static void testAccessibility(EBGPUSurface *view, CADisplayLink *link) {
+    using namespace EBGPUAX;
+    assert(preferenceChanges && !reads); // drawing alone does not allocate a mirror
+    unsigned previous = preferenceChanges;
+    [NSNotificationCenter.defaultCenter postNotificationName:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+    assert(preferenceChanges == previous+1 && !link.paused);
+    mode = 0;
+    auto add = [&](auto value) {
+        auto bytes = reinterpret_cast<const uint8_t *>(&value);
+        semantics.insert(semantics.end(),bytes,bytes+sizeof value);
+    };
+    auto row = [&](uint32_t id, Role role, uint16_t state, float y, const char *name, const char *value="") {
+        add(Record{id,UINT32_MAX,role,0,state,10,y,180,40,0,100,40});
+        for (const char *s : {name,value,""}) {
+            add((uint32_t)strlen(s));
+            semantics.insert(semantics.end(),s,s+strlen(s));
+        }
+    };
+    add(uint32_t{6});
+    row(1,Heading,0,-10,"Computers");
+    row(2,TextField,Protected,30,"Password","must not reach UIKit");
+    row(3,Button,Disabled,70,"Disabled");
+    row(4,Slider,0,110,"Level");
+    row(5,Switch,Checked,150,"Play");
+    row(6,Button,0,900,"Outside");
+    NSArray *elements = view.accessibilityElements;
+    assert(reads==1 && elements.count==5 && !view.isAccessibilityElement);
+    EBGPUAXElement *title = elements[0], *secret = elements[1], *disabled = elements[2];
+    EBGPUAXElement *slider = elements[3], *toggle = elements[4];
+    assert([title.accessibilityLabel isEqual:@"Computers"]);
+    assert(title.accessibilityTraits & UIAccessibilityTraitHeader);
+    assert(CGRectEqualToRect(title.accessibilityFrameInContainerSpace,CGRectMake(10,0,180,30)));
+    assert(!secret.accessibilityValue && [secret accessibilityActivate]);
+    assert(lastNode==2 && lastAction==EBGPU_AX_FOCUS);
+    assert(![disabled accessibilityActivate] && lastNode==2);
+    [slider accessibilityIncrement];
+    assert(lastNode==4 && lastAction==EBGPU_AX_INCREMENT);
+    [slider accessibilityDecrement];
+    assert(lastAction==EBGPU_AX_DECREMENT);
+    assert([toggle.accessibilityValue isEqual:@"On"] && [toggle accessibilityActivate]);
+    assert(lastNode==5 && lastAction==EBGPU_AX_PRESS);
+    scrollable = true;
+    assert([toggle accessibilityScroll:UIAccessibilityScrollDirectionDown]);
+    assert(inputs.back().kind==EBGPU_SCROLL && inputs.back().dy>0);
+    scrollable = false;
+    assert(![toggle accessibilityScroll:UIAccessibilityScrollDirectionUp]);
+    semantics.clear();
+    add(uint32_t{1});
+    row(1,Heading,0,0,"Welcome");
+    [view drawFrame:link];
+    assert(view.accessibilityElements.count==1 && view.accessibilityElements[0]==title);
+    assert([title.accessibilityLabel isEqual:@"Welcome"]);
+    assert(![toggle accessibilityActivate] && ![secret accessibilityActivate]);
+    semantics.pop_back(); // a truncated record clears stale controls safely
+    [view drawFrame:link];
+    assert(view.accessibilityElements.count==0);
+}
+
 int main() {
     @autoreleasepool {
         EBGPUViewController *controller = [EBGPUViewController new];
@@ -149,16 +356,46 @@ int main() {
         assert([view isKindOfClass:EBGPUSurface.class]);
         CADisplayLink *link = testFrames(controller, view);
         testTouches(controller, view, link);
+        testMomentum(controller, view);
         [controller resume:nil];
         link = [controller valueForKey:@"link"];
         delay = -1;
         mode = 2;
+        hints = {.inputmode = "numeric", .enterkeyhint = "done", .autocomplete = "current-password"};
         [view drawFrame:link];
         assert(view.isSecureTextEntry && view.canBecomeFirstResponder);
+        assert(view.keyboardType == UIKeyboardTypeNumberPad && view.returnKeyType == UIReturnKeyDone);
+        assert([view.textContentType isEqualToString:UITextContentTypePassword]);
         mode = 3;
+        hints = {.inputmode = "email", .enterkeyhint = "next", .autocomplete = "username"};
         [controller wake];
         [view drawFrame:link];
         assert(!view.isSecureTextEntry && view.keyboardType == UIKeyboardTypeEmailAddress);
+        assert(view.returnKeyType == UIReturnKeyNext);
+        assert([view.textContentType isEqualToString:UITextContentTypeUsername]);
+        mode = 1;
+        hints = {.inputmode = "decimal", .enterkeyhint = "go", .autocomplete = "one-time-code"};
+        [view drawFrame:link];
+        assert(view.keyboardType == UIKeyboardTypeDecimalPad && view.returnKeyType == UIReturnKeyGo);
+        assert([view.textContentType isEqualToString:UITextContentTypeOneTimeCode]);
+        hints = {"text", "send", "off", "sentences", "on", "true"};
+        [view drawFrame:link];
+        assert(view.keyboardType == UIKeyboardTypeDefault && view.returnKeyType == UIReturnKeySend);
+        assert(view.autocorrectionType == UITextAutocorrectionTypeYes);
+        assert(view.autocapitalizationType == UITextAutocapitalizationTypeSentences);
+        assert(view.spellCheckingType == UITextSpellCheckingTypeYes && !view.textContentType);
+        hints = {.inputmode = "none"};
+        [view drawFrame:link];
+        assert(view.inputView && view.canBecomeFirstResponder);
+        hints = {.inputmode = "url", .autocomplete = "current-password"};
+        [view drawFrame:link];
+        assert(view.keyboardType == UIKeyboardTypeURL && !view.inputView && !view.textContentType);
+        hints = {};
+        mode = 4;
+        [view drawFrame:link];
+        assert(view.keyboardType == UIKeyboardTypeDefault && view.returnKeyType == UIReturnKeyDefault);
+        assert(view.autocorrectionType == UITextAutocorrectionTypeNo && view.spellCheckingType == UITextSpellCheckingTypeNo);
+        assert(view.autocapitalizationType == UITextAutocapitalizationTypeNone);
         [view insertText:@"résumé🙂"];
         [view insertText:@"\r\n"];
         [view insertText:@"\t"];
@@ -176,6 +413,7 @@ int main() {
         assert(keys.size() == 6 && keys[4].key == "c" && keys[4].mods == 2);
         assert(keys[5].key == "ArrowLeft" && keys[5].mods == 9);
 
+        testAccessibility(view, link);
         delay = -2;
         [view drawFrame:link];
         assert(view.hidden && controller.rendererBackend == 0 && ![controller valueForKey:@"link"]);

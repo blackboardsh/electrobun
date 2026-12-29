@@ -87,10 +87,11 @@ pub const Tree = struct {
     nodes: std.ArrayList(Node) = .empty,
 
     stream: ?*Snapshot = null,
+    clip_hidden: bool = false,
     painted: std.AutoHashMapUnmanaged(NodeId, Rect) = .empty,
 
     fn collect(t: *Tree, ui: *ui_mod.Ui) !void {
-        const root = ui.doc.documentElement();
+        const root = ui.ix.modal.scope(ui.doc, ui.doc.documentElement());
         if (root == null_id) return;
         try t.collectBounds(ui);
         try visit(t, ui, root, no_parent);
@@ -114,9 +115,10 @@ pub const Tree = struct {
                 continue;
             }
             const transform = hit.inv.invert() orelse continue;
-            // Keep fully offscreen controls reachable by keyboard navigation.
+            // Keyboard navigation can reach offscreen controls. A touch
+            // container instead needs a zero-sized frame until scrolled in.
             const visible = if (clipped) hit.rect.intersect(hit.clip) else hit.rect;
-            const rect = transform.boundsOf(if (visible.isEmpty()) hit.rect else visible);
+            const rect: Rect = if (t.clip_hidden and visible.isEmpty()) .{} else transform.boundsOf(if (visible.isEmpty()) hit.rect else visible);
             try t.painted.put(t.arena.allocator(), hit.node, rect);
         }
     }
@@ -522,15 +524,15 @@ fn record(n: Node) [40]u8 {
 }
 
 pub fn snapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8)) !bool {
-    return writeSnapshot(gpa, ui, out, null);
+    return writeSnapshot(gpa, ui, out, null, false);
 }
 
-fn writeSnapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8), cache: ?*Cache) !bool {
+fn writeSnapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8), cache: ?*Cache, clip_hidden: bool) !bool {
     errdefer out.clearRetainingCapacity();
     const first = out.items.len < 4;
     if (first) try out.resize(gpa, 4);
     var stream = Snapshot{ .out = out, .gpa = gpa, .changed = first, .cache = cache };
-    var t = Tree{ .arena = std.heap.ArenaAllocator.init(gpa), .stream = &stream };
+    var t = Tree{ .arena = std.heap.ArenaAllocator.init(gpa), .stream = &stream, .clip_hidden = clip_hidden };
     defer t.deinit();
     try t.collect(ui);
     if (!stream.changed and stream.cursor == out.items.len and std.mem.readInt(u32, out.items[0..4], .little) == stream.count) return false;
@@ -543,6 +545,7 @@ fn writeSnapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8), cache:
 /// than DOM pointers or a duplicate copy of labels and editor contents.
 /// A repaint can move or clip controls without changing their semantics.
 pub const Cache = struct {
+    clip_hidden: bool = false,
     bytes: std.ArrayList(u8) = .empty,
     rows: std.ArrayList(struct { id: NodeId, offset: usize }) = .empty,
     fields: std.ArrayList(struct { id: NodeId, offset: usize, len: usize }) = .empty,
@@ -588,7 +591,7 @@ pub const Cache = struct {
     }
 
     fn updateBounds(self: *Cache, a: Allocator, ui: *ui_mod.Ui) !?bool {
-        var tree = Tree{ .arena = std.heap.ArenaAllocator.init(a) };
+        var tree = Tree{ .arena = std.heap.ArenaAllocator.init(a), .clip_hidden = self.clip_hidden };
         defer tree.deinit();
         try tree.collectBounds(ui);
         var changed = false;
@@ -622,7 +625,7 @@ pub const Cache = struct {
         // packet just to throw the index away on the next frame. The first
         // stable frame rebuilds it. Every document has at least a root slot.
         const index = self.bytes.items.len == 0 or self.revision == ui.doc.semantic_revision;
-        const changed = try writeSnapshot(a, ui, &self.bytes, if (index) self else null);
+        const changed = try writeSnapshot(a, ui, &self.bytes, if (index) self else null, self.clip_hidden);
         // Closing a large editor should not pin its peak packet allocation.
         if (self.bytes.capacity > 256 * 1024 and self.bytes.items.len < self.bytes.capacity / 4)
             self.bytes.shrinkAndFree(a, self.bytes.items.len);
@@ -665,6 +668,7 @@ pub const Action = enum(u8) { press = 0, focus = 1, increment = 2, decrement = 3
 /// Perform an assistive-technology action on a node.
 pub fn perform(ui: *ui_mod.Ui, id: NodeId, action: Action, value: []const u8) void {
     const node = ui.doc.get(id) orelse return;
+    if (!ui.ix.modal.allows(ui.doc, id)) return;
     if (node.kind != .element or node.hasAttr(ui.doc.atoms.disabled)) return;
     if (action != .focus and ariaTrue(ui.doc, node, "aria-disabled")) return;
     if ((action == .set_value or action == .increment or action == .decrement) and
@@ -961,6 +965,56 @@ test "accessibility centers track translated, scrolled and clipped menu rows" {
         try std.testing.expectEqualSlices(u8, reference.items, cache.bytes.items);
         try std.testing.expect(!try snapshot(gpa, ui, &packet));
     }
+}
+
+test "touch accessibility clips scrolled controls and never snapshots private inputs" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ui = try ui_mod.Ui.create(a, .{ .fonts = try font.MockBackend.create(a) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>body {margin:0} #list {height:48px;overflow-y:auto}
+        \\input,button {display:block;box-sizing:border-box;width:160px;height:40px;margin:0}</style>
+        \\<div id="list">
+        \\<input type="password" value="private-password" aria-label="Password">
+        \\<input data-private="yes" value="private-token" aria-label="Token">
+        \\<button id="last">Continue</button></div>
+    );
+    ui.resize(360, 720, 3);
+    _ = try ui.update();
+    var touch: Cache = .{ .clip_hidden = true };
+    defer touch.deinit(a);
+    var keyboard: Cache = .{};
+    defer keyboard.deinit(a);
+    const id = ui.doc.elementById("last");
+    const Read = struct {
+        fn height(cache: Cache, node: NodeId) !f32 {
+            for (cache.rows.items) |row| if (row.id == node) {
+                return @bitCast(std.mem.readInt(u32, cache.bytes.items[row.offset + 12 ..][0..4], .little));
+            };
+            return error.NoSuchNode;
+        }
+    };
+    try t.expect(try keyboard.update(a, ui));
+    try t.expectEqual(@as(f32, 40), try Read.height(keyboard, id));
+    for ([_]f32{ 0, 44, 72, 0 }, [_]f32{ 0, 12, 40, 0 }) |offset, visible| {
+        if (touch.bytes.items.len > 0) {
+            try t.expect(ui.ix.scrollTo(ui.doc.elementById("list"), 0, offset));
+            _ = try ui.update();
+        }
+        try t.expect(try touch.update(a, ui));
+        try t.expectEqual(visible, try Read.height(touch, id));
+        try t.expect(std.mem.indexOf(u8, touch.bytes.items, "private-") == null);
+        try t.expect(!try touch.update(a, ui));
+    }
+    // The first semantic change skips indexing. It must still clip rows.
+    try ui.doc.setAttribute(id, "aria-label", "Next step");
+    _ = try ui.update();
+    try t.expect(try touch.update(a, ui));
+    try t.expectEqual(@as(usize, 0), touch.rows.items.len);
+    try t.expect(!try touch.update(a, ui));
+    try t.expectEqual(@as(f32, 0), try Read.height(touch, id));
 }
 
 fn checkCache(cache: *Cache, ui: *ui_mod.Ui, expected_change: bool) !void {

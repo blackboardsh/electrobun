@@ -211,3 +211,74 @@ test('auto-height scrolling, filtered rows and the difference between 0% and 0px
   frame(300, 220)
   assert.equal(content('list')[3], 70)
 })
+
+test('Spark template modal handles Tab, Escape, backdrop taps and restoration in the WebAssembly renderer', () => {
+  const calls = []
+  const {ui, copy} = surface(wasm, font, id => calls.push(id), () => {})
+  assert.ok(ui.handler(...copy('close'), 7))
+  const hidden = ui.number(...copy('hidden'), 1)
+  assert.ok(ui.mount(...copy(`
+    <button id="opener">Open</button>
+    <div class="eb-overlay" class:hide={hidden} data-eb-modal="dismiss" role="dialog"
+         aria-label="Edit" aria-modal="true" tabindex="-1" oncancel={close}>
+      <div class="eb-dialog">
+        <button id="first">Cancel</button>
+        <button id="second" autofocus>Save</button>
+      </div>
+    </div>
+  `), ...copy(components + '\nbody{margin:0}.eb-overlay.hide{display:none}')))
+  ui.setFrameTime(0, true)
+  const frame = () => assert.ok(ui.frame(360, 300, 1))
+  const key = (key, modifiers = 0) => {
+    assert.equal(ui.patchKey(...copy(key), modifiers, 1), 3)
+    ui.patchKey(...copy(key), modifiers, 0)
+  }
+  frame()
+  const [opener, first, second] = ['opener','first','second'].map(name => ui.findViewById(...copy(name)))
+  assert.ok(opener && first && second)
+  ui.focusNode(opener)
+  ui.set(hidden, 0)
+  frame()
+  assert.equal(ui.focusedNode(), second)
+  key('Tab')
+  assert.equal(ui.focusedNode(), first)
+  key('Tab', 1)
+  assert.equal(ui.focusedNode(), second)
+  key('Escape')
+  assert.deepEqual(calls, [7])
+  // Visibility is explicitly controlled by the host. Leave it open until
+  // another tap, just as a form can request confirmation before closing.
+  ui.input(1, 4, 4)
+  ui.input(2, 4, 4)
+  assert.deepEqual(calls, [7, 7])
+  ui.set(hidden, 1)
+  frame()
+  assert.equal(ui.focusedNode(), opener)
+  assert.equal(ui.patchKey(...copy('Tab'), 0, 1), 0)
+})
+
+test('retained Spark modal delivers the cancel binding and restores the opener after unmount', () => {
+  const calls = []
+  const app = fixture('', '', binding => calls.push(binding))
+  const {ui, id, copy, frame} = app
+  patch(app, [[1, 1, 'button'], [3, 1, 0, 0], [6, 1, 'id', 'open']])
+  frame(385, 320)
+  const opener = id('open')
+  ui.focusNode(opener)
+  patch(app, [
+    [1, 2, 'div'], [3, 2, 0, 0], [6, 2, 'data-eb-modal', 'manual'],
+    [6, 2, 'class', 'eb-overlay'], [6, 2, 'tabindex', '-1'], [8, 2, 'cancel', 41],
+    [1, 3, 'div'], [3, 3, 2, 0], [6, 3, 'class', 'eb-dialog'],
+    [1, 4, 'button'], [3, 4, 3, 0], [6, 4, 'id', 'close'],
+  ])
+  frame(385, 320)
+  assert.equal(ui.focusedNode(), id('close'))
+  ui.input(1, 4, 4)
+  ui.input(2, 4, 4)
+  assert.deepEqual(calls, [])
+  assert.equal(ui.editKeyWithModifiers(...copy('Escape'), 0, 0, 0), 1)
+  assert.deepEqual(calls, [41])
+  patch(app, [[4, 2]])
+  frame(385, 320)
+  assert.equal(ui.focusedNode(), opener)
+})

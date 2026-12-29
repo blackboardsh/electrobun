@@ -200,6 +200,12 @@ export class ReadSet {
 
 export type RowRenderer = (owner: State, item: State, index: i32) => View
 
+// Capture the first visible row, including pixels clipped above the viewport.
+// A caller can supply the row's new index when restoring after a reorder.
+export class ListAnchor {
+  constructor(public index: i32, public inset: i32) {}
+}
+
 class SavedRow {
   mount: Request | null = currentMount
   module: string
@@ -218,15 +224,23 @@ export class VirtualList {
   end: i32 = 0
   before: i32 = 0
   after: i32 = 0
+  top: i32 = 0
+  private height: i32 = 1
+  private buffer: i32 = 0
   private estimate: i32 = 0
   private count: i32 = 0
+  private startSent: bool = false
+  private endSent: bool = false
   // A prefix can be taller than the largest public scroll coordinate.
   // Keep it exact through the binary search and all measurement corrections.
-  private deltas: Map<i32,i64> | null = null
+  // Reserve half the unsigned index space on each side. A prepended page
+  // just moves the origin, leaving all measured rows at their old keys.
+  private origin: u32 = 0x80000000
+  private deltas: Map<u32,i64> | null = null
   private offset(index: i32): i64 {
     let value = i64(index) * this.estimate
     const tree = this.deltas
-    if (tree != null) for (let i=index; i>0; i-=i & -i) {
+    if (tree != null) for (let i=this.origin+u32(index); i>this.origin; i&=i-1) {
       if (tree.has(i)) value += tree.get(i)
     }
     return value
@@ -246,11 +260,59 @@ export class VirtualList {
     if (index < 0 || index >= this.count || height < 1) return false
     const delta = i64(height) - (this.offset(index+1)-this.offset(index))
     if (!delta) return false
-    if (this.deltas == null) this.deltas = new Map<i32,i64>()
+    if (this.deltas == null) this.deltas = new Map<u32,i64>()
     const tree = this.deltas!
-    for (let i=index+1; i>0; i+=i & -i)
+    for (let i=this.origin+u32(index)+1; i!=0; i+=i & (0-i))
       tree.set(i, (tree.has(i) ? tree.get(i) : 0) + delta)
     return true
+  }
+  private clampTop(value: i64): i32 {
+    return i32(max<i64>(0,min<i64>(i32.MAX_VALUE,min<i64>(value,this.offset(this.count)-this.height))))
+  }
+  // Return a scroll target for the viewport's .scrollTop(). Unmeasured
+  // rows use the estimate. Position 0, .5 and 1 align start, center and end.
+  scrollToIndex(index: i32, position: f64 = 0, inset: i32 = 0): i32 {
+    if (index < 0 || index >= this.count) return this.top
+    const row = this.offset(index)
+    const free = this.height - (this.offset(index+1) - row)
+    const alignment = isFinite(position) ? max<f64>(0,min<f64>(1,position)) : 0
+    return this.clampTop(row - i64(Math.round(f64(free)*alignment)) - inset)
+  }
+  scrollToEnd(): i32 { return this.clampTop(this.offset(this.count)) }
+  anchor(): ListAnchor {
+    if (!this.count) return new ListAnchor(-1,0)
+    const index = min(this.count-1,this.indexAt(this.top))
+    return new ListAnchor(index, i32(this.offset(index)-this.top))
+  }
+  restoreAnchor(anchor: ListAnchor, index: i32 = -1): i32 {
+    if (anchor.index < 0) return this.top
+    return this.scrollToIndex(index < 0 ? anchor.index : index,0,anchor.inset)
+  }
+  // Call once before updating the range with the new length. Preserve
+  // measured heights, even when pages are prepended and appended together.
+  prepend(count: i32): i32 {
+    if (count <= 0 || count > i32.MAX_VALUE-this.count) return this.top
+    this.origin -= u32(count)
+    const target = this.count ? i64(this.top) + i64(count)*this.estimate : 0
+    this.count += count
+    this.startSent = false
+    this.saved = null
+    this.update(this.count,this.clampTop(target),this.height,this.estimate,this.buffer)
+    return this.top
+  }
+  // Call from layout handlers. Trigger once on entry and rearm after
+  // leaving the threshold or adding a page at the corresponding edge.
+  startReached(distance: i32 = 0): bool {
+    const near = this.count > 0 && this.top <= max(0,distance)
+    const reached = near && !this.startSent
+    this.startSent = near
+    return reached
+  }
+  endReached(distance: i32 = 0): bool {
+    const near = this.count > 0 && this.offset(this.count)-this.height-this.top <= max(0,distance)
+    const reached = near && !this.endSent
+    this.endSent = near
+    return reached
   }
   // Opt in only for pure rows that read tracked state and return a fresh,
   // complete subtree. Unlike render(), these views must not be mutated.
@@ -296,18 +358,29 @@ export class VirtualList {
   private spacer(key: string, height: i32): View {
     return h("div").key("space:"+key).attr("aria-hidden","true").style("height:"+height.toString()+"px;flex:none")
   }
-  reset(): void { this.deltas = null; this.saved = null }
+  reset(): void {
+    this.deltas = null
+    this.origin = 0x80000000
+    this.saved = null
+    this.startSent = this.endSent = false
+  }
   update(count: i32, top: i32, height: i32, estimate: i32, overscan: i32): void {
     estimate = max(1,estimate)
     if (this.estimate != estimate || count < this.count) this.reset()
     this.estimate = estimate
-    if (count != this.count) this.saved = null // aria-setsize changed
+    if (count != this.count) {
+      this.saved = null // aria-setsize changed
+      this.endSent = false
+    }
     const oldStart = this.start, oldEnd = this.end
     this.count = max(0,count)
     const total = this.offset(this.count)
     height = max(1,height)
     top = i32(max<i64>(0,min<i64>(top,total-height)))
     overscan = max(0,overscan)
+    this.top = top
+    this.height = height
+    this.buffer = overscan
     this.start = this.indexAt(max(0,top-overscan))
     // Overscan can run past the signed pixel limit even if every offset fits.
     const last = min<i64>(total, i64(top)+height+overscan)-1
@@ -559,6 +632,7 @@ export class View {
     return attrs != null && attrs.has(name) ? attrs.get(name) : ""
   }
   id(value: string): View { return this.attr("id",value) }
+  scrollTop(value: i32): View { return this.attr("data-eb-scroll-top",max(0,value).toString()) }
   key(value: string): View { this.identity = value; return this }
   style(css: string): View { return this.attr("style",css) }
   on(type: string, action: string, arg: string = ""): View {
@@ -576,6 +650,17 @@ export class View {
 }
 export function h(tag: string, classes: string = "", text: string = ""): View {
   return new View(tag,classes,text)
+}
+
+// Render at the application root while open. The host scopes navigation
+// and sends a cancel request on Escape or an optional backdrop press. The
+// action owns closing the dialog, so it can also confirm unsaved work.
+export function modal(label: string, content: View, onCancel: string, dismissOnBackdrop: bool = true): View {
+  return h("div","eb-overlay")
+    .attr("data-eb-modal",dismissOnBackdrop ? "dismiss" : "manual")
+    .attr("role","dialog").attr("aria-modal","true").attr("aria-label",label)
+    .attr("tabindex","-1").on("cancel",onCancel)
+    .add(h("div","eb-dialog").style("max-height:calc(100vh - 32px);overflow-y:auto").add(content))
 }
 
 // The application may consume a request synchronously before it leaves WASM.

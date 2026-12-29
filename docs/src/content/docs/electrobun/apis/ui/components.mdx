@@ -250,6 +250,49 @@ The overlay blurs what's behind it with `backdrop-filter`. Render it inside a
 *Kitchen Sink on macOS: a dialog rendered through a `Portal` over the blurred
 GPU-rendered interface.*
 
+### Modal dialogs in Spark
+
+Use `data-eb-modal` on the full-window overlay when a question needs an answer
+before the user can return to the app. Give the dialog a name, include a
+visible close button and put `autofocus` on the safest action. Component
+Studio uses this pattern for **Review pass**.
+
+In `view.html`, keep the panel inside the overlay and outside scrolling content.
+
+```html
+<button class="eb-btn" onclick={preview}>Review pass</button>
+<div class="eb-overlay" class:hide={dialogHidden} role="dialog" aria-modal="true"
+     aria-label="Review pass" tabindex="-1" data-eb-modal="dismiss" oncancel={closePreview}>
+  <div class="eb-dialog">
+    <h2 class="eb-dialog-title">Review pass</h2>
+    <button class="eb-btn" autofocus onclick={closePreview}>Back to controls</button>
+  </div>
+</div>
+```
+
+Add `.eb-overlay.hide { display: none; }` after the component stylesheet.
+In `main.ts`, initialize the signal in your existing `start` function.
+
+```ts sdk=spark
+import { signal } from "electrobun"
+
+export function start(): void { signal("dialogHidden", 1) }
+export function preview(): void { signal("dialogHidden", 0) }
+export function closePreview(): void { signal("dialogHidden", 1) }
+```
+
+Escape and backdrop taps send `cancel`. Your handler decides whether to close.
+Use `data-eb-modal="manual"` to ignore backdrop taps while keeping Escape.
+Tab and Shift+Tab stay inside the top dialog, and assistive technology sees
+its contents. Without `autofocus`, focus starts at the first tab stop or the
+overlay itself. Hiding or removing the dialog restores the invoking control
+if it is still available.
+
+A host using the Spark component SDK can add
+`modal("Review pass", content, "closePreview")` from `./sdk/ui` to the root
+view while open. Supply a fourth argument of `false` for manual backdrop
+handling. Route the action through the same owner as your other controls.
+
 ## Disclosure
 
 ```html
@@ -413,7 +456,7 @@ export function results(state: State): View {
   const range = viewport.virtualList(state.rowCount("results"),
     viewport.num("top"), viewport.num("height", 400), 32, 160)
   return h("div").style("height:400px;overflow-y:auto")
-    .on("layout", "scrollResults")
+    .scrollTop(range.top).on("layout", "scrollResults")
     .add(range.render(state, "results", resultRow))
 }
 ```
@@ -446,9 +489,52 @@ track the filtered membership in the parent.
 In the layout handler, save `event.x` as `top` and `event.y` as `height`.
 For variable heights, call `viewport.measureRow(I32.parseInt(event.arg), event.y)`
 on resize. Call `viewport.resetRows()` when replacing or reordering records.
-Appending a page preserves measurements. Use the exclusive `range.end` to
-request more data as the user approaches the last loaded row. Track pending
-requests in the app to avoid loading the same page twice.
+Appending a page preserves measurements.
+
+### Jump to a row and load more results
+
+In the current Spark component SDK and GPU UI renderer, `scrollTop` applies a
+new target after layout. The list remains scrollable by touch, wheel and
+keyboard. The example above binds the target to `range.top`. Use these
+handlers with the same viewport.
+
+```ts sdk=spark
+import { State, Event } from "./sdk/ui"
+
+export function handleResults(state: State, event: Event): void {
+  const viewport = state.child("resultsViewport")
+  const count = state.rowCount("results")
+  if (event.action == "scrollResults") {
+    viewport.setNum("top", event.x)
+    viewport.setNum("height", event.y)
+  }
+  const range = viewport.virtualList(count, viewport.num("top"),
+    viewport.num("height", 400), 32, 160)
+  if (event.action == "jump") {
+    viewport.setNum("top", range.scrollToIndex(I32.parseInt(event.arg), 0.5))
+  } else if (event.action == "scrollResults") {
+    if (range.startReached(80)) state.send("loadOlder")
+    if (range.endReached(160)) state.send("loadNewer")
+  }
+}
+```
+
+`scrollToIndex(index, position, inset)` returns an offset in logical pixels.
+Positions 0, 0.5 and 1 align the row with the top, center and bottom.
+A positive inset leaves room above the row. Use `scrollToEnd()` for the latest
+message. Unmeasured rows use the estimated height.
+
+Each edge fires once when the visible viewport enters its threshold in pixels,
+independent of the rendering buffer. Leaving that threshold or adding a page
+at that edge rearms it. Load the first page explicitly. A short list can
+reach both edges, so check for pending requests and available pages per direction.
+
+For chat history, call `viewport.setNum("top", range.prepend(older.length))`
+on the previous range when inserting older messages at the front. This shifts
+existing measurements and keeps the first visible message in place. For later
+height corrections, capture `const anchor = range.anchor()` before measuring,
+then use `viewport.setNum("top", range.restoreAnchor(anchor))`. If the record
+moved, pass its new index as a second argument after resetting the measurements.
 
 ## Browser components
 

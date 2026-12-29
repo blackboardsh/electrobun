@@ -496,6 +496,16 @@ pub const Tree = struct {
                 var buf: [256]u8 = undefined;
                 const name = std.ascii.lowerString(&buf, rec.key);
                 const set = rec.op == .attr;
+                // Spark View.scrollTop is a property. Consume it without
+                // invalidating CSS or the accessibility tree on every frame.
+                if (eq(u8, name, "data-eb-scroll-top")) {
+                    _ = ui.pending_scroll_top.swapRemove(n.id);
+                    if (set) {
+                        const top = std.fmt.parseUnsigned(i32, rec.value, 10) catch return;
+                        try ui.pending_scroll_top.put(ui.gpa, n.id, top);
+                    }
+                    return;
+                }
                 if (set) try doc.setAttribute(n.id, name, rec.value) else try doc.removeAttribute(n.id, name);
                 if (eq(u8, name, "value") and layout.isTextInput(doc, n.id)) {
                     // Input events often echo the current field. setValue
@@ -920,6 +930,74 @@ test "DSP1 rejects malformed packets atomically and isolates mount points" {
     try std.testing.expectError(error.StaleTree, tree.apply(ui, parent, b.finish(), handler));
     try std.testing.expect(ui.doc.isAlive(foreign));
     ui.destroyNode(foreign);
+}
+
+test "DSP1 scrollTop targets new rows, preserves gestures and cancels stale requests" {
+    const t = std.testing;
+    const ui = try Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    ui.resize(480, 320, 1);
+    const parent = try @import("html.zig").ensureBody(ui.doc);
+    var tree: Tree = .{};
+    defer tree.deinit(ui);
+    var rows: std.ArrayList(i32) = .empty;
+    defer rows.deinit(t.allocator);
+    var fired: u32 = 0;
+    const handler: Handler = .{ .call = testEvent, .context = &fired };
+    const key = "data-eb-scroll-top";
+    var b: TestBatch = .{};
+    b.add(.{ .op = .element, .handle = 1, .key = "div" });
+    b.add(.{ .op = .insert, .handle = 1 });
+    b.add(.{ .op = .attr, .handle = 1, .key = "style", .value = "width:120px;height:50px;overflow:auto" });
+    b.add(.{ .op = .attr, .handle = 1, .key = key, .value = "500" });
+    b.add(.{ .op = .listen, .handle = 1, .key = "layout", .binding = 1 });
+    b.add(.{ .op = .listen, .handle = 1, .key = "scroll", .binding = 2 });
+    b.add(.{ .op = .element, .handle = 2, .key = "div" });
+    b.add(.{ .op = .insert, .handle = 2, .parent = 1 });
+    b.add(.{ .op = .attr, .handle = 2, .key = "style", .value = "width:300px;height:160px" });
+    try tree.apply(ui, parent, b.finish(), handler);
+    const id = tree.node(1);
+    _ = try ui.update();
+    try t.expectEqual(2, fired);
+    try tree.observe(ui, &rows);
+    try t.expectEqual(110, rows.items[8]);
+
+    // Prepending a page changes the content height in this same frame.
+    try t.expect(ui.ix.scrollTo(id, 17, 34));
+    b = .{};
+    b.add(.{ .op = .attr, .handle = 1, .key = key, .value = "234" });
+    b.add(.{ .op = .attr, .handle = 2, .key = "style", .value = "width:300px;height:360px" });
+    try tree.apply(ui, parent, b.finish(), handler);
+    _ = try ui.update();
+    try tree.observe(ui, &rows);
+    try t.expectEqualSlices(i32, &.{ 17, 234 }, rows.items[7..9]);
+
+    // A touch movement echoed by the integer layout observer must not
+    // trigger a second scroll event or erase fractional pixels.
+    try t.expect(ui.ix.scrollTo(id, 17, 123.25));
+    fired = 0;
+    b = .{};
+    b.add(.{ .op = .attr, .handle = 1, .key = key, .value = "123" });
+    try tree.apply(ui, parent, b.finish(), handler);
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 123.25), ui.doc.node(id).scroll_y);
+    try t.expectEqual(0, fired);
+    for ([_][]const u8{ "bad", "-1", "2147483648" }) |invalid| {
+        b = .{};
+        b.add(.{ .op = .attr, .handle = 1, .key = key, .value = "10" });
+        b.add(.{ .op = .attr, .handle = 1, .key = key, .value = invalid });
+        try tree.apply(ui, parent, b.finish(), handler);
+        _ = try ui.update();
+        try t.expectEqual(0, fired);
+    }
+    b = .{};
+    b.add(.{ .op = .attr, .handle = 1, .key = key, .value = "81" });
+    try tree.apply(ui, parent, b.finish(), handler);
+    tree.deinit(ui);
+    tree = .{};
+    _ = try ui.update();
+    try t.expectEqual(0, fired);
 }
 
 test "DSP1 post-layout subscriptions measure boxes and suppress unchanged frames" {
