@@ -2414,7 +2414,8 @@ test("pending session, output and resource headers retain fallback and platform 
 test("Windows navigation fixtures and standalone CEF resource probes remain scoped and advisory", () => {
 	const native = src + "native/";
 	const nav = native + "shared/windows_navigation_test.h";
-	const tree = { revision: "host", files: new Map([nav, native + "shared/windows_cef_lifecycle_test.cpp",
+	const startup = native + "win/dispatcher_startup_test.cpp";
+	const tree = { revision: "host", files: new Map([nav, startup, native + "shared/windows_cef_lifecycle_test.cpp",
 		native + "shared/windows_browser_behavior_test.cpp", "package/scripts/test-windows-cef-lifecycle.mjs",
 		"package/scripts/test-windows-browser-behavior.mjs"].map(file =>
 			[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
@@ -2422,6 +2423,9 @@ test("Windows navigation fixtures and standalone CEF resource probes remain scop
 	assert.deepEqual(targets(r, "test:windows-cef-lifecycle"), ["win"]);
 	assert.deepEqual(targets(r, "test:windows-browser-behavior"), ["win"]);
 	assert.ok(r.fallback.length);
+	const dispatcher = analyze(tree, tree, [startup]);
+	assert.deepEqual(targets(dispatcher, "test:windows-browser-behavior"), ["win"]);
+	assert.deepEqual(targets(dispatcher, "test:windows-cef-lifecycle"), []);
 	const header = native + "shared/webview_resources_cef.h";
 	tree.files.set(header, "");
 	tree.files.set(native + "macos/webview_resources_cef.test.mm", '#include "../shared/webview_resources_cef.h"');

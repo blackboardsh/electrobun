@@ -131,6 +131,18 @@ function createWindow() {
     url: `views://main/index.html?generation=${generation}`,
     frame: { x: 100, y: 100, width: 400, height: 240 },
   });
+  if (process.platform === "win32" && process.env.ELECTROBUN_NATIVE_RPC_MAIN === "bun") {
+    const user = dlopen("user32.dll", { GetWindowThreadProcessId: { args: ["ptr", "ptr"], returns: "u32" } });
+    const kernel = dlopen("kernel32.dll", { GetCurrentThreadId: { args: [], returns: "u32" } });
+    try {
+      const owner = user.symbols.GetWindowThreadProcessId(win.ptr, null);
+      check(owner !== 0 && owner !== kernel.symbols.GetCurrentThreadId(),
+        "Bun app window must belong to the UI thread, not the app worker");
+    } finally {
+      user.close();
+      kernel.close();
+    }
+  }
 }
 
 process.on("uncaughtException", fail);
