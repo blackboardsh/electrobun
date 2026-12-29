@@ -51,6 +51,13 @@ static void drain() {
 int main() {
     auto *bus = g_test_dbus_new(G_TEST_DBUS_NONE);
     g_test_dbus_up(bus);
+    // No desktop service owns the name yet. A valid request must report
+    // refusal so callers can distinguish this from an accepted submission.
+    {
+        electrobun::notifications::Controller unavailable;
+        assert(!unavailable.submit(R"({"id":"attention","title":"Test","body":"Needs input"})", "Test", true));
+        unavailable.stop();
+    }
     auto *connection = g_dbus_connection_new_for_address_sync(g_test_dbus_get_bus_address(bus),
         GDBusConnectionFlags(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
                              G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION), nullptr, nullptr, nullptr);
