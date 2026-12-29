@@ -65,6 +65,7 @@ const seats = 2</textarea>
     <div class="setting choices">
       <div class="choices"><h2>Build events</h2>
         <button id="refresh" class="eb-btn secondary sm" onclick={refreshEvents}>Refresh</button>
+        <button id="logActions" class="eb-btn outline sm" aria-label="More log actions" aria-haspopup="dialog" onclick={openLogActions}>More</button>
       </div>
       <div class="eb-stepper">
         <button id="prevPage" aria-label="Previous page" disabled={atStart} onclick={previousPage}>&lt;</button>
@@ -74,8 +75,22 @@ const seats = 2</textarea>
     </div>
     <virtual-list id="eventsList" rows={events} row-height="30" aria-label="Sample build events"
       data-eb-refresh onrefresh={refreshEvents} onchange={inspectEvent}></virtual-list>
-    <div class="setting choices"><strong>{detail}</strong><span class="eb-badge">2,000 simulated events</span></div>
+    <div class="setting choices"><strong>{detail}</strong><span class="eb-badge">{eventCount}</span></div>
   </section>
+  <div class="eb-overlay eb-sheet" class:hide={sheetHidden} role="dialog" aria-modal="true"
+       aria-label="Log actions" tabindex="-1" data-eb-modal="dismiss" oncancel={closeLogActions}>
+    <div class="eb-dialog">
+      <div class="eb-sheet-body">
+        <div class="eb-sheet-actions">
+          <h2 class="eb-sheet-title">Log actions</h2>
+          <button id="firstPage" type="button" class="eb-sheet-action" disabled={atStart} onclick={firstPage}>First page</button>
+          <button id="lastPage" type="button" class="eb-sheet-action" disabled={atEnd} onclick={lastPage}>Last page</button>
+          <button id="clearLog" type="button" class="eb-sheet-action danger" disabled={emptyLog} onclick={clearLog}>Clear simulated log</button>
+        </div>
+        <button id="cancelSheet" autofocus type="button" class="eb-sheet-action cancel" onclick={closeLogActions}>Cancel</button>
+      </div>
+    </div>
+  </div>
   <div class="eb-overlay" class:hide={dialogHidden} role="dialog" aria-modal="true"
        aria-label="Review pass" tabindex="-1" data-eb-modal="dismiss" oncancel={closePreview}>
     <div class="eb-dialog form">

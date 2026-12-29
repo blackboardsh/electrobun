@@ -310,6 +310,39 @@ A host using the Spark component SDK can add
 view while open. Supply a fourth argument of `false` for manual backdrop
 handling. Route the action through the same owner as your other controls.
 
+### Action sheets
+
+Use an action sheet for a short list of commands on a small screen. In
+Component Studio, open **Logs → More**. Jump to the last page or clear
+the simulated log. **Refresh** brings the sample events back.
+
+In the Spark component SDK, add the sheet to the root view while open.
+Each enabled row sends its action and optional argument. Your handler
+decides when to remove the sheet.
+
+```ts sdk=spark
+import { View, SheetAction, actionSheet } from "./sdk/ui"
+
+export function logActions(atStart: bool, empty: bool): View {
+  const first = new SheetAction("First page", "jump", "0")
+  first.disabled = atStart || empty
+  const clear = new SheetAction("Clear simulated log", "clearLog")
+  clear.destructive = true
+  clear.disabled = empty
+  return actionSheet("Log actions", [first, clear], "closeLogActions")
+}
+```
+
+Cancel receives initial focus and stays outside the scrolling list.
+Cancel, Escape and a backdrop tap all send `closeLogActions` in this example.
+Pass a fourth argument to localize the Cancel label. The `destructive`
+flag changes the row color. Ask for confirmation separately for irreversible
+actions.
+
+For a markup template, see `view.html` in
+[Component Studio](#try-component-studio). It uses the same modal attributes
+and the `eb-sheet` modifier on `eb-overlay`.
+
 ## Disclosure
 
 ```html

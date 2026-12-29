@@ -6,4 +6,6 @@ Run `hutch run dev` to edit or `hutch run build` to package. The same files run 
 
 Open **Review pass** to try a modal dialog. Tab stays in the dialog. Press Escape, tap the backdrop or choose **Back to controls** to return to the button that opened it.
 
+In **Logs → More**, use the action sheet to jump to the first or last page. **Clear simulated log** empties the list. **Refresh** restores the sample events.
+
 The beginning of `style.css` is the shared Electrobun component stylesheet. The section marked Studio contains the layout and theme overrides. Edit `view.html` for the controls and `main.ts` for their behavior.

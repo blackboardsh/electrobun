@@ -43,10 +43,16 @@ export function checkStudio(module,html,css,assets){
     assert.ok(p,q)
     return [...new Float32Array(ui.memory.buffer,p,4)]
   }
-  function click(q){
+  function point(x,y){
+    for(let i=0;i<3;i++)ui.pointerInput(i,x,y,0,0,0,0,++time)
+  }
+  function tap(q){
     const [x,y,w,h]=bounds(q)
     assert.ok(w>0&&h>0,q)
-    for(let i=0;i<3;i++)ui.pointerInput(i,x+w/2,y+h/2,0,0,0,0,++time)
+    point(x+w/2,y+h/2)
+  }
+  function click(q){
+    tap(q)
     assert.ok(events.length,'no action at '+q)
     for(const name of events.splice(0))invoke(name)
     return paint()
@@ -98,6 +104,72 @@ export function checkStudio(module,html,css,assets){
   click('#eventsList')
   assert.match(values.get('detail'),/^Build /)
   click('#prevPage')
+  assert.equal(values.get('position'),'1 of 25')
+  const find=q=>ui.findView(...copy(q))
+  const focused=q=>assert.equal(ui.focusedNode(),find(q),q)
+  function cancel(){
+    assert.deepEqual(events,['closeLogActions'])
+    invoke(events.pop())
+    paint()
+    focused('#logActions')
+    assert.equal(values.get('sheetHidden'),1)
+    assert.equal(values.get('position'),'1 of 25')
+  }
+  function press(key){
+    ui.patchKey(...copy(key),0,1)
+    ui.patchKey(...copy(key),0,0)
+  }
+  click('#logActions')
+  focused('#cancelSheet')
+  press('Enter')
+  cancel()
+  click('#logActions')
+  const [dx,dy,dw,dh]=bounds('#firstPage')
+  for(const offset of [-21,0,21])
+    assert.equal(ui.hitTest(dx+dw/2,dy+dh/2+offset),find('#firstPage'))
+  tap('#firstPage')
+  for(const type of [1,2])ui.touchInput(type,dx+dw/2,dy+dh/2,0,0,0,0,++time)
+  ui.semanticAction(find('#firstPage'),0,0,0)
+  assert.deepEqual(events,[]) // disabled for pointer, touch and assistive activation
+  ui.semanticAction(find('#cancelSheet'),0,0,0)
+  cancel()
+  click('#logActions')
+  point(3,3)
+  cancel()
+  click('#logActions')
+  // A short viewport scrolls just the actions. Tab skips the disabled
+  // first page, moves the focused row into view, and wraps to Cancel.
+  paint(320,182)
+  const cancelBounds=bounds('#cancelSheet')
+  const [leftEdge,topEdge,width,height]=cancelBounds
+  assert.ok(leftEdge>=0&&leftEdge+width<=320&&topEdge>0&&topEdge+height<182)
+  for(const q of ['#lastPage','#clearLog','#cancelSheet']){
+    press('Tab')
+    paint(320,182)
+    focused(q)
+    assert.deepEqual(bounds('#cancelSheet'),cancelBounds)
+    const [x,y,w,h]=bounds(q)
+    assert.equal(ui.hitTest(x+w/2,y+h/2),find(q),q+' should be reachable')
+  }
+  press('Escape')
+  cancel()
+  click('#logActions')
+  click('#lastPage')
+  assert.equal(values.get('position'),'25 of 25')
+  click('#logActions')
+  tap('#lastPage')
+  assert.deepEqual(events,[])
+  click('#firstPage')
+  assert.equal(values.get('position'),'1 of 25')
+  click('#logActions')
+  click('#clearLog')
+  assert.equal(values.get('events'),'')
+  click('#logActions')
+  for(const q of ['#firstPage','#lastPage','#clearLog'])tap(q)
+  assert.deepEqual(events,[])
+  click('#cancelSheet')
+  click('#refresh')
+  assert.equal(values.get('events').split('\n').length,80)
   assert.equal(values.get('position'),'1 of 25')
   click('#forest')
   click('#controls')

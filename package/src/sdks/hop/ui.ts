@@ -668,6 +668,29 @@ export function modal(label: string, content: View, onCancel: string, dismissOnB
     .add(h("div","eb-dialog").style("max-height:calc(100vh - 32px);overflow-y:auto").add(content))
 }
 
+export class SheetAction {
+  disabled: bool = false
+  destructive: bool = false
+  constructor(public label: string, public action: string, public arg: string = "") {}
+}
+
+// The caller owns visibility, just like modal(). Keep Cancel outside the
+// scroll area and focus it first so Return never runs a destructive action.
+export function actionSheet(label: string, actions: SheetAction[], onCancel: string, cancelLabel: string = "Cancel"): View {
+  const list = h("div","eb-sheet-actions").add(h("h2","eb-sheet-title",label))
+  for (let i=0;i<actions.length;i++) {
+    const item = actions[i]
+    const button = h("button","eb-sheet-action",item.label)
+      .attr("type","button").cls("danger",item.destructive)
+    if (item.disabled) button.attr("disabled","disabled")
+    else button.on("click",item.action,item.arg)
+    list.add(button)
+  }
+  const cancel = h("button","eb-sheet-action cancel",cancelLabel)
+    .attr("type","button").attr("autofocus","").on("click",onCancel)
+  return modal(label,h("div","eb-sheet-body").add(list).add(cancel),onCancel).cls("eb-sheet",true)
+}
+
 // The application may consume a request synchronously before it leaves WASM.
 function forward(_: Request): bool { return false }
 let routeEffect: (request: Request) => bool = forward

@@ -1,4 +1,4 @@
-import { h, modal, View, State, ReadSet, effects, pending, enter, Request, Event } from "./ui"
+import { h, modal, actionSheet, SheetAction, View, State, ReadSet, effects, pending, enter, Request, Event } from "./ui"
 import { lookup, packetLength, packetPointer, reconcile, reconcileUnchanged } from "./reconcile"
 
 function word(offset: usize): i32 { return load<i32>(packetPointer() + offset) }
@@ -219,12 +219,33 @@ function testModal(): void {
   assert(modal("Save changes?",body,"close",false).read("data-eb-modal") == "manual")
 }
 
+function testActionSheet(): void {
+  const remove = new SheetAction("Remove","remove","item:4")
+  remove.destructive = true
+  const offline = new SheetAction("Share","share")
+  offline.disabled = true
+  const panel = actionSheet("File actions",[remove,offline],"dismiss","Close")
+  assert(panel.classes == "eb-overlay eb-sheet" && panel.read("aria-label") == "File actions")
+  assert(panel.read("data-eb-modal") == "dismiss" && panel.handlers![0].action == "dismiss")
+  const body = panel.children![0].children![0].children!
+  const list = body[0].children!
+  assert(list[0].text == "File actions" && list[1].classes == "eb-sheet-action danger")
+  assert(list[1].read("type") == "button" && !list[1].attributes!.has("autofocus"))
+  assert(list[1].handlers![0].action == "remove" && list[1].handlers![0].arg == "item:4")
+  assert(list[2].attributes!.has("disabled") && list[2].handlers == null)
+  assert(body[1].text == "Close" && body[1].attributes!.has("autofocus"))
+  assert(body[1].handlers![0].type == "click" && body[1].handlers![0].action == "dismiss")
+  const empty = actionSheet("No files",[],"close")
+  assert(empty.children![0].children![0].children![1].text == "Cancel")
+}
+
 export function test(): void {
   const list = h("virtual-list").pullToRefresh("reload",true,"builds")
   assert(list.attributes!.has("data-eb-refresh") && list.read("aria-busy") == "true")
   assert(list.handlers![0].type == "refresh" && list.handlers![0].action == "reload" && list.handlers![0].arg == "builds")
   assert(h("div").pullToRefresh("reload").read("aria-busy") == "false")
   testModal()
+  testActionSheet()
   testListNavigation()
   testListPagination()
   testRetainedRows()
