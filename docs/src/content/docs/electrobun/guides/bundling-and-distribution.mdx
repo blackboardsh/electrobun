@@ -41,7 +41,12 @@ hutch run build:stable
 
 The options below require Hutch 0.31.0-canary.4 or later.
 
-macOS releases normally contain a self-extracting app. To distribute the runnable
+macOS releases normally contain a self-extracting app. Drag it from the mounted
+DMG to Applications before opening it. Setup replaces its own bundle and cannot
+do that on a read-only volume. Setup exits once Launch Services accepts the app.
+If installation or launch fails, the error stays visible until dismissed.
+
+To distribute the runnable
 app directly, set `build.mac.bundleMode` to `"expanded"`:
 
 ```typescript docs=syntax

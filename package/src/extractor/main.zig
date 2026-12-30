@@ -311,6 +311,7 @@ const windows_installer_ui = if (builtin.os.tag == .windows) struct {
 } else struct {};
 
 const macos_installer_ui = if (builtin.os.tag == .macos) struct {
+    extern fn electrobun_macos_read_only_volume(path: [*:0]const u8) callconv(.c) c_int;
     extern fn electrobun_macos_installer_ui_start(app_name: [*:0]const u8) callconv(.c) ?*anyopaque;
     extern fn electrobun_macos_installer_ui_set_phase(
         ui: *anyopaque,
@@ -9049,6 +9050,15 @@ pub fn main(init: std.process.Init) !void {
     defer macos_progress.deinit();
     errdefer macos_progress.complete(false, "The application could not be installed.");
 
+    if (builtin.os.tag == .macos) {
+        const bundle_z = try allocator.dupeSentinel(u8, APPBUNDLE_PATH, 0);
+        defer allocator.free(bundle_z);
+        if (macos_installer_ui.electrobun_macos_read_only_volume(bundle_z.ptr) != 0) {
+            macos_progress.complete(false, "This app is on a read-only volume. Copy it to Applications, then open the copy.");
+            return error.ReadOnlyVolume;
+        }
+    }
+
     const home_dir = try getEnvOwned(allocator, "HOME");
     defer allocator.free(home_dir);
 
@@ -9191,7 +9201,7 @@ pub fn main(init: std.process.Init) !void {
     // would only activate this progress window instead of starting the
     // freshly installed app.
     const argv = switch (builtin.os.tag) {
-        .macos => &[_][]const u8{ "open", "-n", APPBUNDLE_PATH },
+        .macos => &[_][]const u8{ "/usr/bin/open", "-n", APPBUNDLE_PATH },
         .linux => blk: {
             // On Linux, find the launcher binary inside the app bundle
             const launcher_path = try std.fs.path.join(allocator, &.{ APPBUNDLE_PATH, "bin", "launcher" });
@@ -9201,13 +9211,23 @@ pub fn main(init: std.process.Init) !void {
         else => @compileError("Unsupported platform for app launching"),
     };
 
-    // The command will exit and run the opened app (the unpacked/updated app bundle in a separate process)
-    // so we want to just spawn (so it detaches) and exit as soon as possible
-    _ = std.process.spawn(g_io, .{ .argv = argv }) catch |err| {
-        std.debug.print("Failed to spawn child process: {}\n", .{err});
-        macos_progress.complete(false, "The application was installed, but it could not be launched.");
-        return;
+    // Wait for Launch Services to accept the handoff. Without -W, open
+    // returns immediately after launching, independently of the app lifetime.
+    const launch_error = "The application was installed, but it could not be launched.";
+    var child = std.process.spawn(g_io, .{ .argv = argv }) catch |err| {
+        macos_progress.complete(false, launch_error);
+        return err;
     };
+    if (builtin.os.tag == .macos) {
+        const result = child.wait(g_io) catch |err| {
+            macos_progress.complete(false, launch_error);
+            return err;
+        };
+        if (!processExitedSuccessfully(result)) {
+            macos_progress.complete(false, launch_error);
+            return error.LaunchFailed;
+        }
+    }
 
     macos_progress.complete(true, "The application was installed successfully.");
     return;

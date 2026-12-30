@@ -2,6 +2,14 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+#import <sys/mount.h>
+
+// Check the actual mount, including translocated apps. A permissions error
+// on a writable disk should still take the normal installer error path.
+int electrobun_macos_read_only_volume(const char *path) {
+    struct statfs volume;
+    return statfs(path, &volume) == 0 && (volume.f_flags & MNT_RDONLY) != 0;
+}
 
 @interface ElectrobunInstallerProgressUI : NSObject <NSWindowDelegate>
 @property(nonatomic, strong) NSPanel *panel;
@@ -205,7 +213,7 @@ void electrobun_macos_installer_ui_complete(
         electrobun_pump_installer_events([NSDate date]);
 
         const char *autoclose = getenv("ELECTROBUN_INSTALLER_UI_AUTOCLOSE");
-        if (autoclose != NULL && strcmp(autoclose, "1") == 0) {
+        if (succeeded || (autoclose != NULL && strcmp(autoclose, "1") == 0)) {
             [ui dismiss:nil];
             return;
         }
