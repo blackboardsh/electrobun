@@ -1327,9 +1327,8 @@ function runManagerExpectingFailure(channel, args, options = {}) {
 	});
 }
 
-function runStrictCliAndCleanupTests() {
-	console.log("Testing strict manager CLI and app-only cleanup...");
-	const channel = "stable";
+function installSilentFixture(channel) {
+	console.log("Testing silent setup failure, installation and manager argument handling...");
 	const brokenSetup = join(temporaryRoot, "MissingPayload.exe");
 	copyFileSync(setups.get(channel).bundledManager, brokenSetup);
 	// A modal failure dialog would block this process until the timeout.
@@ -1337,6 +1336,13 @@ function runStrictCliAndCleanupTests() {
 	assert.equal(failed.error, undefined);
 	const installation = install(channel, { silent: true });
 	runManagerExpectingFailure(channel, ["--silent"]);
+	return installation;
+}
+
+function runStrictCliAndCleanupTests() {
+	console.log("Testing strict manager CLI and app-only cleanup...");
+	const channel = "stable";
+	const installation = installSilentFixture(channel);
 	const paths = seedState(channel, { task: true });
 	const outsideTarget = join(temporaryRoot, "app-only-user-junction-target");
 	const outsideSentinel = join(outsideTarget, "outside.keep");
@@ -2142,6 +2148,11 @@ try {
 	} else if (focusedTest === "update-refresh") {
 		runUpdateRefreshTest(extractor);
 	} else if (focusedTest === "command-diagnostics") {
+		// The release VM uses this focused path. Exercise both setup modes,
+		// including the no-dialog error path, before testing shortcut failures.
+		installSilentFixture("stable");
+		runManager("stable", ["--uninstall", "--quiet", "--delete-data"]);
+		assertDataRemoved("stable");
 		runShortcutPreflightDiagnosticsTest();
 	} else if (focusedTest === "interactive") {
 		runInteractiveTests();
