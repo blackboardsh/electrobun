@@ -1000,123 +1000,37 @@ class GPUQueue {
 			);
 		}
 	}
-	writeBuffer(buffer: GPUBuffer, offset: number, data: ArrayBufferView) {
-		if (!this.ptr || !this._device?.ptr) {
-			throw new Error("WebGPU queue belongs to a destroyed device");
+	writeBuffer(buffer: GPUBuffer, offset: number, data: UploadData, dataOffset = 0, size?: number) {
+		if (!this.ptr || !this._device?.ptr) throw new Error("WebGPU queue belongs to a destroyed device");
+		if (!buffer.ptr) throw new Error("WebGPU buffer has been destroyed");
+		const bytes = uploadBytes(data);
+		// Typed array ranges count elements, DataView and raw buffer ranges count bytes.
+		const unit = ArrayBuffer.isView(data) && "BYTES_PER_ELEMENT" in data ? data.BYTES_PER_ELEMENT : 1;
+		const start = dataOffset * unit;
+		const length = size === undefined ? bytes.byteLength - start : size * unit;
+		if (!Number.isSafeInteger(dataOffset) || dataOffset < 0 ||
+			(size !== undefined && (!Number.isSafeInteger(size) || size < 0)) ||
+			length < 0 || length % 4 || start + length > bytes.byteLength) {
+			throw bufferMapError("Invalid WebGPU upload range");
 		}
-		WGPUNative.symbols.wgpuQueueWriteBuffer(
-			this.ptr,
-			buffer.ptr,
-			BigInt(offset),
-			ptrOrNull(data),
-			data.byteLength,
-		);
+		const range = new Uint8Array(bytes.buffer, bytes.byteOffset + start, length);
+		WGPUNative.symbols.wgpuQueueWriteBuffer(this.ptr, buffer.ptr, BigInt(offset), ptrOrNull(range), length);
 	}
-	writeTexture(
-		destination: { texture: GPUTexture; mipLevel?: number; origin?: { x?: number; y?: number; z?: number } },
-		data: ArrayBufferView,
-		dataLayout: { bytesPerRow: number; rowsPerImage?: number },
-		size: { width: number; height: number; depthOrArrayLayers?: number },
-	) {
-		if (!this.ptr || !this._device?.ptr) {
-			throw new Error("WebGPU queue belongs to a destroyed device");
-		}
-		if (!data || data.byteLength === 0) return;
-		let bytesPerPixel = bytesPerPixelForFormat(destination.texture.format);
-		let width =
-			Number.isFinite(size.width) && size.width > 0
-				? size.width
-				: Math.max(
-						1,
-						Math.floor(
-							(dataLayout.bytesPerRow ?? data.byteLength) / bytesPerPixel,
-						),
-			);
-		let height =
-			Number.isFinite(size.height) && size.height > 0
-				? size.height
-				: Math.max(1, dataLayout.rowsPerImage ?? 1);
-		const layers = size.depthOrArrayLayers ?? 1;
-		if (width <= 0 || height <= 0 || layers <= 0) return;
-		const inferredBpp = Math.floor(
-			data.byteLength / Math.max(1, width * height * layers),
-		);
-		if (inferredBpp > bytesPerPixel) {
-			bytesPerPixel = inferredBpp;
-		}
-		const exactRGBABytes = width * height * layers * 4;
-		if (data.byteLength === exactRGBABytes) {
-			bytesPerPixel = 4;
-		}
-		let minBytesPerRow = Math.max(1, width * bytesPerPixel);
-		const minExpectedSize = minBytesPerRow * height * layers;
-		if (data.byteLength > minExpectedSize && height > 0) {
-			const widthFromData = Math.floor(
-				data.byteLength / Math.max(1, height * layers * bytesPerPixel),
-			);
-			if (widthFromData > width) {
-				width = widthFromData;
-				minBytesPerRow = Math.max(1, width * bytesPerPixel);
-			}
-		}
-		let bytesPerRow = dataLayout.bytesPerRow ?? minBytesPerRow;
-		if (bytesPerRow < minBytesPerRow) bytesPerRow = minBytesPerRow;
-		const derivedRowBytes = Math.ceil(
-			data.byteLength / Math.max(1, height * layers),
-		);
-		if (bytesPerRow < derivedRowBytes) {
-			bytesPerRow = derivedRowBytes;
-		}
-		let rowsPerImage = dataLayout.rowsPerImage ?? height;
-		if (rowsPerImage === 0) rowsPerImage = height;
-
-		let writeData = data;
-		const needsPadding = bytesPerRow % 256 !== 0;
-		if (needsPadding) {
-			const aligned = alignTo(bytesPerRow, 256);
-			const srcStride = Math.max(
-				minBytesPerRow,
-				dataLayout.bytesPerRow ?? minBytesPerRow,
-			);
-			writeData = repackTextureData(
-				data,
-				srcStride,
-				aligned,
-				minBytesPerRow,
-				height,
-				rowsPerImage,
-				layers,
-			);
-			bytesPerRow = aligned;
-		}
-
-		const texInfo = makeTexelCopyTextureInfo(
-			destination.texture.ptr,
-			destination.mipLevel ?? 0,
-			destination.origin ?? {},
-		);
-		const layout = makeTexelCopyBufferLayout(
-			(dataLayout as { offset?: number }).offset ?? 0,
-			bytesPerRow,
-			rowsPerImage,
-		);
-		const extent = makeExtent3D(
-			width,
-			height,
-			layers,
-		);
+	writeTexture(destination: TextureCopy, data: UploadData, dataLayout: CopyLayout, size: CopyExtent) {
+		if (!this.ptr || !this._device?.ptr) throw new Error("WebGPU queue belongs to a destroyed device");
+		// Queue writes accept unaligned rows. Let Dawn validate the original byte
+		// layout, including padding between layers and a partial final row.
+		const bytes = uploadBytes(data);
+		const texture = textureCopy(destination);
+		const layout = makeTexelCopyBufferLayout(dataLayout.offset ?? 0,
+			dataLayout.bytesPerRow ?? 0xffffffff, dataLayout.rowsPerImage ?? 0xffffffff);
+		const extent = copyExtent(size);
 		WGPUNative.symbols.wgpuQueueWriteTexture(
-			this.ptr,
-			texInfo.ptr as any,
-			ptr(writeData),
-			writeData.byteLength,
-			layout.ptr as any,
-			extent.ptr as any,
+			this.ptr, texture.ptr, ptrOrNull(bytes), bytes.byteLength, layout.ptr, extent.ptr,
 		);
-		void texInfo.buffer;
+		void texture.buffer;
 		void layout.buffer;
 		void extent.buffer;
-		void writeData;
 	}
 	onSubmittedWorkDone() {
 		if (!this.ptr || !this._device?.ptr) return Promise.resolve(false);
@@ -1686,6 +1600,33 @@ class GPUDevice {
 		);
 		void ffiKeepalive;
 		return new GPUComputePipeline(pipelinePtr);
+	}
+	createRenderBundleEncoder(descriptor: {
+		colorFormats: readonly (string | null)[];
+		depthStencilFormat?: string;
+		sampleCount?: number;
+		depthReadOnly?: boolean;
+		stencilReadOnly?: boolean;
+	}) {
+		this._assertLive();
+		function format(name: string | null) {
+			if (name === null) return 0;
+			const value = mapTextureFormat(name);
+			if (!value) throw new TypeError("Unsupported texture format: " + name);
+			return value;
+		}
+		const colors = Uint32Array.from(descriptor.colorFormats, format);
+		const desc = new DataView(new ArrayBuffer(56));
+		writeU64(desc, 24, BigInt(colors.length));
+		writePtr(desc, 32, ptrOrNull(colors));
+		writeU32(desc, 40, format(descriptor.depthStencilFormat ?? null));
+		writeU32(desc, 44, descriptor.sampleCount ?? 1);
+		writeU32(desc, 48, Number(descriptor.depthReadOnly ?? false));
+		writeU32(desc, 52, Number(descriptor.stencilReadOnly ?? false));
+		const handle = WGPUNative.symbols.wgpuDeviceCreateRenderBundleEncoder(this.ptr, ptr(desc.buffer));
+		void colors;
+		if (!handle) throw new Error("Failed to create WebGPU render bundle encoder");
+		return new GPURenderBundleEncoder(handle);
 	}
 	createCommandEncoder() {
 		this._assertLive();
@@ -2258,36 +2199,35 @@ class GPUCommandEncoder {
 		void desc.buffer;
 		return new GPUComputePassEncoder(passPtr);
 	}
-	copyBufferToTexture(
-		source: {
-			buffer: GPUBuffer;
-			offset?: number;
-			bytesPerRow?: number;
-			rowsPerImage?: number;
-		},
-		destination: {
-			texture: GPUTexture;
-			mipLevel?: number;
-			origin?: { x?: number; y?: number; z?: number };
-		},
-		size: { width: number; height: number; depthOrArrayLayers?: number },
-	) {
+	copyBufferToTexture(source: BufferCopy, destination: TextureCopy, size: CopyExtent) {
 		this._assertLive();
-		const offset = source.offset ?? 0;
-		const mapped = source.buffer.getMappedRange(0, source.buffer.size);
-		const data =
-			offset > 0
-				? new Uint8Array(mapped, offset)
-				: new Uint8Array(mapped);
-		this._device.queue.writeTexture(
-			destination,
-			data,
-			{
-				bytesPerRow: source.bytesPerRow ?? 0,
-				rowsPerImage: source.rowsPerImage ?? 0,
-			},
-			size,
-		);
+		const src = bufferCopy(source);
+		const dst = textureCopy(destination);
+		const extent = copyExtent(size);
+		WGPUNative.symbols.wgpuCommandEncoderCopyBufferToTexture(this.ptr, src.ptr, dst.ptr, extent.ptr);
+		void src.buffer;
+		void dst.buffer;
+		void extent.buffer;
+	}
+	copyTextureToBuffer(source: TextureCopy, destination: BufferCopy, size: CopyExtent) {
+		this._assertLive();
+		const src = textureCopy(source);
+		const dst = bufferCopy(destination);
+		const extent = copyExtent(size);
+		WGPUNative.symbols.wgpuCommandEncoderCopyTextureToBuffer(this.ptr, src.ptr, dst.ptr, extent.ptr);
+		void src.buffer;
+		void dst.buffer;
+		void extent.buffer;
+	}
+	copyTextureToTexture(source: TextureCopy, destination: TextureCopy, size: CopyExtent) {
+		this._assertLive();
+		const src = textureCopy(source);
+		const dst = textureCopy(destination);
+		const extent = copyExtent(size);
+		WGPUNative.symbols.wgpuCommandEncoderCopyTextureToTexture(this.ptr, src.ptr, dst.ptr, extent.ptr);
+		void src.buffer;
+		void dst.buffer;
+		void extent.buffer;
 	}
 	copyBufferToBuffer(
 		source: GPUBuffer,
@@ -2326,18 +2266,18 @@ class GPUCommandEncoder {
 	}
 }
 
-class GPURenderPassEncoder {
+abstract class RenderCommands {
 	ptr: number;
-	constructor(ptr: number) {
+	constructor(ptr: number, private readonly prefix: "wgpuRenderPassEncoder" | "wgpuRenderBundleEncoder") {
 		this.ptr = ptr;
 	}
-	private _assertLive() {
-		if (!this.ptr) throw new Error("WebGPU render pass has ended");
+	protected _assertLive() {
+		if (!this.ptr) throw new Error("WebGPU render encoder has ended");
 	}
 	setPipeline(pipeline: GPURenderPipeline) {
 		this._assertLive();
 		if (!pipeline.ptr) throw new Error("WebGPU render pipeline has been released");
-		WGPUNative.symbols.wgpuRenderPassEncoderSetPipeline(
+		WGPUNative.symbols[this.prefix + "SetPipeline"](
 			this.ptr,
 			pipeline.ptr,
 		);
@@ -2345,19 +2285,10 @@ class GPURenderPassEncoder {
 	setBindGroup(index: number, bindGroup: GPUBindGroup, offsets?: number[]) {
 		this._assertLive();
 		if (!bindGroup.ptr) throw new Error("WebGPU bind group has been released");
-		let offsetsPtr = 0;
-		let count = 0n;
-		let offsetArray: BigUint64Array | undefined;
-		if (offsets && offsets.length) {
-			const arr = new BigUint64Array(offsets.length);
-			offsetArray = arr;
-			offsets.forEach((o, i) => {
-				arr[i] = BigInt(o);
-			});
-			offsetsPtr = ptr(arr) as any;
-			count = BigInt(offsets.length);
-		}
-		WGPUNative.symbols.wgpuRenderPassEncoderSetBindGroup(
+		const offsetArray = new Uint32Array(offsets ?? []);
+		const offsetsPtr = ptrOrNull(offsetArray);
+		const count = BigInt(offsetArray.length);
+		WGPUNative.symbols[this.prefix + "SetBindGroup"](
 			this.ptr,
 			index,
 			bindGroup.ptr,
@@ -2369,25 +2300,96 @@ class GPURenderPassEncoder {
 	setVertexBuffer(slot: number, buffer: GPUBuffer, offset = 0, size?: number) {
 		this._assertLive();
 		if (!buffer.ptr) throw new Error("WebGPU buffer has been destroyed");
-		WGPUNative.symbols.wgpuRenderPassEncoderSetVertexBuffer(
+		WGPUNative.symbols[this.prefix + "SetVertexBuffer"](
 			this.ptr,
 			slot,
 			buffer.ptr,
 			BigInt(offset),
-			BigInt(size ?? buffer.size),
+			BigInt(size ?? (buffer.size - offset)),
 		);
 	}
 	setIndexBuffer(buffer: GPUBuffer, indexFormat: string, offset = 0, size?: number) {
 		this._assertLive();
 		if (!buffer.ptr) throw new Error("WebGPU buffer has been destroyed");
 		const format = mapIndexFormat(indexFormat);
-		WGPUNative.symbols.wgpuRenderPassEncoderSetIndexBuffer(
+		WGPUNative.symbols[this.prefix + "SetIndexBuffer"](
 			this.ptr,
 			buffer.ptr,
 			format ?? 0,
 			BigInt(offset),
-			BigInt(size ?? buffer.size),
+			BigInt(size ?? (buffer.size - offset)),
 		);
+	}
+	draw(vertexCount: number, instanceCount = 1, firstVertex = 0, firstInstance = 0) {
+		this._assertLive();
+		WGPUNative.symbols[this.prefix + "Draw"](
+			this.ptr,
+			vertexCount,
+			instanceCount,
+			firstVertex,
+			firstInstance,
+		);
+	}
+	drawIndexed(indexCount: number, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) {
+		this._assertLive();
+		WGPUNative.symbols[this.prefix + "DrawIndexed"](
+			this.ptr,
+			indexCount,
+			instanceCount,
+			firstIndex,
+			baseVertex,
+			firstInstance,
+		);
+	}
+	drawIndirect(buffer: GPUBuffer, offset: number) {
+		this._assertLive();
+		if (!buffer.ptr) throw new Error("WebGPU buffer has been destroyed");
+		WGPUNative.symbols[this.prefix + "DrawIndirect"](this.ptr, buffer.ptr, BigInt(offset));
+	}
+	drawIndexedIndirect(buffer: GPUBuffer, offset: number) {
+		this._assertLive();
+		if (!buffer.ptr) throw new Error("WebGPU buffer has been destroyed");
+		WGPUNative.symbols[this.prefix + "DrawIndexedIndirect"](this.ptr, buffer.ptr, BigInt(offset));
+	}
+}
+
+class GPURenderBundle {
+	constructor(public ptr: number) {}
+	release() {
+		if (!this.ptr) return;
+		WGPUNative.symbols.wgpuRenderBundleRelease(this.ptr);
+		this.ptr = 0;
+	}
+}
+
+class GPURenderBundleEncoder extends RenderCommands {
+	constructor(handle: number) { super(handle, "wgpuRenderBundleEncoder"); }
+	release() {
+		if (!this.ptr) return;
+		WGPUNative.symbols.wgpuRenderBundleEncoderRelease(this.ptr);
+		this.ptr = 0;
+	}
+	finish() {
+		this._assertLive();
+		try {
+			const handle = WGPUNative.symbols.wgpuRenderBundleEncoderFinish(this.ptr, 0);
+			if (!handle) throw new Error("Failed to finish WebGPU render bundle");
+			return new GPURenderBundle(handle);
+		} finally {
+			this.release();
+		}
+	}
+}
+
+class GPURenderPassEncoder extends RenderCommands {
+	constructor(handle: number) { super(handle, "wgpuRenderPassEncoder"); }
+	executeBundles(bundles: Iterable<GPURenderBundle>) {
+		this._assertLive();
+		const handles = BigUint64Array.from(Array.from(bundles, bundle => {
+			if (!bundle.ptr) throw new Error("WebGPU render bundle has been released");
+			return BigInt(bundle.ptr);
+		}));
+		WGPUNative.symbols.wgpuRenderPassEncoderExecuteBundles(this.ptr, BigInt(handles.length), ptrOrNull(handles));
 	}
 	setViewport(x: number, y: number, width: number, height: number, minDepth = 0, maxDepth = 1) {
 		this._assertLive();
@@ -2409,27 +2411,6 @@ class GPURenderPassEncoder {
 			y,
 			width,
 			height,
-		);
-	}
-	draw(vertexCount: number, instanceCount = 1, firstVertex = 0, firstInstance = 0) {
-		this._assertLive();
-		WGPUNative.symbols.wgpuRenderPassEncoderDraw(
-			this.ptr,
-			vertexCount,
-			instanceCount,
-			firstVertex,
-			firstInstance,
-		);
-	}
-	drawIndexed(indexCount: number, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) {
-		this._assertLive();
-		WGPUNative.symbols.wgpuRenderPassEncoderDrawIndexed(
-			this.ptr,
-			indexCount,
-			instanceCount,
-			firstIndex,
-			baseVertex,
-			firstInstance,
 		);
 	}
 	end() {
@@ -2463,18 +2444,9 @@ class GPUComputePassEncoder {
 	setBindGroup(index: number, bindGroup: GPUBindGroup, offsets?: number[]) {
 		this._assertLive();
 		if (!bindGroup.ptr) throw new Error("WebGPU bind group has been released");
-		let offsetsPtr = 0;
-		let count = 0n;
-		let offsetArray: BigUint64Array | undefined;
-		if (offsets && offsets.length) {
-			const arr = new BigUint64Array(offsets.length);
-			offsetArray = arr;
-			offsets.forEach((o, i) => {
-				arr[i] = BigInt(o);
-			});
-			offsetsPtr = ptr(arr) as any;
-			count = BigInt(offsets.length);
-		}
+		const offsetArray = new Uint32Array(offsets ?? []);
+		const offsetsPtr = ptrOrNull(offsetArray);
+		const count = BigInt(offsetArray.length);
 		WGPUNative.symbols.wgpuComputePassEncoderSetBindGroup(
 			this.ptr,
 			index,
@@ -3459,7 +3431,8 @@ function makeShaderModuleDescriptor(nextInChainPtr: number) {
 function makeTexelCopyTextureInfo(
 	texturePtr: number,
 	mipLevel = 0,
-	origin?: { x?: number; y?: number; z?: number },
+	origin: { x?: number; y?: number; z?: number } | undefined,
+	aspect: number,
 ) {
 	const buffer = new ArrayBuffer(32);
 	const view = new DataView(buffer);
@@ -3468,8 +3441,7 @@ function makeTexelCopyTextureInfo(
 	writeU32(view, 12, origin?.x ?? 0);
 	writeU32(view, 16, origin?.y ?? 0);
 	writeU32(view, 20, origin?.z ?? 0);
-	writeU32(view, 24, 0);
-	writeU32(view, 28, 0);
+	writeU32(view, 24, aspect);
 	return { buffer, ptr: ptr(buffer) };
 }
 
@@ -3510,80 +3482,41 @@ function makeExtent3D(width: number, height: number, depth: number) {
 	return { buffer, ptr: ptr(buffer) };
 }
 
-function alignTo(value: number, alignment: number) {
-	return Math.ceil(value / alignment) * alignment;
+type UploadData = ArrayBufferLike | ArrayBufferView;
+type CopyLayout = { offset?: number; bytesPerRow?: number; rowsPerImage?: number };
+type BufferCopy = CopyLayout & { buffer: GPUBuffer };
+type TextureCopy = {
+	texture: GPUTexture;
+	mipLevel?: number;
+	origin?: { x?: number; y?: number; z?: number } | readonly number[];
+	aspect?: string;
+};
+type CopyExtent = { width: number; height?: number; depthOrArrayLayers?: number } | readonly number[];
+
+function uploadBytes(data: UploadData) {
+	if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return new Uint8Array(data);
+	throw new TypeError("Expected an ArrayBuffer or view");
 }
 
-function bytesPerPixelForFormat(format?: number) {
-	switch (format) {
-		case WGPUTextureFormat_R8Unorm:
-		case WGPUTextureFormat_R8Snorm:
-		case WGPUTextureFormat_R8Uint:
-		case WGPUTextureFormat_R8Sint:
-			return 1;
-		case WGPUTextureFormat_RG8Unorm:
-		case WGPUTextureFormat_RG8Snorm:
-		case WGPUTextureFormat_RG8Uint:
-		case WGPUTextureFormat_RG8Sint:
-			return 2;
-		case WGPUTextureFormat_BGRA8Unorm:
-		case WGPUTextureFormat_BGRA8UnormSrgb:
-		case WGPUTextureFormat_RGBA8Unorm:
-		case WGPUTextureFormat_RGBA8UnormSrgb:
-		case WGPUTextureFormat_Depth24Plus:
-		case WGPUTextureFormat_Depth24PlusStencil8:
-		case WGPUTextureFormat_Depth32Float:
-			return 4;
-		case WGPUTextureFormat_Depth32FloatStencil8:
-			return 8;
-		case WGPUTextureFormat_RG32Float:
-		case WGPUTextureFormat_RG32Uint:
-		case WGPUTextureFormat_RG32Sint:
-		case WGPUTextureFormat_RGBA16Float:
-		case WGPUTextureFormat_RGBA16Uint:
-		case WGPUTextureFormat_RGBA16Sint:
-			return 8;
-		case WGPUTextureFormat_RGBA32Uint:
-		case WGPUTextureFormat_RGBA32Sint:
-			return 16;
-		default:
-			return 4;
-	}
+function textureCopy({ texture, mipLevel, origin, aspect = "all" }: TextureCopy) {
+	if (!texture.ptr) throw new Error("WebGPU texture has been destroyed");
+	const value = mapTextureAspect(aspect);
+	if (!value) throw new TypeError("Invalid texture aspect");
+	return makeTexelCopyTextureInfo(texture.ptr, mipLevel,
+		Array.isArray(origin) ? { x: origin[0], y: origin[1], z: origin[2] } : origin, value);
 }
 
-function repackTextureData(
-	data: ArrayBufferView,
-	srcStride: number,
-	dstStride: number,
-	minRowBytes: number,
-	height: number,
-	rowsPerImage: number,
-	layers: number,
-) {
-	const src = new Uint8Array(
-		data.buffer,
-		data.byteOffset,
-		data.byteLength,
-	);
-	const totalRows = rowsPerImage * layers;
-	const dst = new Uint8Array(dstStride * totalRows);
-	let srcOffset = 0;
-	let dstOffset = 0;
+function bufferCopy({ buffer, offset, bytesPerRow, rowsPerImage }: BufferCopy) {
+	if (!buffer.ptr) throw new Error("WebGPU buffer has been destroyed");
+	return makeImageCopyBuffer(buffer.ptr, offset ?? 0, bytesPerRow ?? 0xffffffff, rowsPerImage ?? 0xffffffff);
+}
 
-	for (let layer = 0; layer < layers; layer += 1) {
-		for (let row = 0; row < rowsPerImage; row += 1) {
-			if (row < height) {
-				dst.set(
-					src.subarray(srcOffset, srcOffset + minRowBytes),
-					dstOffset,
-				);
-			}
-			srcOffset += srcStride;
-			dstOffset += dstStride;
-		}
-	}
-
-	return dst;
+function copyExtent(size: CopyExtent) {
+	const [width, height = 1, layers = 1] = Array.isArray(size)
+		? size : [size.width, size.height, size.depthOrArrayLayers];
+	if (width === undefined) throw new TypeError("Texture copy requires a width");
+	return makeExtent3D(width, height, layers);
 }
 
 // Browser-facing flags are numbers, even though the native C API uses u64.
@@ -3669,6 +3602,8 @@ export {
 	GPUCommandEncoder,
 	GPUCommandBuffer,
 	GPURenderPassEncoder,
+	GPURenderBundleEncoder,
+	GPURenderBundle,
 	createCanvasShim,
 	decodePngRGBA,
 };

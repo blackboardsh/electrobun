@@ -533,3 +533,54 @@ test("embedded view canvas starts at its frame size and resizes the acquired sur
 	expect(sizes.at(-1)).toEqual([389, 191]);
 	expect(canvas.getBoundingClientRect()).toEqual({ left: 0, top: 0, width: 389, height: 191 });
 });
+
+test("upload subranges stay within the supplied view and use element units", () => {
+	const d = device();
+	const buffer = d.createBuffer({ size: 32, usage: 8 });
+	const writes: number[][] = [];
+	Object.assign(symbols, {
+		wgpuQueueWriteBuffer(_q: number, _b: number, _offset: bigint, pointer: number, length: number) {
+			writes.push([...new Uint8Array(ffi.toArrayBuffer(pointer, 0, length))]);
+		},
+	});
+	const bytes = new Uint8Array([13, 14, 0, 0, 1, 2, 3, 4, 99, 99]);
+	const values = new Uint16Array(bytes.buffer, 2, 3);
+	d.queue.writeBuffer(buffer, 0, values, 1);
+	d.queue.writeBuffer(buffer, 0, new DataView(bytes.buffer, 2), 2, 4);
+	d.queue.writeBuffer(buffer, 0, bytes.buffer, 4, 4);
+	expect(() => d.queue.writeBuffer(buffer, 0, values, 2, 2)).toThrow();
+	expect(() => d.queue.writeBuffer(buffer, 0, values, 0, 1)).toThrow();
+	expect(() => d.queue.writeBuffer(buffer, 0, values, -1)).toThrow();
+	expect(writes).toEqual([[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4]]);
+});
+
+test("render bundles own one handle and pass 32-bit dynamic offsets", async () => {
+	const { GPURenderPassEncoder } = await import("../webgpuAdapter");
+	const released: number[] = [];
+	const executions: number[] = [];
+	Object.assign(symbols, {
+		wgpuDeviceCreateRenderBundleEncoder: () => 40,
+		wgpuRenderBundleEncoderSetBindGroup(_encoder: number, _index: number, _group: number, count: bigint, pointer: number) {
+			expect(count).toBe(2n);
+			expect(view(pointer, 8).getUint32(4, true)).toBe(512);
+		},
+		wgpuRenderBundleEncoderFinish: () => 41,
+		wgpuRenderBundleEncoderRelease: (handle: number) => released.push(handle),
+		wgpuRenderBundleRelease: (handle: number) => released.push(handle),
+		wgpuRenderPassEncoderExecuteBundles(_pass: number, _count: bigint, pointer: number) {
+			executions.push(Number(view(pointer, 8).getBigUint64(0, true)));
+		},
+	});
+	const recorder = device().createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] });
+	recorder.setBindGroup(0, { ptr: 123 } as any, [256, 512]);
+	const bundle = recorder.finish();
+	expect(() => recorder.finish()).toThrow();
+	const pass = new GPURenderPassEncoder(42);
+	pass.executeBundles([bundle]);
+	pass.executeBundles([bundle]);
+	bundle.release();
+	bundle.release();
+	expect(() => pass.executeBundles([bundle])).toThrow();
+	expect(released).toEqual([40, 41]);
+	expect(executions).toEqual([41, 41]);
+});

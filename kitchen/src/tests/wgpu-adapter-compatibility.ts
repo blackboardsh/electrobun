@@ -65,6 +65,45 @@ export async function checkWebgpuBrowserCompatibility(device: any) {
     check(result === 42, `inferred render and compute stages execute (got ${result}, ${mappedResult.byteLength} mapped bytes)`);
     readback.unmap();
     check(readback.mapState === "unmapped", "readback unmaps after use");
+
+    // A single submission distinguishes ordered copies from immediate queue writes.
+    const upload = keep(device.createBuffer({ size: 16,
+      usage: g.GPUBufferUsage.COPY_DST | g.GPUBufferUsage.COPY_SRC }), "destroy");
+    const size = { width: 1, height: 1 };
+    const createTarget = () => keep(device.createTexture({ size, format: "rgba8unorm",
+      usage: g.GPUTextureUsage.RENDER_ATTACHMENT | g.GPUTextureUsage.COPY_SRC | g.GPUTextureUsage.COPY_DST }), "destroy");
+    const a = createTarget(), b = createTarget();
+    device.queue.writeBuffer(upload, 4, new Uint16Array([0, 513, 1027]), 1, 2);
+    device.queue.writeTexture({ texture: b }, new Uint8Array([0, 9, 8, 7, 6]), { offset: 1 }, size);
+    const copies = device.createCommandEncoder();
+    copies.copyTextureToBuffer({ texture: b }, { buffer: readback }, size);
+    copies.copyBufferToTexture({ buffer: upload, offset: 4 }, { texture: a }, size);
+    copies.copyTextureToTexture({ texture: a }, { texture: b }, size);
+    copies.copyTextureToBuffer({ texture: b }, { buffer: readback, offset: 4 }, size);
+    device.queue.submit([copies.finish()]);
+    await readback.mapAsync(g.GPUMapMode.READ);
+    const pixels = new Uint8Array(readback.getMappedRange());
+    check([9, 8, 7, 6, 1, 2, 3, 4].every((byte, i) => pixels[i] === byte), "ordered texture copies");
+    readback.unmap();
+
+    const recorder = keep(device.createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] }));
+    recorder.setPipeline(render);
+    recorder.draw(3);
+    const bundle = keep(recorder.finish());
+    for (const target of [a, b]) {
+      const replay = device.createCommandEncoder();
+      const pass = replay.beginRenderPass({ colorAttachments: [
+        { view: keep(target.createView()), loadOp: "clear", storeOp: "store" },
+      ] });
+      pass.executeBundles([bundle]);
+      pass.end();
+      replay.copyTextureToBuffer({ texture: target }, { buffer: readback }, size);
+      device.queue.submit([replay.finish()]);
+      await readback.mapAsync(g.GPUMapMode.READ);
+      const pixel = new Uint8Array(readback.getMappedRange());
+      check([255, 0, 0, 255].every((byte, i) => pixel[i] === byte), "render bundle replay");
+      readback.unmap();
+    }
   } finally {
     for (const release of resources.reverse()) release();
   }
