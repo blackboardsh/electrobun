@@ -3323,6 +3323,9 @@ public:
         isRemoved = true;
         
         if (webview) {
+            // GTK destroys this widget on a later idle turn. Revoke the
+            // outgoing file list before another selection request can run.
+            file_drag::cancelPage(webview);
             // Non-null means still alive (weak pointer). Stop tracking it and
             // hold a reference until the deferred destroy below.
             // Remove the entire positioned layer. Leaving the GtkFixed alive

@@ -10,6 +10,11 @@
 namespace drag = electrobun::file_drag;
 static const char* files[] = {"/tmp/a #b", "/tmp/東京"};
 static bool completed = false;
+static unsigned cancelled = 0;
+static void expectCancel(uint64_t token, uint32_t status, uint32_t action) {
+    assert(token == 40 + cancelled && status == 3 && !action);
+    ++cancelled;
+}
 static Display* display;
 static void finish(uint64_t token, uint32_t status, uint32_t action) {
     assert(token == 42 && status == 0 && action == drag::copy);
@@ -35,7 +40,7 @@ static void receive(GtkWidget*, GdkDragContext*, gint, gint, GtkSelectionData* d
     g_timeout_add(300, +[](gpointer) -> gboolean { gtk_main_quit(); return FALSE; }, nullptr);
 }
 int main(int argc, char** argv) {
-    alarm(15);
+    alarm(25);
     int ready[2];
     assert(pipe(ready) == 0);
     const pid_t child = fork();
@@ -57,19 +62,67 @@ int main(int argc, char** argv) {
     }
     char byte;
     assert(read(ready[0], &byte, 1) == 1);
-    auto* page = webkit_web_view_new();
-    gtk_container_add(GTK_CONTAINER(top), page);
-    drag::watchPage(page);
-    gtk_widget_show_all(top);
-    settle();
-    XSetInputFocus(display, GDK_WINDOW_XID(gtk_widget_get_window(top)), RevertToParent, CurrentTime);
-    XTestFakeMotionEvent(display, -1, 50, 50, 0);
-    settle();
-    assert(drag::beginPage(page, files, 2, 1, 42, finish) == 2);
-    XTestFakeButtonEvent(display, 1, True, 0);
-    settle();
-    assert(drag::beginPage(page, files, 2, 1, 42, finish) == 0);
-    settle();
+    gtk_widget_set_size_request(top, 200, 200);
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(top), box);
+    auto* other = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_move(GTK_WINDOW(other), 600, 0);
+    gtk_widget_show(other);
+    auto start = [&](uint64_t token, drag::Done done) {
+        auto* page = webkit_web_view_new();
+        auto* sibling = webkit_web_view_new();
+        drag::watchPage(page);
+        drag::watchPage(sibling);
+        gtk_box_pack_start(GTK_BOX(box), page, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(box), sibling, TRUE, TRUE, 0);
+        gtk_widget_show_all(top);
+        settle();
+        XSetInputFocus(display, GDK_WINDOW_XID(gtk_widget_get_window(top)), RevertToParent, CurrentTime);
+        XTestFakeMotionEvent(display, -1, 250, 50, 0);
+        settle();
+        XTestFakeMotionEvent(display, -1, 50, 50, 0);
+        settle();
+        assert(drag::beginPage(page, files, 2, 1, token, done) == 2);
+        // GTK can animate a cancelled drag icon over the press location.
+        // Wait until the replacement page actually owns the next click.
+        auto* pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_display_get_default()));
+        auto ready = [&] {
+            return gdk_device_get_window_at_position(pointer, nullptr, nullptr) == gtk_widget_get_window(page);
+        };
+        for (int attempt = 0; attempt < 20 && !ready(); ++attempt) settle();
+        assert(ready());
+        XTestFakeButtonEvent(display, 1, True, 0);
+        settle();
+        assert(drag::beginPage(page, files, 2, 1, token, done) == 0);
+        settle();
+        // Another page can share the same XID. Its removal must not cancel.
+        gtk_widget_destroy(sibling);
+        settle();
+        auto* state = drag::source(top);
+        assert(state && state->page == page && state->drag && !state->failed && state->uris.size() == 2);
+        return page;
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        auto* page = start(40 + i, expectCancel);
+        if (i == 0) {
+            gtk_widget_destroy(page);
+        } else {
+            g_object_ref(page);
+            gtk_container_remove(GTK_CONTAINER(box), page);
+            gtk_container_add(GTK_CONTAINER(other), page);
+            g_object_unref(page);
+        }
+        // The old source must retire even before the physical release.
+        for (int attempt = 0; attempt < 10 && cancelled == i; ++attempt) settle();
+        auto* state = drag::source(top);
+        std::fprintf(stderr, "%s: %u cancelled, %zu retained URIs\n",
+                     i ? "move" : "destroy", cancelled, state->uris.size());
+        assert(cancelled == i + 1 && !state->done && !state->drag && state->uris.empty());
+        XTestFakeButtonEvent(display, 1, False, 0);
+        settle();
+        assert(cancelled == i + 1);
+    }
+    start(42, finish);
     XTestFakeMotionEvent(display, -1, 320, 50, 0);
     settle();
     XTestFakeMotionEvent(display, -1, 350, 70, 0);

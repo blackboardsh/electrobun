@@ -192,6 +192,17 @@ struct Source {
     uint32_t offered = 0;
     bool failed = false;
     std::vector<std::string> uris;
+    // Identity only. WebKit siblings can share an XID, while GTK keeps
+    // the Xdnd source on their common toplevel.
+    GtkWidget* page = nullptr;
+
+    void cancel() {
+        if (!drag || failed) return;
+        failed = true;
+        page = nullptr;
+        uris.clear();
+        gtk_drag_cancel(drag); // drag-end can run synchronously
+    }
 
     void finish(uint32_t action) {
         if (!done) return;
@@ -225,12 +236,15 @@ inline void ended(GtkWidget*, GdkDragContext* drag, gpointer raw) {
 inline void cancel(GtkWidget* w, Window owner) {
     if (pressed == owner) pressed = None;
     auto* state = w ? source(w) : nullptr;
-    if (!state || !state->drag || owner != state->owner) return;
-    state->failed = true;
-    gtk_drag_cancel(state->drag);
+    if (state && !state->page && owner == state->owner) state->cancel();
+}
+inline void cancelPage(GtkWidget* page) {
+    g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+    auto* state = source(gtk_widget_get_toplevel(page));
+    if (state && state->page == page) state->cancel();
 }
 inline uint32_t begin(GtkWidget* w, Window input, const char* const* paths, uint32_t count,
-                      uint32_t actions, uint64_t token, Done done) {
+                      uint32_t actions, uint64_t token, Done done, GtkWidget* page = nullptr) {
     if (!paths || count == 0 || count > maxCount || !actions || (actions & ~(copy | link)) ||
         !token || !done) return 5;
     auto* state = source(w);
@@ -273,7 +287,7 @@ inline uint32_t begin(GtkWidget* w, Window input, const char* const* paths, uint
     gtk_target_list_unref(targets);
     if (!drag) return 4;
     pressed = None;
-    *state = {drag, input, token, done, actions, false, std::move(uris)};
+    *state = {drag, input, token, done, actions, false, std::move(uris), page};
     gtk_drag_set_icon_name(drag, "text-x-generic", 0, 0);
     return 0;
 }
@@ -294,7 +308,7 @@ inline void watchPage(GtkWidget* page) {
         return FALSE;
     }), nullptr);
     g_signal_connect(page, "unmap", G_CALLBACK(+[](GtkWidget* page, gpointer) {
-        g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+        cancelPage(page);
     }), nullptr);
 }
 
@@ -306,6 +320,6 @@ inline uint32_t beginPage(GtkWidget* page, const char* const* files, uint32_t co
     if (!gtk_widget_get_mapped(page) || !GTK_IS_WINDOW(top) || !gtk_window_is_active(GTK_WINDOW(top)) ||
         !g_object_get_data(G_OBJECT(page), "eb-page-pressed")) return 2;
     g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
-    return begin(top, GDK_WINDOW_XID(win), files, count, actions, token, done);
+    return begin(top, GDK_WINDOW_XID(win), files, count, actions, token, done, page);
 }
 } // namespace electrobun::file_drag
