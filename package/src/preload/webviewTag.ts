@@ -2,7 +2,6 @@
 // Provides OOPIF (out-of-process iframe) functionality
 
 import "./globals.d.ts";
-import { selectorMasks } from "./overlayClip";
 import { send, request } from "./internalRpc";
 import { OverlaySyncController, type Rect } from "./overlaySync";
 import {
@@ -32,7 +31,6 @@ export const webviewRegistry: Record<number, ElectrobunWebviewTag> = {};
 export class ElectrobunWebviewTag extends HTMLElement {
 	webviewId: number | null = null;
 	maskSelectors: Set<string> = new Set();
-	private maskRadii = new Map<string, number>();
 	private _sync: OverlaySyncController | null = null;
 	private readonly _navigationQueue = new WebviewTagNavigationQueue();
 	private _initializationStarted = false;
@@ -225,7 +223,26 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	setupObservers(initialRect: Rect) {
-		const getMasks = () => selectorMasks(this, this.maskSelectors, this.maskRadii);
+		const getMasks = () => {
+			const rect = this.getBoundingClientRect();
+			const masks: Rect[] = [];
+			this.maskSelectors.forEach((selector) => {
+				try {
+					document.querySelectorAll(selector).forEach((el) => {
+						const mr = el.getBoundingClientRect();
+						masks.push({
+							x: mr.x - rect.x,
+							y: mr.y - rect.y,
+							width: mr.width,
+							height: mr.height,
+						});
+					});
+				} catch (_e) {
+					// Invalid selector, ignore
+				}
+			});
+			return masks;
+		};
 
 		this._sync = new OverlaySyncController(this, {
 			onSync: (rect, masksJson) => {
@@ -369,14 +386,12 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	// Mask management
-	addMaskSelector(selector: string, options?: { radius?: number }) {
-		this.maskRadii.set(selector, options?.radius ?? 0);
+	addMaskSelector(selector: string) {
 		this.maskSelectors.add(selector);
 		this.syncDimensions(true);
 	}
 
 	removeMaskSelector(selector: string) {
-		this.maskRadii.delete(selector);
 		this.maskSelectors.delete(selector);
 		this.syncDimensions(true);
 	}
