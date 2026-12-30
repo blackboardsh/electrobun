@@ -36,12 +36,13 @@ derives bundled metadata, installation identity, and update paths. Applications
 do not need to launch or configure update helpers themselves. Configuring the
 updater does not schedule network checks; your app decides when to check.
 
-From 2.0.6, native update preparation requires an HTTPS base URL without
-credentials, query parameters, or a fragment. HTTP is allowed only for local
-tests on `localhost`, `127.0.0.1`, or `[::1]`. Artifact redirects cannot
-downgrade HTTPS to HTTP; HTTP-to-HTTP redirects must stay on the same loopback
-host and port. See [Updates](/electrobun/guides/updates/) for migration from
-older release hosts.
+Use HTTPS and omit credentials, query parameters, and fragments. In 2.5.0,
+an explicit self-hosted HTTP `release.baseUrl` permits cleartext requests to
+that origin. Anyone able to change traffic can replace both metadata and
+payloads. HTTP redirects must keep the configured host and port or upgrade to
+HTTPS. HTTPS redirects cannot downgrade. Managed hosting retains its HTTPS
+requirement outside loopback. See [Updates](/electrobun/guides/updates/) for
+variant feeds, proxies, and migration from older hosts.
 
 ## Check and install
 
@@ -202,10 +203,12 @@ void history;
 ```
 
 Statuses cover checking, native update preparation, handoff, relaunch,
-completion, and errors. Native preparation currently reports its overall
-operation rather than individual patch-hop or byte-progress events.
-`UpdateStatusEntry` contains `status`, `message`, `timestamp`, and optional
-structured `details`.
+completion, and errors. During each patch or full bundle transfer,
+`download-progress` reports compressed `details.bytesDownloaded` and
+`details.usedPatchPath`. When the response includes a length, `totalBytes`
+and `progress` (0–100) are also available. Counters restart on each patch
+hop and on full fallback. Intermediate events are throttled to about ten
+per second. Wait for `download-complete` before treating the update as ready.
 
 Native SDKs poll the same statuses and optional progress fields on their own
 application thread; the core worker never calls into a language runtime. See
