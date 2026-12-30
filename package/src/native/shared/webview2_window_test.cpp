@@ -208,7 +208,11 @@ static void createView() {
                .Get()),
        "start controller creation");
 }
+#include "webview2_resize_probe.h"
+
 int wmain(int argc, wchar_t **argv) {
+    if (argc == 3 && !wcscmp(argv[2], L"--resize-windowed")) return resizeProbe::run(argv[1], false);
+    if (argc == 3 && !wcscmp(argv[2], L"--resize-composition")) return resizeProbe::run(argv[1], true);
     if (argc == 2 && !wcscmp(argv[1], L"--check-runtime")) {
         LPWSTR version = nullptr;
         const HRESULT result = GetAvailableCoreWebView2BrowserVersionString(nullptr, &version);

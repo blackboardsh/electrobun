@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 import { ensureWebview2Runtime, installWebview2Runtime } from "./webview2-runtime.mjs";
 
-assert.ok(process.argv.slice(2).every((argument) => argument === "--install-missing-runtime"), "Unknown WebView2 test option");
+assert.ok(process.argv.slice(2).every((argument) => argument === "--install-missing-runtime" || argument === "--resize-comparison"), "Unknown WebView2 test option");
 
 if (process.platform !== "win32") {
   console.log("Windows WebView2 controller ownership test skipped on this platform.");
@@ -57,6 +57,13 @@ if (process.platform !== "win32") {
       }),
     });
     console.log(`${runtime.version}${runtime.installed ? " (installed for CI)" : " (already available)"}`);
+    if (process.argv.includes("--resize-comparison")) {
+      for (const mode of ["windowed", "composition"]) {
+        console.log(`Resize the ${mode} window, then close it to continue (five-minute timeout).`);
+        const result = run(executable, [join(directory, mode + "-profile"), "--resize-" + mode], 300_000);
+        assert.equal(result.status, 0, result.output);
+      }
+    }
     // Both processes use private profiles and hidden native windows. They load
     // the installed WebView2 runtime, never an installed application's profile.
     const negative = run(executable, [join(directory, "negative-profile"), "--legacy-coordinate-control"]);
