@@ -5,7 +5,9 @@ description: "Create a cross-platform system tray item and native menu."
 import { Tabs, TabItem } from "@astrojs/starlight/components";
 
 Create trays in the main process. Images may be absolute paths or bundled
-`views://` URLs.
+`views://` URLs. On Windows, use a PNG or ICO file. Calling `setImage()`
+keeps the width and height you specified when creating the tray. For an
+image already decoded in memory, use `tray.setNativeImage(image)`.
 
 <Tabs syncKey="runtime">
 <TabItem label="Cottontail">

@@ -7,10 +7,12 @@
 #include <winrt/Windows.Data.Json.h>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <map>
 #include <string>
 #include <string_view>
 #include <vector>
+#include "native_image.h"
 #include "../shared/menu_callbacks.h"
 #include "../shared/windows_dpi.h"
 #include "../shared/windows_utf.h"
@@ -41,15 +43,43 @@ struct WindowsTray {
 
     bool busy() const { return queued || tracking; }
 
-    // A missing optional icon is normal for a Spark tray. A caller owns
-    // file icons only. IDI_APPLICATION is shared and must not be destroyed.
-    static HICON loadIconFile(std::string_view path, int width, int height, UINT flags) {
+    UINT iconWidth = 0, iconHeight = 0;
+    UINT targetWidth() const { return iconWidth ? iconWidth : GetSystemMetrics(SM_CXSMICON); }
+    UINT targetHeight() const { return iconHeight ? iconHeight : GetSystemMetrics(SM_CYSMICON); }
+
+    HICON loadPng(const std::wstring& path) const try {
+        std::ifstream file(path.c_str(), std::ios::binary | std::ios::ate);
+        const std::streamoff size = file.tellg();
+        if (size <= 0 || size > native_image::maxBytes) return nullptr;
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        if (!file.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size)) return nullptr;
+        struct Target { UINT width, height; HICON icon; } target{targetWidth(), targetHeight(), nullptr};
+        native_image::decode(bytes.data(), static_cast<UINT>(size), (std::max)(target.width, target.height),
+            &target, [](void* context, const uint8_t* rgba, uint32_t, uint32_t w, uint32_t h) -> uint32_t {
+                auto& out = *static_cast<Target*>(context);
+                out.icon = native_image::trayIcon(rgba, w, h, out.width, out.height);
+                return out.icon ? 0 : 4;
+            });
+        return target.icon;
+    } catch (...) { return nullptr; }
+
+    // Use the same requested dimensions on creation and replacement. Keep
+    // LoadImage's native ICO frame selection when no size was specified.
+    HICON loadIconFile(std::string_view path) const {
         std::wstring wide;
         if (!path.empty() && utf8ToWide(path, wide)) {
-            if (auto image = LoadImageW(nullptr, wide.c_str(), IMAGE_ICON, width, height, LR_LOADFROMFILE | flags))
+            if (wide.size() >= 4 && !_wcsicmp(wide.c_str() + wide.size() - 4, L".png")) {
+                if (auto icon = loadPng(wide)) return icon;
+            } else if (auto image = LoadImageW(nullptr, wide.c_str(), IMAGE_ICON, iconWidth, iconHeight, LR_LOADFROMFILE)) {
                 return static_cast<HICON>(image);
+            }
         }
         return LoadIcon(nullptr, IDI_APPLICATION);
+    }
+
+    uint32_t replaceIconFile(NOTIFYICONDATAW& current, std::string_view path, Notify notify = Shell_NotifyIconW) const {
+        native_image::PendingIcon icon{loadIconFile(path)};
+        return icon.publish(current, notify);
     }
 
     uint32_t tooltip(NOTIFYICONDATAW& icon, const char* text, Notify notify) {

@@ -6,6 +6,8 @@
 
 #pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "gdi32.lib")
 using namespace electrobun;
 
 static unsigned modifications = 0, clicks = 0;
@@ -30,14 +32,62 @@ static void dispatch(StatusItemHandler fn, uint32_t id, const char* payload) {
     ++clicks;
 }
 
+static BOOL WINAPI updateIcon(DWORD action, PNOTIFYICONDATAW data) {
+    assert(action == NIM_MODIFY && data->uFlags == NIF_ICON && data->uID == 42);
+    assert(data->hIcon && data->hIcon != LoadIcon(nullptr, IDI_APPLICATION));
+    ICONINFO info{};
+    assert(GetIconInfo(data->hIcon, &info));
+    BITMAP bitmap{};
+    assert(GetObjectW(info.hbmColor, sizeof(bitmap), &bitmap));
+    assert(bitmap.bmWidth == 24 && bitmap.bmHeight == 16);
+    DeleteObject(info.hbmColor);
+    DeleteObject(info.hbmMask);
+    return mockSuccess;
+}
+
+static void testFileReplacement() {
+    // The harness runs in a private temporary directory. Build both a PNG
+    // and an ICO with one PNG-compressed frame at a different source size.
+    std::vector<uint8_t> pixels(32 * 32 * 4, 255);
+    assert(native_image::encode(pixels.data(), 32, 32, 2, 0, nullptr,
+        [](void*, const uint8_t* bytes, uint32_t length, uint32_t, uint32_t) -> uint32_t {
+            const uint8_t header[] = {0,0,1,0,1,0, 32,32,0,0,1,0,32,0};
+            const uint32_t entry[] = {length, 22};
+            std::ofstream ico("icon.ico", std::ios::binary), png("icon.PNG", std::ios::binary);
+            ico.write(reinterpret_cast<const char*>(header), sizeof(header));
+            ico.write(reinterpret_cast<const char*>(entry), sizeof(entry));
+            ico.write(reinterpret_cast<const char*>(bytes), length);
+            png.write(reinterpret_cast<const char*>(bytes), length);
+            return ico && png ? 0 : 4;
+        }) == 0);
+    WindowsTray tray;
+    tray.iconWidth = 24;
+    tray.iconHeight = 16;
+    NOTIFYICONDATAW current{};
+    current.uID = 42;
+    current.uFlags = NIF_ICON;
+    current.hIcon = tray.loadIconFile("icon.PNG");
+    assert(updateIcon(NIM_MODIFY, &current));
+    for (const auto* path : {"icon.ico", "icon.PNG"}) {
+        const auto old = current.hIcon;
+        mockSuccess = FALSE;
+        assert(tray.replaceIconFile(current, path, updateIcon) == 4 && current.hIcon == old);
+        mockSuccess = TRUE;
+        assert(updateIcon(NIM_MODIFY, &current));
+        assert(tray.replaceIconFile(current, path, updateIcon) == 0 && current.hIcon != old);
+    }
+    DestroyIcon(current.hIcon);
+}
+
 int main() {
     // Missing icon paths can exceed a fixed-size log line on installed apps.
     const auto fallback = LoadIcon(nullptr, IDI_APPLICATION);
     assert(fallback);
     const auto missing = std::string(320, 'x') + "/icon.ico";
-    assert(WindowsTray::loadIconFile(missing, 22, 22, 0) == fallback);
-    assert(WindowsTray::loadIconFile("", 0, 0, LR_DEFAULTSIZE) == fallback);
-    assert(WindowsTray::loadIconFile("\xff", 0, 0, LR_DEFAULTSIZE) == fallback);
+    testFileReplacement();
+    assert(WindowsTray{}.loadIconFile(missing) == fallback);
+    assert(WindowsTray{}.loadIconFile("") == fallback);
+    assert(WindowsTray{}.loadIconFile("\xff") == fallback);
     WindowsTrayParser parser;
     WindowsTray tray;
     NOTIFYICONDATAW icon{};

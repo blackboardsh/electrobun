@@ -207,7 +207,10 @@ inline HICON trayIcon(const uint8_t* rgba, UINT width, UINT height, UINT cx, UIN
 
 struct PendingIcon {
     HICON handle;
-    ~PendingIcon() { if (handle) DestroyIcon(handle); }
+    ~PendingIcon() {
+        // A file load can return the shared application icon as a fallback.
+        if (handle && handle != LoadIcon(nullptr, IDI_APPLICATION)) DestroyIcon(handle);
+    }
 
     uint32_t publish(NOTIFYICONDATAW& current, decltype(&Shell_NotifyIconW) notify = Shell_NotifyIconW) {
         auto update = current;

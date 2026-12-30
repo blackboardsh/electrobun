@@ -6558,7 +6558,6 @@ public:
     HWND hwnd = nullptr;
     uint32_t trayId = 0;
     ZigStatusItemHandler handler = nullptr;
-    uint32_t iconWidth = 0, iconHeight = 0;
     WindowsTray controls;
     std::shared_ptr<NativeMenuResources> menuResources;
     std::string title;
@@ -14980,8 +14979,8 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
         
         auto statusItem = std::make_shared<NSStatusItem>();
         statusItem->trayId = trayId;
-        statusItem->iconWidth = width;
-        statusItem->iconHeight = height;
+        statusItem->controls.iconWidth = width;
+        statusItem->controls.iconHeight = height;
         statusItem->handler = zigTrayItemHandler;
         
         if (title) {
@@ -15052,7 +15051,7 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             }
         }
         
-        statusItem->nid.hIcon = electrobun::WindowsTray::loadIconFile(statusItem->imagePath, width, height, 0);
+        statusItem->nid.hIcon = statusItem->controls.loadIconFile(statusItem->imagePath);
 
         // Add to system tray
         if (Shell_NotifyIconW(NIM_ADD, &statusItem->nid)) {
@@ -15115,8 +15114,8 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeSetTrayImage(
     // flag. Preserve the tray's requested size and the original colors.
     UINT cx = 0, cy = 0;
     const auto status = dispatchTray(tray, [&](NSStatusItem& item) -> uint32_t {
-        cx = item.iconWidth ? item.iconWidth : GetSystemMetrics(SM_CXSMICON);
-        cy = item.iconHeight ? item.iconHeight : GetSystemMetrics(SM_CYSMICON);
+        cx = item.controls.targetWidth();
+        cy = item.controls.targetHeight();
         return 0;
     });
     if (status) return status;
@@ -15131,27 +15130,12 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeSetTrayImage(
 
 ELECTROBUN_EXPORT void setTrayImage(NSStatusItem *statusItem, const char *image) {
     if (!statusItem) return;
-    
-    MainThreadDispatcher::dispatch_sync([=]() {
-        
-        HICON oldIcon = statusItem->nid.hIcon;
-        
+    dispatchTray(statusItem, [=](NSStatusItem& item) -> uint32_t {
         std::string path = image ? image : "";
-        statusItem->nid.hIcon = electrobun::WindowsTray::loadIconFile(path, 0, 0, LR_DEFAULTSIZE);
-
-        if (Shell_NotifyIconW(NIM_MODIFY, &statusItem->nid)) {
-            statusItem->imagePath = std::move(path);
-            // Clean up old icon if it's not the default
-            if (oldIcon && oldIcon != LoadIcon(NULL, IDI_APPLICATION)) {
-                DestroyIcon(oldIcon);
-            }
-        } else {
-            ::log("ERROR: Failed to update tray image");
-            if (statusItem->nid.hIcon && statusItem->nid.hIcon != LoadIcon(NULL, IDI_APPLICATION))
-                DestroyIcon(statusItem->nid.hIcon);
-            // Restore old icon on failure
-            statusItem->nid.hIcon = oldIcon;
-        }
+        const auto result = item.controls.replaceIconFile(item.nid, path);
+        if (!result) item.imagePath = std::move(path);
+        else ::log("ERROR: Failed to update tray image");
+        return result;
     });
 }
 
