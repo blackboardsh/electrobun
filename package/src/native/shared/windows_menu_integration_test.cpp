@@ -79,11 +79,12 @@ static LRESULT CALLBACK popupHook(int code, WPARAM window, LPARAM detail) {
             if (choice == Choice::Cancel) {
                 key(VK_ESCAPE);
             } else {
-                key(VK_HOME);
+                // A new popup has no selection. On Windows 11 Home can
+                // leave it unselected, so Return just cancels the menu.
+                key(VK_DOWN);
                 if (choice == Choice::Nested) {
                     key(VK_DOWN);
                     key(VK_RIGHT);
-                    key(VK_HOME);
                 }
                 key(VK_RETURN);
             }
