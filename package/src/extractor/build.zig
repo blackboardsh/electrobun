@@ -167,7 +167,12 @@ pub fn build(b: *std.Build) void {
         });
         for ([_]*std.Build.Step.Compile{ exe, unit_tests, headless }) |artifact| {
             artifact.root_module.addImport("login_item", login);
-            if (target.result.os.tag == .windows) artifact.root_module.linkSystemLibrary("advapi32", .{});
+            if (target.result.os.tag == .windows) {
+                artifact.root_module.addCSourceFile(.{ .file = b.path("windows_shortcut.c"), .flags = &.{} });
+                artifact.root_module.linkSystemLibrary("advapi32", .{});
+                artifact.root_module.linkSystemLibrary("ole32", .{});
+                artifact.root_module.linkSystemLibrary("uuid", .{});
+            }
         }
     }
     if (target.result.os.tag == .macos) {

@@ -2,8 +2,30 @@
 #define ELECTROBUN_APP_PATHS_H
 
 #include <string>
+#include <cstdlib>
+#include "sha256.h"
 
 namespace electrobun {
+
+// Resolve once per process, even if the host changes its environment later.
+// Keep the final component unchanged for cache migration. A worker ID is
+// opaque input, never a directory supplied to the migration code.
+inline const std::string& cefWorkerPrefix() {
+    static const std::string prefix = [] {
+        const char* worker = std::getenv("ELECTROBUN_CEF_WORKER");
+        if (!worker || !*worker) return std::string{};
+        return "cef-workers/" + sha256Hex(worker) + "/";
+    }();
+    return prefix;
+}
+
+inline std::wstring windowsCefDirectory(const wchar_t* leaf = L"CEF") {
+    const auto& prefix = cefWorkerPrefix();
+    std::wstring directory(prefix.begin(), prefix.end());
+    for (auto& ch : directory) if (ch == L'/') ch = L'\\';
+    return directory + leaf;
+}
+
 
 /**
  * Build the app data path using identifier/channel structure.

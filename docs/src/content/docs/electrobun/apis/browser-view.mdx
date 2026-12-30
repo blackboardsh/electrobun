@@ -252,6 +252,32 @@ On macOS, page zoom works with both WKWebView and CEF. CEF retains a zoom set
 before browser creation and reapplies the requested factor after navigation.
 Zoom factors must be finite and greater than zero; invalid factors are ignored.
 
+## Append WebView2 context menu commands
+
+In an unsandboxed Windows native view, set `data-electrobun-context-menu` on an
+element in the top document. Right-clicking it or pressing the context menu
+key appends commands after the standard browser entries. Leave the browser's
+`contextmenu` event uncancelled. Other renderers ignore the attribute.
+
+```js
+const row = document.querySelector("#document");
+if (window.__electrobunContextMenu) {
+  row.dataset.electrobunContextMenu = JSON.stringify([
+    { command: "pin", label: "Pin document", payload: { id: 42 } },
+    { command: "archive", label: "Archive", enabled: false },
+  ]);
+  row.addEventListener("electrobun-context-menu-select", ({ detail }) => {
+    if (detail.command === "pin") console.log("Pin", detail.payload.id);
+  });
+}
+```
+
+Use up to 16 commands and 65,536 characters in total. Labels and command
+names must be nonempty strings of up to 128 characters. Optional `icon` objects
+hold `light` and `dark` variants as base64-encoded 16×16 PNGs, up to 8,192
+characters each. The event bubbles from the original element. The command
+and payload stay in the document and should be treated as page input.
+
 ## Embedded frames
 
 On macOS and Linux system webviews, Electrobun's privileged bridge wrappers and

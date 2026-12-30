@@ -44,6 +44,8 @@
 #include <roapi.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/base.h>
+#include "../shared/windows_app_id.h"
+#include <propkey.h>
 #include <shobjidl.h>  // For IFileOpenDialog
 #include <shlobj.h>    // For SHGetKnownFolderPath, FOLDERID_Downloads
 #include <shlguid.h>   // For CLSID_FileOpenDialog
@@ -98,6 +100,7 @@
 #include "save_as.h"
 #include "clipboard.h"
 #include "native_image.h"
+#include "webview2_context_menu.h"
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
@@ -515,6 +518,41 @@ static CefRefPtr<CefApp> g_cef_app;
 static electrobun::ChromiumFlagConfig g_userChromiumFlags;
 static electrobun::AutoGrantPermissionSet g_autoGrantPermissions;
 static HANDLE g_job_object = nullptr;  // Job object to track all child processes
+
+static WCHAR g_shellAppId[35] = {};
+
+static void clearWindowRelaunch(HWND hwnd) {
+    if (!g_shellAppId[0]) return;
+    winrt::com_ptr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(store.put())))) return;
+    PROPVARIANT empty{};
+    for (const auto* key : {&PKEY_AppUserModel_ID, &PKEY_AppUserModel_RelaunchCommand,
+                            &PKEY_AppUserModel_RelaunchDisplayNameResource, &PKEY_AppUserModel_RelaunchIconResource})
+        store->SetValue(*key, empty);
+}
+
+static void configureWindowRelaunch(HWND hwnd) {
+    if (!g_shellAppId[0]) return;
+    const auto executable = electrobun::getModuleFileNameWide();
+    if (executable.empty()) return;
+    const auto launcher = std::filesystem::path(executable).parent_path() / L"launcher.exe";
+    std::wstring displayName;
+    if (!electrobun::utf8ToWide(g_electrobunName, displayName) || displayName.empty()) return;
+    winrt::com_ptr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(store.put())))) return;
+    auto setString = [&](REFPROPERTYKEY key, const std::wstring& text) {
+        PROPVARIANT value{};
+        value.vt = VT_LPWSTR;
+        value.pwszVal = const_cast<LPWSTR>(text.c_str());
+        return store->SetValue(key, value);
+    };
+    // The Shell consumes the relaunch properties when the ID is assigned.
+    // Never pin bun.exe directly, which would bypass launcher initialization.
+    setString(PKEY_AppUserModel_RelaunchCommand, L"\"" + launcher.wstring() + L"\"");
+    setString(PKEY_AppUserModel_RelaunchDisplayNameResource, displayName);
+    setString(PKEY_AppUserModel_RelaunchIconResource, launcher.wstring() + L",0");
+    setString(PKEY_AppUserModel_ID, g_shellAppId);
+}
 
 static void loadWebView2PermissionPolicy() {
     const std::wstring executablePath = electrobun::getModuleFileNameWide();
@@ -3751,6 +3789,7 @@ public:
         return 0;
     }
 
+    bool allowsMenuContributions() const { return !isSandboxed; }
     bool guarded() const { return guard != nullptr; }
 
     bool allowNavigation(const std::string& url) {
@@ -6581,6 +6620,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
             
         case WM_DESTROY:
+            clearWindowRelaunch(hwnd);
             if (data && !data->closing) prepareWindowClose(hwnd, data);
             // The application menu is shared by other windows and owns its
             // handle. Detach it so window destruction cannot destroy it twice.
@@ -7484,13 +7524,13 @@ ELECTROBUN_EXPORT bool initCEF() {
         electrobun::getEnvironmentVariableWide(L"LOCALAPPDATA");
     if (!localAppData.empty()) {
         userDataDir = buildAppDataPath(
-            localAppData, identifier, channel, L"CEF", L'\\');
+            localAppData, identifier, channel, electrobun::windowsCefDirectory(), L'\\');
         std::cout << "[CEF] Using path: " << WStringToString(userDataDir)
                   << std::endl;
     } else {
         // Fallback to executable directory if LOCALAPPDATA not available
         userDataDir = buildAppDataPath(
-            executableDir, identifier, channel, L"cef_cache", L'\\');
+            executableDir, identifier, channel, electrobun::windowsCefDirectory(L"cef_cache"), L'\\');
     }
 
     // Create every missing parent without narrowing the path.
@@ -8576,6 +8616,9 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     SUCCEEDED(outputProcessFailed);
                             }
 
+                            if (view->allowsMenuContributions() && view->navigation->output.observing)
+                                electrobun::webview2_menu::install(webview.Get(), env.Get(), owner);
+
                             if (!combinedScript.empty()) {
                                 std::wstring wScript;
                                 if (electrobun::utf8ToWide(combinedScript, wScript)) {
@@ -8903,7 +8946,7 @@ std::string buildAndEnsurePartitionCachePath(const std::string& partitionName) {
     }
 
     const std::wstring cachePath = buildCEFPartitionPath(
-        localAppData, identifier, channel, L"CEF", *partition, L'\\');
+        localAppData, identifier, channel, windowsCefDirectory(), *partition, L'\\');
     const int createResult =
         SHCreateDirectoryExW(nullptr, cachePath.c_str(), nullptr);
     if (createResult != ERROR_SUCCESS &&
@@ -9422,6 +9465,10 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
         g_electrobunChannel = std::string(channel);
     }
 
+    if (g_electrobunChannel != "dev" &&
+        electrobun_app_id(g_electrobunIdentifier.c_str(), g_electrobunChannel.c_str(), g_shellAppId)) {
+        SetCurrentProcessExplicitAppUserModelID(g_shellAppId);
+    }
     loadWebView2PermissionPolicy();
 
     // Set up console control handler for graceful shutdown on Ctrl+C
@@ -13523,6 +13570,7 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
         if (hwnd) {
             // Store our data with the window
             SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)data);
+            configureWindowRelaunch(hwnd);
             updateWindowTheme(hwnd);
             setWindowIcons(hwnd, data);
 

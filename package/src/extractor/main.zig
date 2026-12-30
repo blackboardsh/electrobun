@@ -3104,47 +3104,27 @@ fn getWindowsProgramsDir(allocator: std.mem.Allocator) ![]u8 {
     };
 }
 
+extern fn electrobun_create_shortcut(path: [*:0]const u16, target: [*:0]const u16, cwd: [*:0]const u16, identifier: [*:0]const u8, channel: [*:0]const u8) c_int;
+
 fn createWindowsShortcutFile(
     allocator: std.mem.Allocator,
     lnk_path: []const u8,
     target_path: []const u8,
     working_dir: []const u8,
-    icon_path: []const u8,
+    metadata: AppMetadata,
 ) !void {
-    const escaped_lnk = try powershellSingleQuoted(allocator, lnk_path);
-    defer allocator.free(escaped_lnk);
-    const escaped_target = try powershellSingleQuoted(allocator, target_path);
-    defer allocator.free(escaped_target);
-    const escaped_working = try powershellSingleQuoted(allocator, working_dir);
-    defer allocator.free(escaped_working);
-    const escaped_icon = try powershellSingleQuoted(allocator, icon_path);
-    defer allocator.free(escaped_icon);
-
-    const ps_content = try std.fmt.allocPrint(allocator,
-        \\$WshShell = New-Object -ComObject WScript.Shell
-        \\$Shortcut = $WshShell.CreateShortcut('{s}')
-        \\$Shortcut.TargetPath = '{s}'
-        \\$Shortcut.WorkingDirectory = '{s}'
-        \\$Shortcut.IconLocation = '{s}'
-        \\$Shortcut.WindowStyle = 1
-        \\$Shortcut.Save()
-        \\
-    , .{ escaped_lnk, escaped_target, escaped_working, escaped_icon });
-    defer allocator.free(ps_content);
-    const powershell_path = try getWindowsPowerShellPath(allocator);
-    defer allocator.free(powershell_path);
-
-    const ps_args = [_][]const u8{
-        powershell_path,
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        ps_content,
-    };
-    try runWindowsCommandChecked(allocator, "create-shortcut", &ps_args);
-    std.debug.print("Created Windows shortcut: {s}\n", .{lnk_path});
+    const path = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, lnk_path);
+    defer allocator.free(path);
+    const target = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, target_path);
+    defer allocator.free(target);
+    const cwd = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, working_dir);
+    defer allocator.free(cwd);
+    const identifier = try allocator.dupeSentinel(u8, metadata.identifier, 0);
+    defer allocator.free(identifier);
+    const channel = try allocator.dupeSentinel(u8, metadata.channel, 0);
+    defer allocator.free(channel);
+    if (electrobun_create_shortcut(path.ptr, target.ptr, cwd.ptr, identifier.ptr, channel.ptr) == 0)
+        return error.CreateWindowsShortcutFailed;
 }
 
 fn deleteWindowsShortcutIfTargets(
@@ -5060,8 +5040,8 @@ fn installWindowsIntegration(
     errdefer deleteFileIfExists(desktop_shortcut) catch {};
     errdefer deleteFileIfExists(start_menu_shortcut) catch {};
     bootstrapTrace("windows integration: write shortcuts");
-    try createWindowsShortcutFile(allocator, desktop_shortcut, target_path, working_dir, target_path);
-    try createWindowsShortcutFile(allocator, start_menu_shortcut, target_path, working_dir, target_path);
+    try createWindowsShortcutFile(allocator, desktop_shortcut, target_path, working_dir, metadata);
+    try createWindowsShortcutFile(allocator, start_menu_shortcut, target_path, working_dir, metadata);
     bootstrapTrace("windows integration: register uninstall entry");
     try registerWindowsUninstallEntry(allocator, manifest, app_dir, paths.uninstaller, true);
     bootstrapTrace("windows integration: complete");

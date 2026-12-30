@@ -166,3 +166,17 @@ port. Packaged canary and stable builds disable it unless an explicit
 `"remote-debugging-port"` is configured. See [Build
 Configuration](/electrobun/apis/cli/build-configuration#chromium-flags) for
 the security and override details.
+
+## Running parallel CEF instances
+
+Set `ELECTROBUN_CEF_WORKER` in each child process environment **before
+launch**. Give concurrent processes different nonempty ASCII IDs, for
+example `run-42-worker-1` and `run-42-worker-2`. Each ID selects a separate
+`cef-workers/<SHA-256 of ID>/CEF` directory under the app and channel,
+including the default profile and named persistent partitions. Reuse an ID
+after the process exits to retain its data. An unset or empty value keeps
+the usual CEF directory. Worker directories persist until removed.
+
+This setting only separates CEF storage and its process lock. To run
+parallel automation, also avoid a shared `app.claimInstance` lock and give
+each process a distinct debugging port. Other app storage remains shared.

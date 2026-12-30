@@ -2588,7 +2588,7 @@ bool initializeCEF() {
     char* home = getenv("HOME");
     if (home) {
         std::string basePath = std::string(home) + "/.cache";
-        std::string cachePath = buildAppDataPath(basePath, g_electrobunIdentifier, g_electrobunChannel, "CEF");
+        std::string cachePath = buildAppDataPath(basePath, g_electrobunIdentifier, g_electrobunChannel, electrobun::cefWorkerPrefix() + "CEF");
         std::cout << "[CEF] Using path: " << cachePath << std::endl;
 
         // One-shot wipe if Electrobun's cache format version has been bumped
@@ -4533,7 +4533,7 @@ std::string buildAndEnsurePartitionCachePath(const std::string& partitionName) {
     char* home = getenv("HOME");
     std::string basePath = home ? std::string(home) + "/.cache" : "/tmp";
     std::string cachePath = buildCEFPartitionPath(
-        basePath, g_electrobunIdentifier, g_electrobunChannel, "CEF", partitionName);
+        basePath, g_electrobunIdentifier, g_electrobunChannel, cefWorkerPrefix() + "CEF", partitionName);
     g_mkdir_with_parents(cachePath.c_str(), 0755);
     return cachePath;
 }

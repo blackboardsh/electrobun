@@ -6734,7 +6734,7 @@ bool initializeCEF() {
   // updater)
   std::string cachePathStr =
       buildAppDataPath([appSupportPath UTF8String], g_electrobunIdentifier,
-                       g_electrobunChannel, "CEF");
+                       g_electrobunChannel, electrobun::cefWorkerPrefix() + "CEF");
   NSString *cachePath = [NSString stringWithUTF8String:cachePathStr.c_str()];
   NSLog(@"[CEF] Using path: %s", cachePathStr.c_str());
 
@@ -6904,7 +6904,7 @@ std::string buildAndEnsurePartitionCachePath(const std::string &partitionName) {
 
   std::string cachePathStr =
       buildCEFPartitionPath([appSupportPath UTF8String], g_electrobunIdentifier,
-                            g_electrobunChannel, "CEF", partitionName);
+                            g_electrobunChannel, cefWorkerPrefix() + "CEF", partitionName);
 
   NSString *cachePath = [NSString stringWithUTF8String:cachePathStr.c_str()];
   NSFileManager *fileManager = [NSFileManager defaultManager];

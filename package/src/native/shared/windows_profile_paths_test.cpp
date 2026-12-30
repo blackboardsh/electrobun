@@ -8,6 +8,23 @@
 #include "windows_profile_paths.h"
 
 int main() {
+    // Test the actual startup environment, including separators and case.
+#ifdef _WIN32
+    _putenv_s("ELECTROBUN_CEF_WORKER", "../A");
+#else
+    setenv("ELECTROBUN_CEF_WORKER", "../A", 1);
+#endif
+    const auto id = electrobun::sha256Hex("../A");
+    assert(electrobun::cefWorkerPrefix() == "cef-workers/" + id + "/");
+    assert(electrobun::windowsCefDirectory() ==
+        L"cef-workers\\" + std::wstring(id.begin(), id.end()) + L"\\CEF");
+#ifdef _WIN32
+    _putenv_s("ELECTROBUN_CEF_WORKER", "../a");
+#else
+    setenv("ELECTROBUN_CEF_WORKER", "../a", 1);
+#endif
+    assert(electrobun::cefWorkerPrefix() == "cef-workers/" + id + "/");
+
     assert(electrobun::sha256Hex("") ==
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     assert(electrobun::sha256Hex("abc") ==

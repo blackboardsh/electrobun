@@ -20,7 +20,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
@@ -1058,6 +1058,13 @@ function assertShortcuts(channel) {
 		paths.launcher,
 		"Start Menu shortcut target",
 	);
+	const expected = "EB" + createHash("sha256").update(identifier + "\0" + channel).digest("hex").slice(0, 32);
+	for (const path of [paths.desktopShortcut, paths.startShortcut]) {
+		const script = "$shell = New-Object -ComObject Shell.Application; " +
+			"$link = $shell.NameSpace(" + psLiteral(dirname(path)) + ").ParseName(" + psLiteral(basename(path)) + "); " +
+			"$link.ExtendedProperty('System.AppUserModel.ID')";
+		assert.equal(runPowerShell(script).stdout.trim(), expected, path + " AppUserModelID");
+	}
 }
 
 function assertInstalled(channel, setup, expectedVersion = version) {
