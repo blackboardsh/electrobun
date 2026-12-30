@@ -3,6 +3,7 @@
 #include "windows_dpi.h"
 #include "overlay_rows.h"
 #include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Foundation.Collections.h>
 
 namespace electrobun {
 
