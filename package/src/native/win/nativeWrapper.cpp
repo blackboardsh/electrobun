@@ -46,6 +46,7 @@
 #include <winrt/base.h>
 #include "../shared/windows_app_id.h"
 #include <propkey.h>
+#include <appmodel.h>
 #include <shobjidl.h>  // For IFileOpenDialog
 #include <shlobj.h>    // For SHGetKnownFolderPath, FOLDERID_Downloads
 #include <shlguid.h>   // For CLSID_FileOpenDialog
@@ -9523,7 +9524,10 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
         g_electrobunChannel = std::string(channel);
     }
 
+    // Packaged apps receive their shell identity from the MSIX manifest.
+    UINT32 packageLength = 0;
     if (g_electrobunChannel != "dev" &&
+        GetCurrentPackageFullName(&packageLength, nullptr) == APPMODEL_ERROR_NO_PACKAGE &&
         electrobun_app_id(g_electrobunIdentifier.c_str(), g_electrobunChannel.c_str(), g_shellAppId)) {
         SetCurrentProcessExplicitAppUserModelID(g_shellAppId);
     }
