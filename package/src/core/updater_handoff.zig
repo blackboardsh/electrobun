@@ -190,7 +190,7 @@ fn supervisePreparationChild(io: Io, child: *std.process.Child, diagnostics: *Di
     const Completion = struct { result: anyerror!std.process.Child.Term, finished_at: Io.Clock.Timestamp };
     const Worker = struct {
         fn run(worker_io: Io, worker_child: *std.process.Child, output: *Diagnostics) Completion {
-            const result = waitPreparationAndDiagnostics(worker_io, worker_child, output);
+            const result = waitAndDrainDiagnostics(worker_io, worker_child, output);
             return .{ .result = result, .finished_at = .now(worker_io, .awake) };
         }
     };
@@ -229,7 +229,7 @@ fn preparationTimedOut(diagnostics: *Diagnostics, timeout_ms: u32) error{NativeU
     return error.NativeUpdatePreparationTimeout;
 }
 
-fn waitPreparationAndDiagnostics(io: Io, child: *std.process.Child, diagnostics: *Diagnostics) !std.process.Child.Term {
+fn waitAndDrainDiagnostics(io: Io, child: *std.process.Child, diagnostics: *Diagnostics) !std.process.Child.Term {
     defer terminateChild(io, child);
     const diagnostics_file = child.stderr.?;
     child.stderr = null;
@@ -528,7 +528,7 @@ fn windowsTemporaryRoot(a: A) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}\\AppData\\Local\\Temp", .{profile});
 }
 
-pub const Command = struct { argv: []const []const u8 };
+pub const Command = struct { argv: []const []const u8, stderr: ?*Diagnostics = null };
 pub const WindowsTaskPlan = struct { create: Command, run: Command, end: Command, delete_task: Command };
 pub const Executor = struct { context: *anyopaque, execute: *const fn (*anyopaque, Command) anyerror!void, io: ?Io = null, diagnostics: ?*Diagnostics = null };
 fn windowsTaskPath(path: []const u8) !void {
@@ -567,19 +567,37 @@ pub fn windowsTaskPlan(a: A, transaction: []const u8, helper: []const u8, plan: 
     };
 }
 pub fn executeWindowsTask(plan: WindowsTaskPlan, executor: Executor) !void {
-    executor.execute(executor.context, plan.create) catch |err| {
+    executePrimaryCommand(executor, plan.create) catch |err| {
         // A canceled registration process may already have registered its task.
         // This transaction is unique and safe to clean even on ambiguous failure.
         recordTaskFailure(executor, "Task registration with battery settings failed: ", err);
         rollbackWindowsTask(plan, executor) catch |cleanup| recordTaskFailure(executor, "; rollback failed: ", cleanup);
         return err;
     };
-    executor.execute(executor.context, plan.run) catch |err| {
+    executePrimaryCommand(executor, plan.run) catch |err| {
         recordTaskFailure(executor, "Task launch failed: ", err);
         rollbackWindowsTask(plan, executor) catch |cleanup| {
             recordTaskFailure(executor, "; rollback failed: ", cleanup);
             return error.UpdateTaskRollbackFailed;
         };
+        return err;
+    };
+}
+// Only primary commands capture stderr. Cleanup still records its error names,
+// but cannot replace the original failure (even when its stderr was empty).
+fn executePrimaryCommand(executor: Executor, command: Command) !void {
+    var stderr: Diagnostics = .{};
+    executor.execute(executor.context, .{ .argv = command.argv, .stderr = &stderr }) catch |err| {
+        if (executor.diagnostics) |diagnostics| {
+            const message = stderr.message();
+            if (message.len != 0) {
+                // Reserve half the buffer for the stage and rollback errors.
+                const kept = @min(message.len, diagnostics.bytes.len / 2);
+                diagnostics.append(message[message.len - kept ..]);
+                diagnostics.sanitize();
+                diagnostics.append(" — ");
+            }
+        }
         return err;
     };
 }
@@ -607,9 +625,9 @@ const CommandContext = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         var environment = try childEnvironment(std.heap.c_allocator);
         defer environment.deinit();
-        var child = try std.process.spawn(self.io, .{ .environ_map = &environment, .argv = command.argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true });
+        var child = try std.process.spawn(self.io, .{ .environ_map = &environment, .argv = command.argv, .stdin = .ignore, .stdout = .ignore, .stderr = if (command.stderr != null) .pipe else .ignore, .create_no_window = true });
         defer terminateChild(self.io, &child);
-        const term = try waitOwnedChild(self.io, &child);
+        const term = if (command.stderr) |output| try waitAndDrainDiagnostics(self.io, &child, output) else try waitOwnedChild(self.io, &child);
         if (term != .exited or term.exited != 0) return error.UpdateTaskCommandFailed;
     }
 };
@@ -1236,4 +1254,27 @@ test "preparation inherits home and execution context with an independently init
     const expected = try std.fmt.allocPrint(a, "{s}\n{s}", .{ expected_home, expected_path });
     try std.testing.expectEqualStrings(expected, contents);
     try std.testing.expectEqual(@as(usize, 0), diagnostics.len);
+}
+
+test "scheduler stderr is bounded and cleanup cannot supply the primary message" {
+    const io = std.testing.io;
+    const shell = if (native_windows) "cmd.exe" else "/bin/sh";
+    const flag = if (native_windows) "/c" else "-c";
+    const noisy = if (native_windows) "(for /L %i in (1,1,4000) do @echo diagnostic) 1>&2 & echo primary 1>&2 & exit /b 7" else "yes diagnostic | head -4000 >&2; echo primary >&2; exit 7";
+    var context: CommandContext = .{ .io = io };
+    for ([_]bool{ true, false }) |silent| {
+        const cleanup: Command = .{ .argv = &.{ shell, flag, "echo cleanup-message 1>&2" } };
+        const plan: WindowsTaskPlan = .{
+            .create = .{ .argv = &.{ shell, flag, if (silent) "exit 1" else noisy } },
+            .run = cleanup,
+            .end = cleanup,
+            .delete_task = cleanup,
+        };
+        var output: Diagnostics = .{};
+        try std.testing.expectError(error.UpdateTaskCommandFailed, executeWindowsTask(plan, .{ .context = &context, .io = io, .execute = CommandContext.execute, .diagnostics = &output }));
+        try std.testing.expect(std.mem.indexOf(u8, output.message(), "cleanup-message") == null);
+        try std.testing.expect(std.mem.indexOf(u8, output.message(), "UpdateTaskCommandFailed") != null);
+        try std.testing.expectEqual(!silent, std.mem.indexOf(u8, output.message(), "primary") != null);
+        try std.testing.expect(output.len < 5000);
+    }
 }
