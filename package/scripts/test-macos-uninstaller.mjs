@@ -292,7 +292,24 @@ const createFixture = (
 	};
 };
 
-const createInitialInstallFixture = (extractor, zstd, { label = "initial self-extractor fixture", showProgress = true } = {}) => {
+// Exercise Launch Services with an actual Mach-O app. Record the bundle path
+// atomically outside the installation so the signed payload remains untouched.
+const probe = join(temporaryRoot, "launch-probe");
+const buildLaunchProbe = () => {
+	run("xcrun", ["clang", "-x", "objective-c", "-fobjc-arc", "-framework", "Foundation", "-o", probe, "-"], {
+		input: `#import <Foundation/Foundation.h>
+int main(void) {
+	@autoreleasepool {
+		NSString *app = NSBundle.mainBundle.bundlePath;
+		NSString *root = app.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+		NSString *log = [root stringByAppendingPathComponent:@"launched bundle.txt"];
+		return [app writeToFile:log atomically:YES encoding:NSUTF8StringEncoding error:nil] ? 0 : 1;
+	}
+}`,
+	});
+};
+
+const createInitialInstallFixture = (extractor, zstd, { label = "initial self-extractor fixture", showProgress = true, launchable = true } = {}) => {
 	const root = join(temporaryRoot, label);
 	const home = join(root, "home directory with spaces");
 	const applications = join(root, "Applications");
@@ -319,9 +336,7 @@ const createInitialInstallFixture = (extractor, zstd, { label = "initial self-ex
 	const manager = join(channelRoot, "uninstall");
 	const manifest = join(channelRoot, ".electrobun-uninstall.json");
 	const selfExtraction = join(channelRoot, "self-extraction");
-	const openHelperDirectory = join(root, "open helper");
-	const openHelper = join(openHelperDirectory, "open");
-	const openLog = join(root, "open invocation.log");
+	const openLog = join(root, "launched bundle.txt");
 
 	mkdirSync(home, { recursive: true });
 	mkdirSync(outerMacos, { recursive: true });
@@ -341,6 +356,18 @@ const createInitialInstallFixture = (extractor, zstd, { label = "initial self-ex
 	);
 
 	createAppBundle(payloadApp);
+	const contents = join(payloadApp, "Contents");
+	writeFileSync(join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>launch-probe</string>
+<key>CFBundleIdentifier</key><string>${identifier}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSBackgroundOnly</key><true/>
+</dict></plist>`);
+	if (launchable) {
+		mkdirSync(join(contents, "MacOS"));
+		copyFileSync(probe, join(contents, "MacOS", "launch-probe"));
+	}
 	copyFileSync(extractor, payloadUninstaller);
 	chmodSync(payloadUninstaller, 0o755);
 	// Match Hutch's release archive path: extended metadata/AppleDouble files
@@ -349,13 +376,6 @@ const createInitialInstallFixture = (extractor, zstd, { label = "initial self-ex
 		env: { ...process.env, COPYFILE_DISABLE: "1" },
 	});
 	run(zstd, ["-q", "-f", tarPath, "-o", archive]);
-
-	mkdirSync(openHelperDirectory, { recursive: true });
-	writeFileSync(
-		openHelper,
-		'#!/bin/sh\nprintf "%s\\n" "$@" > "$ELECTROBUN_OPEN_LOG"\n',
-	);
-	chmodSync(openHelper, 0o755);
 
 	return {
 		archive,
@@ -367,7 +387,6 @@ const createInitialInstallFixture = (extractor, zstd, { label = "initial self-ex
 		installer,
 		manager,
 		manifest,
-		openHelperDirectory,
 		openLog,
 		outerMarker,
 		root,
@@ -455,22 +474,19 @@ try {
 	// while the app tree was not writable.
 	for (const path of [movedApp, join(movedApp, "Contents"), join(movedApp, "Contents", "Resources")]) chmodSync(path, 0o755);
 
+	buildLaunchProbe();
 	const initialInstall = createInitialInstallFixture(extractor, zstd);
-	run(initialInstall.installer, [], {
+	const initialResult = run(initialInstall.installer, [], {
 		cwd: initialInstall.root,
 		env: {
 			...process.env,
 			ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1",
-			ELECTROBUN_OPEN_LOG: initialInstall.openLog,
 			HOME: initialInstall.home,
-			PATH: `${initialInstall.openHelperDirectory}:${process.env.PATH ?? ""}`,
 		},
 	});
+	assert.doesNotMatch(initialResult.stderr, /error\(SafeAllocator\): leaked/);
 	waitForFile(initialInstall.openLog);
-	assert.deepEqual(
-		readFileSync(initialInstall.openLog, "utf8").trim().split("\n"),
-		["-n", initialInstall.installedApp],
-	);
+	assert.equal(readFileSync(initialInstall.openLog, "utf8"), initialInstall.installedApp);
 	assertExists(initialInstall.installedApp);
 	assertExists(initialInstall.installedMarker);
 	assertNodeMissing(initialInstall.outerMarker);
@@ -545,21 +561,33 @@ try {
 	assertExists(initialInstallUserData);
 
 	const hiddenInstall = createInitialInstallFixture(extractor, zstd, { label: "hidden progress fixture", showProgress: false });
-	run(hiddenInstall.installer, [], {
+	const hiddenResult = run(hiddenInstall.installer, [], {
 		cwd: hiddenInstall.root,
 		env: {
 			...process.env,
 			ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1",
-			ELECTROBUN_OPEN_LOG: hiddenInstall.openLog,
 			HOME: hiddenInstall.home,
-			PATH: `${hiddenInstall.openHelperDirectory}:${process.env.PATH ?? ""}`,
 		},
 	});
+	assert.doesNotMatch(hiddenResult.stderr, /error\(SafeAllocator\): leaked/);
 	waitForFile(hiddenInstall.openLog);
 	assertExists(hiddenInstall.installedMarker);
 	assertExists(hiddenInstall.manager);
 	assertExists(hiddenInstall.manifest);
-	assert.deepEqual(readFileSync(hiddenInstall.openLog, "utf8").trim().split("\n"), ["-n", hiddenInstall.installedApp]);
+	assert.equal(readFileSync(hiddenInstall.openLog, "utf8"), hiddenInstall.installedApp);
+
+	// Preserve coverage of the former fixture's missing executable. A successful
+	// spawn of open must not be mistaken for a successful application launch.
+	const broken = createInitialInstallFixture(extractor, zstd, { label: "missing executable", launchable: false });
+	const rejected = runExpectingFailure(broken.installer, [], {
+		cwd: broken.root,
+		env: { ...managerEnv(broken), ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1" },
+	});
+	assert.match(rejected.stderr, /installed, but it could not be launched/);
+	assert.doesNotMatch(rejected.stderr, /error\(SafeAllocator\): leaked/);
+	assertExists(broken.installedMarker);
+	assertNodeMissing(broken.openLog);
+
 	const hiddenFailure = createInitialInstallFixture(extractor, zstd, { label: "hidden progress failure", showProgress: false });
 	writeFileSync(hiddenFailure.archive, "corrupt compressed archive");
 	const failedInstall = runExpectingFailure(hiddenFailure.installer, [], {
@@ -641,7 +669,7 @@ try {
 	assertUninstallDidNotStart(tampered);
 
 	console.log(
-		"macOS uninstaller integration passed (expanded/read-only bootstrap and relocation, progress opt-out success/failure, initial install, app-only, app-and-data, preservation, symlink safety, stale-manifest rejection)",
+		"macOS uninstaller integration passed (expanded/read-only bootstrap and relocation, progress opt-out success/failure, Launch Services handoff and rejection, initial install, app-only, app-and-data, preservation, symlink safety, stale-manifest rejection)",
 	);
 } finally {
 	makeFixtureDirectoriesWritable(temporaryRoot);

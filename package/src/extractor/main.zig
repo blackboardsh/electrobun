@@ -8985,6 +8985,7 @@ pub fn main(init: std.process.Init) !void {
 
     // macOS reads metadata.json from outer bundle (consistent with Windows/Linux)
     const APPBUNDLE_PATH = try std.fs.path.resolve(allocator, &.{ APPBUNDLE_MACOS_PATH, "../../" });
+    defer allocator.free(APPBUNDLE_PATH);
 
     // Use identifier/channel structure for app data path (consistent with CLI, updater, and native wrappers)
     // Read metadata.json from outer bundle's Resources folder (same format as Windows/Linux)
@@ -9200,8 +9201,9 @@ pub fn main(init: std.process.Init) !void {
     // live instance of the replaced bundle's identity, so `open` without -n
     // would only activate this progress window instead of starting the
     // freshly installed app.
+    const macos_argv = macosInstalledAppCommand(APPBUNDLE_PATH);
     const argv = switch (builtin.os.tag) {
-        .macos => &[_][]const u8{ "/usr/bin/open", "-n", APPBUNDLE_PATH },
+        .macos => &macos_argv,
         .linux => blk: {
             // On Linux, find the launcher binary inside the app bundle
             const launcher_path = try std.fs.path.join(allocator, &.{ APPBUNDLE_PATH, "bin", "launcher" });
@@ -9238,6 +9240,18 @@ pub fn main(init: std.process.Init) !void {
 
     //     std.debug.print("No compressed bundle found: \n", .{});
     // }
+}
+
+fn macosInstalledAppCommand(bundle: []const u8) [3][]const u8 {
+    return .{ "/usr/bin/open", "-n", bundle };
+}
+
+test "macOS handoff requests a new instance and keeps the installed bundle path intact" {
+    const bundle = "/Applications/Installed App.app";
+    const argv = macosInstalledAppCommand(bundle);
+    try std.testing.expectEqualStrings("/usr/bin/open", argv[0]);
+    try std.testing.expectEqualStrings("-n", argv[1]);
+    try std.testing.expectEqualStrings(bundle, argv[2]);
 }
 
 fn isStableChannel(channel: []const u8) bool {
