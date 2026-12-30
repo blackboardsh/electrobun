@@ -169,6 +169,12 @@ try{
  if(mainProcess==='cottontail')config=config.replace('mainProcess: "bun"','mainProcess: "cottontail"').replace('bun: { entrypoint: "src/bun/index.ts" },','bun: { entrypoint: "src/bun/index.ts" },\n\t\tcottontail: { entrypoint: "src/bun/index.ts" },');
  if(renderer==='cef')config=config.replaceAll('bundleCEF: false', 'bundleCEF: true');
  writeFileSync(join(root,'electrobun.config.ts'),config);
+ const hiddenStart = process.platform==='darwin' && renderer==='native';
+ if(hiddenStart){
+  const shellPath=join(root,'src/mainview/index.ts');
+  const notify=`content.on("dom-ready", () => { void fetch(${JSON.stringify(reportEndpoint())}, {method:"POST",body:JSON.stringify({kind:"childReady"})}); });`;
+  writeFileSync(shellPath,readFileSync(shellPath,'utf8').replace('document.getElementById("content")!',notify+'\ndocument.getElementById("content")!'));
+ }
  if(renderer==='cef'){
   const shellPath=join(root,'src/mainview/index.ts');
   writeFileSync(shellPath,readFileSync(shellPath,'utf8').replace('content.setAttribute("sandbox", "");','content.setAttribute("renderer", "cef");\ncontent.setAttribute("sandbox", "");'));
@@ -178,13 +184,30 @@ try{
  const hutchPath=join(root,'hutch.config.ts');
  writeFileSync(hutchPath,readFileSync(join(repo,'package/hutch.config.ts'),'utf8').split('\n')[0]+'\n'+readFileSync(hutchPath,'utf8').replace('export default {',`export default { electrobun: {version: ${JSON.stringify(version)}},`));
  const mainPath=join(root,'src/bun/index.ts');
- writeFileSync(mainPath,readFileSync(mainPath,'utf8')+`
+ const driverSource=readFileSync(mainPath,'utf8').replace('new BrowserWindow({',
+  `const shellWindow = new BrowserWindow({ hidden: ${hiddenStart},`);
+ writeFileSync(mainPath,driverSource+`
 // Appended trusted test driver; production shell and sandboxed remote view are unchanged.
 import { BrowserView, Utils } from 'electrobun/main';
 const endpoint=process.env.TEMPLATE_PROBE_ENDPOINT!;
 void(async()=>{while(true){try{
  const command=await(await fetch(endpoint+'/driver/next')).json() as any;
  if(command?.target==='quit'){Utils.quit();break;}
+ if(command?.target==='show'){shellWindow.show();continue;}
+ if(command?.target==='zoom'){
+  const probe=new BrowserWindow({renderer:'cef',url:endpoint+'/zoom',sandbox:true});
+  probe.setPageZoom(1.1);
+  probe.setPageZoom(1.5);
+  let loads=0;
+  probe.webview.on('dom-ready',event=>{
+   if((event as {data:{detail:string}}).data.detail!==endpoint+'/zoom')return;
+   const factor=probe.getPageZoom();
+   void fetch(endpoint+'/report',{method:'POST',body:JSON.stringify({kind:'zoom',loads:++loads,factor})});
+   if(loads===1)probe.webview.reload();
+   else probe.close();
+  });
+  continue;
+ }
  if(command){const views=BrowserView.getAll();const view=views.find(v=>command.target==='shell'?!v.hostWebviewId:!!v.hostWebviewId);
   if(view)view.executeJavascript('(function(){'+command.js+'})();');else await fetch(endpoint+'/report',{method:'POST',body:JSON.stringify({kind:'driverError',message:'view not found',target:command.target,views:views.map(v=>({id:v.id,host:v.hostWebviewId}))})});}
  }catch(error){console.error('Template probe driver:',error);}await Bun.sleep(50);}})();
@@ -201,6 +224,10 @@ void(async()=>{while(true){try{
   await until(()=>existsSync(join(root,'go')),'GUI handoff',600000);
  }
  currentApp=await run(launcher,[],join(root,'seed.log'),dirname(launcher));
+ if(hiddenStart){
+  await until(()=>reports.some(r=>r.kind==='childReady'),'nested dom-ready before showing the window');
+  commands.push({target:'show'});
+ }
  const initial=await expectPage('/home',0);check(initial.storage===token&&initial.cookie.includes(token),'remote content initializes persistent storage');
  await sleep(500);
  const shell=await sampleShell();check(shell.title==='Hosted Runtime Fixture'&&shell.appTitle===shell.title&&JSON.stringify(shell.buttons)==='["Back","Reload","Home"]'&&shell.rect.width>500&&shell.rect.height>300,'actual local shell and embedded content geometry');
@@ -230,6 +257,13 @@ void(async()=>{while(true){try{
  await until(()=>reports.slice(mark).some(r=>r.kind==='event'&&r.name==='new-window-open'&&r.detail?.url===home+'/popup'),'reported popup URL');
  const popupShell=await sampleShell();
  check(popupShell.status.includes('not opened')&&!requests.some(r=>r.path==='/popup'),'new-window request is reported and not opened');
+ if(windows&&renderer==='cef'){
+  commands.push({target:'zoom'});
+  for(const loads of [1,2]){
+   const zoom=await until(()=>reports.find(r=>r.kind==='zoom'&&r.loads===loads),'Windows CEF startup zoom, load '+loads);
+   check(Math.abs(zoom.factor-1.5)<0.001,'Windows CEF retains startup zoom, load '+loads);
+  }
+ }
  await quit();
  phase='verify';observeNavigation=false;mark=reports.length;
  currentApp=await run(launcher,[],join(root,'verify.log'),dirname(launcher));
