@@ -33,6 +33,7 @@ static bool wgpuDebugEnabled() {
 #include "url_open_queue.h"
 #include "frame_policy.h"
 #include "webview_lifecycle.h"
+#include "webview_popup.h"
 #include "webview_creation.h"
 #include "webview_downloads.h"
 #include "cookie_properties.h"
@@ -1169,6 +1170,7 @@ static void trackBrowserView(AbstractView *view);
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
 @property(nonatomic, strong) WKUserScript *isolatedPreload;
+@property(nonatomic, strong) EBNativePopup *nativePopup;
 @property(nonatomic, strong) EBDownloads *downloads;
 @property(nonatomic) BOOL downloadsClosed;
 - (BOOL)canDownload;
@@ -2621,6 +2623,13 @@ static NSData *inlineHTMLData(uint32_t webviewId) {
   BOOL isNewWindow = !navigationAction.targetFrame.isMainFrame || isCmdClick;
 
   if (isNewWindow) {
+    WKWebViewImpl *owner = (WKWebViewImpl *)globalAbstractViews[@(self.webviewId)];
+    if (!self.restricted && [owner isKindOfClass:WKWebViewImpl.class] &&
+        owner.webView == webView && !owner.isRemoved && owner.nativePopup &&
+        [owner shouldAllowNavigationToURL:navigationAction.request.URL.absoluteString]) {
+      WKWebView *child = [owner.nativePopup accept:navigationAction configuration:configuration];
+      if (child) return child;
+    }
     NSString *eventData = [NSString
         stringWithFormat:
             @"{\"url\":\"%@\",\"isCmdClick\":%@,\"modifierFlags\":%lu}",
@@ -3361,6 +3370,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
   // Dispatch all cleanup to main queue since WKWebView operations require it
   dispatch_async(dispatch_get_main_queue(), ^{
+    [self.nativePopup close];
     [webViewToClean stopLoading];
 
     // Remove KVO observer
@@ -8879,6 +8889,23 @@ extern "C" void webviewSetPassthrough(AbstractView *abstractView,
 extern "C" void webviewSetHidden(AbstractView *abstractView, BOOL hidden) {
   runOnMainThreadAsyncVoid(^{
     [abstractView setHidden:hidden];
+  });
+}
+
+extern "C" bool webviewSetNativePopupURL(uint32_t idValue, const char *url) {
+  if (!url || !*url || g_eventLoopStopping.load()) return false;
+  NSString *destination = [NSString stringWithUTF8String:url];
+  if (!destination) return false;
+  return runOnMainThreadSyncBool(^bool {
+    AbstractView *view = globalAbstractViews[@(idValue)];
+    if (![view isKindOfClass:WKWebViewImpl.class] || view.isRemoved || !view.isSandboxed)
+      return false;
+    WKWebViewImpl *owner = (WKWebViewImpl *)view;
+    if (owner.nativePopup || owner.strictPolicy || owner.navigationGuard ||
+        !owner.policyEligible || owner.webView.URL) return false;
+    owner.nativePopup = [EBNativePopup new];
+    owner.nativePopup.destination = destination;
+    return true;
   });
 }
 

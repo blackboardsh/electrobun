@@ -140,6 +140,9 @@ int wmain(int argc, wchar_t** argv) {
                 "persist:policy-regression", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
             require(empty != nullptr, "Create empty sandbox for policy test");
             navigationTest::checkPolicyUnavailable(module, 43);
+            auto setPopup = symbol<bool(*)(uint32_t, const char*)>(module, "webviewSetNativePopupURL");
+            require(setPopup(43, "https://example.invalid/submit"), "Install popup destination before navigation");
+            require(!setPopup(43, "https://other.invalid/submit"), "Popup destination must be immutable");
             remove(empty);
             subscribe(navigationTest::receive);
             view = init(41, parent, "native", initialUrl, 0, 0, 100, 100, false,

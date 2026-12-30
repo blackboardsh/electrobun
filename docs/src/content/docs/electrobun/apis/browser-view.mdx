@@ -617,3 +617,35 @@ event bridge remain in the page world. Host RPC is unavailable. Do not
 combine this option with `preload`, `rpc`, `policy` or `resources`.
 CEF, Windows and Linux reject it without running the script in the page.
 It is unavailable on webview tags and existing views.
+
+## Preserving a POST form in a popup
+
+For a form with `target="_blank"`, opt in to one exact destination on
+macOS WKWebView or Windows WebView2. Set the URL **before navigation** on
+a sandboxed BrowserWindow or BrowserView.
+
+```ts
+new BrowserWindow({
+  renderer: "native",
+  sandbox: true,
+  url: "https://shop.example/cart",
+  nativePopupURL: "https://shop.example/checkout",
+});
+```
+
+For an accepted request the browser opens its own window with the
+original method, body and session cookies. The host receives no
+`new-window-open` event for that request. Other destinations still use
+the existing event, which cannot reproduce POST by opening its URL.
+
+Only enable this on trusted flows. The URL match includes the query,
+applies to the initial popup request only and allows GET as well as POST.
+The child is a browser-managed window without an Electrobun BrowserView
+handle. Subsequent redirects and navigation inside it are browser-managed.
+WebKit accepts main-frame requests and keeps one such popup open per
+source view. WebView2 requires a user gesture. Navigation rules on the
+opener must allow the initial destination.
+
+Local `views://` and `appdata://` grants are disabled with this option.
+It cannot be combined with `policy` or `resources`. Linux and CEF reject
+this option.

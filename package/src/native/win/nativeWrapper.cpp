@@ -3805,6 +3805,11 @@ public:
     };
     std::optional<NavigationRequest> pendingNavigation;
     std::optional<bool> pendingStatusBar;
+    std::wstring nativePopupURL;
+    bool popupHookFailed = false;
+    bool canAcceptNativePopup() const {
+        return isSandboxed && !guarded() && !popupHookFailed;
+    }
 
     void navigate(const NavigationRequest& request) {
         std::wstring content;
@@ -8335,6 +8340,14 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         if (FAILED(args->get_Uri(&uri))) return S_OK;
                                         BOOL userInitiated = FALSE;
                                         args->get_IsUserInitiated(&userInitiated);
+                                        // Leave the request to WebView2's native popup. No
+                                        // second navigation or URL-only event for this target.
+                                        if (uri && userInitiated && !active->nativePopupURL.empty() &&
+                                            active->nativePopupURL == uri &&
+                                            active->shouldAllowNavigationToURL(WStringToString(uri))) {
+                                            CoTaskMemFree(uri);
+                                            return args->put_Handled(FALSE);
+                                        }
                                         winrt::Windows::Data::Json::JsonObject event;
                                         using winrt::Windows::Data::Json::JsonValue;
                                         event.SetNamedValue(L"url", JsonValue::CreateStringValue(uri ? uri : L""));
@@ -8652,7 +8665,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 view->remove();
                                 return E_FAIL;
                             }
-                            if (view->network && FAILED(popupHook)) {
+                            view->popupHookFailed = FAILED(popupHook);
+                            if ((view->network || !view->nativePopupURL.empty()) && view->popupHookFailed) {
                                 view->setCreationFailed(true);
                                 view->remove();
                                 return E_FAIL;
@@ -13154,6 +13168,19 @@ ELECTROBUN_EXPORT void webviewSetHidden(AbstractView *abstractView, bool hidden)
             abstractView->setTransparent(hidden);
         });
     }
+}
+
+ELECTROBUN_EXPORT bool webviewSetNativePopupURL(uint32_t id, const char* url) {
+    const auto view = std::dynamic_pointer_cast<WebView2View>(retainedWebviewById(id));
+    std::wstring destination;
+    if (!view || !url || !*url || !electrobun::utf8ToWide(url, destination)) return false;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        if (view->isRemoved() || view->hasCreationFailed() || !findRetainedAbstractView(view.get())) return 6;
+        if (!view->canAcceptNativePopup() ||
+            !view->nativePopupURL.empty()) return 2;
+        view->nativePopupURL = destination;
+        return 0;
+    }) == 0;
 }
 
 ELECTROBUN_EXPORT bool webview2SetStatusBar(uint32_t id, bool enabled) {

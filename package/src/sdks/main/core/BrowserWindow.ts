@@ -49,6 +49,8 @@ export type WindowOptionsType<T = undefined, Empty extends boolean = boolean> = 
 	html: string | null;
 	/** Inline main-frame script in a private WKContentWorld. Requires macOS native and sandbox: true. */
 	isolatedPreload?: string;
+	/** Accept native popup requests for one exact HTTP(S) URL. Requires sandbox on WKWebView or WebView2. */
+	nativePopupURL?: string;
 	preload: string | null;
 	viewsRoot: string | null;
 	allowedProtocols: {
@@ -193,7 +195,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		this.preload = options.preload || null;
 		this.viewsRoot = options.viewsRoot || null;
 		this.allowedProtocols = {
-			views: options.allowedProtocols?.views ?? true,
+			views: options.allowedProtocols?.views ?? (options.nativePopupURL === undefined),
 			appData: options.allowedProtocols?.appData ?? false,
 		};
 		this.renderer = options.renderer || defaultOptions.renderer;
@@ -220,6 +222,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			partition,
 			skipDefaultWebview,
 			isolatedPreload,
+			nativePopupURL,
 			statusBar,
 			sandbox,
 			styleMask,
@@ -319,6 +322,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			html: this.html,
 			preload: this.preload,
 			...(isolatedPreload === undefined ? {} : { isolatedPreload }),
+			...(nativePopupURL === undefined ? {} : { nativePopupURL }),
 			viewsRoot: this.viewsRoot,
 			allowedProtocols: this.allowedProtocols,
 			// frame: this.frame,

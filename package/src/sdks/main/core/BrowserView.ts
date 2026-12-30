@@ -64,6 +64,8 @@ export type BrowserViewOptions<T = undefined> = {
 	html: string | null;
 	/** Inline main-frame script in a private WKContentWorld. Requires macOS native and sandbox: true. */
 	isolatedPreload?: string;
+	/** Accept native popup requests for one exact HTTP(S) URL. Requires sandbox on WKWebView or WebView2. */
+	nativePopupURL?: string;
 	preload: string | null;
 	viewsRoot: string | null;
 	allowedProtocols: {
@@ -232,10 +234,23 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			if (target || !this.sandbox || this.preload || this.rpc || !isolatedPreload || isolatedPreload.includes("\0"))
 				throw new TypeError("isolatedPreload requires nonempty inline code and sandbox: true without preload, rpc, policy or resources");
 		}
-		this.id = this.init(isolatedPreload !== undefined) as number;
+		let destination: string | undefined;
+		if (options.nativePopupURL !== undefined) {
+			if (!["darwin", "win32"].includes(process.platform) || this.renderer !== "native")
+				throw new Error("nativePopupURL requires WKWebView or WebView2");
+			const url = new URL(options.nativePopupURL);
+			if (target || !this.sandbox || !["http:", "https:"].includes(url.protocol) ||
+				url.username || url.password || options.allowedProtocols?.views || options.allowedProtocols?.appData)
+				throw new TypeError("nativePopupURL requires an HTTP(S) URL without credentials, sandbox: true and no policy, resources or local protocol grants");
+			this.allowedProtocols = { views: false, appData: false };
+			destination = url.href;
+		}
+		this.id = this.init(isolatedPreload !== undefined || destination !== undefined) as number;
 		BrowserViewMap[this.id] = this;
 		let rpcBound = false;
 		try {
+			if (destination !== undefined && !ffi.request.setNativePopupURL(this.id, destination))
+				throw new Error("Unable to configure nativePopupURL before navigation");
 			if (isolatedPreload !== undefined && !ffi.request.installIsolatedPreload(this.id, isolatedPreload))
 				throw new Error("Unable to install isolatedPreload before navigation");
 			if (options.statusBar !== undefined) this.setStatusBar(options.statusBar);
@@ -249,7 +264,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 				this.initializeRpcTransport();
 				rpcBound = true;
 			}
-			if (target || onDownload !== undefined || isolatedPreload !== undefined) {
+			if (target || onDownload !== undefined || isolatedPreload !== undefined || destination !== undefined) {
 				const url = target?.url ?? this.url;
 				if (url && this.html === null) this.loadURL(url);
 			}
@@ -787,7 +802,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
 		if (options.policy !== undefined || options.resources !== undefined || options.onDownload !== undefined) throw new DesktopError("denied");
-		if (options.isolatedPreload !== undefined) throw new DesktopError("denied");
+		if (options.isolatedPreload !== undefined || options.nativePopupURL !== undefined) throw new DesktopError("denied");
 		return (
 			(BrowserViewMap[id] as BrowserView<T> | undefined) ??
 			BrowserView.adoptExisting(id, options)
@@ -799,7 +814,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
 		if (options.policy !== undefined || options.resources !== undefined || options.onDownload !== undefined) throw new DesktopError("denied");
-		if (options.isolatedPreload !== undefined) throw new DesktopError("denied");
+		if (options.isolatedPreload !== undefined || options.nativePopupURL !== undefined) throw new DesktopError("denied");
 		const existing = BrowserViewMap[id] as BrowserView<T> | undefined;
 		if (existing) {
 			return existing;
