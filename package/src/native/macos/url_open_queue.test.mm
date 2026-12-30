@@ -36,6 +36,22 @@ static void paused(const char *url) {
 int main() {
   alarm(15); // Catch attempts to enter the runtime with the queue locked.
   @autoreleasepool {
+    NSUserActivity *activity = [[NSUserActivity alloc] initWithActivityType:NSUserActivityTypeBrowsingWeb];
+    assert(!urls.continueActivity(activity));
+    activity.webpageURL = [NSURL URLWithString:@"https://example.com/start?code=a%2Bb#end"];
+    NSUserActivity *other = [[NSUserActivity alloc] initWithActivityType:@"app.unrelated"];
+    other.webpageURL = activity.webpageURL;
+    assert(!urls.continueActivity(other));
+    assert(urls.continueActivity(activity));
+    assert(received.empty());
+    urls.setHandler(collect);
+    activity.webpageURL = [NSURL URLWithString:@"https://example.com/next"];
+    assert(urls.continueActivity(activity));
+    assert((received == std::vector<std::string>{
+      "https://example.com/start?code=a%2Bb#end", "https://example.com/next"}));
+    urls.setHandler(nullptr);
+    received.clear();
+
     std::string expectedFile;
     @autoreleasepool {
       NSURL *file = [NSURL fileURLWithPath:@"/tmp/spaces é.txt"];

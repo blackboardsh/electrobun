@@ -207,6 +207,12 @@ For one action, subscribe to either the unified listener or the corresponding
 `open-url` or `second-instance` listener to avoid handling it twice.
 Keep the function returned by `app.on` to unsubscribe.
 
+On macOS, universal links arrive through the same `open-url` event, including
+when a link launches the app. Sign the app with the Associated Domains entitlement
+(`com.apple.developer.associated-domains`, for example `["applinks:example.com"]`)
+and serve a matching `apple-app-site-association` file on your domain. Registering
+a custom URL scheme alone does not associate a website with the app.
+
 Treat arguments, paths and URLs as untrusted input. Check OAuth state and
 the redirect target before using any code. Keep the raw URL out of logs.
 When supporting older Core builds, check `app.launchEventsAvailable` before

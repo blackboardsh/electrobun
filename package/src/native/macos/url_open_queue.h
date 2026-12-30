@@ -21,6 +21,14 @@ public:
   static constexpr size_t maxURL = 256 * 1024;
   static constexpr size_t maxBytes = 2 * 1024 * 1024;
 
+  bool continueActivity(NSUserActivity *activity) {
+    if (![activity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb]) return false;
+    NSURL *url = activity.webpageURL;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (!url.host.length || !([scheme isEqual:@"https"] || [scheme isEqual:@"http"])) return false;
+    return enqueue(@[url]) == 1;
+  }
+
   size_t enqueue(NSArray<NSURL *> *urls) {
     size_t accepted = 0;
     std::unique_lock<std::mutex> lock(mutex_);

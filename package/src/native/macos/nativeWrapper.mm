@@ -7488,6 +7488,12 @@ static void closeGPUInteractions(NSWindow *owner) {
   g_urlOpens.enqueue(urls);
 }
 
+- (BOOL)application:(NSApplication *)application
+    continueUserActivity:(NSUserActivity *)activity
+      restorationHandler:(void (^)(NSArray<id<NSUserActivityRestoring>> *))restorationHandler {
+  return g_urlOpens.continueActivity(activity);
+}
+
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)application
                     hasVisibleWindows:(BOOL)hasVisibleWindows {
   (void)hasVisibleWindows;
