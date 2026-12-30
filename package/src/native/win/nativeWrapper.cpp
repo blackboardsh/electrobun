@@ -15148,6 +15148,22 @@ ELECTROBUN_EXPORT void clipboardClear() {
     });
 }
 
+ELECTROBUN_EXPORT bool electrobunWatchClipboard(uint32_t* snapshot) {
+    if (!snapshot) return true;
+    const auto sequence = GetClipboardSequenceNumber();
+    if (!snapshot[2] && snapshot[0] != sequence) {
+        const auto html = RegisterClipboardFormatW(L"HTML Format");
+        const auto png = RegisterClipboardFormatW(L"PNG");
+        snapshot[1] = (IsClipboardFormatAvailable(CF_UNICODETEXT) ? 1 : 0) |
+                      (html && IsClipboardFormatAvailable(html) ? 2 : 0) |
+                      (IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_DIB) ||
+                       IsClipboardFormatAvailable(CF_DIBV5) || (png && IsClipboardFormatAvailable(png)) ? 4 : 0) |
+                      (IsClipboardFormatAvailable(CF_HDROP) ? 8 : 0);
+    }
+    snapshot[0] = sequence;
+    return true;
+}
+
 // clipboardAvailableFormats - Get available formats in clipboard
 // Returns: comma-separated list of formats (caller must free)
 ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {

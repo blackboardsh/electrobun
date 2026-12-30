@@ -371,6 +371,11 @@ export const showMessageBox = async (
 
 // ============================================================================
 // Clipboard API
+export type { ClipboardChange } from "../proc/clipboardWatch";
+
+/** Observe system clipboard changes without reading any contents. Returns an unsubscribe function. */
+export const onClipboardChange = (listener: (event: import("../proc/clipboardWatch").ClipboardChange) => void) =>
+	ffi.clipboardWatch.subscribe(listener);
 // ============================================================================
 
 /**

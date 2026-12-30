@@ -10150,6 +10150,23 @@ extern "C" void clipboardClear() {
   });
 }
 
+extern "C" bool electrobunWatchClipboard(uint32_t *snapshot) {
+  if (!snapshot) return true;
+  if (g_eventLoopStopping.load()) return false;
+  runOnMainThreadSyncVoid(^{
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    const uint32_t sequence = (uint32_t)board.changeCount;
+    if (!snapshot[2] && snapshot[0] != sequence) {
+      snapshot[1] = ([board availableTypeFromArray:@[NSPasteboardTypeString]] ? 1 : 0) |
+                    ([board availableTypeFromArray:@[NSPasteboardTypeHTML]] ? 2 : 0) |
+                    ([board availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] ? 4 : 0) |
+                    ([board availableTypeFromArray:@[NSPasteboardTypeFileURL]] ? 8 : 0);
+    }
+    snapshot[0] = sequence;
+  });
+  return true;
+}
+
 // clipboardAvailableFormats - Get available formats in clipboard
 // Returns: comma-separated list of formats (caller must free)
 extern "C" const char *clipboardAvailableFormats() {

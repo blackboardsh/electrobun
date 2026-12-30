@@ -666,6 +666,25 @@ during a read.
 
 See also [Spark clipboard images](/electrobun/guides/spark-desktop/#clipboard-images).
 
+### Observe clipboard changes
+
+In the trusted main process, subscribe to the system clipboard without reading
+its contents. The watcher takes a baseline when you subscribe. Copying the same
+text again can trigger another change. Changes within one 200 ms interval may
+coalesce, and clearing the clipboard can give an empty list. The sequence is
+an opaque platform counter. Linux requires GTK owner-change notifications.
+
+```ts
+import { Utils } from "electrobun/main";
+
+const unsubscribe = Utils.onClipboardChange(({ formats, sequence }) => {
+  console.log(sequence, formats); // text, html, image, files
+});
+
+// When the component closes
+unsubscribe();
+```
+
 ## App appearance
 
 Use `Utils.setAppearance("dark")` or `Utils.setAppearance("light")` to override

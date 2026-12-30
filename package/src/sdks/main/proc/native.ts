@@ -46,6 +46,7 @@ import { shutdownUpdater } from "./updaterNative";
 import { forceExitWithSidecars } from "./sidecarExit";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { createClipboardWatch } from "./clipboardWatch";
 import { createClipboard } from "./clipboard";
 import { createPower } from "./power";
 import { createSystemAppearance } from "./systemAppearance";
@@ -1230,6 +1231,12 @@ const nativeTrayImage = optionalSymbols(coreFileName, {
 const nativeClipboardImage = optionalSymbols(coreFileName, {
 	electrobunWriteClipboardImage: { args: [FFIType.u32], returns: FFIType.u32 },
 });
+const clipboardObserver = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	electrobunWatchClipboard: { args: [FFIType.ptr], returns: FFIType.bool },
+});
+const clipboardWatch = createClipboardWatch(snapshot =>
+	trusted && !!clipboardObserver()?.electrobunWatchClipboard(snapshot));
+
 const clipboardSymbols = optionalSymbols(coreFileName, {
 	electrobunWriteClipboard: {
 		args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
@@ -2422,6 +2429,7 @@ const _ffiImpl = {
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
 			fileDrag.stop();
+			clipboardWatch.stop();
 			webviewOutput.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
@@ -2830,6 +2838,7 @@ export const ffi = {
 		clipboard: () => trusted ? nativeClipboardImage()?.electrobunWriteClipboardImage : undefined,
 	},
 	// Keep multi-format clipboard access out of the worker request proxy.
+	clipboardWatch,
 	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
 	fileDrag,
 	saveAs: saveDialogs.saveAs,
@@ -3024,6 +3033,7 @@ process.on("uncaughtException", (err) => {
 	// NativeWrapper.forceExit bypasses Core and can race sidecar cleanup.
 	forceExitWithSidecars();
 	fileDrag.stop();
+	clipboardWatch.stop();
 	webviewOutput.stop();
 	saveDialogs.stop();
 	displayEvents.stop();
