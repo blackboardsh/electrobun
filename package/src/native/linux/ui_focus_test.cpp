@@ -1,7 +1,9 @@
 #include "ui_focus.h"
+#include "pointer_lock.h"
 
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 int main() {
     Display* display = XOpenDisplay(nullptr);
@@ -52,6 +54,29 @@ int main() {
     }
     XSync(display, False);
     assert(XPending(display) == 0);
+
+    // The harness always runs on a private Xvfb display. Exercise an actual
+    // grab, recenter and automatic focus-loss release at both client sizes.
+    electrobun::XPointerLock pointer;
+    double delta[2]{};
+    for (int size : {100, DisplayWidth(display, DefaultScreen(display))}) {
+        const int height = size == 100 ? 100 : DisplayHeight(display, DefaultScreen(display));
+        XResizeWindow(display, first, size, height);
+        XRaiseWindow(display, first);
+        focus(firstInput);
+        assert(!pointer.update(display, second, 2, 1, delta));
+        assert(pointer.update(display, first, 1, 1, delta));
+        pointer.release(2);
+        XWarpPointer(display, None, first, 0, 0, 0, 0, size / 2 + 7, height / 2 - 5);
+        assert(pointer.update(display, first, 1, 2, delta));
+        assert(delta[0] == 7 && delta[1] == -5);
+        assert(pointer.update(display, first, 1, 2, delta));
+        assert(delta[0] == 0 && delta[1] == 0);
+        focus(secondInput);
+        assert(!pointer.update(display, first, 1, 2, delta));
+        assert(pointer.update(display, second, 2, 1, delta));
+        pointer.release(2);
+    }
 
     focus(None);
     assert(!focusChildOfCurrentToplevel(display, first, firstInput));
