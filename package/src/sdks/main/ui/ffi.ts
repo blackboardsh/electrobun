@@ -78,6 +78,16 @@ export const uiSymbols = {
 type UiLib = ReturnType<typeof dlopen<typeof uiSymbols>>;
 let lib: UiLib | null = null;
 let loadError: unknown = null;
+let loadedPath: string;
+const textSymbol = { ebui_create_with_text_renderer: { args: [ptr], returns: u32 } } as const;
+let textLib: ReturnType<typeof dlopen<typeof textSymbol>> | undefined;
+
+// Load lazily so the default mount continues to work on older UI libraries.
+export function createWithTextRenderer(renderer: Pointer): number {
+	uiLib();
+	textLib ??= dlopen(loadedPath, textSymbol);
+	return textLib.symbols.ebui_create_with_text_renderer(renderer);
+}
 
 export function uiLib(): UiLib["symbols"] {
 	if (lib) return lib.symbols;
@@ -85,6 +95,7 @@ export function uiLib(): UiLib["symbols"] {
 		if (!existsSync(path)) continue;
 		try {
 			lib = dlopen(path, uiSymbols);
+			loadedPath = path;
 			return lib.symbols;
 		} catch (e) {
 			loadError = e;

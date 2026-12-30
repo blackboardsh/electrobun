@@ -23,6 +23,7 @@ mock.module("../proc/native", () => ({
 mock.module("../webGPU", () => ({ native: {} }));
 mock.module("../ui/ffi", () => ({
 	isNativeUIAvailable: () => true,
+	createWithTextRenderer: (ptr: number) => ptr ? ++nextId : 0,
 	uiLib: () => ({
 		ebui_create: () => ++nextId,
 		ebui_bind_client_id() {},
@@ -86,6 +87,27 @@ assert.equal(destroyed.length, 4);
 attach = false;
 assert.throws(() => new UI({ ptr: 1 }), /could not attach/);
 assert.equal(destroyed.length, 5);
+
+let renderers = 0;
+const disposed: number[] = [];
+const createTextRenderer = () => {
+	const ptr = ++renderers;
+	return { ptr: ptr as any, dispose() { disposed.push(ptr); } };
+};
+assert.throws(() => new UI({ ptr: 1 }, { createTextRenderer }), /could not attach/);
+assert.deepEqual(disposed, [1]);
+attach = true;
+const first = new UI({ ptr: 1 }, { createTextRenderer });
+const second = new UI({ ptr: 2 }, { createTextRenderer });
+second.destroy();
+second.destroy();
+assert.deepEqual(disposed, [1, 3]);
+first.destroy();
+assert.deepEqual(disposed, [1, 3, 2]);
+assert.throws(() => new UI({ ptr: 1 }, {
+	createTextRenderer: () => ({ ptr: 0 as any, dispose() { disposed.push(4); } }),
+}), /failed to create/);
+assert.deepEqual(disposed, [1, 3, 2, 4]);
 
 const doc = new UIDocument(99);
 const listening = (doc as unknown as { listening: Map<number, WeakRef<object>> }).listening;

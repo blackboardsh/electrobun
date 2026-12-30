@@ -49,6 +49,50 @@ See [GPU UI comparisons and acceptance tests](PARITY.md) for responsive layout c
 * **Any language:** the C ABI in `src/capi.zig` (templates + named signals/handlers need no
   callbacks across the boundary).
 
+### Supply a native text renderer per mount
+
+Desktop Bun apps can pass `createTextRenderer` to `createUIWindow`, `createUIView`
+or `createUI`. The factory runs on the JS thread once per mount. Omit it or
+return `null` for the platform backend. Existing JSX, layout, clips, scrolling
+and paint order work the same way on both paths.
+
+For example, an application can export a constructor and destructor from
+its own native library using [the version 1 C interface](text_renderer.h).
+
+```ts
+import { dlopen, suffix } from "bun:ffi";
+import { createUIWindow } from "electrobun/main/ui";
+
+const fonts = dlopen(`./fonts.${suffix}`, {
+  createRenderer: { args: [], returns: "ptr" },
+  destroyRenderer: { args: ["ptr"], returns: "void" },
+});
+
+createUIWindow({
+  createTextRenderer() {
+    const ptr = fonts.symbols.createRenderer();
+    if (!ptr) return null;
+    return { ptr, dispose() { fonts.symbols.destroyRenderer(ptr); } };
+  },
+}, () => "Hello");
+```
+
+Return a fresh, valid `EbuiTextRenderer *` with stable IDs for each mount.
+The renderer supplies font resolution (up to 32 CSS families), metrics and
+shaping in CSS pixels, and rasterization in device pixels. It manages its own
+fonts and fallback. CSS font registration is unavailable with this backend.
+Use finite metrics, byte offsets into the supplied UTF-8 text for clusters,
+and tightly packed A8 or premultiplied BGRA glyphs up to 1022 × 1022 pixels.
+An empty bitmap represents a glyph with no ink. The CPU cache and GPU atlas
+request pixels only on cache misses. The host owns the render pass and device.
+
+Only use trusted native code. Callbacks may execute on the render thread
+under the UI lock. Calling JS (including Bun JSCallback) or reentering the UI
+can deadlock. Keep the library and callback table alive until `dispose`,
+called once after native teardown or a failed mount. The plugin owns all
+returned memory. Run `zig build test -Dtest-filter="custom text renderer"`
+for a working callback table and clipping, scrolling and cache checks.
+
 ### Updating an image in place
 
 Use a stable source such as `<img src="slot:preview">` in a template. A

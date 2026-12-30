@@ -12,7 +12,7 @@ import { WGPUView } from "../core/WGPUView";
 import { BrowserView } from "../core/BrowserView";
 import { ffi } from "../proc/native";
 import electrobunEventEmitter from "../events/eventEmitter";
-import { uiLib, isNativeUIAvailable as isUIAvailable } from "./ffi";
+import { createWithTextRenderer, type Pointer, uiLib, isNativeUIAvailable as isUIAvailable } from "./ffi";
 import { NativeDocument, NativeElement } from "./document";
 
 export { isUIAvailable, NativeDocument as UIDocument, NativeElement as UINode };
@@ -54,7 +54,17 @@ function viewPointer(target: ViewLike): unknown {
 	return (target as { ptr: unknown }).ptr;
 }
 
+/** A trusted native EbuiTextRenderer v1 from ui-core/text_renderer.h.
+ * Its callbacks may run off the JS thread. Never use Bun JSCallback here. */
+export interface UITextRenderer {
+	ptr: Pointer;
+	/** Free the renderer after the mount has released every native reference. */
+	dispose(): void;
+}
+
 export interface UIOptions {
+	/** Called once per mount. Return null to use the platform renderer. */
+	createTextRenderer?: () => UITextRenderer | null;
 	/** CSS stylesheets to add (strings) */
 	css?: string | string[];
 	/** follow / force the color scheme for prefers-color-scheme */
@@ -93,28 +103,41 @@ export class UI {
 		const view = viewPointer(target);
 		if (!view) throw new Error("electrobun UI: target has no WGPU view");
 		const lib = uiLib();
-		this.id = lib.ebui_create();
-		if (!this.id) throw new Error("electrobun UI: failed to create instance");
-		// before attaching: the host picks how to present from it at the first frame
-		if (options.transparent) lib.ebui_set_transparent(this.id, true);
-		this.document = new NativeDocument(this.id);
-		const dawn = wgpuNative.path ? enc.encode(wgpuNative.path + "\0") : null;
-		const ok = lib.ebui_attach_wgpu_view(this.id, view as any, dawn ? ptr(dawn) : null);
-		if (!ok) {
-			this.document.dispose();
-			lib.ebui_destroy(this.id);
-			throw new Error("electrobun UI: could not attach to the WGPU view (is bundleWGPU enabled?)");
-		}
-		if (options.components) lib.ebui_use_components(this.id);
-		for (const css of ([] as string[]).concat(options.css ?? [])) this.addStylesheet(css);
-		if (options.dark !== undefined) lib.ebui_set_dark(this.id, options.dark);
-		this.startEventPump();
-		// Window and view IDs are independent. A view's on() listens to
-		// frame events, so a window close must never be keyed by a view ID.
-		if (target instanceof WGPUView) {
-			this.unsubscribeOwner = target.onBeforeRemove(() => this.destroy());
-		} else if (target instanceof GpuWindow) {
-			this.unsubscribeOwner = target.on("close", () => this.destroy());
+		this.textRenderer = options.createTextRenderer?.() ?? null;
+		let doc: NativeDocument | undefined;
+		let attached = false;
+		let id = 0;
+		try {
+			this.id = id = this.textRenderer ? createWithTextRenderer(this.textRenderer.ptr) : lib.ebui_create();
+			if (!id) throw new Error("electrobun UI: failed to create instance");
+			// before attaching: the host picks how to present from it at the first frame
+			if (options.transparent) lib.ebui_set_transparent(this.id, true);
+			this.document = doc = new NativeDocument(this.id);
+			const dawn = wgpuNative.path ? enc.encode(wgpuNative.path + "\0") : null;
+			const ok = lib.ebui_attach_wgpu_view(this.id, view as any, dawn ? ptr(dawn) : null);
+			attached = ok;
+			if (!ok) {
+				throw new Error("electrobun UI: could not attach to the WGPU view (is bundleWGPU enabled?)");
+			}
+			if (options.components) lib.ebui_use_components(this.id);
+			for (const css of ([] as string[]).concat(options.css ?? [])) this.addStylesheet(css);
+			if (options.dark !== undefined) lib.ebui_set_dark(this.id, options.dark);
+			this.startEventPump();
+			// Window and view IDs are independent. A view's on() listens to
+			// frame events, so a window close must never be keyed by a view ID.
+			if (target instanceof WGPUView) {
+				this.unsubscribeOwner = target.onBeforeRemove(() => this.destroy());
+			} else if (target instanceof GpuWindow) {
+				this.unsubscribeOwner = target.on("close", () => this.destroy());
+			}
+		} catch (error) {
+			if (this.poll) clearInterval(this.poll);
+			doc?.dispose();
+			if (attached) lib.ebui_detach_view(id);
+			if (id) lib.ebui_destroy(id);
+			this.wakeup?.close();
+			this.releaseTextRenderer();
+			throw error;
 		}
 	}
 
@@ -284,6 +307,17 @@ export class UI {
 	};
 
 	private destroyed = false;
+	private textRenderer: UITextRenderer | null = null;
+
+	private releaseTextRenderer() {
+		const renderer = this.textRenderer;
+		this.textRenderer = null;
+		try {
+			renderer?.dispose();
+		} catch (error) {
+			console.error("electrobun UI: text renderer disposal failed", error);
+		}
+	}
 
 	destroy(): void {
 		if (this.destroyed) return;
@@ -306,6 +340,7 @@ export class UI {
 		const lib = uiLib();
 		lib.ebui_detach_view(this.id);
 		lib.ebui_destroy(this.id);
+		this.releaseTextRenderer();
 		this.wakeup?.close();
 	}
 }
@@ -382,13 +417,20 @@ export function createUIWindow(options: UIWindowOptions = {}, app?: UIApp): UIWi
 	});
 	if (options.alwaysOnTop) window.setAlwaysOnTop(true);
 	const css = [backgroundCss(options.background, transparent)].concat(options.css ?? []);
-	const ui = new UI(window, { ...options, css, transparent });
-	if (app) ui.render(app);
+	let ui: UI | undefined;
+	try {
+		ui = new UI(window, { ...options, css, transparent });
+		if (app) ui.render(app);
+	} catch (error) {
+		ui?.destroy();
+		window.close();
+		throw error;
+	}
 	return {
 		window,
 		ui,
 		dispose() {
-			ui.destroy();
+			ui?.destroy();
 			window.close();
 		},
 	};
@@ -404,7 +446,12 @@ export interface UIView {
 export function createUIView(view: WGPUView, options: UIOptions & { background?: string } = {}, app?: UIApp): UIView {
 	const css = [backgroundCss(options.background, !options.background)].concat(options.css ?? []);
 	const ui = new UI(view, { ...options, css, transparent: !options.background });
-	if (app) ui.render(app);
+	try {
+		if (app) ui.render(app);
+	} catch (error) {
+		ui.destroy();
+		throw error;
+	}
 	return {
 		view,
 		ui,

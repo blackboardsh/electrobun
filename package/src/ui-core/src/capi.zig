@@ -176,10 +176,19 @@ fn span(p: ?[*]const u8, len: usize) []const u8 {
 // ---------------------------------------------------------------------------
 
 pub export fn ebui_create() u32 {
+    return createUi(null);
+}
+
+pub export fn ebui_create_with_text_renderer(renderer: ?*@import("text/custom.zig").Renderer) u32 {
+    const r = renderer orelse return 0;
+    return createUi(r.backend() orelse return 0);
+}
+
+fn createUi(fonts: ?font.Backend) u32 {
     lock();
     defer unlock();
     if (instances.items.len == 0) instances.append(gpa, null) catch return 0;
-    const ui = ui_mod.Ui.create(gpa, .{}) catch return 0;
+    const ui = ui_mod.Ui.create(gpa, .{ .fonts = fonts }) catch return 0;
     const inst = gpa.create(Instance) catch {
         ui.destroy();
         return 0;
@@ -194,7 +203,11 @@ pub export fn ebui_create() u32 {
     inst.mounter = .{ .gpa = gpa, .ui = ui, .rt = &inst.rt, .components = &inst.registry };
     ui.ix.sink = null;
     ui.images.io = coreIo();
-    instances.append(gpa, inst) catch return 0;
+    instances.append(gpa, inst) catch {
+        ui.destroy();
+        gpa.destroy(inst);
+        return 0;
+    };
     _ = html.ensureBody(ui.doc) catch {};
     inst.id = @intCast(instances.items.len - 1);
     return inst.id;
