@@ -1,5 +1,5 @@
 import * as os from "node:os";
-import { join } from "node:path";
+import { posix, win32 } from "node:path";
 
 export interface GPUInfo {
 	vendor: string | null;
@@ -91,7 +91,7 @@ async function linuxAdapters(io: typeof probes): Promise<GPUInfo[]> {
 	const nvidia = new Map<string, GPUInfo>();
 	let queriedNvidia = false;
 	for (const slot of slots) {
-		const read = (field: string) => io.read(join(pci, slot, field)).catch(() => "");
+		const read = (field: string) => io.read(posix.join(pci, slot, field)).catch(() => "");
 		if (!(await read("class")).startsWith("0x03")) continue;
 		const vendor = (await read("vendor")).trim();
 		if (vendor === "0x10de" && !queriedNvidia) {
@@ -163,7 +163,7 @@ export async function systemSnapshot(platform: string, io = probes): Promise<Sys
 		info.cpu.physicalCores = count(cores.size);
 		info.gpus = adapters;
 	} else if (platform === "win32") {
-		const shell = join(process.env["SystemRoot"] || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+		const shell = win32.join(process.env["SystemRoot"] || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 		const output = await io.command(shell, ["-NoProfile", "-NonInteractive", "-Command", windowsInventory]).catch(() => "");
 		const data = optional(() => JSON.parse(output));
 		if (!data) return info;
