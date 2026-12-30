@@ -13,6 +13,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
+	firstBetaOnLine,
 	createRustSdkVersionUpdates,
 	assertTemplateSourcesUnpinned,
 	parseRepositoryPragmaPins,
@@ -429,5 +430,13 @@ test("push:beta dry semantics produce 2.0.1-beta.0 from 2.0.0", () => {
 		assert.equal(createRustSdkVersionUpdates(repositoryRoot, version).length, 5);
 	} finally {
 		rmSync(temporaryRoot, { recursive: true, force: true });
+	}
+});
+
+test("only a newer release line can start a fresh beta series", () => {
+	assert.equal(firstBetaOnLine("2.0.9-beta.65", "2.5.0"), "2.5.0-beta.0");
+	assert.equal(firstBetaOnLine("2.9.8", "2.10.0"), "2.10.0-beta.0");
+	for (const target of ["2.0.9", "1.9.9", "2.5", "v2.5.0", "2.5.0-beta.1", "2.5.0+dev", "2.5.0 --force"]) {
+		assert.throws(() => firstBetaOnLine("2.0.9-beta.65", target));
 	}
 });

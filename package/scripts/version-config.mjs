@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { assertStrictSemVer } from "../src/shared/strict-semver.js";
+import { assertStrictSemVer, parseStrictSemVer } from "../src/shared/strict-semver.js";
 
 const electrobunProductConfigPattern =
 	/(?:^|[{,]\s*)(?:electrobun|["']electrobun["'])\s*:/s;
@@ -236,4 +236,18 @@ export function assertTemplateSourcesUnpinned(templatesDir) {
 			);
 		}
 	}
+}
+
+// Start a later release line without tagging intermediate versions.
+export function firstBetaOnLine(current, target) {
+	const previous = parseStrictSemVer(current);
+	const next = parseStrictSemVer(target);
+	if (!previous || !next || next.prerelease !== null || next.build !== null) {
+		throw new Error("Enter a release line in X.Y.Z format");
+	}
+	for (const part of ["major", "minor", "patch"]) {
+		if (BigInt(next[part]) > BigInt(previous[part])) return target + "-beta.0";
+		if (next[part] !== previous[part]) break;
+	}
+	throw new Error("The new beta line must be newer than the current version");
 }

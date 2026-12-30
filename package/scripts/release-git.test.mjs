@@ -85,7 +85,7 @@ test("release push rejects invalid tags before invoking Git", () => {
 test("push-version preflights before mutation and uses the exact atomic push", () => {
 	const source = readFileSync(new URL("./push-version.js", import.meta.url), "utf8");
 	const preflight = source.indexOf("assertReleaseGitState(repoRoot)");
-	const mutation = source.indexOf("execSync(`npm version ${versionCmd}");
+	const mutation = source.indexOf('execFileSync("npm", ["version", ...versionCmd.split');
 	assert.notEqual(preflight, -1);
 	assert.notEqual(mutation, -1);
 	assert.ok(preflight < mutation);

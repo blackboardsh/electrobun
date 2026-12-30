@@ -5,6 +5,7 @@
  * Usage: node scripts/push-version.js <type>
  *
  * Types:
+ *   beta X.Y.Z - start a later line at X.Y.Z-beta.0
  *   beta   - prerelease bump (0.5.0-beta.0 -> 0.5.0-beta.1)
  *   patch  - prepatch bump (0.5.0-beta.0 -> 0.5.1-beta.0)
  *   minor  - preminor bump (0.5.0-beta.0 -> 0.6.0-beta.0)
@@ -12,12 +13,13 @@
  *   stable - patch bump without beta (0.5.0 -> 0.5.1)
  */
 
-import { execFileSync, execSync } from "child_process";
+import { execFileSync } from "child_process";
 import { readFileSync, writeFileSync } from "fs";
 import { dirname, join, relative } from "path";
 import { fileURLToPath } from "url";
 import { assertStrictSemVer } from "../src/shared/strict-semver.js";
 import {
+	firstBetaOnLine,
 	assertTemplateSourcesUnpinned,
 	createRustSdkVersionUpdates,
 	parseRepositoryPragmaPins,
@@ -57,7 +59,11 @@ const currentVersion = assertStrictSemVer(
 assertReleaseGitState(repoRoot);
 
 // Determine npm version command
-const versionCmd = {
+const target = process.argv[3];
+if (target !== undefined && (type !== "beta" || process.argv.length !== 4)) {
+	throw new Error("An explicit release line is only valid for beta X.Y.Z");
+}
+const versionCmd = target !== undefined ? firstBetaOnLine(currentVersion, target) : {
 	beta: "prerelease --preid=beta",
 	patch: "prepatch --preid=beta",
 	minor: "preminor --preid=beta",
@@ -69,7 +75,9 @@ console.log(`Current version: ${currentVersion}`);
 console.log(`Running: npm version ${versionCmd}`);
 
 // Bump version (without git operations)
-execSync(`npm version ${versionCmd} --no-git-tag-version`, {
+execFileSync("npm", ["version", ...versionCmd.split(" "), "--no-git-tag-version"], {
+	// Windows resolves npm through npm.cmd. Inputs are fixed tokens or validated numeric versions.
+	shell: process.platform === "win32",
 	cwd: packageDir,
 	stdio: "inherit",
 });

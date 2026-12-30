@@ -18,6 +18,8 @@ From a clean `main` checkout, run the release task in `package`:
 hutch push:beta
 ```
 
+To start a new beta line, run `hutch check:release && node scripts/push-version.js beta 2.5.0` from `package`. This example starts at `2.5.0-beta.0`. Subsequent betas use the normal `hutch push:beta` command.
+
 For a complete pre-release pass on each desktop VM, run this from `package`:
 
 ```sh
