@@ -5687,13 +5687,13 @@ static void setWindowIcons(HWND hwnd, WindowData* data, const wchar_t* path = nu
             GetSystemMetricsForDpi(x, dpi), GetSystemMetricsForDpi(y, dpi), LR_LOADFROMFILE));
     };
     HICON big = load(SM_CXICON, SM_CYICON);
-    HICON small = load(SM_CXSMICON, SM_CYSMICON);
-    if (!path && !big && !small && !exe.empty()) ExtractIconExW(exe.c_str(), 0, &big, &small, 1);
-    if (!big && !small) return;
+    HICON smallHandle = load(SM_CXSMICON, SM_CYSMICON);
+    if (!path && !big && !smallHandle && !exe.empty()) ExtractIconExW(exe.c_str(), 0, &big, &smallHandle, 1);
+    if (!big && !smallHandle) return;
     const auto previousLarge = std::exchange(data->largeIcon, big);
-    const auto previousSmall = std::exchange(data->smallIcon, small);
-    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big ? big : small));
-    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small ? small : big));
+    const auto previousSmall = std::exchange(data->smallIcon, smallHandle);
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big ? big : smallHandle));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallHandle ? smallHandle : big));
     if (previousLarge) DestroyIcon(previousLarge);
     if (previousSmall) DestroyIcon(previousSmall);
 }

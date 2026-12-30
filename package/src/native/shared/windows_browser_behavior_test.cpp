@@ -190,8 +190,8 @@ int wmain(int argc, wchar_t** argv) {
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             require(window != nullptr, "Create hiddenInset window");
             const LRESULT large = SendMessageW(window, WM_GETICON, ICON_BIG, 0);
-            const LRESULT small = SendMessageW(window, WM_GETICON, ICON_SMALL, 0);
-            require(large && small && large != small, "Missing distinct large and small package icons");
+            const LRESULT smallHandle = SendMessageW(window, WM_GETICON, ICON_SMALL, 0);
+            require(large && smallHandle && large != smallHandle, "Missing distinct large and small package icons");
             std::puts("PASS: packaged window icon sizes");
             auto skip = symbol<bool(*)(HWND, uint32_t, bool)>(module, "setWindowSkipTaskbar");
             const auto originalStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
