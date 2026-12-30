@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
-import {cpSync,readFileSync,writeFileSync,mkdtempSync,existsSync,readdirSync,rmSync} from 'node:fs';
+import {cpSync,readFileSync,writeFileSync,mkdtempSync,existsSync,readdirSync} from 'node:fs';
+import {rm} from 'node:fs/promises';
 import {join,dirname,resolve,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {selectHutchBinary} from './hutch-launcher.mjs';
@@ -278,5 +279,11 @@ void(async()=>{while(true){try{
  if(currentApp)await currentApp.stop();
  for(const server of servers){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
  console.log('DIAGNOSTICS',root);
- if(success&&process.env.ELECTROBUN_REMOTE_TEMPLATE_KEEP!=='1')rmSync(root,{recursive:true,force:true});
+ if(success&&process.env.ELECTROBUN_REMOTE_TEMPLATE_KEEP!=='1'){
+  // Windows can retain a mapped CEF DLL briefly after a clean launcher exit.
+  const cleanup={recursive:true,force:true,maxRetries:windows?20:0,retryDelay:100};
+  // The random app identifier owns these profiles across both launches.
+  if(windows&&process.env.LOCALAPPDATA)await rm(join(process.env.LOCALAPPDATA,identifier),cleanup);
+  await rm(root,cleanup);
+ }
 }
