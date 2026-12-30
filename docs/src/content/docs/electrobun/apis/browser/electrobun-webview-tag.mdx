@@ -118,6 +118,19 @@ webview's main document. Child iframes can load under their own browser origin
 and sandbox restrictions. They cannot call the webview's native bridge; use
 `postMessage` to communicate with the parent document.
 
+## Keyboard focus
+
+Call `tag.focus()` to direct keyboard input to the native child, or
+`tag.blur()` to return it to the host. Select a specific host control
+after returning focus. A focus request during creation waits for the child.
+Removing the tag cancels a pending request.
+
+```ts
+const tag = document.querySelector("electrobun-webview")!;
+tag.blur();
+document.querySelector<HTMLInputElement>("#find")!.focus();
+```
+
 ## Visibility And Input
 
 The toggle methods accept an explicit state. Omit it to invert the current

@@ -2652,6 +2652,15 @@ fn handleInternalMessage(source_webview_id: u32, message_id: []const u8, payload
 
     const payload_object = payload.object;
 
+    if (std.mem.eql(u8, message_id, "webviewTagFocus")) {
+        const child = jsonU32(payload_object.get("id") orelse return) orelse return;
+        const host = lookupWebviewHostId(child) orelse return;
+        if (host != source_webview_id) return;
+        const focus_host = jsonBool(payload_object.get("host") orelse return) orelse return;
+        webviewFocus(if (focus_host) host else child);
+        return;
+    }
+
     if (std.mem.eql(u8, message_id, "webviewTagResize")) {
         const webview_id = jsonU32(payload_object.get("id") orelse return) orelse return;
         const frame = parseInternalRect(payload_object.get("frame") orelse return) orelse return;

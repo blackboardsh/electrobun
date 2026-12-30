@@ -4179,10 +4179,10 @@ const internalBridgeHandler = new JSCallback(
 					const handler = (
 						internalRpcHandlers.message as Record<
 							string,
-							(params: unknown) => void
+							(params: unknown, sourceId: number) => void
 						>
 					)[msgJson.id];
-					handler?.(msgJson.payload);
+					handler?.(msgJson.payload, id);
 				} else if (msgJson.type === "request") {
 					const handler = (
 						internalRpcHandlers.request as Record<
@@ -4425,6 +4425,11 @@ export const internalRpcHandlers = {
 		},
 	},
 	message: {
+		webviewTagFocus: (params: { id: number; host: boolean }, sourceId: number) => {
+			const child = BrowserView.getById(params.id);
+			if (!child || child.hostWebviewId !== sourceId) return;
+			(params.host ? BrowserView.getById(sourceId) : child)?.focus();
+		},
 		webviewTagResize: (params: {
 			id: number;
 			frame: { x: number; y: number; width: number; height: number };

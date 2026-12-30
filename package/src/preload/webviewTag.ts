@@ -2,6 +2,7 @@
 // Provides OOPIF (out-of-process iframe) functionality
 
 import "./globals.d.ts";
+import { selectorMasks } from "./overlayClip";
 import { send, request } from "./internalRpc";
 import { OverlaySyncController, type Rect } from "./overlaySync";
 import {
@@ -31,9 +32,13 @@ export const webviewRegistry: Record<number, ElectrobunWebviewTag> = {};
 export class ElectrobunWebviewTag extends HTMLElement {
 	webviewId: number | null = null;
 	maskSelectors: Set<string> = new Set();
+	private maskRadii = new Map<string, number>();
 	private _sync: OverlaySyncController | null = null;
 	private readonly _navigationQueue = new WebviewTagNavigationQueue();
 	private _initializationStarted = false;
+	private _connection = 0;
+	private _cancelStart?: () => void;
+	private _pendingFocus = false;
 	transparent = false;
 	passthroughEnabled = false;
 	spellCheckEnabled = false;
@@ -52,7 +57,21 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	connectedCallback() {
-		requestAnimationFrame(() => this.initWebview());
+		if (this._cancelStart || this._initializationStarted) return;
+		// WKWebView can suspend animation frames until its window is shown.
+		const connection = this._connection;
+		const start = () => {
+			if (connection !== this._connection || !this.isConnected) return;
+			this._cancelStart?.();
+			void this.initWebview();
+		};
+		const frame = requestAnimationFrame(start);
+		const timer = setTimeout(start, 50);
+		this._cancelStart = () => {
+			cancelAnimationFrame(frame);
+			clearTimeout(timer);
+			delete this._cancelStart;
+		};
 	}
 
 	attributeChangedCallback(
@@ -73,11 +92,17 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	disconnectedCallback() {
+		this._connection++;
+		this._cancelStart?.();
+		this._initializationStarted = false;
+		this._pendingFocus = false;
 		if (this.webviewId !== null) {
 			send("webviewTagRemove", { id: this.webviewId });
 			delete webviewRegistry[this.webviewId];
 		}
-		if (this._sync) this._sync.stop();
+		this.webviewId = null;
+		this._sync?.stop();
+		this._sync = null;
 	}
 
 	private getInitialNavigationRules(): string[] | null {
@@ -105,6 +130,8 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	async initWebview() {
+		if (this._initializationStarted || !this.isConnected) return;
+		const connection = this._connection;
 		this._initializationStarted = true;
 		this._navigationQueue.beginInitialization();
 		const rect = this.getBoundingClientRect();
@@ -166,6 +193,10 @@ export class ElectrobunWebviewTag extends HTMLElement {
 				webviewInitParams,
 			)) as number;
 
+			if (connection !== this._connection || !this.isConnected) {
+				send("webviewTagRemove", { id: webviewId });
+				return;
+			}
 			this.webviewId = webviewId;
 			this.id = `electrobun-webview-${webviewId}`;
 			webviewRegistry[webviewId] = this;
@@ -173,6 +204,7 @@ export class ElectrobunWebviewTag extends HTMLElement {
 			if (pendingNavigation) this.navigate(pendingNavigation);
 
 			this.setupObservers(initialRect);
+			if (this._pendingFocus) this.focus();
 			// Force immediate sync after initialization
 			this.syncDimensions(true);
 
@@ -180,6 +212,7 @@ export class ElectrobunWebviewTag extends HTMLElement {
 			// This handles layout changes caused by the new webview
 			// Use requestAnimationFrame to ensure DOM layout is complete
 			requestAnimationFrame(() => {
+				if (connection !== this._connection) return;
 				Object.values(webviewRegistry).forEach((webview) => {
 					if (webview !== this && webview.webviewId !== null) {
 						webview.syncDimensions(true);
@@ -192,26 +225,7 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	setupObservers(initialRect: Rect) {
-		const getMasks = () => {
-			const rect = this.getBoundingClientRect();
-			const masks: Rect[] = [];
-			this.maskSelectors.forEach((selector) => {
-				try {
-					document.querySelectorAll(selector).forEach((el) => {
-						const mr = el.getBoundingClientRect();
-						masks.push({
-							x: mr.x - rect.x,
-							y: mr.y - rect.y,
-							width: mr.width,
-							height: mr.height,
-						});
-					});
-				} catch (_e) {
-					// Invalid selector, ignore
-				}
-			});
-			return masks;
-		};
+		const getMasks = () => selectorMasks(this, this.maskSelectors, this.maskRadii);
 
 		this._sync = new OverlaySyncController(this, {
 			onSync: (rect, masksJson) => {
@@ -232,6 +246,22 @@ export class ElectrobunWebviewTag extends HTMLElement {
 		if (!this._sync) return;
 		if (force) {
 			this._sync.forceSync();
+		}
+	}
+
+	focus(options?: FocusOptions) {
+		super.focus(options);
+		this._pendingFocus = this.isConnected && this.webviewId === null;
+		if (this.webviewId !== null) {
+			send("webviewTagFocus", { id: this.webviewId, host: false });
+		}
+	}
+
+	blur() {
+		super.blur();
+		this._pendingFocus = false;
+		if (this.webviewId !== null) {
+			send("webviewTagFocus", { id: this.webviewId, host: true });
 		}
 	}
 
@@ -339,12 +369,14 @@ export class ElectrobunWebviewTag extends HTMLElement {
 	}
 
 	// Mask management
-	addMaskSelector(selector: string) {
+	addMaskSelector(selector: string, options?: { radius?: number }) {
+		this.maskRadii.set(selector, options?.radius ?? 0);
 		this.maskSelectors.add(selector);
 		this.syncDimensions(true);
 	}
 
 	removeMaskSelector(selector: string) {
+		this.maskRadii.delete(selector);
 		this.maskSelectors.delete(selector);
 		this.syncDimensions(true);
 	}
