@@ -42,7 +42,7 @@ function project({ identifier, icon, native, privacy, entitlements }) {
     };};
     ${id('acRelease')} = {isa = XCBuildConfiguration; name = Release; buildSettings = {
       PRODUCT_NAME = Spark; PRODUCT_BUNDLE_IDENTIFIER = "${identifier}"; INFOPLIST_FILE = Info.plist; INFOPLIST_EXPAND_BUILD_SETTINGS = YES;
-      TARGETED_DEVICE_FAMILY = 1; CODE_SIGN_STYLE = Automatic; SKIP_INSTALL = NO;
+      TARGETED_DEVICE_FAMILY = "1,2"; CODE_SIGN_STYLE = Automatic; SKIP_INSTALL = NO;
       OTHER_LDFLAGS = ("-framework", UIKit, "-framework", WebKit, "-framework", Foundation, "-framework", CoreGraphics,);
       ${icon ? 'ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;' : ''}
       ${native ? 'GCC_PREPROCESSOR_DEFINITIONS = ("ELECTROBUN_NATIVE=1",); LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(PROJECT_DIR)",);' : ''}

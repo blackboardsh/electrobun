@@ -29,7 +29,7 @@ test('release export requires a team and icon, upload is opt-in', () => {
   assert.deepEqual(upload.exports.map(x=>x.plist.destination),['export','upload'])
   assert.equal(upload.exports[1].plist.method,'app-store-connect')
 })
-test('generated iPhone project contains the payload and optional native library', t => {
+test('generated iPhone and iPad project contains the payload and optional native library', t => {
   const dir = mkdtempSync(join(tmpdir(),'Spark project '))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
   const assets = join(dir,'assets')
@@ -40,10 +40,16 @@ test('generated iPhone project contains the payload and optional native library'
   assert.throws(()=>infoPlist({...dev,name:'$(HOME)'}), /build setting/)
   const plist = infoPlist(dev)
   assert(!plist.includes('Simulator'))
+  assert(!plist.includes('UIDeviceFamily'), 'Xcode supplies device families for archives')
+  assert.match(infoPlist({...dev,device:false}), /UIDeviceFamily<\/key><array><integer>1<\/integer><integer>2<\/integer>/)
+  const orientations = plist.split('UISupportedInterfaceOrientations~ipad</key>')[1].split('</array>')[0]
+  for (const suffix of ['Portrait','PortraitUpsideDown','LandscapeLeft','LandscapeRight'])
+    assert.ok(orientations.includes('UIInterfaceOrientation'+suffix+'</string>'))
   assert(plist.includes('A &amp; B') && plist.includes('<string>42</string>'))
   for (const native of [false,true]) {
     const path = join(generateProject(dir,{...dev,assets},plist,native && archive),'project.pbxproj')
     const project = readFileSync(path,'utf8')
+    assert(project.includes('TARGETED_DEVICE_FAMILY = "1,2";'))
     assert(project.includes('INFOPLIST_EXPAND_BUILD_SETTINGS = YES'))
     assert.equal(project.includes('ELECTROBUN_NATIVE=1'),native)
     assert.equal(project.includes('libApp.a'),native)
