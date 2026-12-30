@@ -372,6 +372,9 @@ static HMENU g_applicationMenu = NULL;
 struct NativeMenuResources;
 static std::map<HMENU, std::weak_ptr<NativeMenuResources>> g_menuResourcesByHandle;
 struct NativeMenuResources {
+    enum class Dispatch { ReturnCommand, NotifyByPosition };
+    explicit NativeMenuResources(Dispatch mode) : dispatch(mode) {}
+    const Dispatch dispatch;
     HMENU menu = nullptr;
     std::vector<HMENU> handles;
     electrobun::MenuCommands commands;
@@ -388,6 +391,10 @@ static std::map<HWND, std::vector<std::shared_ptr<NativeMenuResources>>> g_openA
 
 static void registerNativeMenu(HMENU menu, const std::shared_ptr<NativeMenuResources>& resources) {
     if (!resources->menu) resources->menu = menu;
+    // TrackPopupMenu(TPM_RETURNCMD) must return a command ID. Applying
+    // MNS_NOTIFYBYPOS here would make the first action look like cancel.
+    // All submenus inherit the dispatch mode of their owning menu tree.
+    if (resources->dispatch == NativeMenuResources::Dispatch::ReturnCommand) return;
     resources->handles.push_back(menu);
     g_menuResourcesByHandle[menu] = resources;
     // Menubar commands identify the originating HMENU and position, so a
@@ -15270,7 +15277,7 @@ static uint32_t replaceTrayMenu(NSStatusItem& item, const char* json, bool stric
             config = parseJson(json);
             if (config.type != SimpleJsonValue::ARRAY) return 5;
         }
-        auto resources = std::make_shared<NativeMenuResources>();
+        auto resources = std::make_shared<NativeMenuResources>(NativeMenuResources::Dispatch::ReturnCommand);
         resources->handler = item.handler;
         resources->ownerId = item.trayId;
         const auto menu = createMenuFromConfig(config, resources);
@@ -15390,7 +15397,7 @@ ELECTROBUN_EXPORT void setApplicationMenu(const char *jsonString, ZigStatusItemH
             }
             
             const auto previous = g_applicationMenuResources;
-            auto resources = std::make_shared<NativeMenuResources>();
+            auto resources = std::make_shared<NativeMenuResources>(NativeMenuResources::Dispatch::NotifyByPosition);
             resources->handler = zigTrayItemHandler;
             clearMenuAccelerators();
 
@@ -15469,7 +15476,7 @@ ELECTROBUN_EXPORT void showContextMenu(const char *jsonString, ZigStatusItemHand
         try {
             SimpleJsonValue menuConfig = parseJson(std::string(jsonString));
 
-            auto resources = std::make_shared<NativeMenuResources>();
+            auto resources = std::make_shared<NativeMenuResources>(NativeMenuResources::Dispatch::ReturnCommand);
             resources->handler = contextMenuHandler;
 
             HMENU menu = createMenuFromConfig(menuConfig, resources);

@@ -30,6 +30,8 @@ if (process.platform !== "win32") {
       join(packageRoot, "src/native/shared/windows_menu_integration_test.cpp"),
       `/Fo${join(directory, "menu-regression.obj")}`, `/Fe${executable}`, "user32.lib"], env, 180_000);
     const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
+    assert.match(output, /PASS: Windows context popup first, nested and cancel/);
+    assert.match(output, /PASS: Windows tray popup first, nested and cancel/);
     assert.match(output, /PASS: 65,600 native command allocations retain 16-bit routing and bounded handles/);
     assert.match(output, /PASS: retained menu generation routes its original action during replacement/);
     assert.match(output, /PASS: accelerator-style callbacks repeat and shared menu survives one window closing/);

@@ -37,10 +37,10 @@ static unsigned callbackCount() {
     std::lock_guard<std::mutex> lock(callbackMutex);
     return callbacks;
 }
-static void expectAction(unsigned before, const std::string& action) {
+static void expectAction(unsigned before, const std::string& action, uint32_t owner = 0) {
     std::lock_guard<std::mutex> lock(callbackMutex);
     require(callbacks == before + 1, "Expected exactly one menu callback");
-    require(lastOwner == 0 && lastAction == action, "Menu dispatched a stale or wrong action");
+    require(lastOwner == owner && lastAction == action, "Menu dispatched a stale or wrong action");
 }
 static std::string action(int generation, int item) {
     return std::to_string(generation) + ":" + std::to_string(item);
@@ -64,6 +64,77 @@ static HMENU submenu(HWND window) {
     info.fMask = MIM_STYLE;
     require(GetMenuInfo(popup, &info) && (info.dwStyle & MNS_NOTIFYBYPOS), "Native menu must dispatch by position");
     return popup;
+}
+
+// Drive the real modal TrackPopupMenu loop. Queue keyboard input only on
+// this process's new Win32 menu window, never on the desktop input stream.
+enum class Choice { First, Nested, Cancel };
+static std::atomic<Choice> choice;
+static std::atomic<unsigned> opened;
+static LRESULT CALLBACK popupHook(int code, WPARAM window, LPARAM detail) {
+    if (code == HCBT_CREATEWND) {
+        HWND popup = reinterpret_cast<HWND>(window);
+        if (GetClassLongPtrW(popup, GCW_ATOM) == 32768 && ++opened == 1) {
+            auto key = [popup](WPARAM vk) { PostMessageW(popup, WM_KEYDOWN, vk, 1); };
+            if (choice == Choice::Cancel) {
+                key(VK_ESCAPE);
+            } else {
+                key(VK_HOME);
+                if (choice == Choice::Nested) {
+                    key(VK_DOWN);
+                    key(VK_RIGHT);
+                    key(VK_HOME);
+                }
+                key(VK_RETURN);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, window, detail);
+}
+
+static void exercisePopup(HWND window, uint32_t owner, const std::function<void()>& open) {
+    for (auto selection : {Choice::First, Choice::Nested, Choice::Cancel}) {
+        const auto before = callbackCount();
+        choice = selection;
+        opened = 0;
+        HHOOK hook = SetWindowsHookExW(WH_CBT, popupHook, nullptr, GetWindowThreadProcessId(window, nullptr));
+        require(hook != nullptr, "Install native popup keyboard driver");
+        open();
+        UnhookWindowsHookEx(hook);
+        require(opened >= 1, "Native popup did not open");
+        if (selection == Choice::Cancel) require(callbackCount() == before, "Cancel dispatched a command");
+        else expectAction(before, selection == Choice::First ? "first" : "nested", owner);
+    }
+}
+
+static void testPopupRouting(HMODULE module, HWND window) {
+    constexpr auto json = R"([{"label":"First","action":"first"},{"label":"More","submenu":[{"label":"Nested","action":"nested"}]}])";
+    auto show = symbol<void(*)(void*, bool)>(module, "showWindow");
+    auto hide = symbol<void(*)(void*)>(module, "hideWindow");
+    auto context = symbol<void(*)(const char*, StatusItemHandler)>(module, "showContextMenu");
+    show(window, true);
+    until([&] { return GetForegroundWindow() == window; }, "Context menu window did not gain focus");
+    exercisePopup(window, 0, [&] { context(json, selected); });
+    hide(window);
+    std::puts("PASS: Windows context popup first, nested and cancel");
+
+    auto create = symbol<void*(*)(uint32_t, const char*, const char*, bool, uint32_t, uint32_t, StatusItemHandler)>(
+        module, "createTray");
+    auto set = symbol<void(*)(void*, const char*)>(module, "setTrayMenu");
+    auto remove = symbol<void(*)(void*)>(module, "removeTray");
+    void* tray = create(803, "Popup test", "", false, 16, 16, selected);
+    require(tray != nullptr, "Create tray icon on the Windows desktop");
+    set(tray, json);
+    HWND receiver = nullptr;
+    while ((receiver = FindWindowExW(HWND_MESSAGE, receiver, L"TrayWindowClass", nullptr))) {
+        if (GetWindowThreadProcessId(receiver, nullptr) == GetWindowThreadProcessId(window, nullptr)) break;
+    }
+    require(receiver != nullptr, "Missing tray event receiver");
+    exercisePopup(receiver, 803, [&] {
+        SendMessageW(receiver, WM_USER + 100, 803, WM_RBUTTONUP);
+    });
+    remove(tray);
+    std::puts("PASS: Windows tray popup first, nested and cancel");
 }
 
 static std::atomic<unsigned> displayWakes{0};
@@ -183,6 +254,7 @@ int wmain(int argc, wchar_t** argv) {
             first = create(801, 0, 0, 320, 240, 0, "default", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             require(first != nullptr && !IsWindowVisible(first), "Create hidden native menu window");
+            testPopupRouting(module, first);
             setMenu(menuJson(0).c_str(), selected);
             second = create(802, 0, 0, 320, 240, 0, "default", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
