@@ -524,6 +524,10 @@ std::vector<MaskRect> parseMaskJson(const std::string& jsonStr) {
             }
         }
         
+        size_t radiusPos = obj.find("\"radius\":");
+        if (radiusPos != std::string::npos) {
+            rect.radius = strtod(obj.c_str() + radiusPos + 9, nullptr);
+        }
         rects.push_back(rect);
         parsePos = objEnd + 1;
     }
@@ -531,13 +535,24 @@ std::vector<MaskRect> parseMaskJson(const std::string& jsonStr) {
     return rects;
 }
 
-// Check if a point is within any of the mask rectangles
-bool isPointInMask(double x, double y, const std::vector<MaskRect>& masks) {
+// Rasterize after the platform's origin and DPI conversion. X11 uses
+// identical bands for the bounding shape and the input shape.
+void appendOverlayBands(std::vector<XRectangle>& bands, const LinuxPhysicalRect& rect,
+                        double radius, int width, int height) {
+    overlayRows(rect.x, rect.y, rect.width, rect.height, radius, width, height,
+        [&](int x, int y, int right, int bottom) {
+            const auto fields = linuxPhysicalRectToXRectangleFields({x, y, right - x, bottom - y});
+            bands.push_back({fields.x, fields.y, fields.width, fields.height});
+        });
+}
+
+bool isPointInMask(int x, int y, const std::vector<MaskRect>& masks) {
     for (const auto& mask : masks) {
-        if (x >= mask.x && x < mask.x + mask.width &&
-            y >= mask.y && y < mask.y + mask.height) {
-            return true;
-        }
+        bool hit = false;
+        // Sample only the row containing the pointer.
+        overlayRows(mask.x, mask.y - y, mask.width, mask.height, mask.radius,
+                    x + 1, 1, [&](int left, int, int right, int) { hit = left <= x && x < right; });
+        if (hit) return true;
     }
     return false;
 }
@@ -4210,20 +4225,14 @@ public:
         };
         XShapeCombineRectangles(display, window, ShapeInput, 0, 0, &baseRect, 1, ShapeSet, YXBanded);
 
+        std::vector<XRectangle> bands;
         for (const auto& mask : masks) {
-            const LinuxXRectangleFields fields =
-                linuxPhysicalRectToXRectangleFields(
-                    logicalToLinuxPhysicalRect(
-                        mask.x, mask.y, mask.width, mask.height, xScale));
-            if (fields.width == 0 || fields.height == 0) continue;
-            XRectangle rect = {
-                fields.x,
-                fields.y,
-                fields.width,
-                fields.height,
-            };
-            XShapeCombineRectangles(display, window, ShapeInput, 0, 0, &rect, 1, ShapeSubtract, YXBanded);
+            appendOverlayBands(bands, logicalToLinuxPhysicalRect(
+                mask.x, mask.y, mask.width, mask.height, xScale),
+                mask.radius * xScale, baseFields.width, baseFields.height);
         }
+        if (!bands.empty()) XShapeCombineRectangles(display, window, ShapeInput, 0, 0,
+            bands.data(), static_cast<int>(bands.size()), ShapeSubtract, Unsorted);
     }
 
     void clearInputShape(Display* display, Window window) {
@@ -4363,20 +4372,14 @@ public:
         };
         XShapeCombineRectangles(display, window, ShapeBounding, 0, 0, &baseRect, 1, ShapeSet, YXBanded);
 
+        std::vector<XRectangle> bands;
         for (const auto& mask : masks) {
-            const LinuxXRectangleFields fields =
-                linuxPhysicalRectToXRectangleFields(
-                    logicalToLinuxPhysicalRect(
-                        mask.x, mask.y, mask.width, mask.height, xScale));
-            if (fields.width == 0 || fields.height == 0) continue;
-            XRectangle rect = {
-                fields.x,
-                fields.y,
-                fields.width,
-                fields.height,
-            };
-            XShapeCombineRectangles(display, window, ShapeBounding, 0, 0, &rect, 1, ShapeSubtract, YXBanded);
+            appendOverlayBands(bands, logicalToLinuxPhysicalRect(
+                mask.x, mask.y, mask.width, mask.height, xScale),
+                mask.radius * xScale, baseFields.width, baseFields.height);
         }
+        if (!bands.empty()) XShapeCombineRectangles(display, window, ShapeBounding, 0, 0,
+            bands.data(), static_cast<int>(bands.size()), ShapeSubtract, Unsorted);
         applyCurrentInputShape();
         XFlush(display);
     }
@@ -5419,6 +5422,7 @@ public:
         // Convert local mask edges against the original view origin, then
         // express them relative to the clipped child origin. This keeps holes
         // aligned at fractional scale and while a child is scrolled offscreen.
+        LinuxPhysicalRect physicalBase = toX11BoundsRect(logicalBounds);
         std::vector<XRectangle> xrects;
         for (const auto& mask : masks) {
             const LinuxPhysicalRect physicalMask =
@@ -5430,18 +5434,12 @@ public:
                     mask.width,
                     mask.height,
                     scaleFactor);
-            const LinuxXRectangleFields fields =
-                linuxPhysicalRectToXRectangleFields(physicalMask);
-            if (fields.width == 0 || fields.height == 0) continue;
-            XRectangle rect = {fields.x, fields.y, fields.width, fields.height};
-            xrects.push_back(rect);
+            appendOverlayBands(xrects, physicalMask, mask.radius * scaleFactor,
+                               physicalBase.width, physicalBase.height);
         }
-        
-        // Apply the shape mask to the X11 window. Rebuild the base even when
-        // every parsed hole clips to zero so an older shape cannot linger.
+
+        // Rebuild even when every cutout is offscreen.
         {
-            // First, create the base shape (full window rectangle)
-            LinuxPhysicalRect physicalBase = toX11BoundsRect(logicalBounds);
             physicalBase.x = 0;
             physicalBase.y = 0;
             const LinuxXRectangleFields baseFields =
@@ -5460,16 +5458,15 @@ public:
                                        &baseRect, 1, ShapeSet, YXBanded);
             }
             
-            // Subtract each mask rectangle individually
-            for (size_t i = 0; i < xrects.size(); i++) {
+            if (!xrects.empty()) {
+                const int count = static_cast<int>(xrects.size());
                 XShapeCombineRectangles(display, window, ShapeBounding, 0, 0,
-                                       &xrects[i], 1, ShapeSubtract, YXBanded);
+                                       xrects.data(), count, ShapeSubtract, Unsorted);
                 if (!isMousePassthroughEnabled) {
                     XShapeCombineRectangles(display, window, ShapeInput, 0, 0,
-                                           &xrects[i], 1, ShapeSubtract, YXBanded);
+                                           xrects.data(), count, ShapeSubtract, Unsorted);
                 }
             }
-            
             XFlush(display);
         }
     }

@@ -81,6 +81,12 @@ int main(int argc, const char **argv) {
       std::fprintf(stderr, "Legacy wait negative control requires the forced stale notification\n");
       return 1;
     }
+    NSDictionary *pill = @{@"frame": @{@"width": @100, @"height": @80},
+                            @"masks": @[@{@"x": @10, @"y": @10, @"width": @80, @"height": @40, @"radius": @20},
+                                        @{@"x": @0, @"y": @20, @"width": @30, @"height": @10}]};
+    checkVisible(pill, 11, 11, true, "pill corner remains interactive");
+    checkVisible(pill, 50, 11, false, "pill center passes through");
+    checkVisible(pill, 22, 25, false, "overlap with a rectangular clip stays masked");
     [NSApplication sharedApplication];
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;

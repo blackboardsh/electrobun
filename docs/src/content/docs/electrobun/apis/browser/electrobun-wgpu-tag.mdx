@@ -105,6 +105,16 @@ surface.addMaskSelector(".context-menu");
 surface.removeMaskSelector(".context-menu");
 ```
 
+Masks use each matching element’s bounding rectangle by default. Pass a
+uniform corner radius in CSS pixels to round the cutout and its pointer
+target. The radius is capped at half the shorter side, so a large value
+makes a circle for a square or a pill for a wider element. CSS border radii
+and transparency are not read automatically.
+
+```ts
+surface.addMaskSelector(".floating-button", { radius: 999 });
+```
+
 On Linux, passthrough and masks are unavailable inside transparent
 `BrowserWindow`s because the transparent CEF host is rendered offscreen while
 the WGPU surface is a native child window. Use a non-transparent parent or
@@ -165,7 +175,7 @@ render loops.
 | `togglePassthrough(value?)` | method | Sets or toggles input passthrough. |
 | `toggleHidden(value?)` | method | Sets or toggles visibility. |
 | `syncDimensions(force?)` | method | Synchronizes geometry and masks. |
-| `addMaskSelector(selector)` | method | Adds a host-page mask selector. |
+| `addMaskSelector(selector, options?)` | method | Adds a host-page mask selector. |
 | `removeMaskSelector(selector)` | method | Removes a mask selector. |
 | `on("ready", listener)` | method | Subscribes to initialization. |
 | `off("ready", listener)` | method | Removes the exact listener. |

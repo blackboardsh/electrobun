@@ -12,6 +12,7 @@
 
 #include "windows_dialog_options.h"
 #include "windows_dpi.h"
+#include "windows_overlay.h"
 #include "windows_resource_paths.h"
 #include "windows_utf.h"
 #include "windows_notifications.h"
@@ -387,6 +388,35 @@ int main(int argc, char** argv) {
         windowClass.hInstance,
         nullptr);
     assert(window != NULL);
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    HWND child = CreateWindowExW(0, className, L"", WS_CHILD, 0, 0, 127, 76,
+                                 window, nullptr, windowClass.hInstance, nullptr);
+    assert(child);
+    HRGN observed = CreateRectRgn(0, 0, 0, 0);
+    std::vector<RECT> holes;
+    for (UINT dpi : {96u, 120u, 144u, 192u}) {
+        const RECT frame = electrobun::logicalToPhysicalRect(10.75, 20.25, 100.75, 60.625, dpi);
+        const int w = frame.right - frame.left, h = frame.bottom - frame.top;
+        assert(MoveWindow(child, frame.left, frame.top, w, h, FALSE));
+        assert(electrobun::applyOverlayPixels(child,
+            R"([{"x":0,"y":0,"width":100.75,"height":60.625,"fullCover":true}])", dpi, holes));
+        assert(GetWindowRgn(child, observed) == NULLREGION);
+        assert(holes.size() == 1 && holes[0].right == w && holes[0].bottom == h);
+        assert(electrobun::applyOverlayPixels(child,
+            R"([{"x":0.25,"y":0.25,"width":40,"height":40,"radius":20}])", dpi, holes));
+        assert(GetWindowRgn(child, observed) == COMPLEXREGION);
+        assert(PtInRegion(observed, 1, 1) && !PtInRegion(observed, 20, 20));
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            const bool cut = std::any_of(holes.begin(), holes.end(),
+                [&](const RECT& r) { return PtInRect(&r, POINT{x, y}); });
+            assert(cut == !PtInRegion(observed, x, y));
+        }
+        assert(electrobun::applyOverlayPixels(child, "[]", dpi, holes));
+        assert(holes.empty() && GetWindowRgn(child, observed) == ERROR);
+    }
+    DeleteObject(observed);
+    DestroyWindow(child);
+    winrt::uninit_apartment();
     assert(electrobun::setWindowTextUtf8(window, mixedUtf8));
     std::vector<wchar_t> windowTitle(
         static_cast<size_t>(GetWindowTextLengthW(window)) + 1);

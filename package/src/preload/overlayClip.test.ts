@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { overlayClipMasks } from "./overlayClip";
+import { overlayClipMasks, selectorMasks } from "./overlayClip";
 import type { Rect } from "./overlaySync";
 
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -89,7 +89,7 @@ describe("native overlay CSS clipping", () => {
 		expect(isMasked(masks, 131, 80)).toBe(true);
 		const outside = { ...frame, x: 400 };
 		masks = overlayClipMasks(box(outside, { parent }), outside, []);
-		expect(masks).toEqual([{ x: 0, y: 0, width: 200, height: 200 }]);
+		expect(masks).toEqual([{ x: 0, y: 0, width: 200, height: 200, fullCover: true }]);
 	});
 
 	test("clipping traverses a shadow host and paint containment", () => {
@@ -149,4 +149,22 @@ describe("native overlay CSS clipping", () => {
 		expect(isMasked(masks, 70, 30)).toBe(true);
 		expect(isMasked(masks, 20, 70)).toBe(true);
 	});
+});
+
+test("fractional scroll fully covers the client and restores rounded holes", () => {
+	environment();
+	const frame = { x: 10.5, y: 20.25, width: 100.75, height: 60.625 };
+	const parent = box({ ...frame }, { overflowY: "auto" });
+	const element = box(frame, { parent });
+	Object.assign(element, { ownerDocument: { documentElement: { clientWidth: 800, clientHeight: 600 },
+		querySelectorAll: () => [box({ ...frame, width: 80, height: 40 })] } });
+	const selectors = new Set([".pill"]);
+	const masks = selectorMasks(element, selectors, new Map([[".pill", 999]]));
+	expect(masks).toEqual([{ x: 0, y: 0, width: 80, height: 40, radius: 20 }]);
+	expect(selectorMasks(element, selectors, new Map())[0]?.radius).toBeUndefined();
+	expect(overlayClipMasks(element, { ...frame, y: -50 }, masks)).toEqual([
+		{ x: 0, y: 0, width: frame.width, height: frame.height, fullCover: true },
+	]);
+	expect(overlayClipMasks(element, { ...frame, y: 5 }, masks)[0]).toEqual(masks[0]);
+	expect(overlayClipMasks(element, frame, masks)).toEqual(masks);
 });

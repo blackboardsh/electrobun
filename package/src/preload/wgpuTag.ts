@@ -2,6 +2,7 @@
 // Provides a layout-driven native WGPU view that is positioned via a DOM element.
 
 import "./globals.d.ts";
+import { selectorMasks } from "./overlayClip";
 import { send, request } from "./internalRpc";
 import { OverlaySyncController, type Rect } from "./overlaySync";
 
@@ -13,6 +14,7 @@ export const wgpuTagRegistry: Record<number, ElectrobunWgpuTag> = {};
 export class ElectrobunWgpuTag extends HTMLElement {
 	wgpuViewId: number | null = null;
 	maskSelectors: Set<string> = new Set();
+	private maskRadii = new Map<string, number>();
 	private _sync: OverlaySyncController | null = null;
 	transparent = false;
 	passthroughEnabled = false;
@@ -118,26 +120,7 @@ export class ElectrobunWgpuTag extends HTMLElement {
 	}
 
 	setupObservers(initialRect: Rect) {
-		const getMasks = () => {
-			const rect = this.getBoundingClientRect();
-			const masks: Rect[] = [];
-			this.maskSelectors.forEach((selector) => {
-				try {
-					document.querySelectorAll(selector).forEach((el) => {
-						const mr = el.getBoundingClientRect();
-						masks.push({
-							x: mr.x - rect.x,
-							y: mr.y - rect.y,
-							width: mr.width,
-							height: mr.height,
-						});
-					});
-				} catch (_e) {
-					// Invalid selector, ignore
-				}
-			});
-			return masks;
-		};
+		const getMasks = () => selectorMasks(this, this.maskSelectors, this.maskRadii);
 
 		this._sync = new OverlaySyncController(this, {
 			onSync: (rect, masksJson) => {
@@ -196,12 +179,14 @@ export class ElectrobunWgpuTag extends HTMLElement {
 	}
 
 	// Mask management
-	addMaskSelector(selector: string) {
+	addMaskSelector(selector: string, options?: { radius?: number }) {
+		this.maskRadii.set(selector, options?.radius ?? 0);
 		this.maskSelectors.add(selector);
 		this.syncDimensions(true);
 	}
 
 	removeMaskSelector(selector: string) {
+		this.maskRadii.delete(selector);
 		this.maskSelectors.delete(selector);
 		this.syncDimensions(true);
 	}

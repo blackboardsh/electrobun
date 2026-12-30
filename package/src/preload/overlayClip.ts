@@ -1,4 +1,25 @@
-import type { Rect } from "./overlaySync";
+import type { MaskRect, Rect } from "./overlaySync";
+
+export function selectorMasks(element: HTMLElement, selectors: Set<string>, radii: Map<string, number>): MaskRect[] {
+	const frame = element.getBoundingClientRect();
+	const masks: MaskRect[] = [];
+	selectors.forEach(selector => {
+		let matches: NodeListOf<Element>;
+		try {
+			matches = (element.ownerDocument ?? document).querySelectorAll(selector);
+		} catch {
+			return; // Ignore invalid selectors.
+		}
+		const requested = radii.get(selector) ?? 0;
+		matches.forEach(match => {
+			const { x, y, width, height } = match.getBoundingClientRect();
+			const mask: MaskRect = { x: x - frame.x, y: y - frame.y, width, height };
+			if (Number.isFinite(requested) && requested > 0) mask.radius = Math.min(requested, width / 2, height / 2);
+			masks.push(mask);
+		});
+	});
+	return masks;
+}
 
 // Native child views are siblings of the host browser, not DOM descendants.
 // Translate rectangular CSS clipping into the existing view-local hole masks
@@ -32,7 +53,7 @@ function positionedContainingBlock(element: Element, style: CSSStyleDeclaration)
 	return null;
 }
 
-export function overlayClipMasks(element: HTMLElement, frame: Rect, masks: Rect[]): Rect[] {
+export function overlayClipMasks(element: HTMLElement, frame: Rect, masks: MaskRect[]): MaskRect[] {
 	const bounds: Rect = { x: 0, y: 0, width: frame.width, height: frame.height };
 	let visible = bounds;
 	const clip = (rect: Rect) => { visible = intersection(visible, rect); };
@@ -76,14 +97,16 @@ export function overlayClipMasks(element: HTMLElement, frame: Rect, masks: Rect[
 			});
 		}
 	}
-	if (visible.width <= 0 || visible.height <= 0) return [bounds];
+	if (visible.width <= 0 || visible.height <= 0) return [{ ...bounds, fullCover: true }];
 	if (visible.x === 0 && visible.y === 0 && visible.width === bounds.width && visible.height === bounds.height) {
 		return masks;
 	}
 	// Keep these four strips disjoint. Intersect custom hole masks with the
 	// surviving area so overlapping clipping ancestors cannot unmask pixels
 	// in native even-odd paths or inflate their overlap bookkeeping.
-	const clippedMasks = masks.map(mask => intersection(mask, visible))
+	// Preserve a rounded hole's original corners when a clip strip crosses it.
+	// Native regions subtract the union of all holes.
+	const clippedMasks = masks.map(mask => mask.radius ? mask : intersection(mask, visible))
 		.filter(mask => mask.width > 0 && mask.height > 0);
 	const right = visible.x + visible.width;
 	const bottom = visible.y + visible.height;

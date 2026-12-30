@@ -29,7 +29,7 @@ interface WgpuTagElement extends HTMLElement {
 	runTest(): void;
 
 	// Mask management
-	addMaskSelector(selector: string): void;
+	addMaskSelector(selector: string, options?: { radius?: number }): void;
 	removeMaskSelector(selector: string): void;
 
 	// Events - listener receives a CustomEvent with detail property

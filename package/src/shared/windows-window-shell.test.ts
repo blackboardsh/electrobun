@@ -285,6 +285,11 @@ describe("Windows per-monitor DPI and window shell", () => {
 								{ x: 0, y: 0, width: 20.25, height: 600.25 },
 							]);
 						}
+						tag.addMaskSelector("#mask", { radius: 100 });
+						const rounded = send.mock.calls.at(-1)![1] as { masks: string };
+						expect(JSON.parse(rounded.masks)[0]).toEqual({
+							x: 35.5, y: 15.25, width: 10.5, height: 9.75, radius: 4.875,
+						});
 					} finally {
 						tag.disconnectedCallback();
 					}
@@ -323,11 +328,10 @@ describe("Windows per-monitor DPI and window shell", () => {
 			"bool isPointInMask(POINT localPoint)",
 			"// Virtual methods for subclass-specific functionality",
 		);
-		expect(maskHitTest).toContain("physicalToLogicalCoordinate(");
-		expect(maskHitTest).toContain("parentDpi()");
-		expect(windowsWrapper).toContain("const RECT holeBounds =");
-		expect(windowsWrapper).toContain("maskWidth,");
-		expect(windowsWrapper).toContain("maskHeight,");
+		expect(maskHitTest).toContain("PtInRect(&hole, localPoint)");
+		expect(windowsWrapper).toContain("electrobun::applyOverlayPixels(browserHwnd, maskJSON, parentDpi(), appliedHoles)");
+		expect(windowsWrapper).toContain("electrobun::applyOverlayPixels(hwnd, maskJSON, parentDpi(), appliedHoles)");
+		expect(windowsWrapper).toContain("appliedHoles = std::move(localHoles)");
 	});
 
 	it("keeps popup maximize inside the destination monitor work area", () => {

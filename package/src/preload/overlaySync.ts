@@ -8,7 +8,7 @@ export interface Rect {
 	height: number;
 }
 
-export type MaskRect = Rect;
+export type MaskRect = Rect & { radius?: number; fullCover?: boolean };
 
 export type OverlaySyncOptions = {
 	onSync: (rect: Rect, masksJson: string) => void;

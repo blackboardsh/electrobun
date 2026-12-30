@@ -190,12 +190,19 @@ console.log([...webview.maskSelectors]);
 ```
 
 Each selector can match any number of elements. Invalid selectors are
-ignored. Masks use bounding rectangles; rounded corners and partial alpha do
-not alter the rectangular cutout.
+ignored. Masks use each matching element’s bounding rectangle by default. Pass a
+uniform corner radius in CSS pixels to round the cutout and its pointer
+target. The radius is capped at half the shorter side, so a large value
+makes a circle for a square or a pill for a wider element. CSS border radii
+and transparency are not read automatically.
 
-On Linux, WebKitGTK supports rectangular cutouts in transparent windows
+```ts
+webview.addMaskSelector(".floating-button", { radius: 999 });
+```
+
+On Linux, WebKitGTK supports cutouts in transparent windows
 on composited desktops. With CEF, use an opaque parent for passthrough
-and mask punch-through. WebView2 on Windows supports rectangular cutouts. To pass
+and mask punch-through. WebView2 on Windows supports cutouts. To pass
 input through the entire webview on Windows, set `bundleCEF: true` and use CEF.
 
 ## Spell Check

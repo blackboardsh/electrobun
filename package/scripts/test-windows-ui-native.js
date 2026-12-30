@@ -125,6 +125,8 @@ try {
 			`/Fe${binary}`,
 			"ole32.lib",
 			"user32.lib",
+			"gdi32.lib",
+			"windowsapp.lib",
 			"comctl32.lib",
 		],
 		{ cwd: packageRoot, env: compilerEnvironment, stdio: "inherit", windowsHide: true, timeout: 180_000 },

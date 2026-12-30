@@ -116,6 +116,7 @@
 #include "../shared/webview2_network.h"
 #include "../shared/webview2_window.h"
 #include "../shared/webview2_clip.h"
+#include "../shared/windows_overlay.h"
 #include "../shared/webview2_session.h"
 #include "../shared/cache_migration.h"
 #include "../shared/views_url.h"
@@ -3422,61 +3423,14 @@ public:
         return electrobun::windowsDpiForWindow(parentWindow);
     }
     
-    // Check if point is in a masked (cut-out) area based on maskJSON
+    std::vector<RECT> appliedHoles;
     bool isPointInMask(POINT localPoint) {
-        if (maskJSON.empty()) {
-            return false;
+        for (const auto& hole : appliedHoles) {
+            if (PtInRect(&hole, localPoint)) return true;
         }
-        
-        // Simple JSON parsing for mask rectangles
-        // Expected format: [{"x":10,"y":20,"width":100,"height":50},...]
-        size_t pos = 0;
-        while ((pos = maskJSON.find("\"x\":", pos)) != std::string::npos) {
-            try {
-                // Extract x, y, width, height from JSON
-                size_t xStart = maskJSON.find(":", pos) + 1;
-                size_t xEnd = maskJSON.find(",", xStart);
-                int x = std::stoi(maskJSON.substr(xStart, xEnd - xStart));
-                
-                size_t yPos = maskJSON.find("\"y\":", pos);
-                size_t yStart = maskJSON.find(":", yPos) + 1;
-                size_t yEnd = maskJSON.find(",", yStart);
-                int y = std::stoi(maskJSON.substr(yStart, yEnd - yStart));
-                
-                size_t wPos = maskJSON.find("\"width\":", pos);
-                size_t wStart = maskJSON.find(":", wPos) + 1;
-                size_t wEnd = maskJSON.find(",", wStart);
-                if (wEnd == std::string::npos) wEnd = maskJSON.find("}", wStart);
-                int width = std::stoi(maskJSON.substr(wStart, wEnd - wStart));
-                
-                size_t hPos = maskJSON.find("\"height\":", pos);
-                size_t hStart = maskJSON.find(":", hPos) + 1;
-                size_t hEnd = maskJSON.find("}", hStart);
-                int height = std::stoi(maskJSON.substr(hStart, hEnd - hStart));
-                
-                // Mask JSON is expressed in view DIPs while mouse points are
-                // Win32 client pixels.
-                const double logicalX =
-                    electrobun::physicalToLogicalCoordinate(
-                        localPoint.x, parentDpi());
-                const double logicalY =
-                    electrobun::physicalToLogicalCoordinate(
-                        localPoint.y, parentDpi());
-                if (logicalX >= x && logicalX < x + width &&
-                    logicalY >= y && logicalY < y + height) {
-                    return true;  // Point is in a masked area
-                }
-                
-                pos = hEnd;
-            } catch (...) {
-                // JSON parsing error, skip this mask
-                pos++;
-            }
-        }
-        
-        return false;  // Point is not in any masked area
+        return false;
     }
-    
+
     // Virtual methods for subclass-specific functionality
     virtual void applyVisualMask() = 0;
     virtual void removeMasks() = 0;
@@ -4252,29 +4206,16 @@ public:
     void applyVisualMask() override {
         if (!controller || !containerHwnd || !clipRequested.load()) return;
         if (!clip.host() && maskJSON.empty()) return;
-        std::vector<RECT> holes;
-        if (!maskJSON.empty()) {
-            try {
-                const auto array = winrt::Windows::Data::Json::JsonArray::Parse(winrt::to_hstring(maskJSON));
-                const UINT dpi = parentDpi();
-                for (uint32_t i = 0; i < array.Size(); ++i) {
-                    const auto item = array.GetObjectAt(i);
-                    RECT hole = electrobun::logicalToPhysicalRect(
-                        item.GetNamedNumber(L"x"), item.GetNamedNumber(L"y"),
-                        item.GetNamedNumber(L"width"), item.GetNamedNumber(L"height"), dpi);
-                    OffsetRect(&hole, visualBounds.left, visualBounds.top);
-                    holes.push_back(hole);
-                }
-            } catch (...) {
-                ::log("[WebView2] Invalid clipping rectangles");
-                return;
-            }
-        }
+        auto localHoles = electrobun::overlayPixels(maskJSON, visualBounds.right - visualBounds.left,
+                                                      visualBounds.bottom - visualBounds.top, parentDpi());
+        auto holes = localHoles;
+        for (auto& hole : holes) OffsetRect(&hole, visualBounds.left, visualBounds.top);
         if (!clip.attach(controller.Get(), containerHwnd, nativeWindow) ||
             !clip.update(visualBounds, holes)) {
             ::log("[WebView2] Could not clip controller");
             return;
         }
+        appliedHoles = std::move(localHoles);
         clip.passthrough(isMousePassthroughEnabled);
         ShowWindow(clip.host(), pendingStartTransparent ? SW_HIDE : SW_SHOWNA);
         controller->NotifyParentWindowPositionChanged();
@@ -4740,106 +4681,14 @@ public:
             return;
         }
         
-        if (maskJSON.empty()) {
-            // Remove any existing mask by setting full window region
-            RECT windowRect;
-            GetClientRect(browserHwnd, &windowRect);
-            HRGN fullRegion = CreateRectRgn(0, 0, windowRect.right, windowRect.bottom);
-            SetWindowRgn(browserHwnd, fullRegion, TRUE);
-            return;
-        }
-        
-        try {
-            // Get the CEF browser window bounds
-            RECT bounds = visualBounds;
-            int width = bounds.right - bounds.left;
-            int height = bounds.bottom - bounds.top;
-            
-            if (width <= 0 || height <= 0) {
-                return;
-            }
-            
-            // Create base region covering entire browser window
-            HRGN browserRegion = CreateRectRgn(0, 0, width, height);
-            
-            // Parse maskJSON and subtract mask regions (holes)
-            size_t pos = 0;
-            int maskCount = 0;
-            while ((pos = maskJSON.find("\"x\":", pos)) != std::string::npos) {
-                try {
-                    // Extract mask rectangle coordinates  
-                    size_t xStart = maskJSON.find(":", pos) + 1;
-                    size_t xEnd = maskJSON.find(",", xStart);
-                    int x = std::stoi(maskJSON.substr(xStart, xEnd - xStart));
-                    
-                    size_t yPos = maskJSON.find("\"y\":", pos);
-                    size_t yStart = maskJSON.find(":", yPos) + 1;
-                    size_t yEnd = maskJSON.find(",", yStart);
-                    int y = std::stoi(maskJSON.substr(yStart, yEnd - yStart));
-                    
-                    size_t wPos = maskJSON.find("\"width\":", pos);
-                    size_t wStart = maskJSON.find(":", wPos) + 1;
-                    size_t wEnd = maskJSON.find(",", wStart);
-                    if (wEnd == std::string::npos) wEnd = maskJSON.find("}", wStart);
-                    int maskWidth = std::stoi(maskJSON.substr(wStart, wEnd - wStart));
-                    
-                    size_t hPos = maskJSON.find("\"height\":", pos);
-                    size_t hStart = maskJSON.find(":", hPos) + 1;
-                    size_t hEnd = maskJSON.find("}", hStart);
-                    int maskHeight = std::stoi(maskJSON.substr(hStart, hEnd - hStart));
-                    
-                    // Mask JSON is in DIPs; Win32 regions use client pixels.
-                    const RECT holeBounds =
-                        electrobun::logicalToPhysicalRect(
-                            x,
-                            y,
-                            maskWidth,
-                            maskHeight,
-                            parentDpi());
-                    HRGN holeRegion = CreateRectRgn(
-                        holeBounds.left,
-                        holeBounds.top,
-                        holeBounds.right,
-                        holeBounds.bottom);
-                    if (holeRegion) {
-                        CombineRgn(browserRegion, browserRegion, holeRegion, RGN_DIFF);
-                        DeleteObject(holeRegion);
-                        maskCount++;
-                    }
-                    
-                    pos = hEnd;
-                } catch (const std::exception& e) {
-                    pos++;
-                }
-            }
-            
-            if (maskCount > 0) {
-                // Apply the region with holes to the CEF browser window
-                SetWindowRgn(browserHwnd, browserRegion, TRUE);
-            } else {
-                // No valid masks found, clean up
-                DeleteObject(browserRegion);
-            }
-            
-        } catch (const std::exception& e) {
-            // Silent error handling
-        }
+        electrobun::applyOverlayPixels(browserHwnd, maskJSON, parentDpi(), appliedHoles);
     }
-    
+
     void removeMasks() override {
-        if (!browser || is_osr_mode) {
-            return;
-        }
-        
-        HWND browserHwnd = browser->GetHost()->GetWindowHandle();
-        if (!browserHwnd) {
-            return;
-        }
-        
-        // Remove window region to restore full visibility
-        SetWindowRgn(browserHwnd, NULL, TRUE);
+        maskJSON.clear();
+        applyVisualMask();
     }
-    
+
     void toggleMirrorMode(bool enable) override {
         if (enable && !mirrorModeEnabled) {
             mirrorModeEnabled = true;
@@ -5109,6 +4958,8 @@ public:
             SetWindowPos(hwnd, nullptr, frame.left, frame.top, width, height,
                         SWP_NOACTIVATE | SWP_NOZORDER);
         }
+        const bool sizeChanged = frame.right - frame.left != visualBounds.right - visualBounds.left ||
+            frame.bottom - frame.top != visualBounds.bottom - visualBounds.top;
         visualBounds = frame;
         bool maskChanged = false;
         if (masksJson && strlen(masksJson) > 0 && strcmp(masksJson, "[]") != 0) {
@@ -5122,7 +4973,7 @@ public:
             maskChanged = true;
         }
 
-        if (maskChanged) {
+        if (maskChanged || (sizeChanged && !maskJSON.empty())) {
             applyVisualMask();
         }
     }
@@ -5147,83 +4998,14 @@ public:
     }
 
     void applyVisualMask() override {
-        if (!hwnd) return;
-
-        if (maskJSON.empty()) {
-            RECT windowRect;
-            GetClientRect(hwnd, &windowRect);
-            HRGN fullRegion = CreateRectRgn(0, 0, windowRect.right, windowRect.bottom);
-            SetWindowRgn(hwnd, fullRegion, TRUE);
-            return;
-        }
-
-        try {
-            int width = visualBounds.right - visualBounds.left;
-            int height = visualBounds.bottom - visualBounds.top;
-            if (width <= 0 || height <= 0) return;
-
-            HRGN baseRegion = CreateRectRgn(0, 0, width, height);
-
-            size_t pos = 0;
-            while ((pos = maskJSON.find("\"x\":", pos)) != std::string::npos) {
-                try {
-                    size_t xStart = maskJSON.find(":", pos) + 1;
-                    size_t xEnd = maskJSON.find(",", xStart);
-                    int x = std::stoi(maskJSON.substr(xStart, xEnd - xStart));
-
-                    size_t yPos = maskJSON.find("\"y\":", pos);
-                    size_t yStart = maskJSON.find(":", yPos) + 1;
-                    size_t yEnd = maskJSON.find(",", yStart);
-                    int y = std::stoi(maskJSON.substr(yStart, yEnd - yStart));
-
-                    size_t wPos = maskJSON.find("\"width\":", pos);
-                    size_t wStart = maskJSON.find(":", wPos) + 1;
-                    size_t wEnd = maskJSON.find(",", wStart);
-                    if (wEnd == std::string::npos) wEnd = maskJSON.find("}", wStart);
-                    int maskWidth = std::stoi(maskJSON.substr(wStart, wEnd - wStart));
-
-                    size_t hPos = maskJSON.find("\"height\":", pos);
-                    size_t hStart = maskJSON.find(":", hPos) + 1;
-                    size_t hEnd = maskJSON.find("}", hStart);
-                    int maskHeight = std::stoi(maskJSON.substr(hStart, hEnd - hStart));
-
-                    const RECT holeBounds =
-                        electrobun::logicalToPhysicalRect(
-                            x,
-                            y,
-                            maskWidth,
-                            maskHeight,
-                            parentDpi());
-                    HRGN holeRegion = CreateRectRgn(
-                        holeBounds.left,
-                        holeBounds.top,
-                        holeBounds.right,
-                        holeBounds.bottom);
-                    if (holeRegion) {
-                        CombineRgn(baseRegion, baseRegion, holeRegion, RGN_DIFF);
-                        DeleteObject(holeRegion);
-                    }
-
-                    pos = hEnd;
-                } catch (...) {
-                    pos++;
-                }
-            }
-
-            SetWindowRgn(hwnd, baseRegion, TRUE);
-        } catch (...) {
-            // Ignore mask parse errors
-        }
+        if (hwnd) electrobun::applyOverlayPixels(hwnd, maskJSON, parentDpi(), appliedHoles);
     }
 
     void removeMasks() override {
-        if (!hwnd) return;
-        RECT windowRect;
-        GetClientRect(hwnd, &windowRect);
-        HRGN fullRegion = CreateRectRgn(0, 0, windowRect.right, windowRect.bottom);
-        SetWindowRgn(hwnd, fullRegion, TRUE);
         maskJSON.clear();
+        applyVisualMask();
     }
+
     void toggleMirrorMode(bool enable) override {}
 
     void findInPage(const char* searchText, bool forward, bool matchCase) override {}

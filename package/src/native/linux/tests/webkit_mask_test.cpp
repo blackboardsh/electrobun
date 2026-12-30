@@ -101,6 +101,10 @@ static void exercise(bool positioned) {
     settle();
     check(popup, layer, hole, 20, false, false);
     check(popup, layer, positioned ? 195 : 270, 20, true, true);
+    WebKitMask::update(webview, {{45, 10, 40, 40, 20}}, false);
+    settle();
+    check(popup, layer, hole - 4, 11, true, true);
+    check(popup, layer, hole + 15, 30, false, false);
     WebKitMask::update(webview, {}, false);
     // GTK paints the restored area on the next frame.
     settle();

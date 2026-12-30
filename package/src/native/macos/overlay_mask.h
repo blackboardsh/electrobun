@@ -18,8 +18,11 @@ inline CAShapeLayer *createOverlayMask(CGRect bounds, bool geometryFlipped,
     CGFloat height = [rect[@"height"] doubleValue];
     if (!geometryFlipped) y = bounds.size.height - height - y;
     if (width <= 0 || height <= 0) continue;
-    CGRect hole = CGRectIntersection(bounds, CGRectMake(x, y, width, height));
-    if (!CGRectIsEmpty(hole)) CGPathAddRect(holes, NULL, hole);
+    CGRect hole = CGRectMake(x, y, width, height);
+    if (!CGRectIntersectsRect(bounds, hole)) continue;
+    CGFloat radius = MIN([rect[@"radius"] doubleValue], MIN(width, height) / 2);
+    if (radius > 0) CGPathAddRoundedRect(holes, NULL, hole, radius, radius);
+    else CGPathAddRect(holes, NULL, CGRectIntersection(bounds, hole));
   }
   // Same-winding rectangles form a union. Subtract once so overlapping
   // menus never reveal the page or require exponential overlap paths.
