@@ -3408,7 +3408,7 @@ public:
 
     virtual bool isHidden() const { return isViewHidden; }
 
-    void setNavigationRulesFromJSON(const char* rulesJson) {
+    virtual void setNavigationRulesFromJSON(const char* rulesJson) {
         electrobun::setSerializedNavigationRules(navigationRules, rulesJson);
     }
 
@@ -3791,8 +3791,9 @@ public:
     uint32_t installGuard(const char* rules, DecideNavigationCallback callback) {
         if (removed || creationFailed) return 6;
         if (!isSandboxed || guard || !canInstallGuard || pendingNavigation.has_value()) return 2;
-        setNavigationRulesFromJSON(rules);
         guard = callback;
+        setNavigationRulesFromJSON(rules);
+        if (creationFailed) return 6;
         if (downloads) downloads->shutdown();
         return 0;
     }
@@ -3800,10 +3801,67 @@ public:
     bool allowsMenuContributions() const { return !isSandboxed; }
     bool guarded() const { return guard != nullptr; }
 
+    bool documentFilters = false;
+
+    // NavigationStarting cancels the commit, but a GET may run in parallel.
+    // Only intercept HTTP documents for views opting into navigation policy.
+    bool ensureDocumentFilters() {
+        if (!webview || !navigation || documentFilters || (navigationRules.empty() && !guard)) return true;
+        std::weak_ptr<WebView2Navigation> weak = navigation;
+        const auto frameStart = webview->add_FrameNavigationStarting(
+            Callback<ICoreWebView2NavigationStartingEventHandler>(
+                [weak](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                    auto current = weak.lock();
+                    LPWSTR uri = nullptr;
+                    if (current && SUCCEEDED(args->get_Uri(&uri)) && uri) {
+                        current->track(args, WStringToString(uri), true, true);
+                        CoTaskMemFree(uri);
+                    }
+                    return S_OK;
+                }).Get(), nullptr);
+        const auto frameEnd = webview->add_FrameNavigationCompleted(
+            Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                [weak](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                    UINT64 id;
+                    if (auto current = weak.lock(); current && SUCCEEDED(args->get_NavigationId(&id)))
+                        current->documents.erase(id);
+                    return S_OK;
+                }).Get(), nullptr);
+        documentFilters = SUCCEEDED(frameStart) && SUCCEEDED(frameEnd) &&
+            SUCCEEDED(webview->AddWebResourceRequestedFilter(L"http://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)) &&
+            SUCCEEDED(webview->AddWebResourceRequestedFilter(L"https://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT));
+        return documentFilters;
+    }
+
+    void setNavigationRulesFromJSON(const char* rules) override {
+        AbstractView::setNavigationRulesFromJSON(rules);
+        if (!ensureDocumentFilters()) {
+            setCreationFailed(true);
+            remove();
+        }
+    }
+
     bool allowNavigation(const std::string& url) {
         canInstallGuard = false;
         return (!guard || (!url.empty() && guard(webviewId, url.c_str()) != 0)) &&
             shouldAllowNavigationToURL(url);
+    }
+
+    bool allowDocumentRequest(LPCWSTR uri) {
+        if (!documentFilters) return true;
+        std::string url;
+        if (!navigation || !electrobun::wideToUtf8(uri, url)) return false;
+        const auto key = webView2RequestKey(url);
+        bool matched = false;
+        // Recheck current rules against the original URL (including any
+        // credentials or fragment). Never invoke the host guard twice.
+        // For concurrent requests with identical network URLs, denial wins.
+        for (const auto& [id, document] : navigation->documents) {
+            if (document.key != key) continue;
+            if (!document.frame && (!document.allowed || !shouldAllowNavigationToURL(document.url))) return false;
+            matched = true;
+        }
+        return matched;
     }
 
     bool guardHooksReady(bool success) {
@@ -8263,23 +8321,37 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             webview->AddWebResourceRequestedFilter(L"views://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                             webview->AddWebResourceRequestedFilter(L"appdata://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
 
-                            // Set up WebResourceRequested event handler for views:// scheme
-                            webview->add_WebResourceRequested(
+                            const HRESULT resourceHook = webview->add_WebResourceRequested(
                                 Callback<ICoreWebView2WebResourceRequestedEventHandler>(
                                     [env, capturedWebviewId, capturedHandler, owner](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
-                                        // ::log("[WebView2] WebResourceRequested event triggered");
+                                        // 204 preserves the current document even if
+                                        // cancellation has not yet reached Chromium.
+                                        const auto deny = [&]() -> HRESULT {
+                                            ComPtr<ICoreWebView2WebResourceResponse> denied;
+                                            HRESULT hr = env->CreateWebResourceResponse(nullptr, 204,
+                                                L"No Content", L"Cache-Control: no-store", &denied);
+                                            if (SUCCEEDED(hr)) hr = args->put_Response(denied.Get());
+                                            if (FAILED(hr)) sender->Stop();
+                                            return hr;
+                                        };
                                         ComPtr<ICoreWebView2WebResourceRequest> request;
-                                        if (FAILED(args->get_Request(&request)) || !request) return E_FAIL;
+                                        if (FAILED(args->get_Request(&request)) || !request) return deny();
                                         LPWSTR uri = nullptr;
-                                        if (FAILED(request->get_Uri(&uri)) || !uri) return E_FAIL;
+                                        if (FAILED(request->get_Uri(&uri)) || !uri) return deny();
                                         // An opted-in network rule has its own handler. Do not copy
                                         // HTTP requests through the bundled file path.
                                         if (std::wstring_view(uri).starts_with(L"http:") ||
                                             std::wstring_view(uri).starts_with(L"https:")) {
+                                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT context{};
+                                            const auto active = owner.lock();
+                                            const bool allowed = active && !active->isRemoved() &&
+                                                SUCCEEDED(args->get_ResourceContext(&context)) &&
+                                                (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT ||
+                                                 active->allowDocumentRequest(uri));
                                             CoTaskMemFree(uri);
-                                            return S_OK;
+                                            return allowed ? S_OK : deny();
                                         }
-                                        
+
                                         std::string uriStr;
                                         if (uri && !electrobun::wideToUtf8(uri, uriStr)) {
                                             ::log("[WebView2] Request URI is not valid UTF-16");
@@ -8436,6 +8508,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         // cannot be replaced by updating ordinary URL rules.
                                         const bool shouldAllow = active->allowNavigation(uri);
                                         if (!shouldAllow) args->put_Cancel(TRUE);
+                                        if (active->documentFilters) current->track(args, uri, false, shouldAllow);
                                         current->begin(args, uri, shouldAllow);
 
                                         // Fire will-navigate event with allowed status
@@ -8520,6 +8593,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             current->output.invalidate();
                                             return S_OK;
                                         }
+                                        current->documents.erase(navigationId);
                                         if (navigationId != current->latestId) return S_OK;
                                         BOOL isSuccess = FALSE;
                                         if (FAILED(args->get_IsSuccess(&isSuccess))) {
@@ -8712,6 +8786,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             if (view->downloads && !view->hasDownloadHook) {
                                 // Opt-in can precede asynchronous controller creation.
                                 // Never replay a queued URL without its preflight.
+                                view->setCreationFailed(true);
+                                view->remove();
+                                return E_FAIL;
+                            }
+                            if (FAILED(resourceHook) || FAILED(navigationHook) || FAILED(outputNavigationCompleted) ||
+                                !view->ensureDocumentFilters()) {
                                 view->setCreationFailed(true);
                                 view->remove();
                                 return E_FAIL;

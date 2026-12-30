@@ -2,11 +2,23 @@
 
 #include <WebView2.h>
 #include <wrl.h>
+#include <map>
 #include <string>
+#include <string_view>
 #include "../shared/webview_lifecycle.h"
 #include "webview2_output.h"
 
 namespace electrobun {
+
+inline std::string webView2RequestKey(std::string_view url) {
+    const auto start = url.starts_with("https://") ? 8u : url.starts_with("http://") ? 7u : 0u;
+    if (!start) return {};
+    url = url.substr(0, url.find('#'));
+    const auto authority = url.substr(start, url.find_first_of("/?", start) - start);
+    const auto user = authority.rfind('@');
+    if (user == authority.npos) return std::string(url);
+    return std::string(url.substr(0, start)) + std::string(url.substr(start + user + 1));
+}
 
 // Owned by the controller's callbacks, used exclusively on its STA thread.
 // NavigationStarting can overlap a previous navigation's completion. The
@@ -20,6 +32,23 @@ struct WebView2Navigation {
     bool pending = false;
     bool gone = false;
     wvoutput::Document output;
+
+    // WebResourceRequested has neither a navigation ID nor a reliable
+    // Sec-Fetch-Dest header. Correlate pending main and subframe loads by
+    // URL, retiring each on completion, including superseded navigations.
+    struct Document {
+        std::string key, url;
+        bool frame, allowed;
+    };
+    std::map<UINT64, Document> documents;
+
+    void track(ICoreWebView2NavigationStartingEventArgs* args, const std::string& url, bool frame, bool allowed) {
+        UINT64 id;
+        if (FAILED(args->get_NavigationId(&id))) return;
+        auto key = webView2RequestKey(url);
+        if (key.empty()) documents.erase(id);
+        else documents[id] = {std::move(key), url, frame, allowed};
+    }
 
     void begin(ICoreWebView2NavigationStartingEventArgs* args, const std::string& url, bool allowed) {
         // Legacy did-navigate keeps using the latest ID even after the

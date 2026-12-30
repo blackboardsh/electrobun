@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -47,7 +48,38 @@ if (process.platform !== "win32") {
       console.log(log);
     }
     const executable = compile("browser-behavior-regression", "src/native/shared/windows_browser_behavior_test.cpp");
-    const output = run(executable, [wrapper], testEnv, 120_000);
+    const requests = [];
+    const server = createServer((req, res) => {
+      requests.push(req.url);
+      res.setHeader("Cache-Control", "no-store");
+      if (req.url === "/redirect") res.writeHead(302, { Location: "/blocked-redirect" });
+      else res.setHeader("Content-Type", "text/html");
+      res.end(req.url === "/home"
+        ? '<script>window.originalDocument=true;fetch("/subresource")</script><iframe src="/frame"></iframe>'
+        : "fixture");
+    });
+    await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+    let output = "";
+    try {
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const status = await new Promise((resolve, reject) => {
+        const child = spawn(executable, [wrapper, origin], {
+          cwd: packageRoot, env: testEnv, windowsHide: true, timeout: 120_000,
+        });
+        for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+      assert.equal(status, 0, `${output}\nRequests: ${JSON.stringify(requests)}`);
+      for (const path of ["/home", "/subresource", "/frame", "/redirect", "/survived", "/after-guard"])
+        assert.ok(requests.includes(path), `Missing ${path}: ${JSON.stringify(requests)}`);
+      for (const path of ["/initial-denied", "/blocked", "/blocked-redirect", "/credentials", "/guarded", "/done"])
+        assert.ok(!requests.includes(path), `Denied request ${path} reached the server: ${JSON.stringify(requests)}`);
+      console.log("PASS: WebView2 server received only authorized document requests", requests);
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
     assert.match(output, /PASS: Ctrl-held host navigation and real WebView2 popup routing/);
     assert.match(output, /PASS: real hiddenInset maximization respects monitor work area/);
     assert.match(output, /PASS: packaged window icon sizes/);

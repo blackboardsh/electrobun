@@ -77,6 +77,19 @@ static void guardedEvent(uint32_t id, const char* type, const char* detail) {
     }
 }
 
+static std::atomic<int> deniedRequests{0}, acceptedPages{0};
+static std::atomic<int> guardCalls{0};
+static uint32_t documentGuard(uint32_t, const char* url) {
+    ++guardCalls;
+    return std::string_view(url).ends_with("/home");
+}
+static void requestEvent(uint32_t, const char* type, const char* detail) {
+    if (!type || !detail) return;
+    if (std::string_view(type) == "will-navigate" &&
+        std::string_view(detail).find("\"allowed\":false") != std::string_view::npos) ++deniedRequests;
+    if (std::string_view(type) == "did-navigate" && std::string_view(detail).ends_with("/home")) ++acceptedPages;
+}
+
 int wmain(int argc, wchar_t** argv) {
     // Create the fixture HWND and query caption rectangles in the same
     // physical pixel space as the wrapper, including on a mixed-DPI desktop.
@@ -94,7 +107,7 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)));
         return EXCEPTION_EXECUTE_HANDLER;
     });
-    require(argc == 2, "Pass the freshly built native wrapper DLL");
+    require(argc == 3, "Pass the freshly built native wrapper DLL and local fixture origin");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "Load native wrapper");
     auto loop = symbol<void(*)(const char*, const char*, const char*)>(module, "startEventLoop");
@@ -185,6 +198,47 @@ int wmain(int argc, wchar_t** argv) {
             remove(view);
             view = nullptr;
             std::puts("PASS: non-replaceable navigation guard and popup suppression");
+
+            // A cancelled navigation alone is insufficient. The parent process
+            // also checks every HTTP request received by its loopback server.
+            const auto origin = winrt::to_string(argv[2]);
+            view = init(46, parent, "native", "", 0, 0, 100, 100, false,
+                "persist:browser-regression", nullptr, requestEvent, nullptr, nullptr, nullptr,
+                "", "", "", false, true);
+            require(view != nullptr, "Create document request fixture");
+            rules(view, R"(["^*"])");
+            navigate(view, (origin + "/initial-denied").c_str());
+            until([] { return deniedRequests == 1; }, "Missing initial denial");
+            const auto policy = "[\"^*\",\"" + origin + "/home\",\"" + origin +
+                "/redirect\",\"" + origin + "/credentials\"]";
+            rules(view, policy.c_str());
+            navigate(view, (origin + "/home").c_str());
+            until([] { return acceptedPages == 1; }, "Allowed page did not load");
+            evaluate(view, "location.href='/blocked'");
+            until([] { return deniedRequests == 2; }, "Missing direct denial");
+            evaluate(view, "location.href='/redirect'");
+            until([] { return deniedRequests == 3; }, "Missing redirect denial");
+            evaluate(view, "location.href='http://fixture:secret@'+location.host+'/credentials'");
+            until([] { return deniedRequests == 4; }, "Missing credentials denial");
+            evaluate(view, "if(window.originalDocument)fetch('/survived').then(()=>location.href='/done')");
+            until([] { return deniedRequests == 5; }, "Denied navigation replaced the page");
+            remove(view);
+            view = nullptr;
+
+            view = init(47, parent, "native", "", 0, 0, 100, 100, false,
+                "persist:browser-regression", nullptr, requestEvent, nullptr, nullptr, nullptr,
+                "", "", "", false, true);
+            require(view && install(view, "[]", documentGuard) == 0, "Install HTTP guard");
+            navigate(view, (origin + "/home").c_str());
+            until([] { return acceptedPages == 2; }, "Guarded URL did not load");
+            evaluate(view, "location.href='/guarded'");
+            until([] { return deniedRequests == 6; }, "Guard was not consulted");
+            evaluate(view, "if(window.originalDocument)fetch('/after-guard').then(()=>location.href='/done')");
+            until([] { return deniedRequests == 7; }, "Guard replaced the page");
+            require(guardCalls == 3, "Guard must run once per top-level navigation");
+            remove(view);
+            view = nullptr;
+            std::puts("PASS: navigation policy denied initial, direct, redirect and credential requests");
 
             window = create(42, 50, 50, 400, 300, 0, "hiddenInset", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
