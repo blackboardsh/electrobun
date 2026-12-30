@@ -1,6 +1,6 @@
 #pragma once
 
-#include <libayatana-appindicator/app-indicator.h>
+#include "indicator_api.h"
 #include <cstdint>
 #include <cstring>
 #include "../shared/json_menu_parser.h"
@@ -36,8 +36,8 @@ uint32_t replaceMenu(AppIndicator* indicator, GtkWidget*& current, const char* j
     if (previous) g_object_ref(previous);
     g_object_ref_sink(replacement);
     gtk_widget_show_all(replacement);
-    app_indicator_set_menu(indicator, GTK_MENU(replacement));
-    const bool installed = app_indicator_get_menu(indicator) == GTK_MENU(replacement);
+    tray::indicatorApi().app_indicator_set_menu(indicator, GTK_MENU(replacement));
+    const bool installed = tray::indicatorApi().app_indicator_get_menu(indicator) == GTK_MENU(replacement);
     if (installed) {
         current = replacement;
         if (previous) gtk_widget_destroy(previous);

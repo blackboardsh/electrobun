@@ -302,6 +302,25 @@ void onAllWorkspaces;
 
 `focus()` remains as a deprecated alias for `activate()`.
 
+### Forwarding a Linux activation request
+
+When a second launch supplies an activation token to your existing process,
+pass it once to `show(token)`. Use `XDG_ACTIVATION_TOKEN` for native
+Wayland or `DESKTOP_STARTUP_ID` for X11. Send the value from the **new**
+launch over your own single-instance channel.
+
+```ts
+function presentExistingWindow(token?: string) {
+  if (!token || !win.show(token)) win.show();
+}
+```
+
+The overload returns `true` when GTK received the token and requested
+presentation, including for a minimized window. The compositor decides
+whether to focus the window. An invalid token, unsupported backend
+(including CEF), or unavailable window returns `false` without presenting.
+Tokenless `show()` and `activate()` keep their existing behavior.
+
 ## Title, position, and size
 
 ```ts

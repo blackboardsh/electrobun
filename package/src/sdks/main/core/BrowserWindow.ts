@@ -394,8 +394,16 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		return this.activate();
 	}
 
-	show() {
-		return ffi.request.showWindow({ winId: this.id, activate: true });
+	show(): void;
+	/** Linux GTK only. True means GTK received the token, not that focus was granted. */
+	show(token: string): boolean;
+	show(token?: string): boolean | void {
+		if (token === undefined) {
+			return ffi.request.showWindow({ winId: this.id, activate: true });
+		}
+		if (typeof token !== "string" || !token || /[\s\u0000-\u001f\u007f]/u.test(token) ||
+			Buffer.byteLength(token, "utf8") > 4096) return false;
+		return ffi.request.presentWindowWithToken(this.id, token);
 	}
 
 	showInactive() {

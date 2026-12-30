@@ -10,12 +10,17 @@ const config: BuildConfigType = {
 const created: Array<{ activate: boolean }> = [];
 const shown: Array<{ activate: boolean }> = [];
 let activated = 0;
+const tokens: string[] = [];
 mock.module("../core/BuildConfig", () => ({ BuildConfig: { getSync: () => config } }));
 mock.module("../proc/native", () => ({ ffi: { request: {
 	setExitOnLastWindowClosed: () => {},
 	createWindow: (options: { activate: boolean }) => { created.push(options); return created.length; },
 	showWindow: (options: { activate: boolean }) => shown.push(options),
 	activateWindow: () => ++activated,
+	presentWindowWithToken: (_id: number, token: string) => {
+		tokens.push(token);
+		return token !== "unavailable";
+	},
 } } }));
 mock.module("../events/eventEmitter", () => ({ default: { on: () => {} } }));
 const partitions: Array<string | null> = [];
@@ -41,3 +46,10 @@ window.showInactive();
 window.activate();
 assert.deepEqual(shown.map(({ activate }) => activate), [true, false]);
 assert.equal(activated, 1);
+assert.equal(window.show("activation-123"), true);
+assert.equal(window.show("unavailable"), false);
+for (const token of ["", "invalid token", "embedded\0nul", "x".repeat(4097)]) {
+	assert.equal(window.show(token), false);
+}
+assert.deepEqual(tokens, ["activation-123", "unavailable"]);
+assert.equal(shown.length, 2);

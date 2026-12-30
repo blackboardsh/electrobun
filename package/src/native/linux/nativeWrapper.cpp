@@ -4,8 +4,15 @@
 #include <webkit2/webkit2.h>
 #include <libsoup/soup.h>
 #include <jsc/jsc.h>
+#ifdef ELECTROBUN_OPTIONAL_WEBKIT
+#include "build/optional_webkit.h"
+#else
+static constexpr bool webKitAvailable() { return true; }
+#endif
 #include "notifications.h"
 #include "global_shortcuts.h"
+#include "glx_errors.h"
+#include "gtk_activation.h"
 #ifndef NO_APPINDICATOR
 #include "tray_menu.h"
 #endif
@@ -244,10 +251,13 @@ static void ensureXlibThreadSupport() {
     }
 }
 
+static GlxErrors gtkGlx;
+
 // X11 Error Handler (non-fatal errors are common in WebKit/GTK)
 static int x11_error_handler(Display* display, XErrorEvent* error) {
     // Only log severe errors, ignore common ones like BadWindow for destroyed widgets
-    if (error->error_code != BadWindow && error->error_code != BadDrawable) {
+    if (error->error_code != BadWindow && error->error_code != BadDrawable &&
+        !gtkGlx.isWindowTeardown(display, error->request_code, error->minor_code, error->error_code)) {
         char error_text[256];
         XGetErrorText(display, error->error_code, error_text, sizeof(error_text));
         fprintf(stderr, "X11 Error: %s (code %d)\n", error_text, error->error_code);
@@ -4140,7 +4150,7 @@ public:
 
         if (viewWidget) {
             GdkWindow* gdkWindow = gtk_widget_get_window(viewWidget);
-            if (gdkWindow) {
+            if (gdkWindow && GDK_IS_X11_WINDOW(gdkWindow)) {
                 display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
                 window = GDK_WINDOW_XID(gdkWindow);
                 return display && window;
@@ -5922,15 +5932,15 @@ public:
             std::to_string(nextIndicatorInstance.fetch_add(1));
         
         // Create app indicator
-        indicator = app_indicator_new(indicatorId.c_str(), 
+        indicator = tray::indicatorApi().app_indicator_new(indicatorId.c_str(),
                                     !imagePath.empty() ? imagePath.c_str() : "application-default-icon",
                                     APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
         
         if (indicator) {
-            app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
+            tray::indicatorApi().app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
             
             if (!this->title.empty()) {
-                app_indicator_set_title(indicator, title);
+                tray::indicatorApi().app_indicator_set_title(indicator, title);
             }
             
             // Create default menu (required for AppIndicator)
@@ -5940,7 +5950,7 @@ public:
     
     ~TrayItem() {
         if (indicator) {
-            app_indicator_set_status(indicator, APP_INDICATOR_STATUS_PASSIVE);
+            tray::indicatorApi().app_indicator_set_status(indicator, APP_INDICATOR_STATUS_PASSIVE);
         }
         // The indicator may own the menu's last reference, so destroy the menu
         // before releasing the indicator.
@@ -5955,14 +5965,14 @@ public:
     void setTitle(const char* newTitle) {
         title = newTitle ? newTitle : "";
         if (indicator) {
-            app_indicator_set_title(indicator, title.c_str());
+            tray::indicatorApi().app_indicator_set_title(indicator, title.c_str());
         }
     }
     
     void setImage(const char* newImage) {
         imagePath = newImage ? newImage : "";
         if (indicator && !imagePath.empty()) {
-            app_indicator_set_icon_full(indicator, imagePath.c_str(), "Electrobun Tray Icon");
+            tray::indicatorApi().app_indicator_set_icon_full(indicator, imagePath.c_str(), "Electrobun Tray Icon");
             nativeImage.clear();
         }
     }
@@ -5986,7 +5996,7 @@ public:
             if (menu) {
                 gtk_widget_show_all(menu);
                 if (indicator) {
-                    app_indicator_set_menu(indicator, GTK_MENU(menu));
+                    tray::indicatorApi().app_indicator_set_menu(indicator, GTK_MENU(menu));
                 }
             }
         } catch (const std::exception& e) {
@@ -6006,7 +6016,7 @@ private:
         gtk_widget_show_all(menu);
         
         if (indicator) {
-            app_indicator_set_menu(indicator, GTK_MENU(menu));
+            tray::indicatorApi().app_indicator_set_menu(indicator, GTK_MENU(menu));
         }
     }
     
@@ -6444,15 +6454,24 @@ void initializeGTK() {
             // callbacks. OSR's state mutex closes the parent/paint race.
             ensureXlibThreadSupport();
 
-            // Force X11 backend on Wayland systems
-            setenv("GDK_BACKEND", "x11", 1);
+            // The opt-in declares a WebKit-only host. Spark and WGPU also
+            // need X11 even when an app ships without CEF.
+            const bool wayland = preferWayland(isCEFAvailable(),
+                getenv("ELECTROBUN_LINUX_WEBKIT_WAYLAND"), getenv("WAYLAND_DISPLAY"));
+            setenv("GDK_BACKEND", wayland ? "wayland,x11" : "x11", 1);
             
             // Disable setlocale before gtk_init to prevent CEF conflicts
             gtk_disable_setlocale();
             gtk_init(nullptr, nullptr);
             
-            // Install X11 error handler for debugging
-            XSetErrorHandler(x11_error_handler);
+            auto* gdk = gdk_display_get_default();
+            if (GDK_IS_X11_DISPLAY(gdk)) {
+                auto* display = gdk_x11_display_get_xdisplay(gdk);
+                int opcode, eventBase, errorBase;
+                if (XQueryExtension(display, "GLX", &opcode, &eventBase, &errorBase))
+                    gtkGlx = {display, opcode, errorBase};
+                XSetErrorHandler(x11_error_handler);
+            }
             
             g_gtkInitialized = true;
             
@@ -7313,8 +7332,6 @@ void runGTKEventLoop() {
     initializeGTK();
     printf("=== ELECTROBUN NATIVE WRAPPER VERSION 1.0.2 === GTK EVENT LOOP STARTED ===\n");
 
-    // Note: GDK_BACKEND=x11 forced for Wayland compatibility
-
     gtk_main();
     g_eventLoopStopping.store(true);
     retireWGPUViews();
@@ -7840,6 +7857,16 @@ ELECTROBUN_EXPORT void showWindow(void* window, bool activate) {
     }
 }
 
+ELECTROBUN_EXPORT bool presentWindowWithToken(void* window, const char* token) {
+    if (!window || !token || g_eventLoopStopping.load()) return false;
+    return dispatch_sync_main([&]() {
+        auto container = getContainerViewForWindow(static_cast<GtkWidget*>(window));
+        if (!container || container->retiring || gtk_widget_in_destruction(container->window)) return false;
+        autoSetWindowIcon(window);
+        return presentGtkWithToken(GTK_WINDOW(container->window), token);
+    });
+}
+
 ELECTROBUN_EXPORT void activateWindow(void* window) {
     if (!usesGtkWindow(window)) {
         activateX11Window(window);
@@ -8037,6 +8064,11 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
                          bool startTransparent,
                          bool startPassthrough) {
     
+    if (!webKitAvailable()) {
+        fprintf(stderr, "WebKit view unavailable: install WebKitGTK 4.1 and JavaScriptCoreGTK\n");
+        return nullptr;
+    }
+
     // Flags are passed from the main initWebview function
     
     AbstractView* result = dispatch_sync_main([&]() -> AbstractView* {
@@ -8236,6 +8268,10 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         }
 
         if (container->retiring || gtk_widget_in_destruction(windowWidget)) return nullptr;
+        if (!GDK_IS_X11_DISPLAY(gtk_widget_get_display(windowWidget))) {
+            fprintf(stderr, "WGPU views require X11. Unset ELECTROBUN_LINUX_WEBKIT_WAYLAND.\n");
+            return nullptr;
+        }
         view->container = container;
 
         // GTK transparent toplevels use an RGBA visual, while Dawn/Vulkan expects
@@ -8376,7 +8412,7 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView* abstractView) {
     }
     if (view->viewWidget) {
         GdkWindow* gdkWindow = gtk_widget_get_window(view->viewWidget);
-        if (gdkWindow) {
+        if (gdkWindow && GDK_IS_X11_WINDOW(gdkWindow)) {
             return reinterpret_cast<void*>(static_cast<uintptr_t>(GDK_WINDOW_XID(gdkWindow)));
         }
     }
@@ -8389,7 +8425,7 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeDisplay(AbstractView* abstractView) {
     if (view->xDisplay) return view->xDisplay;
     if (view->viewWidget) {
         GdkWindow* gdkWindow = gtk_widget_get_window(view->viewWidget);
-        if (gdkWindow) return gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
+        if (gdkWindow && GDK_IS_X11_WINDOW(gdkWindow)) return gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
     }
     return nullptr;
 }
@@ -11140,6 +11176,10 @@ ELECTROBUN_EXPORT void* createTray(uint32_t trayId, const char* title, const cha
     waitForGTKInit();
     
     return dispatch_sync_main([&]() -> void* {
+        if (!tray::indicatorApi().app_indicator_new) {
+            fprintf(stderr, "Tray unavailable: install libayatana-appindicator3.so.1 with menu and icon support\n");
+            return nullptr;
+        }
         // Create the TrayItem on main thread
         try {
             auto tray = std::make_unique<TrayItem>(
@@ -11150,6 +11190,7 @@ ELECTROBUN_EXPORT void* createTray(uint32_t trayId, const char* title, const cha
                 reinterpret_cast<ZigStatusItemHandler>(clickHandler)
             );
             
+            if (!tray->indicator) return nullptr;
             TrayItem* trayPtr = tray.get();
             g_trays[trayId] = std::move(tray);
             
@@ -12894,9 +12935,7 @@ ELECTROBUN_EXPORT bool captureScreenRegion(
 
         GdkDisplay* display = gdk_display_get_default();
         if (!display || !GDK_IS_X11_DISPLAY(display)) {
-            // GTK is intentionally initialized with GDK_BACKEND=x11. Do not
-            // pretend capture succeeded if that contract ever changes (for
-            // example, on a native Wayland backend without portal capture).
+            // Native Wayland cannot use X11 root-window capture.
             return false;
         }
 
@@ -13048,11 +13087,13 @@ static std::map<std::string, WebKitWebsiteDataManager*> g_partitionDataManagers;
 ELECTROBUN_EXPORT uint32_t installSessionNetwork(
     const char* partition, const char* proxy, const ElectrobunNetworkRule* rules,
     uint32_t count, uint32_t, ElectrobunNetworkHit) {
+    if (!webKitAvailable()) return 1;
     return sessionNetwork.install(partition, proxy, rules, count);
 }
 
 // Get or create a data manager for a partition
 static WebKitWebsiteDataManager* getDataManagerForPartition(const char* partitionIdentifier) {
+    if (!webKitAvailable()) return nullptr;
     std::string partition = partitionIdentifier ? partitionIdentifier : "";
 
     auto it = g_partitionDataManagers.find(partition);

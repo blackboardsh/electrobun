@@ -160,9 +160,12 @@ passthrough, and mask constraints. See the
 
 ## Linux Runtime Packages
 
-Electrobun's Linux native wrapper links GTK 3, WebKitGTK 4.1, Ayatana
-AppIndicator, and librsvg, including in CEF-enabled builds. Install the runtime
-packages for the target distribution:
+Both wrappers use GTK 3 and libsoup 3. WebKitGTK 4.1 is required for the
+system renderer and WebKit session APIs. CEF-only apps can omit it.
+Ayatana AppIndicator is loaded only when creating a tray. See
+[Linux packaging](/electrobun/guides/bundling-and-distribution#linux)
+for details. For a system-renderer app with a tray, install the following
+packages:
 
 ```bash
 # Ubuntu or Debian
@@ -175,8 +178,8 @@ sudo dnf install gtk3 webkit2gtk4.1 libappindicator-gtk3 librsvg2
 sudo pacman -S gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg
 ```
 
-If startup fails, the launcher reports recognized missing libraries and these
-package commands. Use `ldd path/to/libNativeWrapper.so` to inspect the full
+If startup fails, the launcher reports recognized missing libraries and
+package suggestions. Use `ldd path/to/libNativeWrapper.so` to inspect the full
 dynamic dependency set for a distribution.
 
 ## Windows Console Output

@@ -1215,6 +1215,9 @@ const imageSymbols = optionalSymbols(coreFileName, {
 	},
 	electrobunImageRelease: { args: [FFIType.u32], returns: FFIType.u32 },
 });
+const activationSymbols = optionalSymbols(coreFileName, {
+	presentWindowWithToken: { args: [FFIType.u32, FFIType.cstring], returns: FFIType.bool },
+});
 const imageSink = optionalSymbols(coreFileName, {
 	electrobunImageCopyTo: {
 		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32,
@@ -1779,6 +1782,11 @@ const _ffiImpl = {
 			}
 
 			core_.symbols.showWindow(winId, params.activate ?? true);
+		},
+
+		presentWindowWithToken: (winId: number, token: string): boolean => {
+			if (process.platform !== "linux" || !getWindowPtr(winId)) return false;
+			return activationSymbols()?.presentWindowWithToken(winId, toCString(token)) ?? false;
 		},
 
 		activateWindow: (params: { winId: number }) => {

@@ -131,10 +131,12 @@ pub fn formatDiagnostic(
     }
 
     try writer.writeAll(
-        "[LAUNCHER] Install the runtime packages for your distro family:\n" ++
-            "  Ubuntu/Debian: sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2\n" ++
-            "  Fedora/RHEL:   sudo dnf install gtk3 webkit2gtk4.1 libappindicator-gtk3 librsvg2\n" ++
-            "  Arch/Manjaro:  sudo pacman -S gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg\n",
+        "[LAUNCHER] Base runtime packages for your distro family:\n" ++
+            "  Ubuntu/Debian: sudo apt install libgtk-3-0 libsoup-3.0-0 librsvg2-2\n" ++
+            "  Fedora/RHEL:   sudo dnf install gtk3 libsoup3 librsvg2\n" ++
+            "  Arch/Manjaro:  sudo pacman -S gtk3 libsoup3 librsvg\n" ++
+            "[LAUNCHER] For WebKitGTK also install libwebkit2gtk-4.1-0 (Debian), webkit2gtk4.1 (Fedora) or webkit2gtk-4.1 (Arch).\n" ++
+            "[LAUNCHER] For tray support install Ayatana AppIndicator 3.\n",
     );
     try writer.print(
         "[LAUNCHER] Inspect the complete dependency list with: ldd {s}\n",

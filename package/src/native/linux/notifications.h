@@ -1,6 +1,11 @@
 #pragma once
 
+#ifdef ELECTROBUN_OPTIONAL_WEBKIT
+#include "include/cef_api_hash.h"
+#include "include/cef_parser.h"
+#else
 #include <JavaScriptCore/JavaScript.h>
+#endif
 #include <gio/gio.h>
 #include <atomic>
 #include <cstring>
@@ -15,10 +20,37 @@ struct Options {
     bool silent = false, showWhenFocused = true;
 };
 
-// Use WebKitGTK's JSON API without evaluating script. Keep app metadata
+// Use the bundled renderer's JSON API without evaluating script. Keep app metadata
 // local: only title, text, sound policy and the default action go to D-Bus.
 inline bool parse(const char *json, Options &out) {
     if (!json || strlen(json) > 65536 || !g_utf8_validate(json, -1, nullptr)) return false;
+#ifdef ELECTROBUN_OPTIONAL_WEBKIT
+    // A direct embedder can submit before CefInitialize negotiates the
+    // version. CEF value wrappers require a selected API even for parsing.
+    if (!cef_api_hash(CEF_API_VERSION, 0)) return false;
+    auto root = CefParseJSON(json, strlen(json), JSON_PARSER_RFC);
+    if (!root || root->GetType() != VTYPE_DICTIONARY) return false;
+    auto object = root->GetDictionary();
+    auto text = [&](const char *key, std::string &dest, bool required) {
+        if (!object->HasKey(key)) return !required;
+        if (object->GetType(key) != VTYPE_STRING) return false;
+        dest = object->GetString(key).ToString();
+        return dest.find('\0') == std::string::npos;
+    };
+    auto flag = [&](const char *key, bool &dest) {
+        if (!object->HasKey(key)) return true;
+        if (object->GetType(key) != VTYPE_BOOL) return false;
+        dest = object->GetBool(key);
+        return true;
+    };
+    auto append = [&](const char *key) {
+        if (!object->HasKey(key)) return true;
+        auto encoded = CefWriteJSON(object->GetValue(key), JSON_WRITER_DEFAULT).ToString();
+        if (encoded.empty()) return false;
+        out.payload += std::string(",\"") + key + "\":" + encoded;
+        return true;
+    };
+#else
     auto context = JSGlobalContextCreate(nullptr);
     const auto release = std::unique_ptr<OpaqueJSContext, decltype(&JSGlobalContextRelease)>(
         context, JSGlobalContextRelease);
@@ -52,11 +84,6 @@ inline bool parse(const char *json, Options &out) {
         dest = JSValueToBoolean(context, value);
         return true;
     };
-    if (!text("id", out.id, true) || out.id.empty() || out.id.size() > 256 ||
-        !text("title", out.title, true) || !text("body", out.body, false) ||
-        !text("subtitle", out.subtitle, false) || !flag("silent", out.silent) ||
-        !flag("showWhenFocused", out.showWhenFocused)) return false;
-
     auto append = [&](const char *key) {
         auto value = field(key);
         if (JSValueIsUndefined(context, value)) return true;
@@ -70,6 +97,12 @@ inline bool parse(const char *json, Options &out) {
         out.payload.append(encoded, 0, n - 1);
         return true;
     };
+#endif
+    if (!text("id", out.id, true) || out.id.empty() || out.id.size() > 256 ||
+        !text("title", out.title, true) || !text("body", out.body, false) ||
+        !text("subtitle", out.subtitle, false) || !flag("silent", out.silent) ||
+        !flag("showWhenFocused", out.showWhenFocused)) return false;
+
     out.payload = R"({"actionIdentifier":"default")";
     if (!append("id") || !append("data")) return false;
     out.payload += '}';

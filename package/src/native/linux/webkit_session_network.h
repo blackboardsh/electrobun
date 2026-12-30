@@ -70,7 +70,9 @@ public:
             // Match Core's 256 prior-use slots. Legacy views keep working
             // after saturation, but no new name can be certified unused.
             if (profiles.size() - configured >= 256) historyFull = true;
-            else profiles.emplace(partition, Proxy(nullptr, webkit_network_proxy_settings_free));
+            // An unused proxy has no deleter. Recording CEF history
+            // must not load the optional WebKit library.
+            else profiles.emplace(partition, Proxy(nullptr, nullptr));
             return true;
         }
         if (!it->second) return true;

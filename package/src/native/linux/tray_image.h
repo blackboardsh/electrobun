@@ -3,7 +3,7 @@
 #include "image_codec.h"
 #include <glib/gstdio.h>
 #include <mutex>
-#include <libayatana-appindicator/app-indicator.h>
+#include "indicator_api.h"
 
 namespace electrobun::images {
 
@@ -23,8 +23,8 @@ public:
 
     bool replace(AppIndicator* indicator, TrayImage& next) {
         if (!indicator || !next.path_) return false;
-        app_indicator_set_icon_full(indicator, next.path_, "Electrobun Tray Icon");
-        if (g_strcmp0(app_indicator_get_icon(indicator), next.path_)) return false;
+        tray::indicatorApi().app_indicator_set_icon_full(indicator, next.path_, "Electrobun Tray Icon");
+        if (g_strcmp0(tray::indicatorApi().app_indicator_get_icon(indicator), next.path_)) return false;
         std::swap(directory_, next.directory_);
         std::swap(path_, next.path_);
         return true;

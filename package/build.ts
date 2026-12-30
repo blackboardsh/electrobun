@@ -38,6 +38,7 @@ import { RUST_VERSION } from "./src/shared/rust-version";
 import { GO_VERSION } from "./src/shared/go-version";
 import { odinReleaseForTarget } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
+import { optionalWebKitHeader, webKitImports } from "./scripts/linux-webkit.mjs";
 import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTraceFlags } from "./scripts/native-wrapper-build.mjs";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { canReuseOdinToolchain, goHostTuple, rustHostTriple, verifyGoToolchain, verifyOdinToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
@@ -2349,7 +2350,7 @@ async function buildNative() {
 					await $`pkg-config --cflags webkit2gtk-4.1 gtk+-3.0 ayatana-appindicator3-0.1`.quiet();
 				pkgConfigCflags = cflagsResult.stdout.toString().trim();
 				const libsResult =
-					await $`pkg-config --libs webkit2gtk-4.1 gtk+-3.0 ayatana-appindicator3-0.1`.quiet();
+					await $`pkg-config --libs webkit2gtk-4.1 gtk+-3.0`.quiet();
 				pkgConfigLibs = libsResult.stdout.toString().trim();
 				hasAppIndicator = true;
 				console.log("Successfully retrieved pkg-config flags");
@@ -2413,7 +2414,7 @@ async function buildNative() {
 				await $`g++ -c ${compileFlags} ${wrapperTraceFlags(traceDir, object)} -o ${object} ${source}`;
 			});
 
-			// Link with WebKitGTK, AppIndicator, and optionally CEF libraries using weak linking
+			// AppIndicator headers supply types only. Both variants load it on first tray use.
 			await $`mkdir -p src/native/build`;
 
 			// Build both GTK-only and CEF versions for Linux
@@ -2440,15 +2441,25 @@ async function buildNative() {
 				console.log(
 					"Building CEF version (libNativeWrapper_cef.so) with weak linking",
 				);
+				// Only the existing CEF variant needs lazy WebKit imports. Keep
+				// the normal GTK wrapper and its loader diagnostics unchanged.
+				const wrapper = linuxWrapper.units.find(unit => unit.file === "linux/nativeWrapper.cpp")!;
+				const imports = await $`nm -u -P ${wrapper.object}`.quiet();
+				writeFileSync("src/native/linux/build/optional_webkit.h", optionalWebKitHeader(imports.text()));
+				const cefObject = "src/native/linux/build/nativeWrapper_cef.o";
+				await $`g++ -c ${compileFlags} -DELECTROBUN_OPTIONAL_WEBKIT -o ${cefObject} ${wrapper.source}`;
+				const remaining = await $`nm -u -P ${cefObject}`.quiet();
+				if (webKitImports(remaining.text()).length) throw new Error("Unresolved optional WebKit imports");
+				const cefGtkLibs = (await $`pkg-config --libs gtk+-3.0 libsoup-3.0`.quiet()).text().trim().split(/\s+/);
 				const linkCefCmd = [
 					"g++",
 					"-shared",
 					"-o",
 					"src/native/build/libNativeWrapper_cef.so",
-					...linuxWrapper.objects,
+					...linuxWrapper.objects.map(object => object === wrapper.object ? cefObject : object),
 					"src/native/linux/build/cef_loader.o",
 					asarLib,
-					...pkgConfigLibs.split(/\s+/).filter((f) => f),
+					...cefGtkLibs,
 					"-Wl,--whole-archive",
 					cefWrapperLib,
 					"-Wl,--no-whole-archive",
