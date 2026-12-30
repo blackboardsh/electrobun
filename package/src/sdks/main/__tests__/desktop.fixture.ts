@@ -23,6 +23,7 @@ mock.module("../proc/native", () => ({
 	native: null,
 	hasNotificationCallbacks: false,
 	ffi: {
+		browserDrag: { close: () => {} },
 		windowControls: {
 			setContentLimits: (...args: unknown[]) => ops.push(["limits", ...args]),
 			setResizable: (...args: unknown[]) => ops.push(["resizable", ...args]),
