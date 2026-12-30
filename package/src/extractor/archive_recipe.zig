@@ -749,6 +749,12 @@ pub fn reconstruct(allocator: Allocator, io: Io, recipe: Recipe, app_root: Io.Di
 pub fn verifyTree(allocator: Allocator, io: Io, recipe: Recipe, app_root: Io.Dir) !void {
     var discard: Io.Writer.Discarding = .init(&.{});
     try reconstruct(allocator, io, recipe, app_root, &discard.writer);
+    try verifyExtractedLayout(allocator, io, recipe, app_root);
+}
+
+/// Fresh extraction has just hashed all payloads while writing. Recheck its
+/// layout now, reserving reconstruction for reuse and the final apply gate.
+pub fn verifyExtractedLayout(allocator: Allocator, io: Io, recipe: Recipe, app_root: Io.Dir) !void {
     var entries: std.StringHashMapUnmanaged(Entry) = .empty;
     defer entries.deinit(allocator);
     var expected: std.StringHashMapUnmanaged(Kind) = .empty;
@@ -770,7 +776,7 @@ pub fn verifyTree(allocator: Allocator, io: Io, recipe: Recipe, app_root: Io.Dir
         defer parent.close(io);
         const stat = try parent.statFile(io, leafName(entry.path), .{ .follow_symlinks = false });
         switch (entry.kind) {
-            .file => if (stat.kind != .file) return error.StagedEntryTypeMismatch,
+            .file => if (stat.kind != .file or stat.size != entry.size) return error.StagedEntryTypeMismatch,
             .directory => if (stat.kind != .directory) return error.StagedEntryTypeMismatch,
             .symlink => {
                 if (stat.kind != .sym_link) return error.StagedEntryTypeMismatch;

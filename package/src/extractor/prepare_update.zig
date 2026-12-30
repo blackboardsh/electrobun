@@ -565,17 +565,21 @@ const Engine = struct {
         self.extraction.deleteFile(self.io, old_name) catch |err| if (err != error.FileNotFound) return err;
     }
     fn stageIdentity(self: *Engine, record: archive.Recipe) !std.json.Parsed(Identity) {
-        return self.stageIdentityAt(record, self.temporary_name, false);
+        return self.stageIdentityAt(record, self.temporary_name, .identity);
     }
-    fn stageIdentityAt(self: *Engine, record: archive.Recipe, stage_name: []const u8, verify: bool) !std.json.Parsed(Identity) {
+    fn stageIdentityAt(self: *Engine, record: archive.Recipe, stage_name: []const u8, verify: enum { identity, layout, full }) !std.json.Parsed(Identity) {
         var stage = try self.app_parent.openDir(self.io, stage_name, .{ .follow_symlinks = false, .iterate = true });
         defer stage.close(self.io);
         var iterator = stage.iterate();
         const only = try iterator.next(self.io) orelse return error.InvalidUpdateStage;
         if (only.kind != .directory or !std.mem.eql(u8, only.name, record.root) or try iterator.next(self.io) != null) return error.InvalidUpdateStage;
-        var root = try stage.openDir(self.io, record.root, .{ .follow_symlinks = false, .iterate = verify });
+        var root = try stage.openDir(self.io, record.root, .{ .follow_symlinks = false, .iterate = verify != .identity });
         defer root.close(self.io);
-        if (verify) try archive.verifyTree(self.allocator, self.io, record, root);
+        switch (verify) {
+            .identity => {},
+            .layout => try archive.verifyExtractedLayout(self.allocator, self.io, record, root),
+            .full => try archive.verifyTree(self.allocator, self.io, record, root),
+        }
         var identity = try readIdentity(self.allocator, self.io, root);
         errdefer identity.deinit();
         if (!std.mem.eql(u8, identity.value.identifier, self.request.identifier) or !std.mem.eql(u8, identity.value.channel, self.request.channel) or !validHash(identity.value.hash) or !validVersion(identity.value.version)) return error.InvalidUpdateIdentity;
@@ -629,7 +633,7 @@ const Engine = struct {
         } else |err| if (err != error.FileNotFound) return err;
         var record = try archive.parse(self.allocator, bytes);
         defer record.deinit();
-        var identity = try self.stageIdentityAt(record.value, self.staging_name, true);
+        var identity = try self.stageIdentityAt(record.value, self.staging_name, .full);
         defer identity.deinit();
         try self.validateFinal(record.value, identity.value);
         return true;
@@ -676,7 +680,7 @@ const Engine = struct {
             },
             else => return err,
         };
-        var identity = try self.stageIdentityAt(recipe.value, stage_name, true);
+        var identity = try self.stageIdentityAt(recipe.value, stage_name, .full);
         defer identity.deinit();
         if (!std.mem.eql(u8, identity.value.hash, old.hash) or !std.mem.eql(u8, identity.value.version, old.version)) return error.InvalidPreparedUpdate;
         try self.app_parent.deleteTree(self.io, stage_name);
@@ -703,8 +707,16 @@ const Engine = struct {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var current = try self.baseline();
-        defer current.deinit();
+        // Probe for a baseline cheaply. A missing or invalid patch should
+        // never require indexing the entire legacy archive.
+        const recipe_name = try self.recipeName(self.request.base_hash);
+        defer self.allocator.free(recipe_name);
+        self.extraction.access(self.io, recipe_name, .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            try self.extraction.access(self.io, try std.fmt.allocPrint(a, "{s}.tar", .{self.request.base_hash}), .{});
+        };
+        var current: ?archive.Owned = null;
+        defer if (current) |*record| record.deinit();
         var hash = self.request.base_hash;
         var source_path = self.request.app_bundle_path;
         var visited: std.StringHashMapUnmanaged(void) = .empty;
@@ -724,9 +736,10 @@ const Engine = struct {
             // selection also accounts for this downloaded patch's actual size.
             const next_size = try patch.outputSize(self.io, patch_file);
             if (next_size > max_archive_bytes) return error.UpdateArchiveTooLarge;
-            var old_tar = try self.snapshot(current.value, source_path, next_size);
+            if (index == 0) current = try self.baseline();
+            var old_tar = try self.snapshot(current.?.value, source_path, next_size);
             defer old_tar.deinit();
-            if (index == 0) try self.migrateBaseline(current.value);
+            if (index == 0) try self.migrateBaseline(current.?.value);
             // The immutable snapshot now owns all source bytes, including for
             // intermediate hops whose extracted stage is about to be removed.
             try self.clearStage();
@@ -749,7 +762,7 @@ const Engine = struct {
             }
             hash = try a.dupe(u8, identity.value.hash);
             source_path = try std.fs.path.join(a, &.{ self.temporary_path, next.value.root });
-            current.deinit();
+            current.?.deinit();
             current = next;
         }
         return error.UpdatePatchChainTooLong;
@@ -853,7 +866,7 @@ fn runConfigured(allocator: A, io: Io, environ_map: *const std.process.Environ.M
         break :blk try engine.fullDownload();
     };
     defer record.deinit();
-    var final_identity = try engine.stageIdentityAt(record.value, temporary_name, true);
+    var final_identity = try engine.stageIdentityAt(record.value, temporary_name, .layout);
     defer final_identity.deinit();
     try engine.validateFinal(record.value, final_identity.value);
     const recipe_name = try std.fmt.allocPrint(a, "{s}.recipe.json", .{request.hash});
@@ -1308,6 +1321,9 @@ test "native preparation falls back from missing patch and rejects wrong full ar
             fixture.request.tar_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
             try fixture.writeRequest();
         }
+        // Indexing this before probing the patch would fail before the
+        // expected first request and skip straight to the full bundle.
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ fixture.extraction_path, "base123.tar" }), .data = "invalid legacy archive" });
         const compressed = try testZstd(arena, fixture.new_tar);
         server.responses = &.{
             .{ .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }), .body = "missing", .code = 404 },
