@@ -47,6 +47,7 @@ import * as PATHS from "./core/Paths";
 import * as Socket from "./core/Socket";
 import WGPU from "./webGPU";
 import webgpu from "./webgpuAdapter";
+import type { DesktopTest } from "./DesktopTest";
 import type { ElectrobunConfig } from "../../config/ElectrobunConfig";
 import type { WindowsWebView2Permission } from "../../config/windowsPermissions";
 import { GlobalShortcut, Screen, Power, SystemAppearance, Secrets, Session, WGPUBridge } from "./proc/native";
@@ -277,6 +278,7 @@ export {
 	type RPCRequestOptions,
 	type ElectrobunRPCSchema,
 	type ElectrobunEvent,
+	type DesktopTest,
 	type ElectrobunConfig,
 	type WindowsWebView2Permission,
 	type BuildConfigType,

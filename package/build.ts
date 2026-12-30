@@ -767,6 +767,12 @@ function copyMatchingFiles(
 }
 
 async function copyToDist() {
+	// Desktop tests are host tools. Never stage them into app bundles.
+	mkdirSync("dist/e2e", { recursive: true });
+	for (const file of ["e2e.py", "desktop.py", "windows_observer.py", "requirements.txt"]) {
+		cpSync(join("../scripts/desktop-smoke", file), join("dist/e2e", file), { force: true });
+	}
+
 	// Bun is not distributed here: Hutch vendors it as a toolchain and stages
 	// it into app bundles for mainProcess "bun"; the devkit only pins the
 	// default version.

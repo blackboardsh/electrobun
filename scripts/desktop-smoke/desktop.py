@@ -465,15 +465,29 @@ def native_only_after_outcome(plan, output, result, process, gui, shots):
         diagnostic_error(result, 'native-only-post-outcome', error)
 
 
-def window(title, activate=True, diagnostics=None):
+def owned_window_pid(pid, root_pid):
+    if root_pid is None:
+        return True
+    if sys.platform == 'win32':
+        return windows_process_ancestry(pid, root_pid)['verified']
+    try:
+        return pid > 0 and os.getpgid(pid) == root_pid
+    except ProcessLookupError:
+        return False
+
+
+def window(title, activate=True, diagnostics=None, root_pid=None):
     if sys.platform == 'darwin':
         import Quartz
         import AppKit
         for item in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, 0):
-            if item.get('kCGWindowName') == title:
+            if item.get('kCGWindowName') == title and owned_window_pid(item['kCGWindowOwnerPID'], root_pid):
                 bounds = item['kCGWindowBounds']
                 if activate:
-                    AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(item['kCGWindowOwnerPID']).activateWithOptions_(2)
+                    app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(item['kCGWindowOwnerPID'])
+                    app.activateWithOptions_(2)
+                    if root_pid is not None and not app.isActive():
+                        return None
                 return tuple(int(bounds[k]) for k in ('X', 'Y', 'Width', 'Height'))
     elif sys.platform == 'win32':
         from ctypes import wintypes
@@ -493,12 +507,16 @@ def window(title, activate=True, diagnostics=None):
                                      ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
         user.SetWindowPos.restype = wintypes.BOOL
         handle = user.FindWindowW(None, title)
+        if root_pid is not None:
+            handle, pid = windows_find_window(title)
+            if not handle or not owned_window_pid(pid, root_pid):
+                return None
         if handle and user.IsWindowVisible(handle):
             rect = wintypes.RECT()
             returns = {'SetProcessDPIAware': dpi_return}
             if activate:
                 # ShowWindow returns the previous visibility, not success.
-                returns['ShowWindowPreviousVisibility'] = user.ShowWindow(handle, 9 if title == "Bunny" or title.startswith("Electrobun UI") else 3)
+                returns['ShowWindowPreviousVisibility'] = user.ShowWindow(handle, 9 if root_pid is not None or title == "Bunny" or title.startswith("Electrobun UI") else 3)
             returns['GetWindowRect'] = user.GetWindowRect(handle, ctypes.byref(rect))
             if activate:
                 # Hosted ARM runners can open background console windows after
@@ -506,6 +524,8 @@ def window(title, activate=True, diagnostics=None):
                 # and screenshots; the process teardown removes this window.
                 returns['SetWindowPos'] = user.SetWindowPos(handle, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002)
                 returns['SetForegroundWindow'] = user.SetForegroundWindow(handle)
+                if root_pid is not None and windows_counter_window_state(handle)['foreground']['hwnd'] != handle:
+                    return None
             if diagnostics is not None:
                 diagnostics.record('activation' if activate else 'observation', handle, returns if activate else None)
             return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
@@ -515,8 +535,17 @@ def window(title, activate=True, diagnostics=None):
         found = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', '^' + re.escape(title) + '$'], capture_output=True, text=True)
         if found.returncode == 0:
             handle = found.stdout.splitlines()[-1]
+            if root_pid is not None:
+                for handle in reversed(found.stdout.splitlines()):
+                    pid = subprocess.run(['xdotool', 'getwindowpid', handle], capture_output=True, text=True)
+                    if pid.stdout.strip().isdigit() and owned_window_pid(int(pid.stdout), root_pid):
+                        break
+                else:
+                    return None
             if activate:
-                subprocess.run(['xdotool', 'windowactivate', '--sync', handle], check=True)
+                subprocess.run(['xdotool', 'windowactivate', '--sync', handle], check=True, timeout=5)
+                if root_pid is not None and subprocess.check_output(['xdotool', 'getactivewindow'], text=True).strip() != handle:
+                    return None
             geometry = subprocess.check_output(['xdotool', 'getwindowgeometry', '--shell', handle], text=True)
             values = dict(line.split('=', 1) for line in geometry.splitlines() if '=' in line)
             return tuple(int(values[k]) for k in ('X', 'Y', 'WIDTH', 'HEIGHT'))
@@ -1345,6 +1374,10 @@ def inspect_app(plan):
             counter_guard.check(label)
 
     def input_action(label, function, *args, **kwargs):
+        if plan.get('ownedWindow'):
+            require_running()
+            if window(plan['title'], activate=True, root_pid=process.pid) != rect:
+                raise AssertionError('Test window moved or disappeared before input')
         guard_counter_foreground('input:' + label)
         return function(*args, **kwargs)
 
@@ -1363,7 +1396,7 @@ def inspect_app(plan):
 
     def require_running():
         if process.poll() is not None:
-            raise RuntimeError(f'dev command exited with {process.returncode}')
+            raise RuntimeError(f'App command exited with {process.returncode}')
         # Watch mode can survive a fatal exception in the launched app.
         log_text = (output / 'dev.log').read_text(encoding='utf-8', errors='replace')
         failure = app_failure(log_text)
@@ -1372,7 +1405,7 @@ def inspect_app(plan):
 
     def refresh_bounds():
         nonlocal rect
-        current = window(plan['title'], activate=False, diagnostics=window_diagnostics) if window_diagnostics else window(plan['title'], activate=False)
+        current = window(plan['title'], activate=False, **window_options)
         if not current:
             raise AssertionError('App window is no longer visible')
         rect = current
@@ -1454,6 +1487,9 @@ def inspect_app(plan):
                 # rendering must not starve screenshots and OCR of CPU time.
                 from windows_observer import normalize_observer_priority
                 normalize_observer_priority(process, result)
+            window_options = {'diagnostics': window_diagnostics} if window_diagnostics else {}
+            if plan.get('ownedWindow'):
+                window_options['root_pid'] = process.pid
             counter_guard = counter_foreground_guard(plan, process, output, result)
             sibling_minimized = not plan.get('minimizeWindow')
             deadline = time.monotonic() + plan.get('startupTimeout', 600)
@@ -1468,7 +1504,7 @@ def inspect_app(plan):
                 if counter_guard is not None:
                     rect = window(plan['title'], activate=False, diagnostics=window_diagnostics)
                 else:
-                    rect = window(plan['title'], diagnostics=window_diagnostics) if window_diagnostics else window(plan['title'])
+                    rect = window(plan['title'], **window_options)
                 if rect:
                     break
                 time.sleep(1)
@@ -1606,6 +1642,8 @@ def inspect_app(plan):
                     x, y = action['clickAt']
                     input_action('click-at', gui.click, rect[0] + rect[2] * x, rect[1] + rect[3] * y)
                 if 'key' in action:
+                    if plan.get('ownedWindow') and action['key'] not in gui.KEYBOARD_KEYS:
+                        raise ValueError(f"Unknown key {action['key']!r}")
                     input_action('key', gui.press, action['key'])
                 if 'move' in action:
                     x, y = action['move']
@@ -1613,6 +1651,14 @@ def inspect_app(plan):
                     record_pointer('before-move', target)
                     input_action('move', gui.moveTo, *target, duration=0.3)
                     record_pointer('after-move', target)
+                if 'expectOutput' in action:
+                    deadline = time.monotonic() + 15
+                    while action['expectOutput'] not in (output / 'dev.log').read_text(encoding='utf-8', errors='replace'):
+                        require_running()
+                        if time.monotonic() >= deadline:
+                            raise AssertionError(f"Missing output {action['expectOutput']!r}")
+                        time.sleep(0.1)
+                    checks.append('output:' + action['expectOutput'])
                 if 'expectText' in action:
                     await_text(action['expectText'])
                     checks.append('visible-text:' + action['expectText'])
@@ -1713,9 +1759,11 @@ def inspect_app(plan):
                 diagnostic_error(result, 'post-failure', diagnostic_failure)
         raise
     finally:
-        (output / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-        if process:
-            stop(process)
+        try:
+            (output / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        finally:
+            if process:
+                stop(process)
 
 
 if __name__ == '__main__':

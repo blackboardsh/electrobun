@@ -22,6 +22,10 @@
             "link": "/electrobun/guides/hot-reloading/"
           },
           {
+            "label": "Desktop E2E Tests",
+            "link": "/electrobun/guides/desktop-tests/"
+          },
+          {
             "label": "Project Ownership & Devkit",
             "link": "/electrobun/guides/project-ownership/"
           },

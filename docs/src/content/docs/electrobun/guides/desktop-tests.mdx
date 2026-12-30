@@ -1,0 +1,93 @@
+---
+title: Desktop E2E tests
+description: Launch a built desktop app, send real mouse and keyboard input, and check visible text or application output.
+---
+
+Use `hutch electrobun test` to exercise a built app on the current desktop.
+The same TypeScript test format works with a Spark GPU UI and a system webview.
+The driver launches the app through its packaged launcher, so the test does
+not need a browser debugging port or an SDK inside the app.
+
+## Prepare the desktop
+
+Use an isolated, unlocked desktop with one primary display. Tests move the
+real pointer and press keys. Keep other apps closed and run one test at a
+time. Screenshots can contain the entire desktop, and logs may contain
+sensitive data. Review artifacts before sharing them.
+
+Install Python 3.11 or 3.12 and Tesseract with English language data.
+Make `tesseract` available on PATH or set `SMOKE_TESSERACT` to its executable.
+
+- On macOS, grant Accessibility and Screen Recording permission to the test host.
+- On Linux, use X11 with a window manager, `xdotool`, `scrot` and `python3-tk`.
+  In CI you can use Xvfb with Openbox.
+- On Windows, use an interactive session with the desktop visible.
+
+Create and activate a Python virtual environment. Install the driver packages
+inside it with `python -m pip install PyAutoGUI==0.9.54 Pillow==11.3.0 pytesseract==0.3.13`.
+On macOS also run `python -m pip install pyobjc-framework-Quartz==11.1 pyobjc-framework-Cocoa==11.1`.
+Set `ELECTROBUN_TEST_PYTHON` to the interpreter path to override `python3`
+on macOS and Linux or `python` on Windows.
+
+## Run a test
+
+From the `spark-hello-world` template, exercise the GPU UI theme button.
+
+```sh
+hutch electrobun build
+hutch electrobun test theme.e2e.ts
+```
+
+For the `spark-tailwind-vanilla` template, build the Vite assets first.
+The counter test interacts with the rendered system webview.
+
+```sh
+hutch install
+hutch electrobun prepare
+hutch pm exec -- vite build
+hutch electrobun build
+hutch electrobun test counter.e2e.ts
+```
+
+Tests reuse the existing build. Rebuild after changing application code.
+Pass the same `--env=canary` or `--env=stable` after the spec path when
+testing a release build.
+
+## Write a spec
+
+Export a JSON-serializable object from a TypeScript file. Hutch loads the
+module using its configured helper runtime. Keep stdout free of other output.
+
+```ts
+import type { DesktopTest } from "electrobun";
+
+export default {
+  title: "Vanilla + Tailwind",
+  readyText: "Interactive Counter",
+  actions: [
+    { click: "Count", expectText: "Count: 1" },
+    { click: "Reset", expectText: "Count: 0" },
+  ],
+} satisfies DesktopTest;
+```
+
+Choose a unique, exact native window title. The driver waits up to 60 seconds
+for the launched app's window. Use optional `readyText` for asynchronous
+startup. Each step can send one input and check several results.
+
+- `click` and `doubleClick` locate a visible label using OCR.
+- `move` and `clickAt` take an `[x, y]` pair measured from the top left of
+  the whole window, including its frame. Use values from zero up to but
+  excluding one. The center is `[0.5, 0.5]`.
+- `key` sends one PyAutoGUI key name such as `"enter"`.
+- `expectText` and `absentText` check rendered pixels using OCR. They ignore
+  case and whitespace. Use distinct labels and avoid tiny or low-contrast text.
+- `expectChange: true` checks for a visible change from the preceding frame.
+  Animations can also cause changes, so prefer a specific text assertion.
+- `expectOutput` waits up to 15 seconds for a case-sensitive substring in the
+  combined stdout and stderr since launch.
+
+Keep the app running through the last assertion. The driver stops it after
+the test. Failed checks return a nonzero exit code. The command prints the
+run directory under `.hutch/test-results/`, containing `dev.log`, screenshots,
+window crops and `result.json`.

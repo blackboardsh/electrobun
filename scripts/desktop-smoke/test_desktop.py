@@ -2127,5 +2127,72 @@ class ButtonOCRTests(unittest.TestCase):
                     self.assertTrue(any(554 < x < 631 and 62 < y < 105 for x, y in points), points)
 
 
+class PublicDesktopTest(unittest.TestCase):
+    def test_reject_invalid_input_and_ci_overrides(self):
+        from e2e import desktop_plan
+        spec = {'title': 'Counter', 'actions': [{'click': 'Count', 'expectText': 'Updated'}]}
+        for invalid in [{'command': ['other']}, {'title': ''}, {'actions': []},
+                        {'actions': [{'clickAt': [1, 0]}]}, {'actions': [{'move': [True, 0]}]},
+                        {'actions': [{'key': 'enter', 'click': 'Go'}]},
+                        {'actions': [{'expectTex': 'Updated'}]}, {'actions': [{'expectOutput': ''}]}]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                desktop_plan({**spec, **invalid}, Path('bin/launcher'), 'output')
+
+    def test_os_window_selection_is_bound_to_launched_group(self):
+        with patch.object(desktop.sys, 'platform', 'linux'), \
+                patch.object(os, 'getpgid', create=True, side_effect=[222, 111, ProcessLookupError()]):
+            self.assertFalse(desktop.owned_window_pid(123, 111))
+            self.assertTrue(desktop.owned_window_pid(123, 111))
+            self.assertFalse(desktop.owned_window_pid(123, 111))
+        with patch.object(desktop.sys, 'platform', 'win32'), \
+                patch.object(desktop, 'windows_process_ancestry', return_value={'verified': False}):
+            self.assertFalse(desktop.owned_window_pid(123, 111))
+
+    def test_packaged_launcher_log_input_and_cleanup(self):
+        from e2e import desktop_plan
+        from PIL import Image
+        frame = Image.new('RGB', (300, 200), 'white')
+        frame.paste('black', (0, 0, 100, 100))
+        gui = Mock(KEYBOARD_KEYS=['enter'])
+        gui.size.return_value = namedtuple('Size', 'width height')(300, 200)
+        gui.screenshot.return_value = frame
+        for key in ['enter', 'bad-key']:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as folder:
+                launcher = Path(folder) / 'My App' / 'bin' / 'launcher'
+                spec = {'title': 'Counter', 'actions': [
+                    {'clickAt': [0.5, 0.25], 'expectOutput': 'Clicked'},
+                    {'key': key},
+                ]}
+                plan = desktop_plan(spec, launcher, folder)
+                process = Mock(pid=42)
+                process.poll.return_value = None
+
+                def spawn(command, **options):
+                    self.assertEqual(command, [str(launcher)])
+                    self.assertEqual(options['cwd'], str(launcher.parent))
+                    self.assertEqual(options['stderr'], subprocess.STDOUT)
+                    print('Clicked', file=options['stdout'], flush=True)
+                    return process
+
+                with patch.dict(sys.modules, {'pyautogui': gui, 'pytesseract': Mock()}), \
+                        patch.object(desktop.sys, 'platform', 'linux'), \
+                        patch.object(desktop.subprocess, 'Popen', side_effect=spawn), \
+                        patch.object(desktop, 'window', return_value=(0, 0, 300, 200)) as find, \
+                        patch.object(desktop, 'stop') as cleanup, patch.object(desktop.time, 'sleep'):
+                    if key == 'enter':
+                        desktop.inspect_app(plan)
+                        gui.press.assert_called_once_with('enter')
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Unknown key'):
+                            desktop.inspect_app(plan)
+                    cleanup.assert_called_once_with(process)
+                    self.assertTrue(all(call.kwargs.get('root_pid') == 42 for call in find.call_args_list))
+                    gui.click.assert_called_with(150, 50)
+                result = json.loads((Path(folder) / 'result.json').read_text())
+                self.assertEqual(result['ok'], key == 'enter')
+                self.assertIn('output:Clicked', result['checks'])
+                self.assertTrue((Path(folder) / result['screenshots'][0]).exists())
+
+
 if __name__ == '__main__':
     unittest.main()

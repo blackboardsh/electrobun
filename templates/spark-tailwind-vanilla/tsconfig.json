@@ -9,6 +9,6 @@
 		"skipLibCheck": true,
 		"forceConsistentCasingInFileNames": true
 	},
-	"include": ["src", "electrobun.config.ts"],
+	"include": ["src", "electrobun.config.ts", "*.e2e.ts"],
 	"exclude": ["node_modules", "dist", "build", "../../package/dist"]
 }
