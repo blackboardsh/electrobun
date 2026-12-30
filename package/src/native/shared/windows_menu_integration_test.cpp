@@ -75,19 +75,26 @@ static LRESULT CALLBACK popupHook(int code, WPARAM window, LPARAM detail) {
     if (code == HCBT_CREATEWND) {
         HWND popup = reinterpret_cast<HWND>(window);
         if (GetClassLongPtrW(popup, GCW_ATOM) == 32768 && ++opened == 1) {
-            auto key = [popup](WPARAM vk) { PostMessageW(popup, WM_KEYDOWN, vk, 1); };
-            if (choice == Choice::Cancel) {
-                key(VK_ESCAPE);
-            } else {
-                // A new popup has no selection. On Windows 11 Home can
-                // leave it unselected, so Return just cancels the menu.
+            // HCBT_CREATEWND runs before the popup starts tracking. Post
+            // keys from its own modal loop once it is visible. Destroying
+            // the popup also cancels its timer if tracking ended early.
+            SetTimer(popup, 113, 120, [](HWND menu, UINT, UINT_PTR id, DWORD) {
+                if (!IsWindowVisible(menu)) return;
+                KillTimer(menu, id);
+                auto key = [menu](WPARAM vk) { PostMessageW(menu, WM_KEYDOWN, vk, 1); };
+                if (choice == Choice::Cancel) {
+                    key(VK_ESCAPE);
+                    return;
+                }
+                // Home can leave the first item unselected on Windows 11.
                 key(VK_DOWN);
                 if (choice == Choice::Nested) {
                     key(VK_DOWN);
                     key(VK_RIGHT);
+                    key(VK_DOWN);
                 }
                 key(VK_RETURN);
-            }
+            });
         }
     }
     return CallNextHookEx(nullptr, code, window, detail);
