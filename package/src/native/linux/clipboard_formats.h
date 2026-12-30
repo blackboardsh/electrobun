@@ -52,7 +52,7 @@ inline GtkClipboard* selection() {
 
 // Query only the offered targets, once. Keep GTK's legacy text/image/URI
 // detection and report either HTML target accepted by read() as one format.
-inline std::string availableFormats() {
+inline uint32_t availableMask() {
     auto* clipboard = selection();
     if (!clipboard) return {};
     // A cached target list can still describe the previous owner directly
@@ -66,23 +66,55 @@ inline std::string availableFormats() {
     if (!offered || !gtk_selection_data_get_targets(offered.get(), &targets, &count) || count <= 0)
         return {};
 
+    uint32_t result = 0;
+    if (gtk_targets_include_text(targets, count)) result |= text;
+    if (gtk_targets_include_image(targets, count, FALSE)) result |= png;
+    if (gtk_targets_include_uri(targets, count)) result |= files;
+    for (auto format : formats) {
+        if (format.bit != html) continue;
+        const auto atom = gdk_atom_intern_static_string(format.mime);
+        if (std::find(targets, targets + count, atom) != targets + count) {
+            result |= html;
+            break;
+        }
+    }
+    return result;
+}
+
+inline std::string availableFormats() {
+    const auto mask = availableMask();
     std::string result;
     auto append = [&](const char* name) {
         if (!result.empty()) result += ',';
         result += name;
     };
-    if (gtk_targets_include_text(targets, count)) append("text");
-    if (gtk_targets_include_image(targets, count, FALSE)) append("image");
-    if (gtk_targets_include_uri(targets, count)) append("files");
-    for (auto format : formats) {
-        if (format.bit != html) continue;
-        const auto atom = gdk_atom_intern_static_string(format.mime);
-        if (std::find(targets, targets + count, atom) != targets + count) {
-            append("html");
-            break;
-        }
-    }
+    if (mask & text) append("text");
+    if (mask & png) append("image");
+    if (mask & files) append("files");
+    if (mask & html) append("html");
     return result;
+}
+
+// Called on GTK's UI thread. snapshot = [sequence, format mask, baseline].
+inline bool watch(uint32_t* snapshot) {
+    static gulong listener = 0;
+    static uint32_t sequence = 0;
+    auto* clipboard = selection();
+    if (!clipboard) return false;
+    if (!snapshot) {
+        if (listener) g_signal_handler_disconnect(clipboard, listener);
+        listener = 0;
+        return true;
+    }
+    if (!listener) {
+        listener = g_signal_connect(clipboard, "owner-change", G_CALLBACK(+[](
+            GtkClipboard*, GdkEventOwnerChange*, gpointer) { ++sequence; }), nullptr);
+        if (!listener) return false;
+    }
+    const auto current = sequence;
+    if (!snapshot[2] && snapshot[0] != current) snapshot[1] = availableMask();
+    snapshot[0] = current;
+    return true;
 }
 
 // Core validates PNG structure and dimensions on both sides. Preserve the

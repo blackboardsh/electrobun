@@ -105,8 +105,23 @@ static void explicitFormatsOnly() {
         {const_cast<char*>("text/html"), 0, c::html},
         {const_cast<char*>("text/uri-list"), 0, c::files},
     };
-    assert(gtk_clipboard_set_with_data(c::selection(), targets, G_N_ELEMENTS(targets),
-                                       Requests::serve, nullptr, &requests));
+    uint32_t snapshot[3]{0, 0, 1};
+    assert(c::watch(snapshot));
+    snapshot[2] = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto previous = snapshot[0];
+        assert(gtk_clipboard_set_with_data(c::selection(), targets, G_N_ELEMENTS(targets),
+                                           Requests::serve, nullptr, &requests));
+        const auto until = g_get_monotonic_time() + 2000000;
+        while (snapshot[0] == previous && g_get_monotonic_time() < until) {
+            g_main_context_iteration(nullptr, FALSE);
+            g_usleep(1000);
+            assert(c::watch(snapshot));
+        }
+        assert(snapshot[0] != previous && snapshot[1] == (c::text | c::html | c::files));
+        assert(requests.total == 0);
+    }
+    assert(c::watch(nullptr) && c::watch(nullptr));
     assert(c::availableFormats() == "text,files,html");
     assert(requests.total == 0);
     check(c::text, {"fallback"});

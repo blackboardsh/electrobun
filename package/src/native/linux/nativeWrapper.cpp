@@ -11116,32 +11116,7 @@ ELECTROBUN_EXPORT void clipboardClear() {
 
 ELECTROBUN_EXPORT bool electrobunWatchClipboard(uint32_t* snapshot) {
     if (g_eventLoopStopping.load()) return false;
-    return dispatch_sync_main([=]() -> bool {
-        static gulong listener = 0;
-        static uint32_t sequence = 0;
-        auto* clipboard = clipboard_formats::selection();
-        if (!clipboard) return false;
-        if (!snapshot) {
-            if (listener) g_signal_handler_disconnect(clipboard, listener);
-            listener = 0;
-            return true;
-        }
-        if (!listener) {
-            listener = g_signal_connect(clipboard, "owner-change", G_CALLBACK(+[](
-                GtkClipboard*, GdkEventOwnerChange*, gpointer) { ++sequence; }), nullptr);
-            if (!listener) return false;
-        }
-        const auto current = sequence;
-        if (!snapshot[2] && snapshot[0] != current) {
-            const auto formats = clipboard_formats::availableFormats();
-            snapshot[1] = (formats.find("text") != std::string::npos ? 1 : 0) |
-                          (formats.find("html") != std::string::npos ? 2 : 0) |
-                          (formats.find("image") != std::string::npos ? 4 : 0) |
-                          (formats.find("files") != std::string::npos ? 8 : 0);
-        }
-        snapshot[0] = current;
-        return true;
-    });
+    return dispatch_sync_main([=]() { return clipboard_formats::watch(snapshot); });
 }
 
 // clipboardAvailableFormats - Get available formats in clipboard
