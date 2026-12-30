@@ -3100,10 +3100,14 @@ pub const Interaction = struct {
         return true;
     }
 
-    fn supportsEditorSearch(ix: *Interaction, id: NodeId) bool {
+    fn supportsEditorSearch(ix: *Interaction, id: NodeId, find_only: bool) bool {
         const doc = ix.doc;
         const n = doc.get(id) orelse return false;
-        return ix.codeEditor(id) and !n.hasAttr(doc.atoms.disabled) and doc.getAttribute(id, "data-private") == null and
+        const allowed = if (doc.getAttribute(id, "data-markdown-find") != null)
+            find_only and n.tag == doc.atoms.textarea
+        else
+            ix.codeEditor(id);
+        return allowed and !n.hasAttr(doc.atoms.disabled) and doc.getAttribute(id, "data-private") == null and
             !std.ascii.eqlIgnoreCase(doc.getAttribute(id, "aria-disabled") orelse "", "true");
     }
 
@@ -3111,7 +3115,7 @@ pub const Interaction = struct {
     /// even if the other end of the range extends beyond the viewport.
     pub fn revealEditorRange(ix: *Interaction, id: NodeId, anchor: u32, caret: u32) bool {
         const doc = ix.doc;
-        if (!ix.supportsEditorSearch(id)) return false;
+        if (!ix.supportsEditorSearch(id, false)) return false;
         if (!ix.setSelectionRange(id, anchor, caret)) return false;
         ix.focus(id, true);
         const e = ix.edits.get(id) orelse return false;
@@ -3865,7 +3869,11 @@ pub const Interaction = struct {
     }
 
     pub fn editorCommandWithOptions(ix: *Interaction, id: NodeId, cmd: SearchCommand, query: []const u8, replacement: []const u8, opts: SearchOptions, limit: usize, buf: []u8) ![]const u8 {
-        if (!ix.supportsEditorSearch(id)) return error.NoEditor;
+        const find_only = switch (cmd) {
+            .preview, .next, .previous, .clear => !opts.selection_only,
+            else => false,
+        };
+        if (!ix.supportsEditorSearch(id, find_only)) return error.NoEditor;
         const e = try ix.editState(id);
         if (e.composing != null) return error.Composing;
         if (cmd == .scope) {
@@ -3890,10 +3898,25 @@ pub const Interaction = struct {
             std.mem.swap(std.ArrayList(editor_search.Range), &e.search_hits, &matches.ranges);
         }
         const scopes: []editor_search.Scope = if (opts.selection_only) e.search_scope.items else &.{};
-        const result = editor_search.runScoped(ix.gpa, e.text.items, sel[0], sel[1], cmd, query, replacement, opts, @min(limit, history_limit), if (cmd == .select_all or decorate) &matches else null, scopes) catch |err| {
+        var scratch = std.heap.ArenaAllocator.init(ix.gpa);
+        defer scratch.deinit();
+        const projected = if (ix.visualMarkdown(id)) try visual_md.SearchText.init(scratch.allocator(), e.text.items, ix.imageAtoms(id)) else null;
+        const text = if (projected) |p| p.text else e.text.items;
+        const start = if (projected) |p| p.toVisible(sel[0]) else sel[0];
+        const end = if (projected) |p| p.toVisible(sel[1]) else sel[1];
+        var result = editor_search.runScoped(ix.gpa, text, start, end, cmd, query, replacement, opts, @min(limit, history_limit), if (cmd == .select_all or decorate) &matches else null, scopes) catch |err| {
             if (decorate) ix.clearSearchPreview(e, !preview);
             return err;
         };
+        if (projected) |p| {
+            result.anchor = p.toSource(result.anchor, false);
+            result.caret = p.toSource(result.caret, true);
+            for (matches.ranges.items) |*hit| {
+                hit.anchor = p.toSource(hit.anchor, false);
+                hit.caret = p.toSource(hit.caret, true);
+            }
+            e.outside = null;
+        }
         if (decorate and result.output == null) std.mem.swap(std.ArrayList(editor_search.Range), &e.search_hits, &matches.ranges);
         if (result.output) |out| {
             var edited: std.ArrayList(u8) = .fromOwnedSlice(out);

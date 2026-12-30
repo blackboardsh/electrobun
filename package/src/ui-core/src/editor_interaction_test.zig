@@ -673,3 +673,49 @@ test "editor selection scope survives navigation and atomic replace but never ex
     try t.expectError(error.EmptySelection, ix.editorCommandWithOptions(id, .all, "cat", "oops", opts, 100, &status));
     try t.expectEqualStrings("cat cat cat", ix.value(id));
 }
+
+test "markdown find searches visible text across inline styles and centers matches without stealing focus" {
+    const ui = try makeUi("<textarea id='doc' data-markdown-find markdown='visual' style='display:block;width:260px;height:54px;white-space:pre-wrap'></textarea><input id='find'>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("doc");
+    const query = ui.doc.elementById("find");
+    const src = "# **猫** [dog](https://hidden.test)\na\nb\nc\nd\ne\nf\ng\nh\n猫 dog";
+    try ix.setValue(id, src);
+    try t.expect(ix.setSelectionRange(id, 0, 0));
+    ix.focus(query, false);
+    _ = try ui.update();
+    const e = try ix.editState(id);
+    var status: [80]u8 = undefined;
+    const opts = search.Options{ .keep_focus = true };
+    try t.expectEqualStrings("1 of 2", try ix.editorCommandWithOptions(id, .preview, "猫 dog", "", opts, 100, &status));
+    try t.expectEqualStrings("猫** [dog", src[e.anchor..e.caret]);
+    try t.expect(e.search_preview and e.search_hits.items.len == 2);
+    try t.expectEqualStrings("2 of 2", try ix.editorCommandWithOptions(id, .next, "猫 dog", "", opts, 100, &status));
+    try t.expectEqualStrings("猫 dog", src[e.anchor..e.caret]);
+    _ = try ui.update();
+    try t.expect(ui.doc.node(id).scroll_y > 0);
+    try t.expectEqualStrings("1 of 2", try ix.editorCommandWithOptions(id, .previous, "猫 dog", "", opts, 100, &status));
+    try t.expectEqualStrings("No matches", try ix.editorCommandWithOptions(id, .preview, "hidden", "", opts, 100, &status));
+    try t.expectEqual(query, ui.doc.focused);
+    try t.expectEqualStrings(src, ix.value(id));
+}
+
+test "markdown find exposes source markup in raw mode but never enables code operations" {
+    const ui = try makeUi("<textarea id='doc' data-markdown-find>[dog](https://hidden.test)</textarea><input id='find'>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("doc");
+    ix.focus(ui.doc.elementById("find"), false);
+    var status: [80]u8 = undefined;
+    try t.expectEqualStrings("1 of 1", try ix.editorCommand(id, .preview, "hidden", "", false, 100, &status));
+    const e = try ix.editState(id);
+    try t.expectEqualStrings("hidden", ix.value(id)[e.anchor..e.caret]);
+    _ = try ix.editorCommand(id, .clear, "", "", false, 100, &status);
+    try t.expect(!e.search_preview and e.search_hits.items.len == 0);
+    for ([_]search.Command{ .scope, .go, .select_all, .replace, .all, .conflict, .current, .incoming, .both }) |cmd| {
+        try t.expectError(error.NoEditor, ix.editorCommand(id, cmd, "dog", "cat", false, 100, &status));
+    }
+    try t.expect(!ix.revealEditorRange(id, 0, 1));
+    try t.expectEqualStrings("[dog](https://hidden.test)", ix.value(id));
+}

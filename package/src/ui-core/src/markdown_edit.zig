@@ -306,7 +306,7 @@ pub fn visible(a: A, src: S, range: Range) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const v = try View.init(scratch.allocator(), src, false, range.images);
-    return visibleIn(a, scratch.allocator(), v, range);
+    return visibleIn(a, scratch.allocator(), v, range, null);
 }
 pub fn copyRanges(a: A, src: S, ranges: anytype, images: bool) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(a);
@@ -316,7 +316,7 @@ pub fn copyRanges(a: A, src: S, ranges: anytype, images: bool) ![]u8 {
     defer text.deinit(a);
     for (ranges) |r| {
         if (r.anchor == r.caret) continue;
-        const slice = try visibleIn(a, scratch.allocator(), v, .{ .anchor = r.anchor, .caret = r.caret, .images = images });
+        const slice = try visibleIn(a, scratch.allocator(), v, .{ .anchor = r.anchor, .caret = r.caret, .images = images }, null);
         defer a.free(slice);
         if (slice.len == 0) continue;
         if (text.items.len > 0) try text.append(a, '\n');
@@ -324,7 +324,60 @@ pub fn copyRanges(a: A, src: S, ranges: anytype, images: bool) ![]u8 {
     }
     return text.toOwnedSlice(a);
 }
-fn visibleIn(a: A, tmp: A, v: View, range: Range) ![]u8 {
+/// Find searches the same text as visual copy. Keep one span per contiguous
+/// source run, so an unformatted document needs just one mapping entry.
+/// The caller owns the scratch arena for both the text and spans.
+pub const SearchText = struct {
+    const Span = struct { start: u32, end: u32, source: u32, after: u32 };
+    text: S = "",
+    spans: std.ArrayList(Span) = .empty,
+
+    pub fn init(tmp: A, src: S, images: bool) !SearchText {
+        var result: SearchText = .{};
+        const v = try View.init(tmp, src, false, images);
+        result.text = try visibleIn(tmp, tmp, v, .{ .anchor = 0, .caret = @intCast(src.len), .images = images }, &result);
+        return result;
+    }
+
+    fn add(self: *SearchText, tmp: A, start: usize, end: usize, source: usize, after: usize) !void {
+        if (start == end) return;
+        if (self.spans.items.len > 0 and end - start == after - source) {
+            const prev = &self.spans.items[self.spans.items.len - 1];
+            if (prev.after == source and prev.end - prev.start == prev.after - prev.source) {
+                prev.end = @intCast(end);
+                prev.after = @intCast(after);
+                return;
+            }
+        }
+        try self.spans.append(tmp, .{ .start = @intCast(start), .end = @intCast(end), .source = @intCast(source), .after = @intCast(after) });
+    }
+
+    pub fn toVisible(self: SearchText, offset: usize) usize {
+        for (self.spans.items) |span| {
+            if (offset <= span.source) return span.start;
+            if (offset < span.after) return if (span.end - span.start == span.after - span.source) span.start + (offset - span.source) else span.start;
+        }
+        return self.text.len;
+    }
+
+    /// At a hidden delimiter, starts belong to the following run and
+    /// exclusive ends to the preceding one. Never select a link's URL.
+    pub fn toSource(self: SearchText, offset: usize, is_end: bool) u32 {
+        const spans = self.spans.items;
+        var lo: usize = 0;
+        var hi = spans.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (spans[mid].end < offset or (!is_end and spans[mid].end == offset)) lo = mid + 1 else hi = mid;
+        }
+        if (lo == spans.len) return if (lo == 0) 0 else spans[lo - 1].after;
+        const span = spans[lo];
+        if (offset == span.end) return span.after;
+        return span.source + @as(u32, @intCast(offset - span.start));
+    }
+};
+
+fn visibleIn(a: A, tmp: A, v: View, range: Range, map: ?*SearchText) ![]u8 {
     const src = v.src;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
@@ -342,14 +395,20 @@ fn visibleIn(a: A, tmp: A, v: View, range: Range) ![]u8 {
     while (i < end) {
         if (next < boundaries.items.len and boundaries.items[next] == i) {
             try out.append(a, '\t');
+            if (map) |m| try m.add(tmp, out.items.len - 1, out.items.len, i, i);
             next += 1;
         }
+        const before = out.items.len;
         const after = v.glyphEnd(i);
         if (after == i + 2 and src[i] == '\r' and md.hidden(v.kinds[i]) and !md.hidden(v.kinds[i + 1])) try out.append(a, '\n');
         if (!md.hidden(v.kinds[i])) try out.appendSlice(a, md.replacement(v.kinds[i]) orelse src[i..after]);
+        if (map) |m| try m.add(tmp, before, out.items.len, i, after);
         i = after;
     }
-    if (next < boundaries.items.len and boundaries.items[next] == end) try out.append(a, '\t');
+    if (next < boundaries.items.len and boundaries.items[next] == end) {
+        try out.append(a, '\t');
+        if (map) |m| try m.add(tmp, out.items.len - 1, out.items.len, end, end);
+    }
     return out.toOwnedSlice(a);
 }
 
