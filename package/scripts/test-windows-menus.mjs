@@ -20,7 +20,9 @@ if (process.platform !== "win32") {
   const executable = join(directory, "menu-regression.exe");
   function run(command, args, environment, timeout) {
     const result = spawnSync(command, args, { cwd: packageRoot, env: environment,
-      windowsHide: true, encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 });
+      // SW_HIDE in STARTUPINFO overrides the fixture's first ShowWindow.
+      // The context menu must own the foreground before testing native input.
+      windowsHide: command !== executable, encoding: "utf8", timeout, maxBuffer: 4 * 1024 * 1024 });
     assert.ifError(result.error);
     assert.equal(result.status, 0, `${command} failed:\n${result.stdout || ""}${result.stderr || ""}`);
     return `${result.stdout || ""}${result.stderr || ""}`;
