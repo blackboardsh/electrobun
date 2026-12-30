@@ -190,6 +190,9 @@ var g_environ_map: *std.process.Environ.Map = undefined;
 var g_bootstrap_stage: []const u8 = "command dispatch";
 var g_bootstrap_trace_enabled = false;
 var g_installer_failure_presented = false;
+// Setup runs once per process. Applies to both payload layouts, including
+// failures before there is valid installer metadata.
+var g_silent_setup = false;
 
 fn getEnvOwned(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
     const value = g_environ_map.get(key) orelse return error.EnvironmentVariableNotFound;
@@ -903,7 +906,7 @@ const ProgressIndicator = struct {
 
         // The opt-out controls progress only. complete(false) still presents
         // an error, and the same extraction/integration pipeline always runs.
-        if (metadata.showProgress) {
+        if (metadata.showProgress and !g_silent_setup) {
             self.startProgressDialog() catch {
                 std.debug.print("\nInstalling {s}...\n", .{metadata.name});
             };
@@ -1158,7 +1161,7 @@ const ProgressIndicator = struct {
             g_installer_failure_presented = true;
             // Suppressing routine progress must not make a failed Finder
             // launch appear to do nothing. Create the error presenter lazily.
-            if ((builtin.os.tag == .macos or builtin.os.tag == .windows) and self.native_handle == null) {
+            if ((builtin.os.tag == .macos or builtin.os.tag == .windows) and self.native_handle == null and !g_silent_setup) {
                 self.startProgressDialog() catch {};
             }
             std.debug.print("Installation failed: {s}\n", .{message});
@@ -1468,7 +1471,7 @@ fn extractAdjacentArchive(
         return err;
     };
     progress.complete(true, "The application was installed successfully.");
-    if (installed) launchInstalledApp(allocator, app_dir);
+    if (installed and !g_silent_setup) launchInstalledApp(allocator, app_dir);
     return installed;
 }
 
@@ -1618,7 +1621,7 @@ fn extractFromSelf(allocator: std.mem.Allocator) !bool {
         return err;
     };
     progress.complete(true, "The application was installed successfully.");
-    if (installed) launchInstalledApp(allocator, app_dir);
+    if (installed and !g_silent_setup) launchInstalledApp(allocator, app_dir);
     return installed;
 }
 
@@ -8878,7 +8881,9 @@ pub fn main(init: std.process.Init) !void {
             std.fs.path.basename(executable_path),
             WINDOWS_UNINSTALL_EXE_NAME,
         );
-        if (manager_args.items.len != 0 or installed_manager) {
+        if (!installed_manager and manager_args.items.len == 1 and std.mem.eql(u8, manager_args.items[0], "--silent")) {
+            g_silent_setup = true;
+        } else if (manager_args.items.len != 0 or installed_manager) {
             const command = try parseWindowsManagerCommand(manager_args.items);
             switch (command) {
                 .uninstall => |mode| try uninstallWindows(allocator, mode),
@@ -9379,6 +9384,8 @@ test "Windows uninstall manager accepts only the unified ordered grammar" {
     try std.testing.expect(direct == .uninstall);
     try std.testing.expect(direct.uninstall == null);
 
+    try std.testing.expectError(error.InvalidArguments, parseWindowsManagerCommand(&.{"--silent"}));
+    try std.testing.expectError(error.InvalidArguments, parseWindowsManagerCommand(&.{ "--silent", "--quiet" }));
     const delegated = try parseWindowsManagerCommand(&.{"--uninstall"});
     try std.testing.expect(delegated == .uninstall);
     try std.testing.expect(delegated.uninstall == null);

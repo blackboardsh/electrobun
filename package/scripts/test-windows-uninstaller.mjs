@@ -1286,12 +1286,12 @@ function install(channel, options = {}) {
 	if (!options.allowExisting) resetChannel(channel);
 	const setup = setups.get(channel);
 	assert.ok(setup, "missing Setup fixture for " + channel);
-	run(setup.path, [], {
+	run(setup.path, options.silent ? ["--silent"] : [], {
 		timeout: 120_000,
 		windowsHide: false,
 		env: {
 			...process.env,
-			ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1",
+			ELECTROBUN_INSTALLER_UI_AUTOCLOSE: options.silent ? undefined : "1",
 		},
 	});
 	const paths = fixturePaths(channel);
@@ -1323,7 +1323,13 @@ function runManagerExpectingFailure(channel, args, options = {}) {
 function runStrictCliAndCleanupTests() {
 	console.log("Testing strict manager CLI and app-only cleanup...");
 	const channel = "stable";
-	const installation = install(channel);
+	const brokenSetup = join(temporaryRoot, "MissingPayload.exe");
+	copyFileSync(setups.get(channel).bundledManager, brokenSetup);
+	// A modal failure dialog would block this process until the timeout.
+	const failed = runExpectingFailure(brokenSetup, ["--silent"], { timeout: 15_000 });
+	assert.equal(failed.error, undefined);
+	const installation = install(channel, { silent: true });
+	runManagerExpectingFailure(channel, ["--silent"]);
 	const paths = seedState(channel, { task: true });
 	const outsideTarget = join(temporaryRoot, "app-only-user-junction-target");
 	const outsideSentinel = join(outsideTarget, "outside.keep");
