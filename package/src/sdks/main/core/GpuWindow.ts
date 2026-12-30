@@ -194,6 +194,15 @@ export class GpuWindow {
 		return ffi.request.setTitle({ winId: this.id, title });
 	}
 
+	/** Hide and lock the pointer while focused. Escape or focus loss releases it. */
+	lockPointer(onMove: (event: import("../proc/pointerLock").PointerMotion) => void): boolean {
+		return ffi.pointerLock.lock(this.id, onMove);
+	}
+
+	unlockPointer(): void {
+		ffi.pointerLock.stop(this.id);
+	}
+
 	close() {
 		// Native view removal detaches mounted UI renderers; the runtime's close
 		// event later disposes JS wrappers and their WebGPU contexts.

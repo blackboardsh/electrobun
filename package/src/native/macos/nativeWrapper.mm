@@ -60,6 +60,7 @@ static bool wgpuDebugEnabled() {
 #include "save_as.h"
 #include "webview_output.h"
 #include "window_input.h"
+#include "pointer_lock.h"
 #include "painted_show.h"
 #include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
@@ -9662,6 +9663,13 @@ extern "C" bool setWindowIgnoreMouse(void *ptr, uint32_t id, bool ignore, bool, 
   return withLiveWindow(ptr, id, ^uint32_t(NSWindow *window) {
     window.ignoresMouseEvents = ignore;
     return 0;
+  }) == 0;
+}
+
+extern "C" bool electrobunPointerLock(void *ptr, uint32_t windowId, uint32_t operation, double *delta) {
+  return delta && withLiveWindow(ptr, windowId, ^uint32_t(NSWindow *window) {
+    static electrobun::MacPointerLock pointer;
+    return pointer.update(window, operation, delta) ? 0 : 1;
   }) == 0;
 }
 

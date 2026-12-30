@@ -414,6 +414,28 @@ void spellCheckChanged;
 
 See [BrowserView](/electrobun/apis/browser-view/) for the complete view API.
 
+## Relative pointer movement
+
+In the main process, call `lockPointer()` on a focused `BrowserWindow` or
+`GpuWindow` after a user gesture. The method returns `false` if the backend
+cannot capture the pointer or a window already owns it. A successful lock
+hides the cursor and reports relative deltas in platform units, in both
+windowed and fullscreen mode. Adjust sensitivity for each device.
+
+```ts
+import type { GpuWindow } from "electrobun/main";
+
+function enterLookMode(window: GpuWindow, rotate: (dx: number, dy: number) => void) {
+  return window.lockPointer(({ movementX, movementY }) => rotate(movementX, movementY));
+}
+```
+
+Call `window.unlockPointer()` to leave look mode. Escape, focus loss and
+window destruction also release capture. Regaining focus requires a fresh
+lock. macOS uses AppKit movement events, Windows uses raw mouse input, and
+Linux uses X11 pointer grabs and recenters the pointer. Native Wayland capture
+is unavailable.
+
 ## Events and lookup
 
 `on()` scopes an Electrobun window event to this instance. Event payloads are

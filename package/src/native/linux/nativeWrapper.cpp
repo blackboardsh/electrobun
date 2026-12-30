@@ -51,6 +51,7 @@ static constexpr bool webKitAvailable() { return true; }
 #include "../shared/pending_resize_queue.h"
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
+#include "pointer_lock.h"
 #include "ui_menu_input.h"
 #include "ui_shift_input.h"
 #include "ui_frame.h"
@@ -6883,7 +6884,10 @@ struct ManagedLinuxWindow {
     }
 };
 
+static electrobun::XPointerLock pointerLock;
+
 static void closingX11Window(X11Window& closing) {
+    pointerLock.release(closing.windowId);
     closing.retiring = true;
     // X11 transient hints do not own the parent. Explicitly clear them before
     // destroying its XID, which the server can eventually reuse.
@@ -7188,7 +7192,7 @@ gboolean process_x11_events(gpointer data) {
                     break;
 
                 case FocusOut:
-                    // Window received focus
+                    if (event.xfocus.detail != NotifyInferior) pointerLock.release(x11win->windowId);
                     if (x11win->blurCallback) {
                         x11win->blurCallback(x11win->windowId);
                    }
@@ -7657,6 +7661,7 @@ ELECTROBUN_EXPORT void* createGTKWindow(uint32_t windowId, double x, double y, d
 
         g_signal_connect(window, "focus-out-event", G_CALLBACK(+[](GtkWidget* widget, GdkEventFocus* event, gpointer user_data) -> gboolean {
             ContainerView* container = static_cast<ContainerView*>(user_data);
+            if (container) pointerLock.release(container->windowId);
             if (container && container->blurCallback) {
                 container->blurCallback(container->windowId);
             }
@@ -11607,6 +11612,7 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
     
     if (container) {
         dispatch_sync_main_void([container]() {
+            pointerLock.release(container->windowId);
             removeWGPUViewsForContainer(container.get());
             const auto browsers = container->abstractViews;
             for (const auto& webview : browsers) {
@@ -12344,6 +12350,19 @@ ELECTROBUN_EXPORT bool setWindowIgnoreMouse(void* raw, uint32_t id, bool ignore,
             XShapeCombineMask(x->display, x->window, ShapeInput, 0, 0, None, ShapeSet);
         XFlush(x->display);
         return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool electrobunPointerLock(void* raw, uint32_t id, uint32_t operation, double* delta) {
+    if (!delta || g_eventLoopStopping.load()) return false;
+    return dispatch_sync_main([=]() -> bool {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            auto* win = gtk_widget_get_window(GTK_WIDGET(window.gtk));
+            if (!win || !GDK_IS_X11_WINDOW(win)) return false;
+            return pointerLock.update(GDK_WINDOW_XDISPLAY(win), GDK_WINDOW_XID(win), id, operation, delta);
+        }
+        return window.x11 && pointerLock.update(window.x11->display, window.x11->window, id, operation, delta);
     });
 }
 

@@ -383,6 +383,15 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		return this.webview?.setSpellCheck(enabled) ?? false;
 	}
 
+	/** Hide and lock the pointer while focused. Escape or focus loss releases it. */
+	lockPointer(onMove: (event: import("../proc/pointerLock").PointerMotion) => void): boolean {
+		return ffi.pointerLock.lock(this.id, onMove);
+	}
+
+	unlockPointer(): void {
+		ffi.pointerLock.stop(this.id);
+	}
+
 	close() {
 		return ffi.request.closeWindow({ winId: this.id });
 	}

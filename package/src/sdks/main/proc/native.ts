@@ -46,6 +46,7 @@ import { shutdownUpdater } from "./updaterNative";
 import { forceExitWithSidecars } from "./sidecarExit";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { createPointerLock } from "./pointerLock";
 import { createClipboardWatch } from "./clipboardWatch";
 import { createClipboard } from "./clipboard";
 import { createPower } from "./power";
@@ -1266,6 +1267,14 @@ const windowIds = optionalSymbols(coreFileName, {
 const menuBarOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	setApplicationMenuAutoHide: { args: [FFIType.bool], returns: FFIType.void },
 });
+const pointerOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	electrobunPointerLock: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.bool },
+});
+const pointerLock = createPointerLock((id, operation, delta) => {
+	const handle = trusted && getWindowPtr(id);
+	return !!handle && !!pointerOps()?.electrobunPointerLock(handle, id, operation, delta);
+});
+
 const effectOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	setWindowOpacity: { args: [FFIType.ptr, FFIType.u32, FFIType.f64], returns: FFIType.bool },
 	setWindowIgnoreMouse: { args: [FFIType.ptr, FFIType.u32, FFIType.bool, FFIType.bool, FFIType.bool], returns: FFIType.bool },
@@ -2462,6 +2471,7 @@ const _ffiImpl = {
 			fileDrag.stop();
 			browserDrag.stop();
 			clipboardWatch.stop();
+			pointerLock.stop();
 			webviewOutput.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
@@ -2903,6 +2913,7 @@ export const ffi = {
 			trusted ? relaunchSymbols()?.electrobunRelaunchApproved(bytes, bytes.length) : undefined,
 	},
 	// Window ownership is process-local. Never forward it via the host proxy.
+	pointerLock,
 	windowEffects: {
 		opacity(id: number, value: number) {
 			const handle = trusted && getWindowPtr(id);
@@ -3104,6 +3115,7 @@ process.on("uncaughtException", (err) => {
 	fileDrag.stop();
 	browserDrag.stop();
 	clipboardWatch.stop();
+	pointerLock.stop();
 	webviewOutput.stop();
 	saveDialogs.stop();
 	displayEvents.stop();

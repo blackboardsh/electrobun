@@ -98,6 +98,7 @@
 #include "appearance_observer.h"
 #include "windows_secret.h"
 #include "window_controls.h"
+#include "pointer_lock.h"
 #include "save_as.h"
 #include "clipboard.h"
 #include "native_image.h"
@@ -6057,7 +6058,10 @@ static HRESULT forwardMenuKey(ICoreWebView2Controller* controller,
     return S_OK;
 }
 
+static electrobun::WindowsPointerLock pointerLock;
+
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    pointerLock.message(hwnd, msg, wParam, lParam);
     // Get our custom data
     WindowData* data = (WindowData*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
     
@@ -14005,6 +14009,13 @@ ELECTROBUN_EXPORT bool setWindowIgnoreMouse(HWND hwnd, uint32_t id, bool ignore,
             data->ownsLayeredStyle = true;
         }
         return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool electrobunPointerLock(HWND hwnd, uint32_t id, uint32_t operation, double* delta) {
+    return delta && MainThreadDispatcher::dispatch_sync([=]() {
+        if (!checkedWindow(hwnd, id) || (operation == 1 && g_isMovingWindow)) return false;
+        return pointerLock.update(hwnd, operation, delta);
     });
 }
 
