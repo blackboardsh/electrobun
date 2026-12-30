@@ -21,7 +21,9 @@ if (process.platform !== "win32") {
   const sdk = join(packageRoot, "vendors/webview2/Microsoft.Web.WebView2/build/native");
   function run(command, args, timeout = 90_000) {
     const result = spawnSync(command, args, {
-      cwd: directory, windowsHide: !args.some(arg => arg.startsWith("--resize-")),
+      // Bun on Windows can retain a handle to the child working directory.
+      // Use absolute output and profile paths so the fixture remains removable.
+      cwd: packageRoot, windowsHide: !args.some(arg => arg.startsWith("--resize-")),
       encoding: "utf8", timeout, maxBuffer: 1024 * 1024,
     });
     if (result.error?.code === "ENOENT" && command === "cl.exe") {
