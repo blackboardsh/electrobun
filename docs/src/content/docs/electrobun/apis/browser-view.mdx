@@ -646,6 +646,13 @@ WebKit accepts main-frame requests and keeps one such popup open per
 source view. WebView2 requires a user gesture. Navigation rules on the
 opener must allow the initial destination.
 
+On Windows, `nativePopupURL` rejects partitions with session network
+settings, including proxy-only configurations. WebView2 attaches request
+filters to each view, and a browser-managed popup cannot install them.
+WebKit accepts a popup only when it uses the opener’s exact website data
+store, preserving the partition and its proxy. The child gets a fresh
+script controller without the opener’s preloads or message handlers.
+
 Local `views://` and `appdata://` grants are disabled with this option.
 It cannot be combined with `policy` or `resources`. Linux and CEF reject
 this option.

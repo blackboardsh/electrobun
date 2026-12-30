@@ -2628,7 +2628,7 @@ static NSData *inlineHTMLData(uint32_t webviewId) {
     if (!self.restricted && [owner isKindOfClass:WKWebViewImpl.class] &&
         owner.webView == webView && !owner.isRemoved && owner.nativePopup &&
         [owner shouldAllowNavigationToURL:navigationAction.request.URL.absoluteString]) {
-      WKWebView *child = [owner.nativePopup accept:navigationAction configuration:configuration];
+      WKWebView *child = [owner.nativePopup accept:navigationAction from:webView configuration:configuration];
       if (child) return child;
     }
     NSString *eventData = [NSString

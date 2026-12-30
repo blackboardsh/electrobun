@@ -3809,7 +3809,10 @@ public:
     std::wstring nativePopupURL;
     bool popupHookFailed = false;
     bool canAcceptNativePopup() const {
-        return isSandboxed && !guarded() && !popupHookFailed;
+        // A browser-managed popup has no Electrobun controller on which
+        // to install WebResourceRequested filters or verify profile isolation.
+        // Refuse configured partitions both at setup and at dispatch.
+        return isSandboxed && !network && !guarded() && !popupHookFailed;
     }
 
     void navigate(const NavigationRequest& request) {
@@ -8346,7 +8349,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         args->get_IsUserInitiated(&userInitiated);
                                         // Leave the request to WebView2's native popup. No
                                         // second navigation or URL-only event for this target.
-                                        if (uri && userInitiated && !active->nativePopupURL.empty() &&
+                                        if (uri && userInitiated && active->canAcceptNativePopup() &&
+                                            !active->nativePopupURL.empty() &&
                                             active->nativePopupURL == uri &&
                                             active->shouldAllowNavigationToURL(WStringToString(uri))) {
                                             CoTaskMemFree(uri);

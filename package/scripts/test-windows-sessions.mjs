@@ -41,6 +41,7 @@ if (process.platform !== "win32") {
       `/Fo${join(directory, "session-regression.obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
     const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
     assert.match(output, /PASS: real WebView2 live\/offline partition isolation/);
+    assert.match(output, /PASS: WebView2 rejects native popups on network-configured partitions/);
     assert.match(output, /PASS: real hidden WGPU child remains hidden/);
     assert.match(output, /PASS: WGPU reattachment isolates input and preserves the replacement frame/);
     console.log(output);

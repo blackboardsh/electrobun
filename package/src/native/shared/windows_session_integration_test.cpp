@@ -168,6 +168,7 @@ int wmain(int argc, wchar_t** argv) {
     auto init = symbol<Init>(module, "initWebview");
     auto network = symbol<uint32_t(*)(const char*, const char*, const ElectrobunNetworkRule*,
         uint32_t, uint32_t, ElectrobunNetworkHit)>(module, "installSessionNetwork");
+    auto setPopup = symbol<bool(*)(uint32_t, const char*)>(module, "webviewSetNativePopupURL");
     auto loadHtml = symbol<void(*)(void*, const char*)>(module, "loadHTMLInWebView");
     auto capture = symbol<uint32_t(*)(uint32_t, uint64_t*)>(module, "electrobunNativeGetWebviewOutputDocument");
     auto guarded = symbol<uint32_t(*)(uint32_t, uint64_t, uint32_t, const EBPageSettings*,
@@ -261,6 +262,21 @@ int wmain(int argc, wchar_t** argv) {
             expectValue("persist:session-b", L"other");
 
             require(install("persist:session-b") == 2, "Deny configuration after offline use");
+            // The destination need not match a blocking rule: the child
+            // could redirect to the blocked origin or load subresources.
+            // Compare two otherwise identical, empty sandboxed views before
+            // the first navigation, as the SDK configures them.
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto id = 64u + i;
+                void* opener = init(id, parent, "native", "", 0, 0, 100, 100, false,
+                    i ? "persist:session-b" : "persist:session-a", nullptr, nullptr,
+                    nullptr, nullptr, nullptr, "", "", "", false, true);
+                require(opener != nullptr, "Create popup policy probe");
+                require(setPopup(id, "https://example.invalid/submit") == (i == 1),
+                    "A browser-managed popup must not bypass session rules");
+                removeView(opener);
+            }
+            std::puts("PASS: WebView2 rejects native popups on network-configured partitions");
             void* views[2] = {};
             for (unsigned i = 0; i < 2; ++i) {
                 views[i] = init(20+i, parent, "native", i ? "about:blank" : "http://127.0.0.1:32145/probe", 0, 0, 100, 100, false,

@@ -9,7 +9,11 @@
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
    forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
   self.calls++;
-  return [self.popup accept:action configuration:configuration];
+  WKWebViewConfiguration *other = [WKWebViewConfiguration new];
+  other.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+  assert(![self.popup accept:action from:webView configuration:other]);
+  assert(!self.popup.window);
+  return [self.popup accept:action from:webView configuration:configuration];
 }
 @end
 
@@ -39,6 +43,9 @@ int main(int argc, char **argv) {
     assert(fixture.calls == 1);
     WKWebView *popup = (WKWebView *)fixture.popup.window.contentView;
     assert([popup.title isEqualToString:@"accepted"]);
+    assert(popup.configuration.websiteDataStore == source.configuration.websiteDataStore);
+    assert(popup.configuration.userContentController != source.configuration.userContentController);
+    assert(!popup.configuration.userContentController.userScripts.count);
     [fixture.popup close];
     assert(!fixture.popup.window);
   }
