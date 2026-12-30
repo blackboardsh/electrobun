@@ -21,7 +21,8 @@ if (process.platform !== "win32") {
   const sdk = join(packageRoot, "vendors/webview2/Microsoft.Web.WebView2/build/native");
   function run(command, args, timeout = 90_000) {
     const result = spawnSync(command, args, {
-      cwd: directory, windowsHide: true, encoding: "utf8", timeout, maxBuffer: 1024 * 1024,
+      cwd: directory, windowsHide: !args.some(arg => arg.startsWith("--resize-")),
+      encoding: "utf8", timeout, maxBuffer: 1024 * 1024,
     });
     if (result.error?.code === "ENOENT" && command === "cl.exe") {
       throw new Error(`Run this test in an MSVC developer environment targeting ${process.arch}.`, { cause: result.error });
