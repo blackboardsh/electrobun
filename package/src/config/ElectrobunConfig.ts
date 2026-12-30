@@ -853,6 +853,8 @@ export interface ElectrobunConfig {
 		 * Insights configuration uses that origin unless insights.apiUrl is set.
 		 */
 		baseUrl?: string;
+		/** Optional self-hosted release variant. Use 1–32 ASCII letters, digits or underscores. */
+		feedName?: string;
 		/**
 		 * Generate delta patch files by diffing against the previous release.
 		 * Disable to skip patch generation for local canary/stable testing.

@@ -29,6 +29,7 @@ pub const LocalInfo = struct {
     version: []const u8,
     hash: []const u8,
     baseUrl: []const u8,
+    feedName: []const u8 = "",
     name: []const u8,
     displayName: ?[]const u8 = null,
     managed: ?Managed = null,
@@ -131,6 +132,12 @@ pub fn validArtifact(value: []const u8) bool {
     for (value) |c| if (c < 32 or c == 127 or c == '/' or c == '\\' or c == ':') return false;
     return true;
 }
+pub fn feedPrefix(a: A, channel: []const u8, platform: Platform, arch: Arch, feed: []const u8) ![]u8 {
+    if (feed.len > 32) return error.InvalidReleaseFeedName;
+    for (feed) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidReleaseFeedName;
+    return std.fmt.allocPrint(a, "{s}-{s}-{s}{s}{s}", .{ channel, @tagName(platform), @tagName(arch), if (feed.len == 0) "" else "-feed_", feed });
+}
+
 pub fn validateLocal(info: LocalInfo, platform: Platform) !void {
     if (!validIdentity(info.identifier, platform) or !validChannel(info.channel) or !validVersion(info.version) or !validHash(info.hash)) return error.InvalidInstalledUpdateIdentity;
 }
@@ -139,9 +146,9 @@ pub fn validateManifest(a: A, manifest: Manifest, info: LocalInfo, platform: Pla
     if (manifest.schemaVersion != 1) return error.UnsupportedUpdateManifest;
     if (!std.mem.eql(u8, manifest.identifier, info.identifier) or !std.mem.eql(u8, manifest.channel, info.channel) or manifest.platform != platform or manifest.arch != arch) return error.UpdateIdentityMismatch;
     if (!validVersion(manifest.version) or !validHash(manifest.hash) or !validArtifact(manifest.artifact.file)) return error.UnsafeUpdateMetadata;
-    const prefix = try std.fmt.allocPrint(a, "{s}-{s}-{s}-", .{ info.channel, @tagName(platform), @tagName(arch) });
+    const prefix = try feedPrefix(a, info.channel, platform, arch, info.feedName);
     defer a.free(prefix);
-    if (!std.mem.startsWith(u8, manifest.artifact.file, prefix)) return error.UpdateArtifactPlatformMismatch;
+    if (!std.mem.startsWith(u8, manifest.artifact.file, prefix) or manifest.artifact.file.len <= prefix.len or manifest.artifact.file[prefix.len] != '-') return error.UpdateArtifactPlatformMismatch;
     if ((manifest.artifact.tarSha256 == null) != (manifest.artifact.tarSize == null)) return error.InvalidUpdateArchiveIntegrity;
     if (manifest.artifact.tarSha256) |digest| {
         try validateChecksum(.{ .tarSha256 = digest, .tarSize = manifest.artifact.tarSize.? });

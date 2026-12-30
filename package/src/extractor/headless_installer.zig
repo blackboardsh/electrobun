@@ -31,6 +31,7 @@ pub const Config = struct {
     name: []const u8,
     channel: []const u8,
     baseUrl: []const u8,
+    feedName: []const u8 = "",
     platform: protocol.Platform,
     arch: protocol.Arch,
     defaults: ?std.json.Value = null,
@@ -167,10 +168,9 @@ fn fetchDocument(a: A, io: Io, url: []const u8) ![]u8 {
 }
 
 fn documentUrl(a: A, config: Config, suffix: []const u8) ![]u8 {
-    // All components after the base are validated enum/channel constants.
-    return std.fmt.allocPrint(a, "{s}/{s}-{s}-{s}-{s}", .{
-        std.mem.trimEnd(u8, config.baseUrl, "/"), config.channel, @tagName(config.platform), @tagName(config.arch), suffix,
-    });
+    const prefix = try protocol.feedPrefix(a, config.channel, config.platform, config.arch, config.feedName);
+    defer a.free(prefix);
+    return std.fmt.allocPrint(a, "{s}/{s}-{s}", .{ std.mem.trimEnd(u8, config.baseUrl, "/"), prefix, suffix });
 }
 
 fn validateRelease(a: A, config: Config, manifest: protocol.Manifest) !void {
@@ -182,6 +182,7 @@ fn validateRelease(a: A, config: Config, manifest: protocol.Manifest) !void {
         .version = "0",
         .hash = "0",
         .baseUrl = config.baseUrl,
+        .feedName = config.feedName,
         .name = config.name,
     }, config.platform, config.arch);
 }

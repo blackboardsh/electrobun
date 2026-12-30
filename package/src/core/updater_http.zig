@@ -48,7 +48,8 @@ pub fn resolve(a: A, io: Io, options: Options) !Resolved {
     else
         null;
     if (identity) |id| if (!validInstallationId(id)) return error.InvalidInstallationId;
-    const prefix = try std.fmt.allocPrint(owned, "{s}/{s}-{s}-{s}", .{ base, options.local.channel, @tagName(options.platform), @tagName(options.arch) });
+    const feed = try protocol.feedPrefix(owned, options.local.channel, options.platform, options.arch, options.local.feedName);
+    const prefix = try std.fmt.allocPrint(owned, "{s}/{s}", .{ base, feed });
     // Publication can replace these two small documents between requests. A
     // mismatched fixed sidecar refreshes the pair once; it never supplies the
     // wrong integrity values or silently downgrades to a legacy sidecar.
@@ -809,4 +810,22 @@ test "checksum rejection matrix covers missing partial type range digest and mal
         try serving.await(io);
         try std.testing.expectError(case.expected, result);
     }
+}
+
+test "variant feeds scope both documents and reject unrelated artifacts" {
+    var local = testLocal();
+    local.feedName = "Pro_2";
+    var server = try TestServer.init();
+    defer server.deinit();
+    const body = try std.mem.replaceOwned(u8, std.testing.allocator, test_manifest, "-Test.tar.zst", "-feed_Pro_2-Test.tar.zst");
+    defer std.testing.allocator.free(body);
+    server.steps = &.{
+        .{ .path = "/releases/stable-linux-x64-feed_Pro_2-update.json", .cache_buster = true, .body = body },
+        .{ .path = "/releases/stable-linux-x64-feed_Pro_2-checksum.json", .cache_buster = true, .body = "{\"hash\":\"next\",\"tarSha256\":\"" ++ test_digest ++ "\",\"tarSize\":12345}" },
+    };
+    var resolved = try testResolve(&server, local);
+    defer resolved.deinit();
+    local.feedName = "Lite";
+    try std.testing.expectError(error.UpdateArtifactPlatformMismatch, protocol.validateManifest(std.testing.allocator, resolved.manifest.?, local, .linux, .x64));
+    try std.testing.expectError(error.InvalidReleaseFeedName, protocol.feedPrefix(std.testing.allocator, "stable", .linux, .x64, "../other"));
 }

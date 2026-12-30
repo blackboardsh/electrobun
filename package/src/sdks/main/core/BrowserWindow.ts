@@ -59,6 +59,8 @@ export type WindowOptionsType<T = undefined> = {
 	passthrough: boolean;
 	// Enables macOS system spell checking for native WKWebView content.
 	spellCheck: boolean;
+	/** Show the link-hover status bar in Windows WebView2 (default true). */
+	statusBar?: boolean;
 	hidden?: boolean;
 	navigationRules: string | null;
 	// Sandbox mode: when true, disables RPC and only allows event emission
@@ -196,6 +198,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			resources,
 			onDownload,
 			partition,
+			statusBar,
 			sandbox,
 			styleMask,
 			titleBarStyle,
@@ -300,6 +303,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			partition: partition ?? null,
 			startPassthrough: this.passthrough,
 			spellCheck: this.spellCheck,
+			...(statusBar === undefined ? {} : { statusBar }),
 		};
 
 		try {

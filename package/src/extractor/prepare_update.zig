@@ -37,6 +37,7 @@ pub const Request = struct {
     hash: []const u8,
     base_hash: []const u8,
     base_url: []const u8,
+    feed_name: ?[]const u8 = null,
     /// Managed config derives one stable artifact folder without changing installed identity.
     download_base_url: ?[]const u8 = null,
     /// Shared core installation identity, used only for managed routing.
@@ -81,6 +82,7 @@ const Identity = struct {
     name: ?[]const u8 = null,
     displayName: ?[]const u8 = null,
     baseUrl: ?[]const u8 = null,
+    feedName: []const u8 = "",
     managed: ?ManagedIdentity = null,
 };
 
@@ -345,7 +347,10 @@ fn validateRequest(a: A, io: Io, env: *const std.process.Environ.Map, request_pa
     for (request.transaction_id) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidPrepareRequest;
     if (!std.mem.eql(u8, request.channel, "stable") and !std.mem.eql(u8, request.channel, "canary") and !std.mem.eql(u8, request.channel, "dev")) return error.InvalidPrepareRequest;
     if (!validComponent(request.artifact_file) or !std.mem.endsWith(u8, request.artifact_file, ".tar.zst")) return error.InvalidPrepareRequest;
-    const prefix = try std.fmt.allocPrint(a, "{s}-{s}-{s}-", .{ request.channel, request.platform, request.arch });
+    const feed = request.feed_name orelse "";
+    if (feed.len > 32) return error.InvalidReleaseFeedName;
+    for (feed) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidReleaseFeedName;
+    const prefix = try std.fmt.allocPrint(a, "{s}-{s}-{s}{s}{s}-", .{ request.channel, request.platform, request.arch, if (feed.len == 0) "" else "-feed_", feed });
     defer a.free(prefix);
     if (!std.mem.startsWith(u8, request.artifact_file, prefix)) return error.InvalidPrepareRequest;
     if (request.tar_sha256) |digest| if (!archive.isDigest(digest)) return error.InvalidPrepareRequest;
@@ -376,6 +381,7 @@ fn validateRequest(a: A, io: Io, env: *const std.process.Environ.Map, request_pa
     defer identity.deinit();
     if (!std.mem.eql(u8, identity.value.identifier, request.identifier) or !std.mem.eql(u8, identity.value.channel, request.channel) or !std.mem.eql(u8, identity.value.hash, request.base_hash) or
         !std.mem.eql(u8, std.mem.trimEnd(u8, identity.value.baseUrl orelse return error.InvalidUpdateIdentity, "/"), std.mem.trimEnd(u8, request.base_url, "/"))) return error.InvalidUpdateIdentity;
+    if (!std.mem.eql(u8, identity.value.feedName, feed)) return error.InvalidUpdateIdentity;
     if (request.download_base_url) |download_url| {
         try validateManagedDownload(a, identity.value, download_url);
         const id = request.installation_id orelse return error.InvalidInstallationId;
@@ -582,7 +588,7 @@ const Engine = struct {
         }
         var identity = try readIdentity(self.allocator, self.io, root);
         errdefer identity.deinit();
-        if (!std.mem.eql(u8, identity.value.identifier, self.request.identifier) or !std.mem.eql(u8, identity.value.channel, self.request.channel) or !validHash(identity.value.hash) or !validVersion(identity.value.version)) return error.InvalidUpdateIdentity;
+        if (!std.mem.eql(u8, identity.value.feedName, self.request.feed_name orelse "") or !std.mem.eql(u8, identity.value.identifier, self.request.identifier) or !std.mem.eql(u8, identity.value.channel, self.request.channel) or !validHash(identity.value.hash) or !validVersion(identity.value.version)) return error.InvalidUpdateIdentity;
         const launcher = try archive.openRegularFile(self.io, root, if (builtin.os.tag == .macos) "Contents/MacOS/launcher" else if (builtin.os.tag == .windows) "bin/launcher.exe" else "bin/launcher");
         launcher.close(self.io);
         return identity;
@@ -729,7 +735,7 @@ const Engine = struct {
             const patch_file = try self.extraction.createFile(self.io, patch_name, .{ .read = true, .exclusive = true, .permissions = permissions(0o600) });
             defer self.extraction.deleteFile(self.io, patch_name) catch {};
             defer patch_file.close(self.io);
-            const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, hash });
+            const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}{s}{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, if (self.request.feed_name == null) "" else "-feed_", self.request.feed_name orelse "", hash });
             const url = try artifactUrl(a, self.request.downloadBaseUrl(), remote_name, self.request.transaction_id);
             try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .progress = .patch });
             // Network stalls never retain a full baseline in memory. Space

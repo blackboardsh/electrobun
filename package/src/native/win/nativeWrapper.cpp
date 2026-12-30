@@ -3776,6 +3776,7 @@ public:
         std::string content;
     };
     std::optional<NavigationRequest> pendingNavigation;
+    std::optional<bool> pendingStatusBar;
 
     void navigate(const NavigationRequest& request) {
         std::wstring content;
@@ -7773,6 +7774,22 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
             << ",\"maskJSON\":" << stringJSON(view->maskJSON)
             << ",\"requestedBounds\":" << rectJSON(requestedBounds)
             << ",\"controllerPresent\":" << (controller != nullptr);
+        if (const auto webview = view->getWebView()) {
+            ComPtr<ICoreWebView2Settings> settings;
+            if (SUCCEEDED(webview->get_Settings(&settings)) && settings) {
+                BOOL enabled = FALSE;
+                if (SUCCEEDED(settings->get_IsStatusBarEnabled(&enabled)))
+                    state << ",\"statusBar\":" << (enabled != FALSE);
+                ComPtr<ICoreWebView2Settings4> passwords;
+                if (SUCCEEDED(settings.As(&passwords)) &&
+                    SUCCEEDED(passwords->get_IsPasswordAutosaveEnabled(&enabled)))
+                    state << ",\"passwordAutosave\":" << (enabled != FALSE);
+            }
+            LPWSTR source = nullptr;
+            if (SUCCEEDED(webview->get_Source(&source)) && source)
+                state << ",\"lastURLLoaded\":" << std::wstring_view(source).ends_with(L"/index.html?last");
+            CoTaskMemFree(source);
+        }
         if (controller) {
             RECT bounds = {};
             BOOL visible = FALSE;
@@ -8073,6 +8090,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // simply fail QueryInterface and retain the JS fallback.
                             ComPtr<ICoreWebView2Settings> settings;
                             if (webview && SUCCEEDED(webview->get_Settings(&settings)) && settings) {
+                                if (view->pendingStatusBar.has_value())
+                                    settings->put_IsStatusBarEnabled(*view->pendingStatusBar ? TRUE : FALSE);
                                 ComPtr<ICoreWebView2Settings4> passwords;
                                 const bool save = electrobun::webView2PasswordAutosave(
                                     g_webView2Options.passwordAutosave, view->partitionIdentifier);
@@ -13052,6 +13071,22 @@ ELECTROBUN_EXPORT void webviewSetHidden(AbstractView *abstractView, bool hidden)
             abstractView->setTransparent(hidden);
         });
     }
+}
+
+ELECTROBUN_EXPORT bool webview2SetStatusBar(uint32_t id, bool enabled) {
+    auto view = std::dynamic_pointer_cast<WebView2View>(retainedWebviewById(id));
+    if (!view) return false;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        if (view->isRemoved() || view->hasCreationFailed() || !findRetainedAbstractView(view.get())) return 6;
+        const auto webview = view->getWebView();
+        if (!webview) {
+            view->pendingStatusBar = enabled;
+            return 0;
+        }
+        ComPtr<ICoreWebView2Settings> settings;
+        return SUCCEEDED(webview->get_Settings(&settings)) && settings &&
+            SUCCEEDED(settings->put_IsStatusBarEnabled(enabled ? TRUE : FALSE)) ? 0 : 4;
+    }) == 0;
 }
 
 ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool enabled) {

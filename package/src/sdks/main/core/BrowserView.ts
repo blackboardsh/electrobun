@@ -89,6 +89,8 @@ export type BrowserViewOptions<T = undefined> = {
 	// Enables macOS system spell checking for native WKWebView content.
 	// Unsupported renderers/platforms leave their behavior unchanged.
 	spellCheck: boolean;
+	/** Show the link-hover status bar in Windows WebView2 (default true). */
+	statusBar?: boolean;
 	// renderer:
 };
 
@@ -222,6 +224,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		BrowserViewMap[this.id] = this;
 		let rpcBound = false;
 		try {
+			if (options.statusBar !== undefined) this.setStatusBar(options.statusBar);
 			if (prepared) ffi.webviewPolicy.configure(this.id, prepared);
 			if (stream) ffi.webviewResources.install(this.id, stream);
 			if (onDownload !== undefined) ffi.downloads.configure(this.id, this.windowId, onDownload);
@@ -416,6 +419,11 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	 * Toggles macOS system spell checking for native WKWebView content.
 	 * Returns false when the current renderer/platform does not support it.
 	 */
+	setStatusBar(enabled: boolean): boolean {
+		return !this.isRemoved && process.platform === "win32" && this.renderer === "native" &&
+			ffi.request.webview2SetStatusBar(this.id, enabled);
+	}
+
 	setSpellCheck(enabled: boolean): boolean {
 		this.spellCheck = enabled;
 		return ffi.request.webviewSetSpellCheck({ id: this.id, enabled });

@@ -76,6 +76,9 @@ export const webview2InitializationTests = [
             return await evaluate("return Boolean(customElements.get('electrobun-webview'));", 500) ? true : null;
           } catch { return null; }
         }, 15000);
+        expect(readState(win.webview.id)?.statusBar, "default host status bar").toBe(true);
+        expect(win.webview.setStatusBar(false), "disable host status bar").toBe(true);
+        expect(readState(win.webview.id)?.statusBar, "effective native status bar").toBe(false);
         holdArmed = native.webview2TestHoldNextController();
         if (!holdArmed) throw new Error("WebView2 test gate disabled or already armed; run a dev Kitchen build or launch with ELECTROBUN_KITCHEN_WEBVIEW2_TEST=1");
 
@@ -156,6 +159,8 @@ export const webview2InitializationTests = [
           return state?.ready ? state : null;
         }, 15000);
         assertReadyWebview2State(ready, held, expected);
+        expect(ready.statusBar, "child status bar independent of host").toBe(true);
+        await waitFor("last URL reached the browser", () => readState(childId)?.lastURLLoaded ? true : null);
         expect(ready.pendingNavigation, "navigation consumed on release").toBe("none");
         // Observe again after normal event dispatch. A deferred initial hide
         // or a resize rescue must not make a transient snapshot look green.
