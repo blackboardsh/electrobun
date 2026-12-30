@@ -344,6 +344,35 @@ static void checkNativeFillRestore() {
   [window close];
 }
 
+static void checkTransparentZoom() {
+  ElectrobunInputWindow *window = [[ElectrobunInputWindow alloc]
+    initWithContentRect:NSMakeRect(100, 160, 450, 300)
+    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
+              NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskClosable
+    backing:NSBackingStoreBuffered defer:YES];
+  window.releasedWhenClosed = NO;
+  window.titlebarAppearsTransparent = YES;
+  window.titleVisibility = NSWindowTitleHidden;
+  window.backgroundColor = NSColor.clearColor;
+  window.opaque = NO;
+  window.hasShadow = NO;
+  window.contentView.wantsLayer = YES;
+  window.contentView.layer.opaque = NO;
+  [window makeKeyAndOrderFront:nil];
+  CHECK(waitForStableFrame(window), "transparent hiddenInset frame settled");
+  for (int pass = 0; pass < 2; ++pass) {
+    NSRect before = window.frame;
+    if (pass) [window performZoom:nil];
+    else [window zoom:nil];
+    CHECK(waitForStableFrame(window) && window.isZoomed && !samePixelFrame(window.frame, before), "transparent zoom");
+    if (pass) [window performZoom:nil];
+    else [window zoom:nil];
+    CHECK(waitForStableFrame(window) && !window.isZoomed && samePixelFrame(window.frame, before), "transparent restore");
+    [window setFrame:NSMakeRect(140, 200, 500, 340) display:YES];
+  }
+  [window close];
+}
+
 int main() {
   @autoreleasepool {
     [NSApplication sharedApplication];
@@ -353,6 +382,7 @@ int main() {
     checkDragAndDoubleClick();
     checkFirstWebKitClick();
     checkNativeFillRestore();
+    checkTransparentZoom();
   }
   if (failures) return 1;
   std::puts("PASS: original drag events, titlebar preferences, Fill/restore, and first WebKit click");

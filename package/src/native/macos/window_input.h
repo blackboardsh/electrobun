@@ -69,7 +69,43 @@ inline void performTitlebarDoubleClick(NSWindow *window, NSString *action) {
 - (void)electrobunPerformTitlebarDoubleClick;
 @end
 
-@implementation ElectrobunInputWindow
+@implementation ElectrobunInputWindow {
+  NSRect _beforeTransparentZoom;
+  NSRect _transparentZoomTarget;
+}
+
+// AppKit can lose its saved frame on a clear, full-size content window.
+// Keep the restore point only while the window remains at our zoom target.
+- (BOOL)electrobunHasZoomTarget {
+  return !self.opaque && !(self.styleMask & NSWindowStyleMaskFullScreen) &&
+         !NSIsEmptyRect(_transparentZoomTarget) && NSEqualRects(self.frame, _transparentZoomTarget);
+}
+
+- (BOOL)isZoomed {
+  return [self electrobunHasZoomTarget] || [super isZoomed];
+}
+
+- (void)zoom:(id)sender {
+  if (self.opaque || !(self.styleMask & NSWindowStyleMaskResizable) ||
+      (self.styleMask & NSWindowStyleMaskFullScreen) || !self.screen) {
+    [super zoom:sender];
+    return;
+  }
+  if ([self electrobunHasZoomTarget]) {
+    _transparentZoomTarget = NSZeroRect;
+    [self setFrame:_beforeTransparentZoom display:YES];
+    return;
+  }
+  _transparentZoomTarget = NSZeroRect;
+  NSRect before = self.frame;
+  BOOL restoring = [super isZoomed];
+  [super zoom:sender];
+  if (!restoring && !NSEqualRects(before, self.frame)) {
+    _beforeTransparentZoom = before;
+    _transparentZoomTarget = self.frame;
+  }
+}
+
 - (void)electrobunClearMouseDown {
   self.electrobunMouseDown = nil;
   self.electrobunMouseDownTimestamp = 0;
