@@ -195,6 +195,14 @@ an element in another webview. Construct `BrowserView` directly when the main
 process owns its geometry.
 </Aside>
 
+## Position and size
+
+`view.setFrame({ x: -10, y: 0, width: 640, height: 480 })` moves and sizes
+the view relative to its window in logical units. Supply all four finite values.
+Width and height can be zero. A negative dimension throws a `RangeError`.
+The call leaves `autoResize` unchanged. Set it to `false` at construction
+to keep the window's next resize from replacing your layout.
+
 ## Loading and scripting
 
 `allowedProtocols` controls filesystem access for this view. Enabling

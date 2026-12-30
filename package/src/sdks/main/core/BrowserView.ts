@@ -50,6 +50,8 @@ function isRpcResponsePacket(message: unknown): boolean {
 	);
 }
 
+export type BrowserViewFrame = BrowserViewOptions["frame"];
+
 export type BrowserViewOptions<T = undefined> = {
 	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
 	policy?: WebviewPolicy;
@@ -403,6 +405,21 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 
 	reload(): void {
 		if (!this.isRemoved) ffi.request.webviewReload({ id: this.id });
+	}
+
+	/** Set window-relative bounds in logical units without changing autoResize. */
+	setFrame(frame: BrowserViewFrame): void {
+		if (this.isRemoved) return;
+		const { x, y, width, height } = frame;
+		if (![x, y, width, height].every(Number.isFinite)) {
+			throw new TypeError("BrowserView frame values must be finite numbers");
+		}
+		if (width < 0 || height < 0) {
+			throw new RangeError("BrowserView frame dimensions cannot be negative");
+		}
+		const bounds = { x, y, width, height };
+		ffi.request.resizeWebview({ id: this.id, frame: bounds });
+		this.frame = bounds;
 	}
 
 	focus(): void {

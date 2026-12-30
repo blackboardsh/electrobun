@@ -1,5 +1,5 @@
 export { BrowserView } from "../core/BrowserView";
-export type { BrowserViewOptions } from "../core/BrowserView";
+export type { BrowserViewFrame, BrowserViewOptions } from "../core/BrowserView";
 export type {
 	WebviewPageSettings, WebviewOutputCapabilities, WebviewPrintOptions, WebviewPrintResult,
 	WebviewPDFOptions, WebviewPNGOptions, WebviewExportResult,

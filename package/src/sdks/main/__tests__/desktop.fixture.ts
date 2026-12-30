@@ -36,6 +36,10 @@ mock.module("../proc/native", () => ({
 			webviewGoForward: record("goForward"),
 			webviewReload: record("reload"),
 			webviewFocus: record("focus"),
+			resizeWebview: ({ id, frame }: { id: number; frame: { width: number } }) => {
+				ops.push(["resize", id, frame]);
+				if (frame.width === 9) throw new Error("resize failed");
+			},
 			getWebviewPointer: () => 1,
 			createWebview: () => 47,
 			setWebviewHTMLContent: record("setHTML"),
@@ -62,6 +66,24 @@ const { GpuWindow } = await import("../core/GpuWindow");
 const { listWindowIds } = await import("../core/Utils");
 
 const view = Object.assign(Object.create(BrowserView.prototype), { id: 45, isRemoved: false });
+for (const autoResize of [true, false]) {
+	view.autoResize = autoResize;
+	const frame = { x: -4, y: 1.5, width: 0, height: 88 };
+	view.setFrame(frame);
+	assert.deepEqual(ops.splice(0), [["resize", 45, frame]]);
+	assert.equal(view.autoResize, autoResize);
+	assert.notEqual(view.frame, frame);
+	for (const key of Object.keys(frame)) {
+		assert.throws(() => view.setFrame({ ...frame, [key]: Infinity }), TypeError);
+		assert.throws(() => view.setFrame({ ...frame, [key]: NaN }), TypeError);
+	}
+	assert.throws(() => view.setFrame({ ...frame, height: -1 }), RangeError);
+	assert.throws(() => view.setFrame({ ...frame, width: -1 }), RangeError);
+	assert.equal(ops.length, 0);
+	assert.throws(() => view.setFrame({ ...frame, width: 9 }), /resize failed/);
+	ops.pop();
+	assert.deepEqual(view.frame, frame);
+}
 const interact = () => {
 	const history = [view.canGoBack(), view.canGoForward()];
 	view.goBack();
@@ -72,6 +94,8 @@ const interact = () => {
 };
 assert.deepEqual(interact(), [true, false]);
 view.isRemoved = true;
+view.setFrame({ x: 0, y: 0, width: 50, height: 50 });
+assert.equal(ops.length, 0);
 assert.deepEqual(interact(), [false, false]);
 assert.deepEqual(calls, ["canGoBack", "canGoForward", "goBack", "goForward", "reload", "focus"].map(name => [name, 45]));
 for (const renderer of ["cef", "native"] as const) {

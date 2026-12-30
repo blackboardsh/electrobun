@@ -2180,6 +2180,8 @@ const _ffiImpl = {
 		}) => {
 			const { id, frame: { x, y, width, height }, masks = "[]" } = params;
 			core_.symbols.resizeWebview(id, x, y, width, height, toCString(masks));
+			const error = getCoreLastError();
+			if (error) throw new Error(error);
 		},
 		loadURLInWebView: (params: { id: number; url: string }) => {
 			core_.symbols.loadURLInWebView(params.id, toCString(params.url));

@@ -7,6 +7,7 @@ import { BrowserWindow, type WindowOptionsType } from "./core/BrowserWindow";
 import {
 	BrowserView,
 	type BrowserViewCreatedHandler,
+	type BrowserViewFrame,
 	type BrowserViewOptions,
 } from "./core/BrowserView";
 import { GpuWindow, type GpuWindowOptionsType } from "./core/GpuWindow";
@@ -282,6 +283,7 @@ export {
 	type InsightsConfig,
 	type InsightsProperties,
 	type WindowOptionsType,
+	type BrowserViewFrame,
 	type BrowserViewOptions,
 	type BrowserViewCreatedHandler,
 	type GpuWindowOptionsType,
