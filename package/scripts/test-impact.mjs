@@ -474,6 +474,7 @@ featureEdges.push(
 	// The loopback test combines a staged launcher, wrapper, Core and
 	// compiler with a scratch helper, instrumented AOT host and guest.
 	...["launcher/main.zig", "core/main.zig", "core/updater.zig", "native/macos/nativeWrapper.mm",
+		"core/updater_transport.zig", "extractor/prepare_update_http.zig",
 		"extractor/main.zig", "extractor/macos_uninstall_prompt.m", "extractor/update_snapshot_space.c",
 		"hop/native/main.zig", "hop/native/managed_updates.zig", "hop/native/thunder.mm", "hop/native/rpc.js",
 		"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c",

@@ -89,7 +89,9 @@ function buildHelper() {
   edit(main, block, block.slice(0, at))
   run('xcrun', ['clang', '-fobjc-arc', '-c', join(extractor, 'macos_uninstall_prompt.m'), '-o', 'prompt.o'])
   run('xcrun', ['clang', '-c', join(extractor, 'update_snapshot_space.c'), '-o', 'space.o'])
-  run(zig, ['build-exe', ...options, '-framework', 'AppKit', 'prompt.o', 'space.o', main, '-femit-bin=uninstall'])
+  run(zig, ['build-exe', ...options, '-framework', 'AppKit', 'prompt.o', 'space.o',
+    '--dep', 'updater_transport', '-Mroot=' + main,
+    '-Mupdater_transport=' + join(src, 'core/updater_transport.zig'), '-femit-bin=uninstall'])
 }
 function buildHost() {
   const host = join(work, 'host')

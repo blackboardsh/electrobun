@@ -3201,6 +3201,7 @@ test("the Apple Silicon update fixture uses the staged kit, two drivers and a sc
 		"package/scripts/stage-spark-shaders.mjs", host + "managed_updates_macos.h", host + "managed_updates.zig",
 		host + "main.zig", host + "aot/bridge.c", host + "spark-bundle.mjs", src + "core/updater.zig",
 		src + "native/macos/nativeWrapper.mm", src + "launcher/main.zig", src + "extractor/main.zig",
+		src + "core/updater_transport.zig", src + "extractor/prepare_update_http.zig",
 		src + "extractor/macos_uninstall_prompt.m", src + "extractor/update_snapshot_space.c",
 		src + "sdks/hop/thunder.ts", src + "sdks/zig/thunder.zig", src + "ui-core/src/render/ui.wgsl"];
 	const current = trackedFiles(...inputs, host + "thunder.mm", src + "browser/hop/build-compiler.mjs",
