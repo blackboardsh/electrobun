@@ -223,6 +223,7 @@ export default {
 		},
 		win: {
 			...kitchenWindowsSigning(process.env),
+			webview2PasswordAutosave: process.env.ELECTROBUN_KITCHEN_TEST_PASSWORD_AUTOSAVE === "1",
 			bundleCEF,
 			defaultRenderer,
 			bundleWGPU: true,

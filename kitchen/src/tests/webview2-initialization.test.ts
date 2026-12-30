@@ -1,3 +1,4 @@
+import { BuildConfig } from "electrobun/main";
 import { dirname, join } from "node:path";
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { createTestHarnessRPC } from "./rpc.test";
@@ -76,6 +77,8 @@ export const webview2InitializationTests = [
             return await evaluate("return Boolean(customElements.get('electrobun-webview'));", 500) ? true : null;
           } catch { return null; }
         }, 15000);
+        const autosave = BuildConfig.getSync().webview2PasswordAutosave ?? false;
+        expect(readState(win.webview.id)?.passwordAutosave, "persistent profile autosave").toBe(autosave);
         expect(readState(win.webview.id)?.statusBar, "default host status bar").toBe(true);
         expect(win.webview.setStatusBar(false), "disable host status bar").toBe(true);
         expect(readState(win.webview.id)?.statusBar, "effective native status bar").toBe(false);
@@ -92,6 +95,7 @@ export const webview2InitializationTests = [
           const child = document.createElement('electrobun-webview');
           child.dataset.kitchenWebview2Initialization = 'child';
           child.setAttribute('renderer', 'native');
+          child.setAttribute('partition', 'private');
           child.setAttribute('transparent', '');
           child.setAttribute('passthrough', '');
           child.setAttribute('masks', '.kitchen-webview2-initialization-mask');
@@ -159,6 +163,7 @@ export const webview2InitializationTests = [
           return state?.ready ? state : null;
         }, 15000);
         assertReadyWebview2State(ready, held, expected);
+        expect(ready.passwordAutosave, "private profile autosave").toBe(false);
         expect(ready.statusBar, "child status bar independent of host").toBe(true);
         await waitFor("last URL reached the browser", () => readState(childId)?.lastURLLoaded ? true : null);
         expect(ready.pendingNavigation, "navigation consumed on release").toBe("none");
