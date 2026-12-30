@@ -52,7 +52,7 @@ export type WindowOptionsType<T = undefined> = {
 	// - 'hidden': no titlebar, no native window controls (for fully custom chrome)
 	// - 'hiddenInset': inset native controls on macOS; resize handles without
 	//   a system titlebar on Windows and Linux's native GTK backend
-	titleBarStyle: "hidden" | "hiddenInset" | "default";
+	titleBarStyle: "hidden" | "hiddenInset" | "default" | "overlay";
 	// transparent: when true, window background is transparent (see-through)
 	transparent: boolean;
 	// passthrough: when true, mouse events pass through transparent regions
@@ -213,6 +213,10 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		if (resources !== undefined) ffi.webviewResources.assertAvailable();
 		if (strict) this.sandbox = true;
 		if (onDownload !== undefined) ffi.downloads.assertAvailable(onDownload);
+		if (titleBarStyle === "overlay" &&
+			(process.platform !== "win32" || this.renderer !== "native" || transparent)) {
+			titleBarStyle = "default";
+		}
 		const windowId = ffi.request.createWindow({
 			title: this.title,
 			url: !strict && onDownload === undefined ? this.url || "" : "",
@@ -405,6 +409,11 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 
 	isFullScreen(): boolean {
 		return ffi.request.isWindowFullScreen({ winId: this.id });
+	}
+
+	/** Overlay caption buttons in physical client pixels, or null when absent. */
+	getCaptionButtonBounds() {
+		return ffi.request.getCaptionButtonBounds(this.id);
 	}
 
 	setAlwaysOnTop(alwaysOnTop: boolean) {

@@ -1249,6 +1249,9 @@ const wrapperImage = optionalSymbols(`libNativeWrapper.${suffix}`, clipboardImag
 const windowIds = optionalSymbols(coreFileName, {
 	electrobunListWindowIds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
 });
+const captionOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	getWindowCaptionBounds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.bool },
+});
 const windowOps = optionalSymbols(coreFileName, {
 	electrobunSetWindowContentLimits: { args: [FFIType.u32, FFIType.f64, FFIType.f64, FFIType.f64, FFIType.f64], returns: FFIType.u32 },
 	electrobunSetWindowResizable: { args: [FFIType.u32, FFIType.bool], returns: FFIType.u32 },
@@ -1713,6 +1716,13 @@ const _ffiImpl = {
 			}
 
 			return windowId;
+		},
+		getCaptionButtonBounds(winId: number): Rectangle | null {
+			if (!trusted || process.platform !== "win32") return null;
+			const handle = getWindowPtr(winId);
+			const rect = new Int32Array(4);
+			if (!handle || !captionOps()?.getWindowCaptionBounds(handle, winId, rect)) return null;
+			return { x: rect[0]!, y: rect[1]!, width: rect[2]!, height: rect[3]! };
 		},
 		getWindowPointer: (params: { winId: number }): Pointer | null => {
 			return getWindowPtr(params.winId);

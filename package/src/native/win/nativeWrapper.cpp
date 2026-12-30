@@ -5691,6 +5691,8 @@ static void retireWGPUView(const std::shared_ptr<AbstractView>& owner) {
 }
 
 // Helper function to get or create container for a window
+static void updateCaptionClip(HWND hwnd);
+
 ContainerView* GetOrCreateContainer(HWND parentWindow) {
     // Validate the parent window handle
     if (!IsWindow(parentWindow)) {
@@ -5707,6 +5709,7 @@ ContainerView* GetOrCreateContainer(HWND parentWindow) {
         // Only store if creation was successful
         if (containerPtr->GetHwnd() != NULL) {
             g_containerViews[parentWindow] = std::move(container);
+            updateCaptionClip(parentWindow);
             return containerPtr;
         } else {
             ::log("ERROR: Container creation failed, not storing");
@@ -5761,6 +5764,7 @@ typedef struct {
     WindowBlurHandler blurHandler;
     WindowKeyHandler keyHandler;
     ChromeStyle chromeStyle;
+    bool captionOverlay;
     bool bypassShouldClose;
     wchar_t pendingHighSurrogate;
     WindowControls controls;
@@ -5798,6 +5802,63 @@ extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelSaveAs(uint64_t token) {
 static WindowData* checkedWindow(HWND hwnd, uint32_t id) {
     auto* data = appWindowData(hwnd);
     return data && !data->closing && data->windowId == id ? data : nullptr;
+}
+
+static void extendCaptionFrame(HWND hwnd) {
+    const UINT dpi = electrobun::windowsDpiForWindow(hwnd);
+    const int height = GetSystemMetricsForDpi(SM_CYCAPTION, dpi) +
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    MARGINS margins{0, 0, height, 0};
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
+}
+
+// WM_GETTITLEBARINFOEX returns screen pixels. The view container and
+// BrowserWindow query must use the same rectangle, even after a DPI move.
+static bool captionBounds(HWND hwnd, RECT& buttons) {
+    auto* data = appWindowData(hwnd);
+    if (!data || !data->captionOverlay || data->controls.fullscreen || IsIconic(hwnd)) return false;
+    TITLEBARINFOEX info{sizeof(info)};
+    SendMessageW(hwnd, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&info));
+    if (!UnionRect(&buttons, &info.rgrect[2], &info.rgrect[5])) return false;
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&buttons), 2);
+    RECT client{};
+    return GetClientRect(hwnd, &client) && IntersectRect(&buttons, &buttons, &client);
+}
+
+extern "C" ELECTROBUN_EXPORT bool getWindowCaptionBounds(HWND hwnd, uint32_t id, LONG* output) {
+    return MainThreadDispatcher::dispatch_sync([=]() {
+        RECT rect{};
+        if (!output || !checkedWindow(hwnd, id) || !captionBounds(hwnd, rect)) return false;
+        output[0] = rect.left;
+        output[1] = rect.top;
+        output[2] = rect.right - rect.left;
+        output[3] = rect.bottom - rect.top;
+        return true;
+    });
+}
+
+// The shared container itself receives input, so clip it along with its
+// children. It fills the parent client area and shares its origin.
+static void updateCaptionClip(HWND hwnd) {
+    auto* data = appWindowData(hwnd);
+    if (!data || !data->captionOverlay || IsIconic(hwnd)) return;
+    auto it = g_containerViews.find(hwnd);
+    if (it == g_containerViews.end()) return;
+    HWND container = it->second->GetHwnd();
+    RECT buttons{}, bounds{};
+    if (!GetClientRect(container, &bounds)) return;
+    if (!captionBounds(hwnd, buttons)) {
+        SetWindowRgn(container, nullptr, TRUE);
+        return;
+    }
+    HRGN visible = CreateRectRgnIndirect(&bounds);
+    HRGN cutout = CreateRectRgnIndirect(&buttons);
+    if (visible && cutout && CombineRgn(visible, visible, cutout, RGN_DIFF) != ERROR &&
+        SetWindowRgn(container, visible, TRUE)) {
+        visible = nullptr; // Windows owns the region after a successful call.
+    }
+    if (visible) DeleteObject(visible);
+    if (cutout) DeleteObject(cutout);
 }
 
 // Native callbacks can reenter the wrapper during EnableWindow. Record
@@ -6069,6 +6130,23 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Get our custom data
     WindowData* data = (WindowData*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
     
+    if (data && data->captionOverlay) {
+        LRESULT result = 0;
+        if (!data->controls.fullscreen && DwmDefWindowProc(hwnd, msg, wParam, lParam, &result)) return result;
+        if (msg == WM_THEMECHANGED || msg == WM_SETTINGCHANGE || msg == WM_DWMCOMPOSITIONCHANGED) {
+            extendCaptionFrame(hwnd);
+            updateCaptionClip(hwnd);
+        }
+        if (msg == WM_NCHITTEST && IsZoomed(hwnd) && !data->controls.fullscreen) {
+            TITLEBARINFOEX info{sizeof(info)};
+            SendMessageW(hwnd, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&info));
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (PtInRect(&info.rgrect[2], pt)) return HTMINBUTTON;
+            if (PtInRect(&info.rgrect[3], pt)) return HTMAXBUTTON;
+            if (PtInRect(&info.rgrect[5], pt)) return HTCLOSE;
+        }
+    }
+
     switch (msg) {
         case WM_GETMINMAXINFO: {
             if (data && data->controls.fullscreen) break;
@@ -6103,11 +6181,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const auto flags = reinterpret_cast<WINDOWPOS*>(lParam)->flags;
             if (data && (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
                 updateModalOwner(data->controls, (flags & SWP_SHOWWINDOW) != 0);
+            if (flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW)) updateCaptionClip(hwnd);
             break;
         }
 
         case WM_DPICHANGED: {
             displayObserver.schedule();
+            if (data && data->captionOverlay) extendCaptionFrame(hwnd);
             // Windows supplies a physical-pixel rectangle that preserves the
             // window's logical size on the destination monitor.
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
@@ -6121,6 +6201,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     suggested->bottom - suggested->top,
                     SWP_NOACTIVATE | SWP_NOZORDER);
             }
+            updateCaptionClip(hwnd);
             auto containerIt = g_containerViews.find(hwnd);
             if (containerIt != g_containerViews.end()) {
                 containerIt->second->ResizeFixedViewsForDpi(
@@ -6384,6 +6465,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         0, 0, width, height,
                         SWP_NOZORDER | SWP_NOACTIVATE);
                     
+                    if (data && appWindowData(hwnd) == data && data->captionOverlay) updateCaptionClip(hwnd);
                     // SetWindowPos and the frame callbacks can destroy the parent.
                     containerIt = g_containerViews.find(hwnd);
                     if (containerIt != g_containerViews.end())
@@ -6451,7 +6533,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             {
                 PAINTSTRUCT ps;
                 HDC hdc = BeginPaint(hwnd, &ps);
-                // Don't need to do anything here, just validate the paint region
+                if (data && data->captionOverlay)
+                    FillRect(hdc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
                 EndPaint(hwnd, &ps);
             }
             return 0;
@@ -13353,12 +13436,13 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
         DWORD windowExStyle = WS_EX_APPWINDOW;
 
         // Handle titleBarStyle options
+        data->captionOverlay = !transparent && titleBarStyle && strcmp(titleBarStyle, "overlay") == 0;
         data->chromeStyle = ChromeStyle::Default;
         if (titleBarStyle && strcmp(titleBarStyle, "hidden") == 0) {
             // "hidden" = borderless window (no titlebar, no native controls)
             // This is for completely custom chrome
             windowStyle = WS_POPUP;
-        } else if (titleBarStyle && strcmp(titleBarStyle, "hiddenInset") == 0) {
+        } else if (data->captionOverlay || (titleBarStyle && strcmp(titleBarStyle, "hiddenInset") == 0)) {
             // "hiddenInset" = frameless window with resize borders and DWM shadow.
             // We use WS_CAPTION | WS_THICKFRAME so the system treats it as a
             // standard framed window (giving us shadow and border resizing),
@@ -13416,7 +13500,7 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
             // Only apply to windows with default titleBarStyle
             bool isCustomChrome = transparent ||
                                  (titleBarStyle && strcmp(titleBarStyle, "hidden") == 0) ||
-                                 (titleBarStyle && strcmp(titleBarStyle, "hiddenInset") == 0);
+                                 data->chromeStyle == ChromeStyle::HiddenInset;
 
             if (!isCustomChrome && g_applicationMenu) {
                 if (SetMenu(hwnd, g_applicationMenu)) {
@@ -13433,6 +13517,7 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
             // Force the window frame to recalculate so WM_NCCALCSIZE
             // is sent again with chromeStyle already set.
             if (data->chromeStyle == ChromeStyle::HiddenInset) {
+                if (data->captionOverlay) extendCaptionFrame(hwnd);
                 SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -15339,6 +15424,8 @@ ELECTROBUN_EXPORT void setApplicationMenu(const char *jsonString, ZigStatusItemH
                 }
                 
                 if (mainWindow) {
+                    auto* data = appWindowData(mainWindow);
+                    if (data && data->captionOverlay) return;
                     if (SetMenu(mainWindow, g_applicationMenu)) {
                         DrawMenuBar(mainWindow);
                         
