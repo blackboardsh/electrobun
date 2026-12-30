@@ -1,6 +1,5 @@
 name: Spark iOS simulator probe
 on:
-  workflow_dispatch:
   push:
     branches: [prototype/mobile-combined]
     paths:
@@ -29,6 +28,7 @@ on:
       - 'templates/spark-*/style.css'
       - 'templates/spark-*/artwork.ts'
       - 'templates/spark-*/shaders.ts'
+  workflow_dispatch:
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
