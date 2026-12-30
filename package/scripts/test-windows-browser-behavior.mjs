@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, realpathSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -29,12 +29,15 @@ if (process.platform !== "win32") {
     return `${result.stdout || ""}${result.stderr || ""}`;
   }
   function compile(name, source) {
-    const executable = join(directory, name + ".exe");
+    const executable = join(directory, "bin", name + ".exe");
     run("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT", "/DNOMINMAX", "/UNDEBUG",
       join(packageRoot, source), `/Fo${join(directory, name + ".obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
     return executable;
   }
   try {
+    mkdirSync(join(directory, "bin"));
+    mkdirSync(join(directory, "Resources"));
+    copyFileSync(join(packageRoot, "src/sdks/hop/starter/icon.ico"), join(directory, "Resources/app.ico"));
     const testEnv = { ...env, LOCALAPPDATA: join(directory, "appdata") };
     const dispatcher = compile("dispatcher-startup", "src/native/win/dispatcher_startup_test.cpp");
     // Each process starts without a dispatcher. Bound hangs in both native calls and shutdown.
@@ -47,6 +50,8 @@ if (process.platform !== "win32") {
     const output = run(executable, [wrapper], testEnv, 120_000);
     assert.match(output, /PASS: Ctrl-held host navigation and real WebView2 popup routing/);
     assert.match(output, /PASS: real hiddenInset maximization respects monitor work area/);
+    assert.match(output, /PASS: packaged window icon sizes/);
+    assert.match(output, /PASS: native overlay caption remains accessible/);
     console.log(output);
   } finally {
     const target = resolve(directory);

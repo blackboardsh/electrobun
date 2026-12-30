@@ -78,6 +78,9 @@ static void guardedEvent(uint32_t id, const char* type, const char* detail) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // Create the fixture HWND and query caption rectangles in the same
+    // physical pixel space as the wrapper, including on a mixed-DPI desktop.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     setvbuf(stdout, nullptr, _IONBF, 0);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* exception) -> LONG {
         const void* address = exception->ExceptionRecord->ExceptionAddress;
@@ -183,6 +186,10 @@ int wmain(int argc, wchar_t** argv) {
             window = create(42, 50, 50, 400, 300, 0, "hiddenInset", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             require(window != nullptr, "Create hiddenInset window");
+            const LRESULT large = SendMessageW(window, WM_GETICON, ICON_BIG, 0);
+            const LRESULT small = SendMessageW(window, WM_GETICON, ICON_SMALL, 0);
+            require(large && small && large != small, "Missing distinct large and small package icons");
+            std::puts("PASS: packaged window icon sizes");
             auto skip = symbol<bool(*)(HWND, uint32_t, bool)>(module, "setWindowSkipTaskbar");
             const auto originalStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
             require(!skip(window, 43, true), "Stale window ID accepted");
