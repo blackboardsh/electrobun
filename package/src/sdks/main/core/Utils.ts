@@ -1,3 +1,4 @@
+export { getSystemInfo, type GPUInfo, type SystemInfo } from "./systemInfo";
 import type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "../proc/clipboard";
 export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "../proc/clipboard";
 import type { SaveAsOptions, SaveAsResult } from "../proc/saveAs";
