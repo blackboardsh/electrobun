@@ -2,6 +2,7 @@ export type NativeRect = { x: number; y: number; width: number; height: number }
 
 export type Webview2InitializationState = {
   held: boolean;
+  pendingNavigation?: "none" | "url" | "html" | "empty-html";
   ready: boolean;
   controllerPresent: boolean;
   removed?: boolean;

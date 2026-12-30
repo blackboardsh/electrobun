@@ -3724,7 +3724,7 @@ private:
 public:
     uint32_t installGuard(const char* rules, DecideNavigationCallback callback) {
         if (removed || creationFailed) return 6;
-        if (!isSandboxed || guard || !canInstallGuard || !pendingUrl.empty() || !pendingHtml.empty()) return 2;
+        if (!isSandboxed || guard || !canInstallGuard || pendingNavigation.has_value()) return 2;
         setNavigationRulesFromJSON(rules);
         guard = callback;
         if (downloads) downloads->shutdown();
@@ -3758,8 +3758,21 @@ public:
     std::string partitionIdentifier;
     const WebView2Network* network = nullptr;
     std::wstring networkFolder;
-    std::string pendingUrl;
-    std::string pendingHtml;  // Stored inline HTML for loading after async creation
+    struct NavigationRequest {
+        bool html;
+        std::string content;
+    };
+    std::optional<NavigationRequest> pendingNavigation;
+
+    void navigate(const NavigationRequest& request) {
+        std::wstring content;
+        if (!electrobun::utf8ToWide(request.content, content)) {
+            ::log("[WebView2] Refusing navigation that is not valid UTF-8");
+            return;
+        }
+        if (request.html) webview->NavigateToString(content.c_str());
+        else webview->Navigate(content.c_str());
+    }
     std::string electrobunScript;
     std::string customScript;
     bool isCreationComplete = false;
@@ -3924,52 +3937,21 @@ public:
         }
     }
     
-    void loadURL(const char* urlString) override {
-        if (!urlString) return;
+    void requestNavigation(const char* content, bool html) {
+        if (!content) return;
         canInstallGuard = false;
-        std::string urlStr(urlString);
+        MainThreadDispatcher::dispatch_async(retainedWebviewCallback(this,
+            [request = NavigationRequest{html, content}](AbstractView* target) {
+                auto* view = static_cast<WebView2View*>(target);
+                if (view->removed) return;
+                if (view->webview) view->navigate(request);
+                else view->pendingNavigation = request;
+            }, []() {}));
+    }
 
-        // Navigate must happen on the UI thread — WebView2 APIs are single-threaded
-        MainThreadDispatcher::dispatch_async(retainedWebviewCallback(this, [urlStr](AbstractView* target) {
-            auto* view = static_cast<WebView2View*>(target);
-            if (view->removed) return;
-            if (view->webview) {
-                std::wstring url;
-                if (!electrobun::utf8ToWide(urlStr, url)) {
-                    ::log("[WebView2] Refusing navigation URL that is not valid UTF-8");
-                    return;
-                }
-                view->webview->Navigate(url.c_str());
-            } else {
-                // WebView2 not ready — store URL for creation callback to load
-                view->pendingUrl = urlStr;
-            }
-        }, []() {}));
-    }
-    
-    void loadHTML(const char* htmlString) override {
-        if (!htmlString) return;
-        canInstallGuard = false;
-        std::string htmlCopy(htmlString);
-        // Dispatch to main thread to avoid race with async WebView2 creation callback.
-        // Both this and the creation callback run on the main thread, so they can't interleave.
-        MainThreadDispatcher::dispatch_async(retainedWebviewCallback(this, [htmlCopy](AbstractView* target) {
-            auto* view = static_cast<WebView2View*>(target);
-            if (view->removed) return;
-            if (view->webview) {
-                std::wstring html;
-                if (!electrobun::utf8ToWide(htmlCopy, html)) {
-                    ::log("[WebView2] Refusing HTML that is not valid UTF-8");
-                    return;
-                }
-                view->webview->NavigateToString(html.c_str());
-            } else {
-                // WebView2 not ready — creation callback will load this
-                view->pendingHtml = htmlCopy;
-            }
-        }, []() {}));
-    }
-    
+    void loadURL(const char* urlString) override { requestNavigation(urlString, false); }
+    void loadHTML(const char* htmlString) override { requestNavigation(htmlString, true); }
+
     void goBack() override {
         if (webview) {
             webview->GoBack();
@@ -7757,10 +7739,13 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
         RECT requestedBounds = {};
         view->physicalFrameForDpi(view->parentDpi(), requestedBounds);
         auto controller = view->getController();
+        const auto& pending = view->pendingNavigation;
         std::ostringstream state;
         state << std::boolalpha
             << "{\"held\":" << (g_webview2TestHeldControllers.count(webviewId) != 0)
             << ",\"ready\":" << view->isReady()
+            << ",\"pendingNavigation\":" << stringJSON(!pending ? "none" :
+                pending->html ? (pending->content.empty() ? "empty-html" : "html") : "url")
             << ",\"desiredTransparent\":" << view->pendingStartTransparent
             << ",\"passthrough\":" << view->isMousePassthroughEnabled
             << ",\"desiredPassthrough\":" << view->pendingStartPassthrough
@@ -7937,7 +7922,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
     view->webviewEventHandler = webviewEventHandler;
 
     // Store URL and scripts in view to survive async callbacks
-    view->pendingUrl = urlString;
+    if (!urlString.empty()) view->pendingNavigation = WebView2View::NavigationRequest{false, urlString};
     view->electrobunScript = electrobunScript;
     view->customScript = customScript;
 
@@ -8596,19 +8581,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             if (!view->guardHooksReady(SUCCEEDED(popupHook) && SUCCEEDED(navigationHook) &&
                                     SUCCEEDED(permissionHook) && SUCCEEDED(downloadHook))) return E_FAIL;
 
-                            // Navigate to URL or load pending HTML
-                            if (!view->pendingHtml.empty()) {
-                                std::wstring html;
-                                if (electrobun::utf8ToWide(view->pendingHtml, html)) {
-                                    webview->NavigateToString(html.c_str());
-                                } else {
-                                    ::log("[WebView2] Refusing queued HTML that is not valid UTF-8");
-                                }
-                                view->pendingHtml.clear();
-                            } else if (!view->pendingUrl.empty()) {
-                                view->loadURL(view->pendingUrl.c_str());
+                            // Consume once, on this UI turn. Reposting the URL here
+                            // could put it behind a newer navigation.
+                            if (auto request = std::exchange(view->pendingNavigation, std::nullopt)) {
+                                view->navigate(*request);
                             }
-                            
+
                             // The resize queue can have been drained before the
                             // controller existed, or still contain an update.
                             // Preserve masks in either case and resolve geometry

@@ -117,12 +117,10 @@ describe("Windows RPC Unicode transport source contract", () => {
 	test("strictly converts every user-controlled WebView2 string", () => {
 		for (const conversion of [
 			"electrobun::utf8ToWide(suggestedStr, suggestedNameW)",
-			"electrobun::utf8ToWide(urlStr, url)",
-			"electrobun::utf8ToWide(htmlCopy, html)",
+			"electrobun::utf8ToWide(request.content, content)",
 			"electrobun::utf8ToWide(jsStringCopy, js)",
 			"electrobun::utf8ToWide(scriptContent, wScript)",
 			"electrobun::utf8ToWide(combinedScript, wScript)",
-			"electrobun::utf8ToWide(view->pendingHtml, html)",
 			"electrobun::wideToUtf8(destPath, utf8Path)",
 		]) {
 			expect(nativeWrapper).toContain(conversion);

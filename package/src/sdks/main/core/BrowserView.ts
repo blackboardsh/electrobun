@@ -144,6 +144,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	flushingHostMessageSendQueue: boolean = false;
 	private strictMode: "policy" | "resources" | null = null;
 	private downloadsEnabled = false;
+	private initialHTMLPending = false;
 	private hostMessageQueuedBytes = 0;
 	private hostMessageEnqueued = 0;
 	private hostMessageDrained = 0;
@@ -183,7 +184,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		}
 
 		this.url = options.url || defaultOptions.url || null;
-		this.html = options.html || defaultOptions.html || null;
+		this.html = options.html ?? defaultOptions.html ?? null;
 		this.preload = options.preload || defaultOptions.preload || null;
 		this.viewsRoot = options.viewsRoot || defaultOptions.viewsRoot || null;
 		this.allowedProtocols = {
@@ -233,7 +234,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			}
 			if (target || onDownload !== undefined) {
 				const url = target?.url ?? this.url;
-				if (url && !this.html) this.loadURL(url);
+				if (url && this.html === null) this.loadURL(url);
 			}
 		} catch (error) {
 			// remove() only owns the transport after a successful bind.
@@ -243,9 +244,10 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		}
 
 		// If HTML content was provided, load it after webview creation.
-		if (this.html) {
+		if (this.html !== null) {
+			this.initialHTMLPending = true;
 			setTimeout(() => {
-				if (!this.isRemoved) this.loadHTML(this.html!);
+				if (!this.isRemoved && this.initialHTMLPending) this.loadHTML(this.html!);
 			}, 100);
 		}
 	}
@@ -259,7 +261,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			secretKey: this.secretKey.toString(),
 			partition: this.partition,
 			// Defer navigation until all requested native controls are installed.
-			url: this.html || this.downloadsEnabled ? null : this.url,
+			url: this.html !== null || this.downloadsEnabled ? null : this.url,
 			preload: this.preload,
 			viewsRoot: this.viewsRoot,
 			allowedProtocols: this.allowedProtocols,
@@ -336,6 +338,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	loadURL(url: string) {
+		this.initialHTMLPending = false;
 		this.url = url;
 		ffi.request.loadURLInWebView({ id: this.id, url: this.url });
 	}
@@ -343,6 +346,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	loadHTML(html: string) {
 		if (this.strictMode) throw new DesktopError("denied");
 		if (this.isRemoved) return;
+		this.initialHTMLPending = false;
 		this.html = html;
 
 		if (this.renderer === "cef") {

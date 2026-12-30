@@ -167,7 +167,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			}
 			: { x: 0, y: 0, width: defaultOptions.frame.width, height: defaultOptions.frame.height };
 		this.url = options.url || null;
-		this.html = options.html || null;
+		this.html = options.html ?? null;
 		this.preload = options.preload || null;
 		this.viewsRoot = options.viewsRoot || null;
 		this.allowedProtocols = {

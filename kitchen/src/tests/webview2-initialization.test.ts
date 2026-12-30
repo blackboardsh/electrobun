@@ -105,6 +105,21 @@ export const webview2InitializationTests = [
         expect(initial?.held, "native creation hold consumed by exact child").toBe(true);
         expect(initial?.ready, "controller absent before updates").toBe(false);
 
+        // Force both orders while creation is held, including a document
+        // whose empty payload must still replace the preceding URL.
+        for (const [operation, kind] of [
+          ["loadHTML('<p>first</p>')", "html"],
+          ["loadURL('views://test-harness/index.html?first')", "url"],
+          ["loadHTML('')", "empty-html"],
+          ["loadURL('views://test-harness/index.html?last')", "url"],
+        ] as const) {
+          await evaluate(`document.querySelector(${JSON.stringify(selector)}).${operation}; return true;`);
+          await waitFor(`pending ${kind}`, () => {
+            const state = readState(childId);
+            return state?.held && state.pendingNavigation === kind ? true : null;
+          });
+        }
+
         // Distinct frame/mask/reveal generations: the final values must win.
         // Only normal element APIs are used; no diagnostic setter can fix it.
         await evaluate(`
@@ -141,6 +156,7 @@ export const webview2InitializationTests = [
           return state?.ready ? state : null;
         }, 15000);
         assertReadyWebview2State(ready, held, expected);
+        expect(ready.pendingNavigation, "navigation consumed on release").toBe("none");
         // Observe again after normal event dispatch. A deferred initial hide
         // or a resize rescue must not make a transient snapshot look green.
         await sleep(250);
