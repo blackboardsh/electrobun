@@ -53,6 +53,21 @@ export const setProgress = (progress: number | null): boolean => {
 	return ffi.request.setDockProgress({ progress: progress ?? -1 });
 };
 
+/** Request attention while in the background. Returns -1 if no request was made. */
+export const bounce = (kind: "informational" | "critical" = "informational"): number => {
+	if (kind !== "informational" && kind !== "critical") {
+		throw new TypeError("Dock bounce must be informational or critical");
+	}
+	if (!isSupported()) return -1;
+	return ffi.request.requestDockAttention({ critical: kind === "critical" });
+};
+
+/** Cancel a previous attention request by its AppKit identifier. */
+export const cancelBounce = (id: number): boolean => {
+	if (!Number.isSafeInteger(id) || id < 0 || !isSupported()) return false;
+	return ffi.request.cancelDockAttention({ id });
+};
+
 /** Listen for custom Dock menu actions. Returns a function that removes the listener. */
 export const on = (
 	name: "dock-menu-clicked",

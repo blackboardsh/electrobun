@@ -43,6 +43,22 @@
 @implementation ElectrobunDockState
 @end
 
+static bool electrobunSetAppAppearance(NSApplication *app, uint32_t mode) {
+  if (mode > 2) return false;
+  NSAppearance *appearance = nil;
+  if (mode) {
+    appearance = [NSAppearance appearanceNamed:mode == 1 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+    if (!appearance) return false;
+  }
+  app.appearance = appearance;
+  return true;
+}
+
+static NSInteger electrobunRequestAttention(NSApplication *app, bool critical) {
+  if (app.isActive) return -1;
+  return [app requestUserAttention:critical ? NSCriticalRequest : NSInformationalRequest];
+}
+
 static char electrobunDockStateKey;
 static char electrobunDockMenuTargetKey;
 

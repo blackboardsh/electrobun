@@ -5,7 +5,7 @@ export type { SaveAsOptions, SaveAsResult } from "../proc/saveAs";
 import { loginItem, relaunchArguments, type LifecycleStatus, type LoginItemResult } from "../proc/lifecycle";
 import { statuses } from "../proc/coreStatus";
 export type { LifecycleStatus, LoginItemResult, LoginItemState } from "../proc/lifecycle";
-import { ffi, native, hasNotificationCallbacks } from "../proc/native";
+import { ffi, native, hasFFI, hasNotificationCallbacks } from "../proc/native";
 import { electrobunEventEmitter } from "../events/eventEmitter";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, posix, resolve, win32 } from "node:path";
@@ -73,6 +73,15 @@ export const openExternal = (url: string): boolean => {
  */
 export const openPath = (path: string): boolean => {
 	return ffi.request.openPath({ path });
+};
+
+/** Override macOS chrome and menus app-wide. "system" clears the override. */
+export const setAppearance = (appearance: "system" | "light" | "dark"): boolean => {
+	if (appearance !== "system" && appearance !== "light" && appearance !== "dark") {
+		throw new TypeError("Appearance must be system, light or dark");
+	}
+	if (process.platform !== "darwin" || !hasFFI) return false;
+	return ffi.request.setAppAppearance({ mode: appearance === "system" ? 0 : appearance === "light" ? 1 : 2 });
 };
 
 export const setDockIconVisible = (visible: boolean): void => {

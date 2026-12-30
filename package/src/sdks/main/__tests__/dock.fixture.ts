@@ -9,7 +9,7 @@ let replacementOutcome: "success" | "false" | "throw" = "success";
 let badge = "";
 let progress = -1;
 const hasFFI = process.argv[2] !== "--without-ffi";
-mock.module("../proc/native", () => ({ hasFFI, ffi: {
+mock.module("../proc/native", () => ({ hasFFI, native: null, hasNotificationCallbacks: false, ffi: {
 	internal: { createMenuActionScope },
 	request: {
 		setDockMenu: ({ menuConfig }: { menuConfig: string }) => {
@@ -19,15 +19,26 @@ mock.module("../proc/native", () => ({ hasFFI, ffi: {
 			encodedMenu = JSON.parse(menuConfig);
 			return true;
 		},
+		requestDockAttention: ({ critical }: { critical: boolean }) => { nativeCalls++; return critical ? 42 : 7; },
+		cancelDockAttention: ({ id }: { id: number }) => { nativeCalls++; return id === 42; },
+		setAppAppearance: ({ mode }: { mode: number }) => { nativeCalls++; modes.push(mode); return true; },
 		setDockBadge: ({ label }: { label: string }) => { nativeCalls++; badge = label; return true; },
 		setDockProgress: (params: { progress: number }) => { nativeCalls++; progress = params.progress; return true; },
 	},
 } }));
 
+const modes: number[] = [];
+const Utils = await import("../core/Utils");
 const Dock = await import("../core/Dock");
 const { default: events } = await import("../events/eventEmitter");
 Object.defineProperty(process, "platform", { configurable: true, value: "darwin" });
+function checkUnsupported() {
+	assert.equal(Dock.bounce(), -1);
+	assert.equal(Dock.cancelBounce(42), false);
+	assert.equal(Utils.setAppearance("dark"), false);
+}
 if (!hasFFI) {
+	checkUnsupported();
 	assert.equal(Dock.isSupported(), false);
 	assert.equal(Dock.setMenu([{ label: "Unused", data: { document: "notes" } }]), false);
 	assert.equal(Dock.setMenu(null), false);
@@ -40,6 +51,14 @@ if (!hasFFI) {
 	process.exit(0);
 }
 assert.equal(Dock.isSupported(), true);
+assert.equal(Dock.bounce(), 7);
+assert.equal(Dock.cancelBounce(Dock.bounce("critical")), true);
+assert.throws(() => Dock.bounce("invalid" as never), TypeError);
+assert.equal(Dock.cancelBounce(-1), false);
+assert.equal(Dock.cancelBounce(0.5), false);
+for (const mode of ["light", "dark", "system"] as const) assert.equal(Utils.setAppearance(mode), true);
+assert.deepEqual(modes, [1, 2, 0]);
+assert.throws(() => Utils.setAppearance("invalid" as never), TypeError);
 
 const payload = { document: "notes" };
 assert.equal(Dock.setMenu([
@@ -110,6 +129,7 @@ assert.equal(Dock.setMenu([]), true);
 for (const platform of ["linux", "win32"]) {
 	Object.defineProperty(process, "platform", { configurable: true, value: platform });
 	const callsBeforeUnsupported = nativeCalls;
+	checkUnsupported();
 	assert.equal(Dock.isSupported(), false);
 	assert.equal(Dock.setMenu([{ label: "Unused", data: payload }]), false);
 	assert.equal(Dock.setMenu(null), false);

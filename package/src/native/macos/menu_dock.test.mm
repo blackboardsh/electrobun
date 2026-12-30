@@ -11,6 +11,14 @@ static int failures = 0;
   if (!(condition)) { std::fprintf(stderr, "FAIL: %s\n", message); ++failures; } \
 } while (false)
 
+@interface AttentionProbe : NSObject
+@property(nonatomic) BOOL isActive;
+@property(nonatomic) NSRequestUserAttentionType kind;
+@end
+@implementation AttentionProbe
+- (NSInteger)requestUserAttention:(NSRequestUserAttentionType)kind { self.kind = kind; return 42; }
+@end
+
 @interface MenuActionProbe : NSObject
 @property(nonatomic, assign) NSUInteger clicks;
 @property(nonatomic, copy) NSString *lastAction;
@@ -86,6 +94,15 @@ int main() {
   @autoreleasepool {
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    CHECK(electrobunSetAppAppearance(app, 1) && [app.appearance.name isEqual:NSAppearanceNameAqua], "light chrome");
+    CHECK(electrobunSetAppAppearance(app, 2) && [app.appearance.name isEqual:NSAppearanceNameDarkAqua], "dark chrome");
+    CHECK(!electrobunSetAppAppearance(app, 3), "reject invalid appearance");
+    CHECK(electrobunSetAppAppearance(app, 0) && !app.appearance, "restore system chrome");
+    AttentionProbe *attention = [AttentionProbe new];
+    CHECK(electrobunRequestAttention((NSApplication *)attention, false) == 42 && attention.kind == NSInformationalRequest, "informational attention");
+    CHECK(electrobunRequestAttention((NSApplication *)attention, true) == 42 && attention.kind == NSCriticalRequest, "critical attention");
+    attention.isActive = YES;
+    CHECK(electrobunRequestAttention((NSApplication *)attention, true) == -1, "no bounce in foreground");
     MenuActionProbe *target = [[MenuActionProbe alloc] init];
     NSMenu *menu = makeMenu(target);
     NSMenuItem *parent = [menu itemAtIndex:0];

@@ -10237,6 +10237,29 @@ extern "C" bool setDockProgress(double progress) {
   });
 }
 
+extern "C" bool setAppAppearance(uint32_t mode) {
+  return runOnMainThreadSyncBool(^{
+    return !g_eventLoopStopping.load() && electrobunSetAppAppearance(NSApp, mode);
+  });
+}
+
+extern "C" int64_t requestDockAttention(bool critical) {
+  __block NSInteger request = -1;
+  runOnMainThreadSyncVoid(^{
+    if (!g_eventLoopStopping.load()) request = electrobunRequestAttention(NSApp, critical);
+  });
+  return request;
+}
+
+extern "C" bool cancelDockAttention(int64_t request) {
+  if (request < 0) return false;
+  return runOnMainThreadSyncBool(^{
+    if (g_eventLoopStopping.load()) return false;
+    [NSApp cancelUserAttentionRequest:request];
+    return true;
+  });
+}
+
 extern "C" void setDockIconVisible(bool visible) {
   runOnMainThreadAsyncVoid(^{
     NSApplication *app = [NSApplication sharedApplication];

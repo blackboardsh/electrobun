@@ -82,3 +82,19 @@ values throw `RangeError` on every platform.
 tile's previous content view. Setters do not change focus or the application's
 Dock visibility. All customizations are local to the running application and
 disappear when it exits.
+
+## Request attention
+
+Call `Dock.bounce()` for a brief informational bounce in the background. Use
+`"critical"` for a request that continues until the app becomes active or you
+cancel it. Keep the returned ID so you can cancel when the task is resolved.
+
+```ts
+const id = Dock.bounce("critical");
+// Later, when attention is no longer needed
+if (id >= 0) Dock.cancelBounce(id);
+```
+
+`Dock.bounce()` returns `-1` when the app is active or the feature is unavailable.
+`Dock.cancelBounce(id)` returns whether the cancellation was sent to AppKit.
+macOS settings determine whether the icon visibly bounces.

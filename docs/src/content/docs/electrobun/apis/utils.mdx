@@ -666,6 +666,16 @@ during a read.
 
 See also [Spark clipboard images](/electrobun/guides/spark-desktop/#clipboard-images).
 
+## App appearance
+
+Use `Utils.setAppearance("dark")` or `Utils.setAppearance("light")` to override
+the appearance of native macOS windows and menus across the app. Call
+`Utils.setAppearance("system")` to follow the system again. This does not
+change the user's system setting. Style web content separately.
+
+The method returns `true` when AppKit accepts the change and `false` when
+unavailable, including on Windows and Linux.
+
 ## Dock icon
 
 ```ts

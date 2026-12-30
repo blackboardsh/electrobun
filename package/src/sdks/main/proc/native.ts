@@ -1190,6 +1190,12 @@ function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FF
 	};
 }
 
+const appKitControls = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	setAppAppearance: { args: [FFIType.u32], returns: FFIType.bool },
+	requestDockAttention: { args: [FFIType.bool], returns: FFIType.i64 },
+	cancelDockAttention: { args: [FFIType.i64], returns: FFIType.bool },
+});
+
 const notificationActions = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	supportsNotificationActions: { args: [], returns: FFIType.bool },
 });
