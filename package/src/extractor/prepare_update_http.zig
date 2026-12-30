@@ -6,7 +6,10 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const max_redirects = 5;
 pub const Consumer = *const fn (context: *anyopaque, reader: *Io.Reader) anyerror!void;
+const TransferKind = enum { patch, full };
+const progress_prefix = "ELECTROBUN_UPDATE_BYTES_V1 ";
 pub const Options = struct {
+    progress: ?TransferKind = null,
     max_bytes: u64 = 16 * 1024 * 1024 * 1024,
     timeout_ms: u32 = 600_000,
     /// Managed routing only; callers validate the initial URL against installed configuration.
@@ -154,13 +157,19 @@ const WorkerDiagnostics = struct {
     buffer: [1024]u8 = undefined,
     len: usize = 0,
     fn drain(self: *WorkerDiagnostics, io: Io, file: Io.File) !void {
-        var bytes: [1024]u8 = undefined;
+        var buffer: [1024]u8 = undefined;
+        var reader = file.readerStreaming(io, &buffer);
         while (true) {
-            const count = file.readStreaming(io, &.{&bytes}) catch |err| switch (err) {
+            const bytes = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
                 error.EndOfStream => return,
-                else => return err,
+                error.ReadFailed => return reader.err orelse err,
+                error.StreamTooLong => try reader.interface.take(buffer.len),
             };
-            if (count == 0) return;
+            if (std.mem.startsWith(u8, bytes, progress_prefix) and bytes.len <= 96) {
+                Io.File.stderr().writeStreamingAll(io, bytes) catch {};
+                continue;
+            }
+            const count = bytes.len;
             const kept = @min(self.len, self.buffer.len - count);
             std.mem.copyForwards(u8, self.buffer[0..kept], self.buffer[self.len - kept .. self.len]);
             @memcpy(self.buffer[kept..][0..count], bytes[0..count]);
@@ -343,11 +352,13 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
         var transfer: [64 * 1024]u8 = undefined;
         var reader: CountedReader = undefined;
         reader.init(response.reader(&transfer), options.max_bytes);
+        if (options.progress) |kind| reader.progress = .{ .io = io, .kind = kind, .total = response.head.content_length };
         consume(context, &reader.interface) catch |err| return reader.err orelse err;
         _ = reader.interface.discardRemaining() catch |err| return reader.err orelse err;
         stage(io, .cleanup);
         if (reader.received == 0) return error.EmptyUpdateDownload;
         if (response.head.content_length) |length| if (length != reader.received) return error.TruncatedUpdateDownload;
+        if (reader.progress) |*progress| progress.report(reader.received, true);
         return;
     }
 }
@@ -390,7 +401,31 @@ fn redirectUrl(allocator: A, previous: []const u8, location: []const u8) ![]u8 {
     return url;
 }
 
+// The byte counter lives before decompression. Use the same bounded
+// diagnostic pipe as preparation errors, including in the Windows worker.
+const Progress = struct {
+    io: Io,
+    kind: TransferKind,
+    total: ?u64,
+    last: ?Io.Clock.Timestamp = null,
+    sent: u64 = 0,
+
+    fn report(self: *Progress, bytes: u64, final: bool) void {
+        if (bytes == self.sent) return;
+        const now = Io.Clock.Timestamp.now(self.io, .awake);
+        if (!final) if (self.last) |last| {
+            if (last.durationTo(now).raw.toMilliseconds() < 100) return;
+        };
+        self.last = now;
+        self.sent = bytes;
+        var buffer: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, progress_prefix ++ "{s} {d} {d}\n", .{ @tagName(self.kind), bytes, self.total orelse 0 }) catch return;
+        Io.File.stderr().writeStreamingAll(self.io, line) catch {};
+    }
+};
+
 const CountedReader = struct {
+    progress: ?Progress,
     source: *Io.Reader,
     interface: Io.Reader,
     buffer: [64 * 1024]u8,
@@ -399,6 +434,7 @@ const CountedReader = struct {
     err: ?anyerror = null,
 
     fn init(self: *CountedReader, source: *Io.Reader, max_bytes: u64) void {
+        self.progress = null;
         self.source = source;
         self.max_bytes = max_bytes;
         self.received = 0;
@@ -412,7 +448,7 @@ const CountedReader = struct {
         return fill(reader);
     }
     fn fill(reader: *Io.Reader) Io.Reader.Error!usize {
-        const self: *CountedReader = @fieldParentPtr("interface", reader);
+        const self: *CountedReader = @alignCast(@fieldParentPtr("interface", reader));
         // readVec may be called by peek/fill while a suffix is still unread.
         // Preserve it before appending: Zstd table parsing routinely needs a
         // contiguous view spanning transport reads.
@@ -431,6 +467,7 @@ const CountedReader = struct {
             return error.ReadFailed;
         }
         self.received += count;
+        if (self.progress) |*progress| progress.report(self.received, false);
         reader.end += count;
         return 0;
     }

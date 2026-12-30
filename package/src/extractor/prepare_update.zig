@@ -731,7 +731,7 @@ const Engine = struct {
             defer patch_file.close(self.io);
             const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, hash });
             const url = try artifactUrl(a, self.request.downloadBaseUrl(), remote_name, self.request.transaction_id);
-            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms });
+            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .progress = .patch });
             // Network stalls never retain a full baseline in memory. Space
             // selection also accounts for this downloaded patch's actual size.
             const next_size = try patch.outputSize(self.io, patch_file);
@@ -792,7 +792,7 @@ const Engine = struct {
         errdefer if (context.result) |*record| record.deinit();
         const url = try artifactUrl(self.allocator, self.request.downloadBaseUrl(), self.request.artifact_file, self.request.transaction_id);
         defer self.allocator.free(url);
-        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms });
+        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .progress = .full });
         var identity = try self.stageIdentity(context.result.?.value);
         defer identity.deinit();
         try self.validateFinal(context.result.?.value, identity.value);

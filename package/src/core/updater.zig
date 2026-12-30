@@ -550,7 +550,23 @@ pub const Engine = struct {
             }
         }
         self.emit(op, "downloading", "Preparing the update with the native updater...", .{ .latestHash = manifest.hash });
-        var diagnostics: handoff.Diagnostics = .{};
+        // The handoff joins the diagnostics reader before returning, keeping
+        // this operation and the stack-owned callback context alive.
+        const Reporter = struct {
+            engine: *Engine,
+            operation: *Operation,
+            fn report(context: *anyopaque, sample: handoff.Progress) void {
+                const target: *@This() = @ptrCast(@alignCast(context));
+                target.engine.emit(target.operation, "download-progress", if (sample.patch) "Downloading patch..." else "Downloading full bundle...", .{
+                    .usedPatchPath = sample.patch,
+                    .bytesDownloaded = sample.bytes,
+                    .totalBytes = sample.total,
+                    .progress = if (sample.total) |total| @as(f64, @floatFromInt(sample.bytes)) * 100 / @as(f64, @floatFromInt(total)) else null,
+                });
+            }
+        };
+        var reporter: Reporter = .{ .engine = self, .operation = op };
+        var diagnostics: handoff.Diagnostics = .{ .progress = .{ .context = &reporter, .report = Reporter.report } };
         handoff.prepareWithDiagnostics(self.allocator, self.io, &self.config, manifest, if (self.config.local.managed != null) selection.download_base_url else null, if (self.config.local.managed != null) (if (self.config.installation_id) |*id| id else null) else null, &diagnostics) catch |err| {
             if (diagnostics.message().len != 0) op.failure_detail = try op.arena.allocator().dupe(u8, diagnostics.message());
             return err;
@@ -1324,6 +1340,8 @@ test "self-hosted download reaches native preparation and approved handoff prese
     const helper_script =
         "#!/bin/sh\nset -eu\nroot=${2%/*}\n" ++
         "if [ \"$1\" = --prepare-update ]; then\n" ++
+        "echo ELECTROBUN_UPDATE_BYTES_V1 patch 3 12 >&2\n" ++
+        "echo ELECTROBUN_UPDATE_BYTES_V1 full 11 0 >&2\n" ++
         "cp \"$2\" \"$root/last-request.json\"\n" ++
         "mkdir -p \"$root/Fixture.app.prepared-next123\"\n" ++
         "printf recipe > \"$root/self-extraction/next123.recipe.json\"\n" ++
@@ -1342,6 +1360,20 @@ test "self-hosted download reaches native preparation and approved handoff prese
     const download_id = try testRequest(engine, .{ .schemaVersion = 1, .action = "download" });
     try testState(engine, &download_id, .completed);
     try std.testing.expect(engine.info.updateReady);
+    var samples: usize = 0;
+    for (engine.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.value.status, "download-progress")) continue;
+        const details = entry.value.details.?;
+        try std.testing.expectEqual(samples == 0, details.usedPatchPath.?);
+        if (samples == 0) {
+            try std.testing.expectEqual(@as(f64, 25), details.progress.?);
+        } else {
+            try std.testing.expectEqual(@as(u64, 11), details.bytesDownloaded.?);
+            try std.testing.expect(details.totalBytes == null and details.progress == null);
+        }
+        samples += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), samples);
     const request_path = try std.fs.path.join(a, &.{ root, "last-request.json" });
     defer a.free(request_path);
     const request = try protocol.readBounded(a, std.testing.io, root, request_path, 64 * 1024);

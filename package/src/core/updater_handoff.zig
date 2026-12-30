@@ -101,7 +101,27 @@ fn preparedMatchesManifest(prepared: protocol.Prepared, manifest: protocol.Manif
     return std.mem.eql(u8, prepared.hash, manifest.hash) and std.mem.eql(u8, prepared.version, manifest.version) and std.mem.eql(u8, prepared.artifact_file, manifest.artifact.file);
 }
 
+pub const Progress = struct {
+    patch: bool,
+    bytes: u64,
+    total: ?u64,
+
+    fn parse(line: []const u8) ?Progress {
+        const prefix = "ELECTROBUN_UPDATE_BYTES_V1 ";
+        if (line.len > 96 or !std.mem.startsWith(u8, line, prefix)) return null;
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line[prefix.len..], "\r\n"), ' ');
+        const kind = fields.next() orelse return null;
+        const patch = std.mem.eql(u8, kind, "patch");
+        if (!patch and !std.mem.eql(u8, kind, "full")) return null;
+        const bytes = std.fmt.parseUnsigned(u64, fields.next() orelse return null, 10) catch return null;
+        const total = std.fmt.parseUnsigned(u64, fields.next() orelse return null, 10) catch return null;
+        if (fields.next() != null or bytes == 0 or (total != 0 and total < bytes)) return null;
+        return .{ .patch = patch, .bytes = bytes, .total = if (total == 0) null else total };
+    }
+};
+
 pub const Diagnostics = struct {
+    progress: ?struct { context: *anyopaque, report: *const fn (*anyopaque, Progress) void } = null,
     bytes: [8192]u8 = undefined,
     len: usize = 0,
     pub fn message(self: *const Diagnostics) []const u8 {
@@ -147,13 +167,16 @@ pub const Diagnostics = struct {
     fn drain(self: *Diagnostics, io: Io, file: Io.File) !void {
         defer self.sanitize();
         var buffer: [4096]u8 = undefined;
+        var reader = file.readerStreaming(io, &buffer);
         while (true) {
-            const count = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
-                error.EndOfStream => return,
-                else => return err,
+            const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => return self.append(reader.interface.buffered()),
+                error.ReadFailed => return reader.err orelse err,
+                error.StreamTooLong => try reader.interface.take(buffer.len),
             };
-            if (count == 0) return;
-            self.append(buffer[0..count]);
+            if (Progress.parse(line)) |sample| {
+                if (self.progress) |sink| sink.report(sink.context, sample);
+            } else self.append(line);
         }
     }
 };
@@ -709,7 +732,8 @@ test "failed Windows handoff stops and deletes exactly its transaction task" {
         commands: [4]Command = undefined,
         fn execute(raw: *anyopaque, command: Command) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.commands[self.count] = command;
+            // stderr is borrowed for this call only. Retain the command arguments.
+            self.commands[self.count] = .{ .argv = command.argv };
             self.count += 1;
             if (self.count == self.fail_at) return error.InjectedCommandFailure;
         }
