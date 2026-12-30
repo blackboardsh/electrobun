@@ -8,6 +8,12 @@ Use `ApplicationMenu.setApplicationMenu()` in the main process. A role invokes
 native operating-system behavior; an action emits an event for application
 code.
 
+Call `ApplicationMenu.setAutoHide(true)` to hide the Windows menu bar until
+Alt opens it. Selecting a command, pressing Escape to exit the menu or
+switching windows hides the bar again. Keyboard accelerators remain registered.
+The setting applies to existing and new opaque windows with the default title
+bar. Pass `false` to restore the bar. The method returns `false` when unavailable.
+
 <Tabs syncKey="runtime">
 <TabItem label="Cottontail">
 

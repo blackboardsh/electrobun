@@ -1249,6 +1249,9 @@ const wrapperImage = optionalSymbols(`libNativeWrapper.${suffix}`, clipboardImag
 const windowIds = optionalSymbols(coreFileName, {
 	electrobunListWindowIds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
 });
+const menuBarOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	setApplicationMenuAutoHide: { args: [FFIType.bool], returns: FFIType.void },
+});
 const taskbarOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	setWindowSkipTaskbar: { args: [FFIType.ptr, FFIType.u32, FFIType.bool], returns: FFIType.bool },
 });
@@ -2840,6 +2843,13 @@ export const ffi = {
 	},
 	// Window ownership is process-local. Never forward it via the host proxy.
 	windowChrome: {
+		setMenuAutoHide(enabled: boolean): boolean {
+			if (!trusted || process.platform !== "win32") return false;
+			const ops = menuBarOps();
+			if (!ops) return false;
+			ops.setApplicationMenuAutoHide(enabled);
+			return true;
+		},
 		setWindowSkipTaskbar(winId: number, skip: boolean): boolean {
 			if (!trusted || process.platform !== "win32") return false;
 			const handle = getWindowPtr(winId);

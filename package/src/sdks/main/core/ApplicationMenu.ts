@@ -17,6 +17,10 @@ export const setApplicationMenu = (menu: Array<ApplicationMenuItemConfig>) => {
 	}
 };
 
+/** Show the Windows application menu on Alt and hide it when tracking ends. */
+export const setAutoHide = (enabled: boolean): boolean =>
+	ffi.windowChrome.setMenuAutoHide(enabled);
+
 export const on = (
 	name: "application-menu-clicked",
 	handler: (event: unknown) => void,

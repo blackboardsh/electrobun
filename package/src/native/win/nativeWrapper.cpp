@@ -371,6 +371,7 @@ static ComPtr<ICoreWebView2CustomSchemeRegistration> g_customScheme;
 static ComPtr<ICoreWebView2EnvironmentOptions> g_envOptions;
 
 static HMENU g_applicationMenu = NULL;
+static bool autoHideApplicationMenu = false;
 
 struct NativeMenuResources;
 static std::map<HMENU, std::weak_ptr<NativeMenuResources>> g_menuResourcesByHandle;
@@ -5806,6 +5807,8 @@ typedef struct {
     WindowKeyHandler keyHandler;
     ChromeStyle chromeStyle;
     bool captionOverlay;
+    bool acceptsMenu;
+    bool altPressed;
     LONG_PTR taskbarStyles;
     HICON largeIcon;
     HICON smallIcon;
@@ -6192,6 +6195,43 @@ static void uiPublishMotion(WGPUView* view, std::optional<bool> reduced) {
 }
 
 // Window procedure that will handle events and call your handlers
+static void refreshMenuBars() {
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM) -> BOOL {
+        const auto* data = appWindowData(hwnd);
+        if (!data || !data->acceptsMenu || data->closing) return TRUE;
+        const HMENU bar = autoHideApplicationMenu ? nullptr : g_applicationMenu;
+        if (GetMenu(hwnd) != bar && SetMenu(hwnd, bar)) DrawMenuBar(hwnd);
+        return TRUE;
+    }, 0);
+}
+
+extern "C" ELECTROBUN_EXPORT void setApplicationMenuAutoHide(bool enabled) {
+    MainThreadDispatcher::dispatch_sync([=]() {
+        autoHideApplicationMenu = enabled;
+        refreshMenuBars();
+    });
+}
+
+// WebView2 owns keyboard focus in a separate child. Forward a bare Alt
+// release asynchronously so no modal loop runs inside the COM callback.
+static HRESULT forwardMenuKey(ICoreWebView2Controller* controller,
+                              ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
+    HWND parent{};
+    if (!autoHideApplicationMenu || !g_applicationMenu || FAILED(controller->get_ParentWindow(&parent))) return S_OK;
+    HWND hwnd = GetAncestor(parent, GA_ROOT);
+    auto* data = appWindowData(hwnd);
+    if (!data || !data->acceptsMenu) return S_OK;
+    UINT key{};
+    COREWEBVIEW2_KEY_EVENT_KIND kind{};
+    if (FAILED(args->get_VirtualKey(&key)) || FAILED(args->get_KeyEventKind(&kind))) return S_OK;
+    if (kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN) {
+        data->altPressed = key == VK_MENU && !(GetKeyState(VK_CONTROL) & 0x8000);
+    } else if (key == VK_MENU && std::exchange(data->altPressed, false)) {
+        if (PostMessageW(hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0)) args->put_Handled(TRUE);
+    }
+    return S_OK;
+}
+
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Get our custom data
     WindowData* data = (WindowData*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
@@ -6386,6 +6426,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case WM_SYSCOMMAND:
+            // Let Windows track the menu until a command, Escape, Alt or
+            // focus loss. Alt+Space still belongs to the system menu.
+            if ((wParam & 0xfff0) == SC_KEYMENU && lParam != VK_SPACE &&
+                data && data->acceptsMenu && autoHideApplicationMenu &&
+                g_applicationMenu && !GetMenu(hwnd) && SetMenu(hwnd, g_applicationMenu)) {
+                const auto id = data->windowId;
+                DrawMenuBar(hwnd);
+                const auto result = DefWindowProcW(hwnd, msg, wParam, lParam);
+                if (checkedWindow(hwnd, id) && autoHideApplicationMenu && SetMenu(hwnd, nullptr))
+                    DrawMenuBar(hwnd);
+                return result;
+            }
+            break;
         case WM_ENTERMENULOOP:
             g_openApplicationMenus[hwnd].push_back(g_applicationMenuResources);
             break;
@@ -6576,7 +6630,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_ACTIVATE:
             // Window activation - WA_ACTIVE or WA_CLICKACTIVE means window is being activated
             if (LOWORD(wParam) == WA_INACTIVE) {
-                if (data) data->pendingHighSurrogate = 0;
+                if (data) {
+                    data->pendingHighSurrogate = 0;
+                    data->altPressed = false;
+                }
                 if (data && data->blurHandler) {
                     data->blurHandler(data->windowId);
                 }
@@ -8227,6 +8284,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             
                             view->setController(ctrl);
                             view->setWebView(webview);
+                            EventRegistrationToken menuKeyToken{};
+                            ctrl->add_AcceleratorKeyPressed(
+                                Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+                                    forwardMenuKey).Get(), &menuKeyToken);
 
                             // Keep WebView2's rasterization scale and popup/OOPIF
                             // screen origin synchronized when the host crosses
@@ -13582,7 +13643,8 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
                                  (titleBarStyle && strcmp(titleBarStyle, "hidden") == 0) ||
                                  data->chromeStyle == ChromeStyle::HiddenInset;
 
-            if (!isCustomChrome && g_applicationMenu) {
+            data->acceptsMenu = !isCustomChrome;
+            if (data->acceptsMenu && !autoHideApplicationMenu && g_applicationMenu) {
                 if (SetMenu(hwnd, g_applicationMenu)) {
                     DrawMenuBar(hwnd);
                     // char logMsg[256];
@@ -15505,51 +15567,10 @@ ELECTROBUN_EXPORT void setApplicationMenu(const char *jsonString, ZigStatusItemH
             if (!replacement) return;
             g_applicationMenu = replacement;
             g_applicationMenuResources = resources;
-            // Every window sharing the previous bar must detach it before its
-            // resource owner can release the handle and command registry.
-            if (previous) {
-                std::pair<HMENU, HMENU> menus{previous->menu, replacement};
-                EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM value) -> BOOL {
-                    const auto& pair = *reinterpret_cast<std::pair<HMENU, HMENU>*>(value);
-                    if (GetMenu(window) == pair.first) {
-                        SetMenu(window, pair.second);
-                        DrawMenuBar(window);
-                    }
-                    return TRUE;
-                }, reinterpret_cast<LPARAM>(&menus));
-            }
-
-            // Rebuild the accelerator table after menu creation
+            // Hold the previous generation until every eligible window has
+            // switched. Hidden bars retain the same accelerator table.
+            refreshMenuBars();
             rebuildAcceleratorTable();
-            
-            if (g_applicationMenu) {
-                
-                // Find the main application window to set the menu
-                HWND mainWindow = GetActiveWindow();
-                if (!mainWindow) {
-                    mainWindow = FindWindowW(L"BasicWindowClass", NULL);
-                }
-                
-                if (mainWindow) {
-                    auto* data = appWindowData(mainWindow);
-                    if (data && data->captionOverlay) return;
-                    if (SetMenu(mainWindow, g_applicationMenu)) {
-                        DrawMenuBar(mainWindow);
-                        
-                       
-                    } else {
-                        DWORD error = GetLastError();
-                        char errorMsg[256];
-                        sprintf_s(errorMsg, "Failed to set application menu on window: %lu", error);
-                        ::log(errorMsg);
-                    }
-                } else {
-                    ::log("Warning: No main window found to attach application menu");
-                }
-            } else {
-                ::log("ERROR: Failed to create application menu from JSON configuration");
-            }
-            
         } catch (const std::exception& e) {
             char errorMsg[256];
             sprintf_s(errorMsg, "ERROR: Exception in setApplicationMenu: %s", e.what());

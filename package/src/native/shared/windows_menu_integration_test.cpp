@@ -304,6 +304,16 @@ int wmain(int argc, wchar_t** argv) {
             before = callbackCount();
             SendMessageW(second, WM_COMMAND, MAKEWPARAM(command, 1), 0);
             expectAction(before, action(4101, 0));
+            auto autoHide = symbol<void(*)(bool)>(module, "setApplicationMenuAutoHide");
+            autoHide(true);
+            require(!GetMenu(first) && !GetMenu(second), "Menu bars still attached");
+            before = callbackCount();
+            SendMessageW(second, WM_COMMAND, MAKEWPARAM(command, 1), 0);
+            expectAction(before, action(4101, 0));
+            setMenu(menuJson(4101).c_str(), selected);
+            require(!GetMenu(first) && !GetMenu(second), "Menu replacement revealed hidden bars");
+            autoHide(false);
+            require(GetMenu(first) && GetMenu(first) == GetMenu(second), "Did not restore shared bars");
             testWindowControls(module, first, second);
             SendMessageW(first, WM_CLOSE, 0, 0);
             require(IsWindow(second) && !GetWindow(second, GW_OWNER), "Closing owner destroyed its child");
