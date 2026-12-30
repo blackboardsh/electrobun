@@ -125,6 +125,7 @@ xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgse
 run_fixture() (
   cd "$1/MacOS"
   export ELECTROBUN_CEF_OUTPUT_TEST="$2"
+  local log="$tmp/fixture-${3:-default}.log"
   # macOS denies nested sandbox initialization. Use Chromium's own
   # sandbox for this run, retaining the offline proxy and resolver rules.
   local runner=(/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture)
@@ -133,12 +134,30 @@ run_fixture() (
     --disable-background-networking --disable-component-update --disable-domain-reliability \
     --disable-sync --disable-default-apps '--host-resolver-rules=MAP * ~NOTFOUND' \
     --proxy-server=127.0.0.1:9 --disable-gpu --no-first-run --disable-breakpad \
-    --disable-crash-reporter --use-mock-keychain 2>&1 | tee "$tmp/fixture.log"
+    --disable-crash-reporter --use-mock-keychain 2>&1 | tee "$log"
   if [[ -n "${ELECTROBUN_CEF_SANDBOX_TEST:-}" ]]; then
-    grep -q 'PASS CEF renderer denied fixture file' "$tmp/fixture.log"
+    grep -q 'PASS CEF renderer denied fixture file' "$log"
   fi
 )
-if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
+if [[ "${ELECTROBUN_CEF_WORKER_TEST:-}" == 1 ]]; then
+  # Same executable and bundle, different startup profiles. Both launches
+  # must finish the renderer checks, then reuse the first profile on restart.
+  ELECTROBUN_CEF_WORKER=worker-one run_fixture "$C" 0 one &
+  first=$!
+  ELECTROBUN_CEF_WORKER=worker-two run_fixture "$C" 0 two &
+  second=$!
+  status=0
+  wait "$first" || status=1
+  wait "$second" || status=1
+  [[ "$status" == 0 ]]
+  roots=("$C"/fixture/dev/cef-workers/*/CEF)
+  [[ "${#roots[@]}" == 2 && -d "${roots[0]}" && -d "${roots[1]}" ]]
+  ELECTROBUN_CEF_WORKER=worker-one run_fixture "$C" 0 restarted
+  for phase in one two restarted; do
+    grep -q 'Resource probe reload-denied' "$tmp/fixture-$phase.log"
+  done
+  echo 'PASS parallel CEF workers and restart'
+elif [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
   # Reuse the compiled test while keeping the two profiles, activation
   # policies and renderer processes independent. Preserve framework links.
   mkdir "$tmp/viewport"

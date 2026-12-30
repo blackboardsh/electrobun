@@ -794,7 +794,8 @@ int main(int argc, char **argv) {
         getenv("ELECTROBUN_CEF_SANDBOX_TEST") ? R"({"chromiumFlags":{"no-sandbox":false}})" : "{}");
     settings.windowless_rendering_enabled = true;
     NSString *container = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
-    CefString(&settings.root_cache_path) = [container stringByAppendingPathComponent:@"profile"].UTF8String;
+    CefString(&settings.root_cache_path) =
+        electrobun::buildAppDataPath(container.UTF8String, "fixture", "dev", electrobun::cefWorkerPrefix() + "CEF");
     CefString(&settings.browser_subprocess_path) = [container stringByAppendingPathComponent:
         @"Frameworks/Fixture Helper.app/Contents/MacOS/Fixture Helper"].UTF8String;
     CefString(&settings.framework_dir_path) = [container stringByAppendingPathComponent:
