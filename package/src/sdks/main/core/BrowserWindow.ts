@@ -10,6 +10,13 @@ import { BuildConfig } from "./BuildConfig";
 import { type RPCWithTransport } from "../../../shared/rpc.js";
 import { WGPUView } from "./WGPUView";
 
+import { forwardMouse } from "./windowMouse";
+
+function clampOpacity(value: number) {
+	if (!Number.isFinite(value)) throw new RangeError("Window opacity must be finite");
+	return Math.max(0, Math.min(1, value));
+}
+
 const buildConfig = BuildConfig.getSync();
 ffi.request.setExitOnLastWindowClosed({
 	enabled: buildConfig.runtime?.exitOnLastWindowClosed ?? true,
@@ -55,6 +62,8 @@ export type WindowOptionsType<T = undefined, Empty extends boolean = boolean> = 
 	// - 'hiddenInset': inset native controls on macOS; resize handles without
 	//   a system titlebar on Windows and Linux's native GTK backend
 	titleBarStyle: "hidden" | "hiddenInset" | "default" | "overlay";
+	opacity?: number;
+	backgroundMaterial?: "none" | "vibrancy" | "mica" | "acrylic";
 	// transparent: when true, window background is transparent (see-through)
 	transparent: boolean;
 	// passthrough: when true, mouse events pass through transparent regions
@@ -98,9 +107,13 @@ export const BrowserWindowMap: {
 	[id: number]: BrowserWindow<RPCWithTransport, boolean>;
 } = {};
 
+const stopForwarding = new Map<number, () => void>();
+
 // Clean up JS wrapper state when a window closes. Native child cleanup is core-owned.
 electrobunEventEmitter.on("close", (event: { data: { id: number } }) => {
 	const windowId = event.data.id;
+	stopForwarding.get(windowId)?.();
+	stopForwarding.delete(windowId);
 	delete BrowserWindowMap[windowId];
 
 	// Clean up all webviews associated with this window
@@ -135,6 +148,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		appData: false,
 	};
 	renderer: "native" | "cef" = "native";
+	backgroundMaterial: NonNullable<WindowOptionsType["backgroundMaterial"]> = "none";
 	transparent: boolean = false;
 	passthrough: boolean = false;
 	spellCheck: boolean = false;
@@ -208,6 +222,8 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			styleMask,
 			titleBarStyle,
 			skipTaskbar,
+			opacity,
+			backgroundMaterial,
 			transparent,
 			hidden,
 			activate,
@@ -223,6 +239,10 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			(process.platform !== "win32" || this.renderer !== "native" || transparent)) {
 			titleBarStyle = "default";
 		}
+		const alpha = opacity === undefined ? 1 : clampOpacity(opacity);
+		const material = transparent && backgroundMaterial && backgroundMaterial !== "none"
+			? backgroundMaterial : undefined;
+		const deferShow = !hidden && (alpha !== 1 || !!material);
 		const windowId = ffi.request.createWindow({
 			title: this.title,
 			url: !strict && onDownload === undefined ? this.url || "" : "",
@@ -264,7 +284,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			titleBarStyle: titleBarStyle || "default",
 			skipTaskbar: skipTaskbar ?? false,
 			transparent: transparent ?? false,
-			hidden: hidden ?? false,
+			hidden: deferShow || !!hidden,
 			activate: activate ?? buildConfig.runtime?.activateOnLaunch ?? true,
 			centered,
 			trafficLightOffset: this.trafficLightOffset,
@@ -281,6 +301,12 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 
 		BrowserWindowMap[this.id] = this;
 
+		if (alpha !== 1) this.setOpacity(alpha);
+		if (material && !(process.platform === "win32" && this.renderer === "cef") &&
+			ffi.windowEffects.material(this.id, material)) this.backgroundMaterial = material;
+		if (deferShow) ffi.request.showWindow({
+			winId: this.id, activate: activate ?? buildConfig.runtime?.activateOnLaunch ?? true,
+		});
 		if (skipDefaultWebview) return;
 		const viewOptions = {
 			// TODO: decide whether we want to keep sending url/html
@@ -419,6 +445,28 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 	/** Overlay caption buttons in physical client pixels, or null when absent. */
 	getCaptionButtonBounds() {
 		return ffi.windowChrome.getCaptionButtonBounds(this.id);
+	}
+
+	setOpacity(value: number): boolean {
+		const alpha = clampOpacity(value);
+		// SetLayeredWindowAttributes breaks CEF's per-pixel UpdateLayeredWindow path.
+		if (process.platform === "win32" && this.transparent && this.renderer === "cef") return false;
+		return ffi.windowEffects.opacity(this.id, alpha);
+	}
+
+	setIgnoreMouseEvents(ignore: boolean, options: { forward?: boolean } = {}): boolean {
+		const forward = ignore && !!options.forward;
+		if (forward && this.webviewId === undefined) return false;
+		if (!ffi.windowEffects.ignore(this.id, ignore, forward, this.transparent && this.renderer === "cef")) return false;
+		stopForwarding.get(this.id)?.();
+		stopForwarding.delete(this.id);
+		if (forward) {
+			stopForwarding.set(this.id, forwardMouse(
+				(out) => ffi.windowEffects.sample(this.id, out),
+				(script) => this.webview?.executeJavascript(script),
+			));
+		}
+		return true;
 	}
 
 	setSkipTaskbar(skip: boolean): boolean {

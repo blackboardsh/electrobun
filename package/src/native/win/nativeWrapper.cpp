@@ -5809,6 +5809,8 @@ typedef struct {
     bool captionOverlay;
     bool acceptsMenu;
     bool altPressed;
+    bool ownsLayeredStyle;
+    bool hasOpacity;
     LONG_PTR taskbarStyles;
     HICON largeIcon;
     HICON smallIcon;
@@ -14068,6 +14070,83 @@ ELECTROBUN_EXPORT bool isWindowFullScreen(NSWindow *window) {
     return MainThreadDispatcher::dispatch_sync([=]() -> bool {
         const auto* data = appWindowData(hwnd);
         return data && data->controls.fullscreen;
+    });
+}
+
+// Share WS_EX_LAYERED between alpha and passthrough. Never remove a layer
+// owned by the renderer or call SetLayeredWindowAttributes on an OSR layer.
+static bool setEffectStyles(HWND hwnd, LONG_PTR styles) {
+    SetLastError(ERROR_SUCCESS);
+    return SetWindowLongPtrW(hwnd, GWL_EXSTYLE, styles) || GetLastError() == ERROR_SUCCESS;
+}
+
+ELECTROBUN_EXPORT bool setWindowOpacity(HWND hwnd, uint32_t id, double alpha) {
+    return MainThreadDispatcher::dispatch_sync([=]() {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return false;
+        const LONG_PTR styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((styles & WS_EX_LAYERED) && !data->ownsLayeredStyle) return false;
+        if (alpha == 1 && !(styles & WS_EX_TRANSPARENT)) {
+            if (data->ownsLayeredStyle && !setEffectStyles(hwnd, styles & ~WS_EX_LAYERED)) return false;
+            data->ownsLayeredStyle = data->hasOpacity = false;
+            return true;
+        }
+        if (!setEffectStyles(hwnd, styles | WS_EX_LAYERED)) return false;
+        if (!SetLayeredWindowAttributes(hwnd, 0, static_cast<BYTE>(alpha * 255 + 0.5), LWA_ALPHA)) {
+            setEffectStyles(hwnd, styles);
+            return false;
+        }
+        data->ownsLayeredStyle = true;
+        data->hasOpacity = alpha != 1;
+        return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool setWindowIgnoreMouse(HWND hwnd, uint32_t id, bool ignore, bool, bool osr) {
+    return MainThreadDispatcher::dispatch_sync([=]() {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return false;
+        const LONG_PTR styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (!ignore) {
+            LONG_PTR next = styles & ~WS_EX_TRANSPARENT;
+            if (data->ownsLayeredStyle && !data->hasOpacity) next &= ~WS_EX_LAYERED;
+            if (!setEffectStyles(hwnd, next)) return false;
+            data->ownsLayeredStyle = data->hasOpacity;
+            return true;
+        }
+        if (!setEffectStyles(hwnd, styles | WS_EX_LAYERED | WS_EX_TRANSPARENT)) return false;
+        if (!(styles & WS_EX_LAYERED) && !osr) {
+            if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) {
+                setEffectStyles(hwnd, styles);
+                return false;
+            }
+            data->ownsLayeredStyle = true;
+        }
+        return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool sampleWindowMouse(HWND hwnd, uint32_t id, double* out) {
+    return MainThreadDispatcher::dispatch_sync([=]() {
+        RECT bounds{};
+        POINT p{};
+        if (!out || !checkedWindow(hwnd, id) || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+            !GetClientRect(hwnd, &bounds) || !bounds.right || !bounds.bottom ||
+            !GetCursorPos(&p) || !ScreenToClient(hwnd, &p)) return false;
+        out[0] = double(p.x) / bounds.right;
+        out[1] = double(p.y) / bounds.bottom;
+        out[2] = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+                   GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+        return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool setWindowMaterial(HWND hwnd, uint32_t id, uint32_t material) {
+    return MainThreadDispatcher::dispatch_sync([=]() {
+        if (!checkedWindow(hwnd, id) || (material != 2 && material != 3)) return false;
+        // DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW / DWMSBT_TRANSIENTWINDOW.
+        // Older DWM versions reject this attribute.
+        return SUCCEEDED(DwmSetWindowAttribute(hwnd, 38, &material, sizeof(material)));
     });
 }
 

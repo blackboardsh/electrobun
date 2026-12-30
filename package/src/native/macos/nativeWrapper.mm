@@ -9520,6 +9520,49 @@ static uint32_t withLiveWindow(void *ptr, uint32_t windowId, uint32_t (^operatio
   return result;
 }
 
+extern "C" bool setWindowOpacity(void *ptr, uint32_t id, double alpha) {
+  return withLiveWindow(ptr, id, ^uint32_t(NSWindow *window) {
+    window.alphaValue = alpha;
+    return 0;
+  }) == 0;
+}
+
+extern "C" bool setWindowMaterial(void *ptr, uint32_t id, uint32_t material) {
+  if (material != 1)
+    return false;
+  return withLiveWindow(ptr, id, ^uint32_t(NSWindow *window) {
+    NSView *content = window.contentView;
+    if (!content || window.opaque || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency) return 1;
+    NSVisualEffectView *view = [[NSVisualEffectView alloc] initWithFrame:content.bounds];
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    view.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    view.material = NSVisualEffectMaterialUnderWindowBackground;
+    [content addSubview:view positioned:NSWindowBelow relativeTo:nil];
+    return 0;
+  }) == 0;
+}
+
+extern "C" bool setWindowIgnoreMouse(void *ptr, uint32_t id, bool ignore, bool, bool) {
+  return withLiveWindow(ptr, id, ^uint32_t(NSWindow *window) {
+    window.ignoresMouseEvents = ignore;
+    return 0;
+  }) == 0;
+}
+
+extern "C" bool sampleWindowMouse(void *ptr, uint32_t id, double *out) {
+  return out && withLiveWindow(ptr, id, ^uint32_t(NSWindow *window) {
+    NSView *content = window.contentView;
+    NSRect bounds = content.bounds;
+    if (!window.visible || window.miniaturized || NSIsEmptyRect(bounds)) return 1;
+    NSPoint p = [content convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    out[0] = (p.x - NSMinX(bounds)) / NSWidth(bounds);
+    out[1] = (p.y - NSMinY(bounds)) / NSHeight(bounds);
+    if (!content.flipped) out[1] = 1 - out[1];
+    out[2] = NSEvent.pressedMouseButtons != 0;
+    return 0;
+  }) == 0;
+}
+
 extern "C" uint32_t electrobunNativeSetWindowContentLimits(void *ptr, uint32_t windowId,
     double minW, double minH, double maxW, double maxH) {
   return withLiveWindow(ptr, windowId, ^uint32_t(NSWindow *window) {

@@ -149,6 +149,8 @@ with no argument uses the legacy starter window: title `"Electrobun"`, size
 | `rpc` | RPC instance | none | Main-process side of the webview RPC transport. |
 | `titleBarStyle` | `"default" \| "hidden" \| "hiddenInset" \| "overlay"` | `"default"` | Native title-bar treatment; see platform behavior below. |
 | `styleMask` | object | platform defaults | Advanced native style-mask overrides. |
+| `opacity` | `number` | `1` | Whole-window alpha, clamped to 0–1 before showing. |
+| `backgroundMaterial` | string | `"none"` | Request `"vibrancy"` on macOS or `"mica"` or `"acrylic"` on Windows 11 with `transparent: true`. |
 | `transparent` | `boolean` | `false` | Make the native window background transparent. |
 | `passthrough` | `boolean` | `false` | Pass pointer input through transparent regions. |
 | `statusBar` | `boolean` | `true` | Show link destinations on hover in Windows WebView2. Change it later with `win.webview.setStatusBar(false)`. |
@@ -167,6 +169,34 @@ Only bundle and select CEF when the app needs it. See
 only when its content and navigation are trusted; permission persists across
 navigation. Additional `BrowserView` instances have their own settings. See
 [Bundled and app-owned assets](/electrobun/apis/bundled-assets/) for examples.
+
+Use `win.setOpacity(0.8)` to fade the entire window, including its contents.
+Non-finite values throw. The method returns false when unsupported, including
+transparent Windows CEF windows. On Linux the compositor must support opacity.
+
+For a native backdrop, leave the page background transparent. Check
+`win.backgroundMaterial` after construction. It stays `"none"` if the backend
+rejects the request, leaving ordinary transparency. Windows uses the system
+backdrop on WebView2. OS accessibility and power settings can suppress effects.
+
+```ts
+const widget = new BrowserWindow({
+  transparent: true,
+  backgroundMaterial: process.platform === "darwin" ? "vibrancy" : "mica",
+  titleBarStyle: "hidden",
+  opacity: 0.9,
+  html: "<p>Desktop widget</p>",
+});
+widget.setIgnoreMouseEvents(true, { forward: true });
+// Call widget.setIgnoreMouseEvents(false) from a menu or shortcut to restore input.
+```
+
+Click-through affects the whole window, including its controls. Forwarding
+samples the cursor about 30 times a second and sends synthetic `mousemove` and
+`mouseleave` to the initial webview. It never synthesizes clicks or activates
+CSS hover. Moving the window and ending a drag also refresh the sample.
+The method returns false when unavailable. On Wayland or windows without a
+default webview, omit `forward` to enable click-through alone.
 
 Use `win.setSkipTaskbar(true)` to switch an existing Windows window to the
 tool-window style and `win.setSkipTaskbar(false)` to restore it. Windows can

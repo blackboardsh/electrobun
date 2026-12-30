@@ -1259,6 +1259,12 @@ const windowIds = optionalSymbols(coreFileName, {
 const menuBarOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	setApplicationMenuAutoHide: { args: [FFIType.bool], returns: FFIType.void },
 });
+const effectOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	setWindowOpacity: { args: [FFIType.ptr, FFIType.u32, FFIType.f64], returns: FFIType.bool },
+	setWindowIgnoreMouse: { args: [FFIType.ptr, FFIType.u32, FFIType.bool, FFIType.bool, FFIType.bool], returns: FFIType.bool },
+	sampleWindowMouse: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.bool },
+	setWindowMaterial: { args: [FFIType.ptr, FFIType.u32, FFIType.u32], returns: FFIType.bool },
+});
 const taskbarOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	setWindowSkipTaskbar: { args: [FFIType.ptr, FFIType.u32, FFIType.bool], returns: FFIType.bool },
 });
@@ -2853,6 +2859,25 @@ export const ffi = {
 			trusted ? relaunchSymbols()?.electrobunRelaunchApproved(bytes, bytes.length) : undefined,
 	},
 	// Window ownership is process-local. Never forward it via the host proxy.
+	windowEffects: {
+		opacity(id: number, value: number) {
+			const handle = trusted && getWindowPtr(id);
+			return !!handle && !!effectOps()?.setWindowOpacity(handle, id, value);
+		},
+		material(id: number, type: "vibrancy" | "mica" | "acrylic") {
+			const handle = trusted && getWindowPtr(id);
+			const code = { vibrancy: 1, mica: 2, acrylic: 3 }[type];
+			return !!handle && !!code && !!effectOps()?.setWindowMaterial(handle, id, code);
+		},
+		ignore(id: number, value: boolean, forward: boolean, osr: boolean) {
+			const handle = trusted && getWindowPtr(id);
+			return !!handle && !!effectOps()?.setWindowIgnoreMouse(handle, id, value, forward, osr);
+		},
+		sample(id: number, output: Float64Array) {
+			const handle = trusted && getWindowPtr(id);
+			return !!handle && output.length >= 3 && !!effectOps()?.sampleWindowMouse(handle, id, output);
+		},
+	},
 	windowChrome: {
 		setMenuAutoHide(enabled: boolean): boolean {
 			if (!trusted || process.platform !== "win32") return false;

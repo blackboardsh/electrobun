@@ -12227,6 +12227,81 @@ ELECTROBUN_EXPORT void getWindowButtonPosition(void* window, double* x, double* 
     if (y) *y = 0;
 }
 
+ELECTROBUN_EXPORT bool setWindowMaterial(void*, uint32_t, uint32_t) { return false; }
+
+ELECTROBUN_EXPORT bool setWindowOpacity(void* raw, uint32_t id, double alpha) {
+    if (g_eventLoopStopping.load()) return false;
+    return dispatch_sync_main([=]() {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            gtk_widget_set_opacity(GTK_WIDGET(window.gtk), alpha);
+            return true;
+        }
+        auto& x = window.x11;
+        if (!x) return false;
+        Atom opacity = XInternAtom(x->display, "_NET_WM_WINDOW_OPACITY", False);
+        const unsigned long value = static_cast<unsigned long>(alpha * 0xffffffffUL);
+        XChangeProperty(x->display, x->window, opacity, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(&value), 1);
+        XFlush(x->display);
+        return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool setWindowIgnoreMouse(void* raw, uint32_t id, bool ignore, bool forward, bool) {
+    if (g_eventLoopStopping.load()) return false;
+    return dispatch_sync_main([=]() {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            GtkWidget* widget = GTK_WIDGET(window.gtk);
+            if (forward && !GDK_IS_X11_DISPLAY(gtk_widget_get_display(widget))) return false;
+            cairo_region_t* region = ignore ? cairo_region_create() : nullptr;
+            gtk_widget_input_shape_combine_region(widget, region);
+            if (region) cairo_region_destroy(region);
+            return true;
+        }
+        auto& x = window.x11;
+        int major, minor;
+        if (!x || !XShapeQueryVersion(x->display, &major, &minor) ||
+            major < 1 || (major == 1 && minor < 1)) return false;
+        if (ignore)
+            XShapeCombineRectangles(x->display, x->window, ShapeInput, 0, 0, nullptr, 0, ShapeSet, Unsorted);
+        else
+            XShapeCombineMask(x->display, x->window, ShapeInput, 0, 0, None, ShapeSet);
+        XFlush(x->display);
+        return true;
+    });
+}
+
+ELECTROBUN_EXPORT bool sampleWindowMouse(void* raw, uint32_t id, double* out) {
+    if (!out || g_eventLoopStopping.load()) return false;
+    return dispatch_sync_main([=]() {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        Display* display;
+        Window xid;
+        if (window.gtk) {
+            auto* native = gtk_widget_get_window(GTK_WIDGET(window.gtk));
+            if (!native || !GDK_IS_X11_WINDOW(native)) return false;
+            display = gdk_x11_display_get_xdisplay(gdk_window_get_display(native));
+            xid = gdk_x11_window_get_xid(native);
+        } else if (window.x11) {
+            display = window.x11->display;
+            xid = window.x11->window;
+        } else return false;
+        XWindowAttributes bounds{};
+        Window root, child;
+        int rx, ry, x, y;
+        unsigned mask;
+        if (!XGetWindowAttributes(display, xid, &bounds) || bounds.map_state != IsViewable ||
+            !bounds.width || !bounds.height ||
+            !XQueryPointer(display, xid, &root, &child, &rx, &ry, &x, &y, &mask)) return false;
+        out[0] = double(x) / bounds.width;
+        out[1] = double(y) / bounds.height;
+        out[2] = (mask & (Button1Mask | Button2Mask | Button3Mask)) != 0;
+        return true;
+    });
+}
+
 ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowContentLimits(
         void* raw, uint32_t id, double minW, double minH, double maxW, double maxH) {
     for (double n : {minW, minH, maxW, maxH})
