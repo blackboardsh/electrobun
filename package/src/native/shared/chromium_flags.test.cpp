@@ -93,6 +93,13 @@ int main() {
     const std::wstring proxy = L"--proxy-server=http://localhost:9000";
     assert(options.arguments(&proxy, "work") == proxy);
     assert(options.arguments(nullptr, "") == L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+    // Mixed hosts need distinct client-side window classes even if a
+    // cookie request initializes a network-managed profile before any view.
+    const std::wstring uniqueClass = L"--edge-webview-unique-window-class";
+    const std::wstring noProxy;
+    assert(options.arguments(&noProxy, "work", true) == uniqueClass);
+    assert(options.arguments(&noProxy, "work", false).empty());
+    assert(options.arguments(&proxy, "work", true) == proxy + L" " + uniqueClass);
     auto freePort = [](int port) { return port != 9300; };
     assert(!electrobun::webView2DebugPort(nullptr, 9222, freePort));
     assert(!electrobun::webView2DebugPort("9222", 9222, freePort));
@@ -108,6 +115,11 @@ int main() {
     assert(first == options.arguments(nullptr, "persist:default"));
     assert(first == L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --allow-insecure-localhost" + background + L" --remote-debugging-port=9333");
     assert(options.arguments(&proxy, "work") == proxy + L" --disable-features=CalculateNativeWinOcclusion" + background);
+    const auto mixed = options.arguments(nullptr, "persist:default", true);
+    assert(mixed == first + L" " + uniqueClass);
+    assert(mixed == options.arguments(nullptr, "persist:default", true));
+    assert(options.arguments(&proxy, "work", true) ==
+           options.arguments(&proxy, "work") + L" " + uniqueClass);
     assert(!electrobun::webView2PasswordAutosave(false, "persist:default"));
     assert(electrobun::webView2PasswordAutosave(true, "persist:work"));
     assert(!electrobun::webView2PasswordAutosave(true, "private"));

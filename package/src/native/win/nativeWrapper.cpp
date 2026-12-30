@@ -7992,7 +7992,11 @@ static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions(
     const WebView2Network* network, const std::string& partition) {
             if (network && WebView2NetworkProfiles::overridden()) return {};
             auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            const auto arguments = g_webView2Options.arguments(network ? &network->arguments : nullptr, partition);
+            // The first environment can be an offline cookie controller.
+            // Decide once from the bundle, before either engine creates a view.
+            static const bool bundledCEF = isCEFAvailable();
+            const auto arguments = g_webView2Options.arguments(
+                network ? &network->arguments : nullptr, partition, bundledCEF);
             if (!options || FAILED(options->put_AdditionalBrowserArguments(arguments.c_str()))) return {};
 
             // Get the interface that supports custom scheme registration

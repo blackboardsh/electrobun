@@ -128,6 +128,14 @@ Electrobun overlay behavior that WebView2 cannot provide. In particular,
 use CEF for full input passthrough on Windows. WebView2 supports rectangular
 mask cutouts for menus and other overlays.
 
+When CEF is bundled, Electrobun passes `--edge-webview-unique-window-class`
+to WebView2 during environment creation. This keeps the WebView2 client
+and CEF from registering the same Win32 window classes in one process.
+The switch requires a [compatible WebView2 runtime](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5540#issuecomment-4304339356).
+If a machine running an older fixed runtime crashes with `hwnd_util.cc`
+and error 1400, update WebView2 or use the same renderer for the shell
+and embedded views.
+
 ### Linux
 
 GTK WebKit keeps the bundle small. CEF is recommended for consistent Chromium

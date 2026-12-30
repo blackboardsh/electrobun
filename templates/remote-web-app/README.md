@@ -37,6 +37,11 @@ To use bundled Chromium instead of the native webview, enable `bundleCEF` for
 your target OS in `electrobun.config.ts` and set `renderer="cef"` on the child
 element before it is attached in `src/mainview/index.ts`.
 
+On Windows this pairs a WebView2 shell with a CEF child. Keep WebView2
+current so it supports separate window classes for the two engines.
+For older fixed WebView2 runtimes, set `renderer: "cef"` on the
+`BrowserWindow` in `src/bun/index.ts` as well.
+
 ## Package
 
 ```sh

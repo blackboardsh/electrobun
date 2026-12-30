@@ -43,7 +43,8 @@ struct WebView2Options {
         }
     }
 
-    std::wstring arguments(const std::wstring* network, std::string_view partition) const {
+    std::wstring arguments(const std::wstring* network, std::string_view partition,
+                           bool bundledCEF = false) const {
         // Network-managed profiles intentionally omit the default localhost
         // exception and default disabled features. Preserve even an empty policy.
         std::wstring result = network ? *network : L"";
@@ -61,6 +62,11 @@ struct WebView2Options {
         for (const auto& name : switches) append(L"--" + std::wstring(name.begin(), name.end()));
         if (debugPort && partition == debugPartition)
             append(L"--remote-debugging-port=" + std::to_wstring(debugPort));
+        // EmbeddedBrowserWebView.dll and libcef.dll can otherwise register
+        // the same Chrome_WidgetWin_* class with different window procedures.
+        // This switch is consumed by the WebView2 client, not by Chromium.
+        // https://github.com/MicrosoftEdge/WebView2Feedback/issues/5540
+        if (bundledCEF) append(L"--edge-webview-unique-window-class");
         return result;
     }
 };
