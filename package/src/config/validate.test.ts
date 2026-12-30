@@ -32,14 +32,27 @@ describe("assertNoLegacyBunVersionConfig", () => {
 	it.each([
 		{ bunVersion: "1.3.8" },
 		{ bunnyBun: "bunny-bun-test" },
-	])("rejects unsupported per-project Bun version configuration: %p", (build) => {
+	])("rejects legacy Bun version configuration: %p", (build) => {
 		expect(() => assertNoLegacyBunVersionConfig({ build })).toThrow(
-			"one pinned Bun runtime version",
+			"build.bun.version",
 		);
 	});
 });
 
 describe("assertValidVersionPins", () => {
+	it("accepts exact Bun overrides and the devkit default", () => {
+		for (const bun of [{}, { version: "1.5.0" }]) {
+			expect(() => assertValidVersionPins({ build: { bun } })).not.toThrow();
+		}
+	});
+
+	it.each(["latest", "1.5", "^1.5.0", "../bun", "1.5.0-01", null, 1])(
+		"rejects invalid build.bun.version %p", (version) => {
+			expect(() => assertValidVersionPins({ build: { bun: { version } } }))
+				.toThrow("build.bun.version must be an exact version");
+		},
+	);
+
 	it("accepts exact native toolchain versions", () => {
 		expect(() =>
 			assertValidVersionPins({

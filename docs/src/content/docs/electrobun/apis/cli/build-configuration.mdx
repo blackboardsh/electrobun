@@ -340,6 +340,36 @@ and propagate its target to every compiled module and native dependency.
 Rust, Go, and Odin still require builds on their target architecture. See
 [Cross-Platform Development](/electrobun/guides/cross-platform-development/#build-both-architectures-on-one-os).
 
+## `build.bun.version` and `runtime.bunFlags`
+
+Omit `build.bun.version` to ship the Bun version tested with your Electrobun
+devkit. To try a different release, set an exact version available for the
+target platform. Hutch resolves the executable before packaging and signing.
+Ranges and aliases such as `latest` are unsupported.
+
+```typescript
+export default {
+  app: { name: "Desk", identifier: "com.example.desk", version: "1.0.0" },
+  build: { bun: { version: "1.5.0" } },
+  runtime: { bunFlags: ["--smol", "--no-env-file"] },
+} satisfies ElectrobunConfig;
+```
+
+Check `Bun.version` in the app or `runtimeVersions.bun` in
+`Resources/build.json`. Older devkits with an embedded Bun always copy their
+own binary. Upgrade the devkit to override it. This setting leaves Hutch’s
+script runner unchanged. Test your own app on each target and check the
+[weekly Linux compatibility runs](https://github.com/blackboardsh/electrobun/actions/workflows/bun-check.yml)
+for launcher and unit test results against the latest stable Bun.
+
+The native launcher inserts each `runtime.bunFlags` string as one argument
+before `main.js`. Supply a separate string for a separate value. Bun handles
+the flags, so an unsupported option may prevent startup. Use only trusted
+settings and keep secrets out of the bundle and process command line.
+Application arguments follow the script and reach the worker via
+`process.argv.slice(2)`. Standalone AOT apps and other main processes
+ignore these flags. The version override still selects the AOT compiler.
+
 ## `build.bun.aot` (experimental)
 
 Set `build.bun.aot` to `true` to compile the Bun bootstrap and application

@@ -27,6 +27,7 @@ type SidecarLaunch = {
 // Only options that produce a standalone headless release artifact are supported.
 type SidecarOptions = {
 	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "managedUpdateControls" | "sourcemap" | "bytecode">
+		& (K extends "bun" ? { version?: never } : {})
 		& (K extends "spark" ? { optimize?: "releaseSmall" } : {})
 		& (K extends "bun" | "cottontail" ? { sourcemap?: false | "inline" } : {})
 		& (K extends "cottontail" ? { bytecode?: false } : {});
@@ -270,6 +271,8 @@ export interface ElectrobunConfig {
 		 * Used when `build.mainProcess` is `"bun"` or omitted.
 		 */
 		bun?: {
+			/** Exact Bun release to package instead of the devkit default. */
+			version?: string;
 			/**
 			 * Entry point for the main Bun process
 			 * @default "src/bun/index.ts"
@@ -769,6 +772,8 @@ export interface ElectrobunConfig {
 	 * You can add arbitrary keys here and access them via BuildConfig.
 	 */
 	runtime?: {
+		/** Arguments passed to Bun before main.js, one token per string. Ignored for AOT and other runtimes. */
+		bunFlags?: string[];
 		/**
 		 * Default activation for newly created BrowserWindows. Explicit window activate options override it.
 		 * Set false for dev builds to keep editor focus during watch-mode relaunches. @default true

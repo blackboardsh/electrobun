@@ -70,7 +70,7 @@ function main() {
 
 			// Try to re-exec ourselves with LD_PRELOAD set
 			const env = { ...process.env, LD_PRELOAD: existingCefLibs.join(":") };
-			const command = preloadCommand(standalone, process.execPath, process.argv);
+			const command = preloadCommand(standalone, process.execPath, process.argv, process.versions.bun ? process.execArgv : []);
 			const child = spawn(command.executable, command.args, {
 				env,
 				stdio: "inherit",

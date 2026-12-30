@@ -33,6 +33,8 @@ test("Linux LD_PRELOAD restarts the standalone binary without its virtual main.j
   const executable = "/opt/Application/bin/bun";
   assert.deepEqual(preloadCommand(true, executable, ["bun", "/$bunfs/root/main.js", ...applicationArgs]),
     { executable, args: applicationArgs });
+  assert.deepEqual(preloadCommand(false, executable, ["bun", "main.js", "--smol"], ["--smol"]),
+    { executable: "bun", args: ["--smol", "main.js", "--smol"] });
   for (const runtime of ["bun", "cottontail"]) {
     const script = "/opt/Application/Resources/main.js";
     assert.deepEqual(preloadCommand(false, executable, [runtime, script, ...applicationArgs]),

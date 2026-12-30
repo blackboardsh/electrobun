@@ -327,14 +327,14 @@ fn delegateUninstall(
     }
 }
 
-fn detectMainProcess(allocator: std.mem.Allocator, io: std.Io, exe_dir: []const u8) main_process_config.Metadata {
+fn detectMainProcess(allocator: std.mem.Allocator, io: std.Io, exe_dir: []const u8) !main_process_config.Metadata {
     const build_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "build.json" }) catch return .{};
     defer allocator.free(build_path);
 
     const content = std.Io.Dir.cwd().readFileAlloc(io, build_path, allocator, .limited(1024 * 10)) catch return .{};
     defer allocator.free(content);
 
-    return main_process_config.metadata(allocator, content);
+    return main_process_config.launchMetadata(allocator, content);
 }
 
 fn configureCottontailEnv(allocator: std.mem.Allocator, version: std.json.Value, env_map: *std.process.Environ.Map) !void {
@@ -425,7 +425,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const metadata = detectMainProcess(arena_alloc, io, exe_dir);
+    const metadata = try detectMainProcess(arena_alloc, io, exe_dir);
     const main_process = metadata.process;
 
     // Platform-specific command prefix. Application arguments follow the native
@@ -465,10 +465,15 @@ pub fn main(init: std.process.Init) !void {
                 .macos, .linux, .windows => try std.fs.path.join(arena_alloc, &.{ exe_dir, runtime_name }),
                 else => @panic("Unsupported platform"),
             };
-            command = if (main_script) |path|
-                &[_][]const u8{ runtime_path, path }
-            else
-                &[_][]const u8{runtime_path};
+            if (main_script) |path| {
+                const prefix = try arena_alloc.alloc([]const u8, metadata.bun_flags.len + 2);
+                prefix[0] = runtime_path;
+                @memcpy(prefix[1 .. prefix.len - 1], metadata.bun_flags);
+                prefix[prefix.len - 1] = path;
+                command = prefix;
+            } else {
+                command = &[_][]const u8{runtime_path};
+            }
         },
     }
     const initial = try arguments.childArgv(

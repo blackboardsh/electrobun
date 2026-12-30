@@ -4,7 +4,7 @@ import {
 } from "../shared/strict-semver.js";
 
 const LEGACY_BUN_VERSION_CONFIG_ERROR =
-	"Per-project Bun runtime version selection is not supported. Electrobun ships one pinned Bun runtime version.";
+	"Replace build.bunVersion or build.bunnyBun with an exact build.bun.version.";
 
 function record(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -39,7 +39,7 @@ export function assertNoLegacyBunVersionConfig(config: unknown): void {
 	}
 }
 
-/** Validate application-owned native toolchain overrides. */
+/** Validate application-owned toolchain overrides. */
 export function assertValidVersionPins(config: unknown): void {
 	const configRecord = record(config);
 	if (!configRecord) {
@@ -54,6 +54,10 @@ export function assertValidVersionPins(config: unknown): void {
 	const build = record(configRecord["build"]);
 	if (!build) return;
 
+	const bun = record(build["bun"]);
+	if (bun && Object.hasOwn(bun, "version")) {
+		assertExactVersion(bun["version"], "build.bun.version", isStrictSemVer);
+	}
 	assertNativeVersionPins(build, "build");
 	const sidecars = record(build["sidecars"]);
 	if (!sidecars) return;

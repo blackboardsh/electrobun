@@ -1,0 +1,50 @@
+name: Bun Compatibility Check
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        bun: [pinned, latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: package
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - id: pin
+        run: echo "version=$(node --input-type=module -e 'import { BUN_VERSION } from "./src/shared/bun-version.ts"; console.log(BUN_VERSION)')" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ matrix.bun == 'latest' && 'latest' || steps.pin.outputs.version }}
+      - name: Report selected runtime
+        run: echo "Linux $(uname -m) • ${{ matrix.bun }} Bun $(bun --version) • devkit default ${{ steps.pin.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build native launcher
+        working-directory: package/src/launcher
+        run: zig build -Doptimize=ReleaseSafe
+      - name: Bundle launcher and test real Bun workers
+        run: |
+          export ELECTROBUN_TEST_BUN="$(command -v bun)"
+          export ELECTROBUN_TEST_LAUNCHER="$PWD/src/launcher/zig-out/bin/launcher"
+          node --test src/launcher/bun-worker.integration.test.mjs
+      - name: Run configuration, naming and RPC tests directly with the selected Bun
+        if: ${{ !cancelled() && steps.pin.outcome == 'success' }}
+        run: bun test src/config/validate.test.ts src/shared/naming.test.ts src/shared/rpc.test.ts
