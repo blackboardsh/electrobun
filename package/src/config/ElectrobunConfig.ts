@@ -866,6 +866,8 @@ export interface ElectrobunConfig {
 		baseUrl?: string;
 		/** Optional self-hosted release variant. Use 1–32 ASCII letters, digits or underscores. */
 		feedName?: string;
+		/** HTTP proxy for installed apps without a proxy environment. Never include credentials. */
+		updateProxy?: string;
 		/**
 		 * Generate delta patch files by diffing against the previous release.
 		 * Disable to skip patch generation for local canary/stable testing.
