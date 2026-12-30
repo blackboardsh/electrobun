@@ -24,6 +24,7 @@ describe("hosted app shell with the production webview element", () => {
 	// Supply only the DOM surface the shell uses. The native-event dispatcher,
 	// attribute navigation, loadURL, and IPC queue remain the production code.
 	class ElementFixture extends EventTarget {
+		isConnected = true;
 		textContent = "";
 		attributes = new Map<string, string>();
 		getAttribute(name: string) { return this.attributes.get(name) ?? null; }

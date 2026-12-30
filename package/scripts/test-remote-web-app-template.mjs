@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {cpSync,readFileSync,writeFileSync,mkdtempSync,existsSync,readdirSync,rmSync} from 'node:fs';
 import {join,dirname,resolve,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -12,8 +12,9 @@ import {setTimeout as sleep} from 'node:timers/promises';
 // Build the shipped Bun/native template with local URL/identity configuration.
 // Appended trusted-main instrumentation drives the real shell controls and tag;
 // the remote document remains sandboxed and receives no RPC transport.
-if (!['darwin', 'linux'].includes(process.platform)) {
- console.log('Remote template native acceptance requires macOS or Linux.');
+const windows=process.platform==='win32';
+if (!windows && !['darwin', 'linux'].includes(process.platform)) {
+ console.log('Remote template native acceptance requires a desktop OS.');
  process.exit(0);
 }
 if (process.platform === 'linux' && !process.env.DISPLAY) throw new Error('Remote template acceptance requires a Linux DISPLAY');
@@ -83,13 +84,21 @@ async function startServer(label){
 }
 async function until(check,label,timeout=15000){const end=Date.now()+timeout;while(Date.now()<end){const value=check();if(value)return value;await sleep(25);}throw new Error(`Timeout: ${label}`);}
 async function run(command,args,log,cwd=root){
- const child=spawn(command,args,{cwd,env:{...process.env,HUTCH_RUNTIME:'bun',HUTCH_NO_UPDATE_CHECK:'1',HUTCH_ELECTROBUN_DEVKIT_ROOT:devkit,TEMPLATE_PROBE_ENDPOINT:home,ELECTROBUN_CEF_REMOTE_DEBUGGING_PORT:renderer==='cef'?String(cefDebugPort):'0'},stdio:['ignore','pipe','pipe'],detached:true});
+ const child=spawn(command,args,{cwd,env:{...process.env,HUTCH_RUNTIME:'bun',HUTCH_NO_UPDATE_CHECK:'1',HUTCH_ELECTROBUN_DEVKIT_ROOT:devkit,TEMPLATE_PROBE_ENDPOINT:home,ELECTROBUN_CEF_REMOTE_DEBUGGING_PORT:renderer==='cef'?String(cefDebugPort):'0'},stdio:['ignore','pipe','pipe'],detached:!windows});
  let output='';let finished=false;for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{output+=chunk;writeFileSync(log,output);});
- const timer=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL');}catch{}},180000);
+ function terminate(signal){
+  if(finished||!child.pid)return;
+  if(windows){
+   spawnSync('taskkill',['/PID',String(child.pid),'/T','/F'],{stdio:'ignore',timeout:10000});
+  }else{
+   try{process.kill(-child.pid,signal);}catch(error){if(error.code!=='ESRCH')throw error;}
+  }
+ }
+ const timer=setTimeout(()=>terminate('SIGKILL'),180000);
  const exited=new Promise((resolve,reject)=>{child.once('error',error=>{clearTimeout(timer);reject(error);});child.once('close',(code,signal)=>{finished=true;clearTimeout(timer);resolve({code,signal});});});
- return {child,exited,async stop(){if(finished)return;try{process.kill(-child.pid,'SIGTERM');}catch{}await Promise.race([exited,sleep(5000)]);if(!finished){try{process.kill(-child.pid,'SIGKILL');}catch{}await exited;}}};
+ return {child,exited,async stop(){if(finished)return;terminate('SIGTERM');await Promise.race([exited,sleep(5000)]);if(!finished){terminate('SIGKILL');await exited;}}};
 }
-function findLauncher(path){for(const e of readdirSync(path,{withFileTypes:true})){const p=join(path,e.name);if(e.isDirectory()){const found=findLauncher(p);if(found)return found;}else if(e.name==='launcher')return p;}}
+function findLauncher(path){for(const e of readdirSync(path,{withFileTypes:true})){const p=join(path,e.name);if(e.isDirectory()){const found=findLauncher(p);if(found)return found;}else if(e.name===(windows?'launcher.exe':'launcher'))return p;}}
 function send(target,js){commands.push({target,js});}
 async function sampleShell(){
  const key=randomUUID();
@@ -217,7 +226,9 @@ void(async()=>{while(true){try{
  check(reports.slice(mark).some(r=>r.kind==='event'&&r.name==='will-navigate'&&r.detail?.url===forbidden+'/blocked'&&r.detail?.allowed===false)&&!requests.some(r=>r.label==='forbidden'),'default-denied native navigation never reaches forbidden origin');
  mark=reports.length;await click('remote','redirect');await sleep(750);
  check(reports.slice(mark).some(r=>r.kind==='event'&&r.name==='will-navigate'&&r.detail?.url===forbidden+'/blocked-redirect'&&r.detail?.allowed===false)&&!requests.some(r=>r.label==='forbidden'),'allowed-origin redirect to forbidden origin is blocked');
- await click('remote','popup');await sleep(750);const popupShell=await sampleShell();
+ mark=reports.length;await click('remote','popup');
+ await until(()=>reports.slice(mark).some(r=>r.kind==='event'&&r.name==='new-window-open'&&r.detail?.url===home+'/popup'),'reported popup URL');
+ const popupShell=await sampleShell();
  check(popupShell.status.includes('not opened')&&!requests.some(r=>r.path==='/popup'),'new-window request is reported and not opened');
  await quit();
  phase='verify';observeNavigation=false;mark=reports.length;

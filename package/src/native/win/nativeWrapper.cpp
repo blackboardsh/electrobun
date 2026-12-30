@@ -796,6 +796,28 @@ class ElectrobunLifeSpanHandler : public CefLifeSpanHandler {
 public:
     std::shared_ptr<CefResourceOwner> resources;
     std::shared_ptr<CefWebviewOutput> output;
+    WebviewEventHandler popupHandler = nullptr;
+    uint32_t popupOwner = 0;
+
+    bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
+                       const CefString& target, const CefString&, WindowOpenDisposition,
+                       bool userGesture, const CefPopupFeatures&, CefWindowInfo&,
+                       CefRefPtr<CefClient>&, CefBrowserSettings&,
+                       CefRefPtr<CefDictionaryValue>&, bool*) override {
+        // Never let page content create an unmanaged browser that shares our client.
+        if (popupHandler && !owner_detached_.load() && !g_eventLoopStopping.load()) {
+            using winrt::Windows::Data::Json::JsonValue;
+            winrt::Windows::Data::Json::JsonObject event;
+            event.SetNamedValue(L"url", JsonValue::CreateStringValue(target.ToWString()));
+            event.SetNamedValue(L"isCmdClick", JsonValue::CreateBooleanValue(false));
+            event.SetNamedValue(L"modifierFlags", JsonValue::CreateNumberValue(0));
+            event.SetNamedValue(L"userGesture", JsonValue::CreateBooleanValue(userGesture));
+            const auto json = winrt::to_string(event.Stringify());
+            popupHandler(popupOwner, _strdup("new-window-open"), _strdup(json.c_str()));
+        }
+        return true;
+    }
+
     void MarkInitialBrowserCreationPending() {
         bool expected = false;
         if (initial_browser_creation_pending_.compare_exchange_strong(
@@ -2098,6 +2120,10 @@ public:
         if (m_loadHandler) {
             m_loadHandler->SetWebviewEventHandler(handler);
             m_loadHandler->SetWebviewId(webview_id_);
+        }
+        if (m_lifeSpanHandler) {
+            m_lifeSpanHandler->popupOwner = webview_id_;
+            m_lifeSpanHandler->popupHandler = handler;
         }
     }
 

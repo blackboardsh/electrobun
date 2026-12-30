@@ -22,9 +22,13 @@ traffic lights with a drag region on macOS. The child has no Electrobun RPC
 access. The `sandbox` attribute disables Electrobun RPC; it is not a promise of
 an OS process sandbox. Login data lives in the named persistent partition.
 
-New-window requests are reported in the status bar. Add popup or external-link
-handling suitable for your product before depending on a sign-in flow that
-opens another window. Test redirects, cookies, downloads and sign-in on each
+On Windows, the default WebView2 child and the optional CEF child both report
+new-window requests in the status bar and cancel the popup. Adding an origin
+to `additionalOrigins` allows redirects in the current view. It does not open
+a popup. For links that need a separate window, handle `new-window-open`,
+parse the destination and allow only the exact HTTPS origins you trust.
+Opening that URL separately cannot reproduce a form POST or a relationship
+with `window.opener`. Prefer a same-window sign-in flow when possible. Test redirects, cookies, downloads and sign-in on each
 target renderer. This template does not guarantee compatibility with every
 authentication provider. Network errors are shown by the embedded browser;
 Reload retries the current page and Home returns to your configured URL.
