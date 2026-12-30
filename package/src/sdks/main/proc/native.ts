@@ -2544,6 +2544,12 @@ const _ffiImpl = {
 		setDockProgress: (params: { progress: number }): boolean => {
 			return core_.symbols.setDockProgress(params.progress);
 		},
+		setAppAppearance: ({ mode }: { mode: number }): boolean =>
+			!!appKitControls()?.setAppAppearance(mode),
+		requestDockAttention: ({ critical }: { critical: boolean }): number =>
+			Number(appKitControls()?.requestDockAttention(critical) ?? -1),
+		cancelDockAttention: ({ id }: { id: number }): boolean =>
+			!!appKitControls()?.cancelDockAttention(BigInt(id)),
 		setDockIconVisible: (params: { visible: boolean }): void => {
 			core_.symbols.setDockIconVisible(params.visible);
 		},
