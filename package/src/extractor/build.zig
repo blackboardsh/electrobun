@@ -241,6 +241,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     headless_tests.root_module.addImport("updater_protocol", updater_protocol);
+    const transport = b.createModule(.{ .root_source_file = b.path("../core/updater_transport.zig") });
+    for ([_]*std.Build.Module{ exe.root_module, headless.root_module, unit_tests.root_module, headless_tests.root_module }) |module|
+        module.addImport("updater_transport", transport);
     if (target.result.os.tag != .windows) {
         for ([_]*std.Build.Module{ exe.root_module, headless.root_module, unit_tests.root_module, headless_tests.root_module }) |module| {
             module.addCSourceFile(.{ .file = b.path("update_snapshot_space.c"), .flags = &.{} });
@@ -258,6 +261,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         }) });
+        http_worker.root_module.addImport("updater_transport", transport);
         http_worker.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         const options = b.addOptions();
         options.addOptionPath("worker_path", http_worker.getEmittedBin());
@@ -268,6 +272,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .link_libc = true,
             }) });
+            emulated_worker.root_module.addImport("updater_transport", b.createModule(.{ .root_source_file = b.path("../core/updater_transport.zig") }));
             emulated_worker.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
             // Spawn directly from the native test controller: Windows ARM64
             // supports x64 emulation even though Build.Run labels it foreign.

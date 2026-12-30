@@ -1,6 +1,7 @@
 //! Bounded manifest/checksum resolution for every Electrobun runtime. Artifact
 //! preparation stays in the extractor; this module never downloads an archive.
 const std = @import("std");
+const transport = @import("updater_transport.zig");
 const protocol = @import("updater_protocol.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -59,17 +60,17 @@ pub fn resolve(a: A, io: Io, options: Options) !Resolved {
         io.random(&nonce);
         const suffix = std.fmt.bytesToHex(nonce, .lower);
         const manifest_url = try std.fmt.allocPrint(owned, "{s}-update.json?{s}", .{ prefix, suffix });
-        const response = try fetchDocument(owned, io, manifest_url, .{ .configured_http = configured_http, .installation_id = identity, .timeout_ms = options.timeout_ms });
+        const response = try fetchDocument(owned, io, manifest_url, .{ .configured_http = configured_http, .proxy = options.local.updateProxy, .installation_id = identity, .timeout_ms = options.timeout_ms });
         if (response.status < 200 or response.status >= 300) return error.UpdateHttpStatus;
         var manifest = try parseManifest(owned, response.body);
         try protocol.validateManifest(owned, manifest, options.local, options.platform, options.arch);
         if (!std.mem.eql(u8, manifest.hash, options.local.hash) and manifest.artifact.tarSha256 == null) {
             const checksum_url = try std.fmt.allocPrint(owned, "{s}-checksum.json?{s}", .{ prefix, suffix });
-            var checksum_response = try fetchDocument(owned, io, checksum_url, .{ .configured_http = configured_http, .installation_id = identity, .timeout_ms = options.timeout_ms });
+            var checksum_response = try fetchDocument(owned, io, checksum_url, .{ .configured_http = configured_http, .proxy = options.local.updateProxy, .installation_id = identity, .timeout_ms = options.timeout_ms });
             const legacy = checksum_response.status == 404;
             if (legacy) {
                 const legacy_url = try std.fmt.allocPrint(owned, "{s}-{s}-checksum.json?{s}", .{ prefix, manifest.hash, suffix });
-                checksum_response = try fetchDocument(owned, io, legacy_url, .{ .configured_http = configured_http, .installation_id = identity, .timeout_ms = options.timeout_ms });
+                checksum_response = try fetchDocument(owned, io, legacy_url, .{ .configured_http = configured_http, .proxy = options.local.updateProxy, .installation_id = identity, .timeout_ms = options.timeout_ms });
             }
             if (checksum_response.status != 404) {
                 if (checksum_response.status < 200 or checksum_response.status >= 300) return error.UpdateHttpStatus;
@@ -174,7 +175,7 @@ fn redirectWithPolicy(a: A, previous: []const u8, location: []const u8, configur
     return url;
 }
 
-pub const FetchOptions = struct { configured_http: bool = false, installation_id: ?[]const u8 = null, timeout_ms: u32 = 30_000, max_bytes: usize = max_document_bytes };
+pub const FetchOptions = struct { proxy: ?[]const u8 = null, configured_http: bool = false, installation_id: ?[]const u8 = null, timeout_ms: u32 = 30_000, max_bytes: usize = max_document_bytes };
 pub const Response = struct { status: u16, body: []u8 };
 /// Caller owns the returned body. The deadline covers headers, redirects and
 /// complete body reads; cancellation joins the transfer before returning.
@@ -221,8 +222,6 @@ pub fn fetchDocument(a: A, io: Io, url: []const u8, options: FetchOptions) !Resp
 }
 
 fn exchange(a: A, io: Io, url: []const u8, options: FetchOptions) !Response {
-    var client: std.http.Client = .{ .allocator = a, .io = io };
-    defer client.deinit();
     var redirects: std.heap.ArenaAllocator = .init(a);
     defer redirects.deinit();
     var current_url = url;
@@ -230,23 +229,11 @@ fn exchange(a: A, io: Io, url: []const u8, options: FetchOptions) !Response {
     var followed: usize = 0;
     while (true) {
         try io.checkCancel();
-        const headers: [1]std.http.Header = .{.{ .name = "X-Electrobun-Installation-Id", .value = identity orelse "" }};
         var uri = try protocol.updateUri(current_url, true, options.configured_http);
         if (std.ascii.eqlIgnoreCase(uriHost(uri).?, "localhost")) uri.host = .{ .raw = "127.0.0.1" };
-        var request = try client.request(.GET, uri, .{
-            .redirect_behavior = .unhandled,
-            .keep_alive = false,
-            .headers = .{ .accept_encoding = .{ .override = "identity" } },
-            .extra_headers = if (identity != null) &headers else &.{},
-        });
-        defer {
-            if (request.connection) |connection| connection.closing = true;
-            request.deinit();
-        }
-        request.accept_encoding = @splat(false);
-        request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-        try request.sendBodiless();
-        var response = try request.receiveHead(&.{});
+        var exchange_state = transport.Exchange.init(a, io);
+        defer exchange_state.deinit();
+        var response = try exchange_state.get(uri, identity, options.proxy);
         switch (response.head.status) {
             .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                 if (followed == max_redirects) return error.TooManyUpdateRedirects;
@@ -314,6 +301,7 @@ const TestServer = struct {
     requested: Io.Event = .unset,
     cache_busters: std.ArrayList([16]u8) = .empty,
     const Step = struct {
+        method: []const u8 = "GET",
         path: []const u8,
         cache_buster: bool = false,
         status: u16 = 200,
@@ -343,7 +331,7 @@ const TestServer = struct {
             var reader = connection.reader(io, &read_buffer);
             const line = try reader.interface.takeDelimiterInclusive('\n');
             var parts = std.mem.splitScalar(u8, line, ' ');
-            try std.testing.expectEqualStrings("GET", parts.next().?);
+            try std.testing.expectEqualStrings(step.method, parts.next().?);
             const path = parts.next().?;
             if (step.cache_buster) {
                 const query = std.mem.indexOfScalar(u8, path, '?') orelse return error.MissingCacheBuster;
@@ -833,4 +821,22 @@ test "explicit static HTTP allows relative redirects but pins cleartext authorit
     try std.testing.expectEqualStrings("http://192.168.1.20:8080/release/next", url);
     try std.testing.expectError(error.UnsafeUpdateRedirect, redirectWithPolicy(a, base, "http://192.168.1.20:8081/next", true));
     try std.testing.expectError(error.UpdateRedirectDowngrade, redirectWithPolicy(a, "https://secure.test/", base, true));
+}
+
+test "HTTP proxy receives absolute targets and rejected HTTPS tunnels never receive an origin request" {
+    const a = std.testing.allocator;
+    var proxy = try TestServer.init();
+    defer proxy.deinit();
+    const endpoint = try proxy.url("");
+    defer a.free(endpoint);
+    const url = "http://updates.invalid/path";
+    proxy.steps = &.{.{ .path = url, .body = "ok" }};
+    const result = try testFetch(&proxy, url, .{ .configured_http = true, .proxy = endpoint, .timeout_ms = 3000 });
+    defer a.free(result.body);
+    try std.testing.expectEqualStrings("ok", result.body);
+    proxy.steps = &.{.{ .method = "CONNECT", .path = "updates.invalid:443", .status = 403 }};
+    var serving = try std.testing.io.concurrent(TestServer.serve, .{&proxy});
+    defer serving.cancel(std.testing.io) catch {};
+    try std.testing.expectError(error.TunnelNotSupported, fetchDocument(a, std.testing.io, "https://updates.invalid/path", .{ .proxy = endpoint, .installation_id = test_id, .timeout_ms = 3000 }));
+    try serving.await(std.testing.io);
 }

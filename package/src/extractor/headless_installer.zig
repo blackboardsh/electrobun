@@ -32,6 +32,7 @@ pub const Config = struct {
     channel: []const u8,
     baseUrl: []const u8,
     feedName: []const u8 = "",
+    updateProxy: ?[]const u8 = null,
     platform: protocol.Platform,
     arch: protocol.Arch,
     defaults: ?std.json.Value = null,
@@ -152,7 +153,7 @@ fn readSettings(a: A, io: Io, options: Options) !?std.json.Parsed(std.json.Value
     return try parseSettings(a, bytes);
 }
 
-fn fetchDocument(a: A, io: Io, url: []const u8) ![]u8 {
+fn fetchDocument(a: A, io: Io, url: []const u8, proxy: ?[]const u8) ![]u8 {
     const Context = struct {
         allocator: A,
         bytes: ?[]u8 = null,
@@ -163,7 +164,7 @@ fn fetchDocument(a: A, io: Io, url: []const u8) ![]u8 {
     };
     var context: Context = .{ .allocator = a };
     errdefer if (context.bytes) |bytes| a.free(bytes);
-    try http.fetch(a, io, url, &context, Context.consume, .{ .configured_http = true, .max_bytes = max_document_bytes, .timeout_ms = 60_000 });
+    try http.fetch(a, io, url, &context, Context.consume, .{ .proxy = proxy, .configured_http = true, .max_bytes = max_document_bytes, .timeout_ms = 60_000 });
     return context.bytes orelse error.EmptyUpdateDownload;
 }
 
@@ -216,7 +217,7 @@ fn resolveRelease(a: A, io: Io, config: Config) !Release {
     // A release publisher replaces two fixed-name documents. Retry a mismatched
     // pair, but never install an archive without integrity bound to its hash.
     for (0..3) |_| {
-        const manifest_bytes = try fetchDocument(a, io, manifest_url);
+        const manifest_bytes = try fetchDocument(a, io, manifest_url, config.updateProxy);
         defer a.free(manifest_bytes);
         var manifest = try std.json.parseFromSlice(protocol.Manifest, a, manifest_bytes, .{ .allocate = .alloc_always });
         errdefer manifest.deinit();
@@ -226,7 +227,7 @@ fn resolveRelease(a: A, io: Io, config: Config) !Release {
             try validateIntegrity(manifest.value, checksum);
             return .{ .manifest = manifest, .checksum = null, .tar_sha256 = digest, .tar_size = checksum.tarSize };
         }
-        const checksum_bytes = try fetchDocument(a, io, checksum_url);
+        const checksum_bytes = try fetchDocument(a, io, checksum_url, config.updateProxy);
         defer a.free(checksum_bytes);
         var checksum = try std.json.parseFromSlice(protocol.Checksum, a, checksum_bytes, .{ .allocate = .alloc_always });
         errdefer checksum.deinit();
@@ -299,6 +300,7 @@ fn install(init: std.process.Init, options: Options, phase: *Phase) !void {
         .hash = release.manifest.value.hash,
         .base_url = config.value.baseUrl,
         .artifact_url = artifact_url,
+        .proxy = config.value.updateProxy,
         .tar_sha256 = release.tar_sha256,
         .tar_size = release.tar_size,
         .defaults = config.value.defaults orelse .{ .object = .empty },

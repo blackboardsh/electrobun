@@ -17,6 +17,7 @@ pub const Request = struct {
     hash: []const u8,
     base_url: []const u8,
     artifact_url: []const u8,
+    proxy: ?[]const u8 = null,
     tar_sha256: []const u8,
     tar_size: u64,
     defaults: std.json.Value,
@@ -277,7 +278,7 @@ pub fn install(init: std.process.Init, request: Request, integrate: Integrate, p
     defer if (stage_open) stage.close(io);
     var download: Download = .{ .a = a, .io = io, .stage = stage, .request = request };
     defer if (download.result) |*receipt| receipt.deinit();
-    try http.fetch(a, io, request.artifact_url, &download, Download.consume, .{ .configured_http = true });
+    try http.fetch(a, io, request.artifact_url, &download, Download.consume, .{ .proxy = request.proxy, .configured_http = true });
     const receipt = download.result.?.value;
     const bundle_name = receipt.root;
     if (builtin.os.tag == .macos and !std.mem.endsWith(u8, bundle_name, ".app")) return error.InstallPayloadIdentityMismatch;

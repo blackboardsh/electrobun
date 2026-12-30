@@ -27,6 +27,7 @@ pub const PrepareRequest = struct {
     base_hash: []const u8,
     base_url: []const u8,
     feed_name: ?[]const u8 = null,
+    proxy: ?[]const u8 = null,
     download_base_url: ?[]const u8 = null,
     installation_id: ?[]const u8 = null,
     artifact_file: []const u8,
@@ -78,6 +79,7 @@ fn prepareWithTimeout(a: A, io: Io, config: *const protocol.Config, manifest: pr
         .hash = manifest.hash,
         .base_hash = config.local.hash,
         .base_url = config.local.baseUrl,
+        .proxy = config.local.updateProxy,
         .feed_name = if (config.local.feedName.len > 0) config.local.feedName else null,
         .download_base_url = download_base_url,
         .installation_id = installation_id,
@@ -195,6 +197,13 @@ fn executePreparationWithDiagnostics(io: Io, helper: []const u8, request_path: [
 fn executePreparationWithTimeout(io: Io, helper: []const u8, request_path: []const u8, diagnostics: *Diagnostics, timeout_ms: u32) !void {
     var environment = try childEnvironment(std.heap.c_allocator);
     defer environment.deinit();
+    // Only the preparation helper needs the update transport environment.
+    inline for (.{ "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY" }) |key| {
+        if (try getEnvironment(std.heap.c_allocator, key)) |value| {
+            defer std.heap.c_allocator.free(value);
+            try environment.put(key, value);
+        }
+    }
     var child = try std.process.spawn(io, .{
         .environ_map = &environment,
         .argv = &.{ helper, "--prepare-update", request_path, "--quiet" },

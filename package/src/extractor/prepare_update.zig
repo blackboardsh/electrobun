@@ -38,6 +38,7 @@ pub const Request = struct {
     base_hash: []const u8,
     base_url: []const u8,
     feed_name: ?[]const u8 = null,
+    proxy: ?[]const u8 = null,
     /// Managed config derives one stable artifact folder without changing installed identity.
     download_base_url: ?[]const u8 = null,
     /// Shared core installation identity, used only for managed routing.
@@ -83,6 +84,7 @@ const Identity = struct {
     displayName: ?[]const u8 = null,
     baseUrl: ?[]const u8 = null,
     feedName: []const u8 = "",
+    updateProxy: ?[]const u8 = null,
     managed: ?ManagedIdentity = null,
 };
 
@@ -381,6 +383,7 @@ fn validateRequest(a: A, io: Io, env: *const std.process.Environ.Map, request_pa
     defer identity.deinit();
     if (!std.mem.eql(u8, identity.value.identifier, request.identifier) or !std.mem.eql(u8, identity.value.channel, request.channel) or !std.mem.eql(u8, identity.value.hash, request.base_hash) or
         !std.mem.eql(u8, std.mem.trimEnd(u8, identity.value.baseUrl orelse return error.InvalidUpdateIdentity, "/"), std.mem.trimEnd(u8, request.base_url, "/"))) return error.InvalidUpdateIdentity;
+    if (!std.mem.eql(u8, identity.value.updateProxy orelse "", request.proxy orelse "")) return error.InvalidUpdateIdentity;
     if (!std.mem.eql(u8, identity.value.feedName, feed)) return error.InvalidUpdateIdentity;
     if (request.download_base_url) |download_url| {
         try validateManagedDownload(a, identity.value, download_url);
@@ -737,7 +740,7 @@ const Engine = struct {
             defer patch_file.close(self.io);
             const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}{s}{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, if (self.request.feed_name == null) "" else "-feed_", self.request.feed_name orelse "", hash });
             const url = try artifactUrl(a, self.request.downloadBaseUrl(), remote_name, self.request.transaction_id);
-            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .configured_http = self.request.download_base_url == null, .progress = .patch });
+            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .proxy = self.request.proxy, .configured_http = self.request.download_base_url == null, .progress = .patch });
             // Network stalls never retain a full baseline in memory. Space
             // selection also accounts for this downloaded patch's actual size.
             const next_size = try patch.outputSize(self.io, patch_file);
@@ -798,7 +801,7 @@ const Engine = struct {
         errdefer if (context.result) |*record| record.deinit();
         const url = try artifactUrl(self.allocator, self.request.downloadBaseUrl(), self.request.artifact_file, self.request.transaction_id);
         defer self.allocator.free(url);
-        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .configured_http = self.request.download_base_url == null, .progress = .full });
+        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .proxy = self.request.proxy, .configured_http = self.request.download_base_url == null, .progress = .full });
         var identity = try self.stageIdentity(context.result.?.value);
         defer identity.deinit();
         try self.validateFinal(context.result.?.value, identity.value);

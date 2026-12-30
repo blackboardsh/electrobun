@@ -30,6 +30,7 @@ pub const LocalInfo = struct {
     hash: []const u8,
     baseUrl: []const u8,
     feedName: []const u8 = "",
+    updateProxy: ?[]const u8 = null,
     name: []const u8,
     displayName: ?[]const u8 = null,
     managed: ?Managed = null,

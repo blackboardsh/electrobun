@@ -1,6 +1,7 @@
 //! Verified-TLS, bounded, deadline-limited update bodies. A consumer sees the
 //! live response stream, so full archives need no compressed temporary file.
 const std = @import("std");
+const transport = @import("updater_transport");
 const builtin = @import("builtin");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -10,6 +11,7 @@ const TransferKind = enum { patch, full };
 const progress_prefix = "ELECTROBUN_UPDATE_BYTES_V1 ";
 pub const Options = struct {
     progress: ?TransferKind = null,
+    proxy: ?[]const u8 = null,
     configured_http: bool = false,
     max_bytes: u64 = 16 * 1024 * 1024 * 1024,
     timeout_ms: u32 = 600_000,
@@ -307,8 +309,6 @@ fn fetchWorker(a: A, io: Io, executable: []const u8, mode: []const u8, url: []co
 }
 
 fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume: Consumer, options: Options) !void {
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
     var redirects: std.heap.ArenaAllocator = .init(allocator);
     defer redirects.deinit();
     var current_url = url;
@@ -316,26 +316,10 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
     var followed: usize = 0;
     while (true) {
         try io.checkCancel();
-        const headers: [1]std.http.Header = .{.{ .name = "X-Electrobun-Installation-Id", .value = installation_id orelse "" }};
         stage(io, .connect_tls);
-        var request = try client.request(.GET, try updateUri(current_url, options.configured_http), .{
-            // Inspect every destination before connecting. Automatic redirects
-            // cannot enforce our HTTPS and loopback-origin restrictions.
-            .redirect_behavior = .unhandled,
-            .keep_alive = false,
-            .headers = .{ .accept_encoding = .{ .override = "identity" } },
-            .extra_headers = if (installation_id != null) &headers else &.{},
-        });
-        defer {
-            if (request.connection) |connection| connection.closing = true;
-            request.deinit();
-        }
-        request.accept_encoding = @splat(false);
-        request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-        stage(io, .send_request);
-        try request.sendBodiless();
-        stage(io, .response_head);
-        var response = try request.receiveHead(&.{});
+        var exchange_state = transport.Exchange.init(allocator, io);
+        defer exchange_state.deinit();
+        var response = try exchange_state.get(try updateUri(current_url, options.configured_http), installation_id, options.proxy);
         switch (response.head.status) {
             .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                 if (followed == max_redirects) return error.TooManyUpdateRedirects;
