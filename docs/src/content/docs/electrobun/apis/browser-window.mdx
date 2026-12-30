@@ -153,6 +153,7 @@ with no argument uses the legacy starter window: title `"Electrobun"`, size
 | `passthrough` | `boolean` | `false` | Pass pointer input through transparent regions. |
 | `statusBar` | `boolean` | `true` | Show link destinations on hover in Windows WebView2. Change it later with `win.webview.setStatusBar(false)`. |
 | `spellCheck` | `boolean` | `false` | Enable native spell checking where supported. |
+| `skipTaskbar` | `boolean` | `false` | Use a Windows tool window without a taskbar or Alt+Tab entry. |
 | `hidden` | `boolean` | `false` | Create without showing the window. |
 | `activate` | `boolean` | `true` | Activate the window when it is created. |
 | `trafficLightOffset` | `{ x: number; y: number }` | `{ x: 0, y: 0 }` | macOS traffic-light offset. |
@@ -166,6 +167,11 @@ Only bundle and select CEF when the app needs it. See
 only when its content and navigation are trusted; permission persists across
 navigation. Additional `BrowserView` instances have their own settings. See
 [Bundled and app-owned assets](/electrobun/apis/bundled-assets/) for examples.
+
+Use `win.setSkipTaskbar(true)` to switch an existing Windows window to the
+tool-window style and `win.setSkipTaskbar(false)` to restore it. Windows can
+change the title bar size and briefly hide a visible window during the switch.
+The method returns `false` when unavailable. Hidden windows remain hidden.
 
 Windows uses the packaged `build.win.icon` for both large and small window
 icons, falling back to the executable's embedded icon.

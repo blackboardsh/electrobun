@@ -62,6 +62,8 @@ export type WindowOptionsType<T = undefined> = {
 	/** Show the link-hover status bar in Windows WebView2 (default true). */
 	statusBar?: boolean;
 	hidden?: boolean;
+	/** Windows only. Hide this window from the taskbar and Alt+Tab. */
+	skipTaskbar?: boolean;
 	navigationRules: string | null;
 	// Sandbox mode: when true, disables RPC and only allows event emission
 	// Use for untrusted content (remote URLs) to prevent malicious sites from
@@ -202,6 +204,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			sandbox,
 			styleMask,
 			titleBarStyle,
+			skipTaskbar,
 			transparent,
 			hidden,
 			activate,
@@ -256,6 +259,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 					: {}),
 			},
 			titleBarStyle: titleBarStyle || "default",
+			skipTaskbar,
 			transparent: transparent ?? false,
 			hidden: hidden ?? false,
 			activate: activate ?? buildConfig.runtime?.activateOnLaunch ?? true,
@@ -414,6 +418,10 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 	/** Overlay caption buttons in physical client pixels, or null when absent. */
 	getCaptionButtonBounds() {
 		return ffi.request.getCaptionButtonBounds(this.id);
+	}
+
+	setSkipTaskbar(skip: boolean): boolean {
+		return ffi.request.setWindowSkipTaskbar(this.id, skip);
 	}
 
 	setAlwaysOnTop(alwaysOnTop: boolean) {

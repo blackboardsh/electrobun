@@ -1249,6 +1249,9 @@ const wrapperImage = optionalSymbols(`libNativeWrapper.${suffix}`, clipboardImag
 const windowIds = optionalSymbols(coreFileName, {
 	electrobunListWindowIds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
 });
+const taskbarOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	setWindowSkipTaskbar: { args: [FFIType.ptr, FFIType.u32, FFIType.bool], returns: FFIType.bool },
+});
 const captionOps = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	getWindowCaptionBounds: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.bool },
 });
@@ -1635,6 +1638,7 @@ const _ffiImpl = {
 				HUDWindow: boolean;
 			};
 			titleBarStyle: string;
+			skipTaskbar?: boolean;
 			transparent: boolean;
 			hidden?: boolean;
 			activate?: boolean;
@@ -1691,7 +1695,8 @@ const _ffiImpl = {
 				y,
 				width,
 				height,
-				styleMask,
+				// Windows-only creation flag, applied before the first ShowWindow.
+				process.platform === "win32" && params.skipTaskbar ? styleMask | (1 << 16) : styleMask,
 				// style
 				toCString(titleBarStyle),
 				transparent,
@@ -1716,6 +1721,11 @@ const _ffiImpl = {
 			}
 
 			return windowId;
+		},
+		setWindowSkipTaskbar(winId: number, skip: boolean): boolean {
+			if (!trusted || process.platform !== "win32") return false;
+			const handle = getWindowPtr(winId);
+			return !!handle && !!taskbarOps()?.setWindowSkipTaskbar(handle, winId, skip);
 		},
 		getCaptionButtonBounds(winId: number): Rectangle | null {
 			if (!trusted || process.platform !== "win32") return null;

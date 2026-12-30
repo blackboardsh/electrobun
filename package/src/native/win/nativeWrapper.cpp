@@ -5772,6 +5772,7 @@ typedef struct {
     WindowKeyHandler keyHandler;
     ChromeStyle chromeStyle;
     bool captionOverlay;
+    LONG_PTR taskbarStyles;
     HICON largeIcon;
     HICON smallIcon;
     bool bypassShouldClose;
@@ -13466,7 +13467,9 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
 
         // Map style mask to Windows style
         DWORD windowStyle = WS_OVERLAPPEDWINDOW; // Default
-        DWORD windowExStyle = WS_EX_APPWINDOW;
+        // Bit 16 is reserved by the Windows SDK adapter for skipTaskbar.
+        data->taskbarStyles = WS_EX_APPWINDOW;
+        DWORD windowExStyle = (styleMask & (1u << 16)) ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW;
 
         // Handle titleBarStyle options
         data->captionOverlay = !transparent && titleBarStyle && strcmp(titleBarStyle, "overlay") == 0;
@@ -13960,6 +13963,33 @@ ELECTROBUN_EXPORT bool isWindowFullScreen(NSWindow *window) {
     return MainThreadDispatcher::dispatch_sync([=]() -> bool {
         const auto* data = appWindowData(hwnd);
         return data && data->controls.fullscreen;
+    });
+}
+
+ELECTROBUN_EXPORT bool setWindowSkipTaskbar(HWND hwnd, uint32_t id, bool skip) {
+    return MainThreadDispatcher::dispatch_sync([=]() {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return false;
+        constexpr LONG_PTR mask = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW;
+        const LONG_PTR current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const LONG_PTR desired = skip ? WS_EX_TOOLWINDOW : data->taskbarStyles;
+        if ((current & mask) == desired) return true;
+        if (skip) data->taskbarStyles = current & mask;
+
+        // Explorer samples taskbar eligibility on show. Keep unrelated bits
+        // (including topmost and transparency) and leave hidden windows hidden.
+        const bool visible = IsWindowVisible(hwnd);
+        const bool active = GetForegroundWindow() == hwnd;
+        if (visible) ShowWindow(hwnd, SW_HIDE);
+        if (!checkedWindow(hwnd, id)) return false;
+        SetLastError(ERROR_SUCCESS);
+        const auto old = SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+            (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ~mask) | desired);
+        const bool changed = old || GetLastError() == ERROR_SUCCESS;
+        if (changed) SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (visible && checkedWindow(hwnd, id)) ShowWindow(hwnd, active ? SW_SHOW : SW_SHOWNA);
+        return changed;
     });
 }
 

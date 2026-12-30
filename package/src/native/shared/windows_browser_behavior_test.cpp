@@ -183,6 +183,14 @@ int wmain(int argc, wchar_t** argv) {
             window = create(42, 50, 50, 400, 300, 0, "hiddenInset", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             require(window != nullptr, "Create hiddenInset window");
+            auto skip = symbol<bool(*)(HWND, uint32_t, bool)>(module, "setWindowSkipTaskbar");
+            const auto originalStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            require(!skip(window, 43, true), "Stale window ID accepted");
+            require(skip(window, 42, true) && !IsWindowVisible(window), "Revealed hidden window");
+            require((GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW))
+                == WS_EX_TOOLWINDOW, "Expected tool window");
+            require(skip(window, 42, false) && GetWindowLongPtrW(window, GWL_EXSTYLE) == originalStyle,
+                "Taskbar toggle lost original styles");
             SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
             until([&] { return IsZoomed(window) != FALSE; }, "Window did not maximize");
             RECT client; GetClientRect(window, &client);
