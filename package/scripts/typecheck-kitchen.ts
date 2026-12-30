@@ -20,7 +20,7 @@ export function checkKitchenTypes(repositoryRoot = resolve(import.meta.dirname, 
 	]));
 	const parsed = ts.parseJsonConfigFileContent({
 		...config,
-		compilerOptions: { baseUrl: kitchenRoot, paths, ...config.compilerOptions },
+		compilerOptions: { paths, ...config.compilerOptions },
 	}, ts.sys, kitchenRoot, undefined, configPath);
 	if (parsed.errors.length) return parsed.errors;
 	return ts.getPreEmitDiagnostics(ts.createProgram({

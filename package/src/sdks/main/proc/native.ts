@@ -3977,6 +3977,7 @@ const webviewEventHandler = (id: number, eventName: string, detail: string) => {
 	// global event
 	electrobunEventEmitter.emitEvent(event);
 	electrobunEventEmitter.emitEvent(event, id);
+	return { success: true };
 };
 
 const webviewEventJSCallback = new JSCallback(
