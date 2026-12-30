@@ -259,7 +259,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 					: {}),
 			},
 			titleBarStyle: titleBarStyle || "default",
-			skipTaskbar,
+			skipTaskbar: skipTaskbar ?? false,
 			transparent: transparent ?? false,
 			hidden: hidden ?? false,
 			activate: activate ?? buildConfig.runtime?.activateOnLaunch ?? true,
@@ -417,11 +417,11 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 
 	/** Overlay caption buttons in physical client pixels, or null when absent. */
 	getCaptionButtonBounds() {
-		return ffi.request.getCaptionButtonBounds(this.id);
+		return ffi.windowChrome.getCaptionButtonBounds(this.id);
 	}
 
 	setSkipTaskbar(skip: boolean): boolean {
-		return ffi.request.setWindowSkipTaskbar(this.id, skip);
+		return ffi.windowChrome.setWindowSkipTaskbar(this.id, skip);
 	}
 
 	setAlwaysOnTop(alwaysOnTop: boolean) {

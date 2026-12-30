@@ -1722,18 +1722,6 @@ const _ffiImpl = {
 
 			return windowId;
 		},
-		setWindowSkipTaskbar(winId: number, skip: boolean): boolean {
-			if (!trusted || process.platform !== "win32") return false;
-			const handle = getWindowPtr(winId);
-			return !!handle && !!taskbarOps()?.setWindowSkipTaskbar(handle, winId, skip);
-		},
-		getCaptionButtonBounds(winId: number): Rectangle | null {
-			if (!trusted || process.platform !== "win32") return null;
-			const handle = getWindowPtr(winId);
-			const rect = new Int32Array(4);
-			if (!handle || !captionOps()?.getWindowCaptionBounds(handle, winId, rect)) return null;
-			return { x: rect[0]!, y: rect[1]!, width: rect[2]!, height: rect[3]! };
-		},
 		getWindowPointer: (params: { winId: number }): Pointer | null => {
 			return getWindowPtr(params.winId);
 		},
@@ -2851,6 +2839,20 @@ export const ffi = {
 			trusted ? relaunchSymbols()?.electrobunRelaunchApproved(bytes, bytes.length) : undefined,
 	},
 	// Window ownership is process-local. Never forward it via the host proxy.
+	windowChrome: {
+		setWindowSkipTaskbar(winId: number, skip: boolean): boolean {
+			if (!trusted || process.platform !== "win32") return false;
+			const handle = getWindowPtr(winId);
+			return !!handle && !!taskbarOps()?.setWindowSkipTaskbar(handle, winId, skip);
+		},
+		getCaptionButtonBounds(winId: number): Rectangle | null {
+			if (!trusted || process.platform !== "win32") return null;
+			const handle = getWindowPtr(winId);
+			const rect = new Int32Array(4);
+			if (!handle || !captionOps()?.getWindowCaptionBounds(handle, winId, rect)) return null;
+			return { x: rect[0]!, y: rect[1]!, width: rect[2]!, height: rect[3]! };
+		},
+	},
 	windowControls: createWindowControls(() => trusted ? windowOps() : undefined),
 	request: createFfiRequestProxy(_ffiImpl.request as unknown as Record<string, Function>) as typeof _ffiImpl.request,
 	internal: _ffiImpl.internal,
