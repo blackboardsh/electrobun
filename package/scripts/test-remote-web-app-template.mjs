@@ -85,7 +85,7 @@ async function startServer(label){
 }
 async function until(check,label,timeout=15000){const end=Date.now()+timeout;while(Date.now()<end){const value=check();if(value)return value;await sleep(25);}throw new Error(`Timeout: ${label}`);}
 async function run(command,args,log,cwd=root){
- const child=spawn(command,args,{cwd,env:{...process.env,HUTCH_RUNTIME:'bun',HUTCH_NO_UPDATE_CHECK:'1',HUTCH_ELECTROBUN_DEVKIT_ROOT:devkit,TEMPLATE_PROBE_ENDPOINT:home,ELECTROBUN_CEF_REMOTE_DEBUGGING_PORT:renderer==='cef'?String(cefDebugPort):'0'},stdio:['ignore','pipe','pipe'],detached:!windows});
+ const child=spawn(command,args,{cwd,env:{...process.env,...(windows?{ELECTROBUN_TRACE_WINDOWS_RENDERERS:'1'}:{}),HUTCH_RUNTIME:'bun',HUTCH_NO_UPDATE_CHECK:'1',HUTCH_ELECTROBUN_DEVKIT_ROOT:devkit,TEMPLATE_PROBE_ENDPOINT:home,ELECTROBUN_CEF_REMOTE_DEBUGGING_PORT:renderer==='cef'?String(cefDebugPort):'0'},stdio:['ignore','pipe','pipe'],detached:!windows});
  let output='';let finished=false;for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{output+=chunk;writeFileSync(log,output);});
  function terminate(signal){
   if(finished||!child.pid)return;
@@ -96,7 +96,15 @@ async function run(command,args,log,cwd=root){
   }
  }
  const timer=setTimeout(()=>terminate('SIGKILL'),180000);
- const exited=new Promise((resolve,reject)=>{child.once('error',error=>{clearTimeout(timer);reject(error);});child.once('close',(code,signal)=>{finished=true;clearTimeout(timer);resolve({code,signal});});});
+ const exited=new Promise((resolve,reject)=>{child.once('error',error=>{clearTimeout(timer);reject(error);});child.once('close',(code,signal)=>{
+  finished=true;
+  clearTimeout(timer);
+  // Keep runtime and class diagnostics after successful fixture cleanup too.
+  if(windows)for(const line of output.split(/\r?\n/)){
+   if(line.startsWith('[Windows renderer] '))console.log(line);
+  }
+  resolve({code,signal});
+ });});
  return {child,exited,async stop(){if(finished)return;terminate('SIGTERM');await Promise.race([exited,sleep(5000)]);if(!finished){terminate('SIGKILL');await exited;}}};
 }
 function findLauncher(path){for(const e of readdirSync(path,{withFileTypes:true})){const p=join(path,e.name);if(e.isDirectory()){const found=findLauncher(p);if(found)return found;}else if(e.name===(windows?'launcher.exe':'launcher'))return p;}}

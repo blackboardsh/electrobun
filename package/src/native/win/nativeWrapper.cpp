@@ -7988,6 +7988,30 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
 
 static WebView2NetworkProfiles networkProfiles;
 
+// The NuGet SDK version doesn't identify the runtime installed on a desktop.
+// Capture the selected environment and actual Win32 classes before navigation
+// so a fatal mixed-engine startup still leaves useful evidence in the log.
+static bool traceWindowsRenderers() {
+    static const bool enabled = [] {
+        const auto value = getenv("ELECTROBUN_TRACE_WINDOWS_RENDERERS");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static void traceRendererWindow(const char* engine, uint32_t id, HWND child) {
+    if (!traceWindowsRenderers()) return;
+    char name[256] = {};
+    DWORD pid = 0;
+    const auto thread = GetWindowThreadProcessId(child, &pid);
+    const auto parent = GetParent(child);
+    GetClassNameA(child, name, sizeof(name));
+    fprintf(stderr, "[Windows renderer] engine=%s id=%u hwnd=%p class=%s parent=%p "
+                    "parentValid=%d ownerPid=%lu ownerTid=%lu callerTid=%lu\n",
+            engine, id, child, name, parent, IsWindow(parent), pid, thread, GetCurrentThreadId());
+    fflush(stderr);
+}
+
 static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions(
     const WebView2Network* network, const std::string& partition) {
             if (network && WebView2NetworkProfiles::overridden()) return {};
@@ -8168,6 +8192,19 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                     return result;
                 }
                 
+                if (traceWindowsRenderers()) {
+                    LPWSTR runtime = nullptr;
+                    const HRESULT status = env->get_BrowserVersionString(&runtime);
+                    fprintf(stderr, "[Windows renderer] WebView2 runtime=%ls hr=0x%08lX "
+                                    "cefInitialized=%d browserFolderOverride=%d argumentsOverride=%d\n",
+                            runtime ? runtime : L"unknown", static_cast<unsigned long>(status),
+                            g_cef_initialized.load(),
+                            GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", nullptr, 0) != 0,
+                            GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", nullptr, 0) != 0);
+                    fflush(stderr);
+                    CoTaskMemFree(runtime);
+                }
+
                 // Create WebView2 controller
                 // When DComp is active, use CreateCoreWebView2CompositionController
                 // so WebView2 renders into a DComp visual (enabling GPU layering).
@@ -8270,6 +8307,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 view->remove();
                                 return nativeWindowResult;
                             }
+
+                            traceRendererWindow("WebView2", view->webviewId, view->getNativeChildWindow());
 
                             // Set up JavaScript bridge objects
                             view->setupJavaScriptBridges();
@@ -9335,6 +9374,9 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                 if (!browserAssets.publish(browser->GetIdentifier(), readyView->assetOwner)) {
                     closeCreatedCEFBrowser(browser);
                     return;
+                }
+                if (!transparent && traceWindowsRenderers()) {
+                    traceRendererWindow("CEF", readyView->webviewId, browser->GetHost()->GetWindowHandle());
                 }
                 SetBrowserOnClient(clientPtr, browser);
                 readyView->setBrowser(browser);
