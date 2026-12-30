@@ -237,6 +237,8 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		centered: boolean,
 	) {
 		const strict = policy !== undefined || resources !== undefined;
+		const requiresSetup = isolatedPreload !== undefined || nativePopupURL !== undefined;
+		if (requiresSetup) ffi.webviewSetup.assertAvailable(nativePopupURL !== undefined, isolatedPreload !== undefined);
 		if (policy !== undefined) ffi.webviewPolicy.assertAvailable();
 		if (resources !== undefined) ffi.webviewResources.assertAvailable();
 		if (strict) this.sandbox = true;
@@ -251,7 +253,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		const deferShow = !hidden && (alpha !== 1 || !!material);
 		const windowId = ffi.request.createWindow({
 			title: this.title,
-			url: !strict && onDownload === undefined ? this.url || "" : "",
+			url: !strict && !requiresSetup && onDownload === undefined ? this.url || "" : "",
 			frame: {
 				width: this.frame.width,
 				height: this.frame.height,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mock } from "bun:test";
+import { createWebviewSetup } from "../proc/webviewSetup";
 import type { WebviewLifecycleState } from "../proc/webviewLifecycle";
 import { noWebviewLifecycle } from "./webviewLifecycle.fixture";
 
@@ -14,6 +15,29 @@ const snapshot: WebviewLifecycleState = {
 	loading: true, rendererGone: false, committedURL: "https://example.org/",
 };
 let width = 512.5;
+let local = true;
+let popupAvailable = true;
+let symbolLookups = 0;
+const readString = (bytes: Uint8Array) => new TextDecoder().decode(bytes.subarray(0, -1));
+const webviewSetup = createWebviewSetup({
+	trusted: () => local,
+	popup: () => {
+		symbolLookups++;
+		if (!popupAvailable) return;
+		return (id, bytes) => {
+			calls.push(["popup", id]);
+			return readString(bytes) === "https://example.org/submit";
+		};
+	},
+	preload: () => {
+		symbolLookups++;
+		return (id, bytes) => {
+			calls.push(["isolated", id]);
+			return readString(bytes) === "window.marker = 1";
+		};
+	},
+	statusBar: () => { symbolLookups++; return () => true; },
+});
 mock.module("../proc/native", () => ({
 	...noWebviewLifecycle,
 	getWebviewLifecycleState(id: number) {
@@ -24,6 +48,7 @@ mock.module("../proc/native", () => ({
 	hasFFI: false,
 	hasNotificationCallbacks: false,
 	ffi: {
+		webviewSetup,
 		browserDrag: { close: () => {} },
 		windowControls: {
 			setContentLimits: (...args: unknown[]) => ops.push(["limits", ...args]),
@@ -50,14 +75,6 @@ mock.module("../proc/native", () => ({
 					calls.push(["empty", 47]);
 				}
 				return 47;
-			},
-			installIsolatedPreload(id: number, text: string) {
-				calls.push(["isolated", id]);
-				return text === "window.marker = 1";
-			},
-			setNativePopupURL(id: number, url: string) {
-				calls.push(["popup", id]);
-				return url === "https://example.org/submit";
 			},
 			setWebviewHTMLContent: record("setHTML"),
 			loadHTMLInWebView: record("nativeHTML"),
@@ -132,11 +149,26 @@ calls.length = 0;
 const sandboxed = { sandbox: true, url: "https://example.org" };
 const nativePopupURL = "https://example.org/submit";
 const isolatedPreload = "window.marker = 1";
+local = false;
+assert.throws(() => new BrowserWindow({ ...sandboxed, nativePopupURL }), /unavailable/);
+assert.throws(() => new BrowserWindow({ ...sandboxed, isolatedPreload }), /unavailable/);
+assert.equal(webviewSetup.setNativePopupURL(47, nativePopupURL), false);
+assert.equal(webviewSetup.installIsolatedPreload(47, isolatedPreload), false);
+assert.equal(webviewSetup.setStatusBar(47, false), false);
+assert.equal(symbolLookups, 0);
+assert.equal(calls.length, 0);
+local = true;
 assert.throws(() => new BrowserView({ ...sandboxed, renderer: "cef", isolatedPreload }), /WKWebView/);
 assert.throws(() => new BrowserView({ ...sandboxed, renderer: "cef", nativePopupURL }), /WKWebView/);
 assert.equal(calls.length, 0);
 if (process.platform === "darwin" || process.platform === "win32") {
 	assert.throws(() => new BrowserView({ ...sandboxed, nativePopupURL: "file:///private" }), TypeError);
+	popupAvailable = false;
+	assert.throws(() => new BrowserView({ ...sandboxed, nativePopupURL }), /unavailable/);
+	assert.equal(calls.length, 0);
+	popupAvailable = true;
+	assert.throws(() => new BrowserView({ ...sandboxed, nativePopupURL: "https://example.org/reject" }), /Unable to configure/);
+	assert.deepEqual(calls.splice(0), [["empty", 47], ["popup", 47], ["remove", 47]]);
 	const popup = new BrowserView({ ...sandboxed, nativePopupURL });
 	popup.remove();
 	assert.deepEqual(calls.splice(0), [["empty", 47], ["popup", 47], ["loadURL", 47], ["remove", 47]]);

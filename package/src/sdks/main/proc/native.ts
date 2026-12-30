@@ -46,6 +46,7 @@ import { shutdownUpdater } from "./updaterNative";
 import { forceExitWithSidecars } from "./sidecarExit";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { createWebviewSetup } from "./webviewSetup";
 import { createPointerLock } from "./pointerLock";
 import { createClipboardWatch } from "./clipboardWatch";
 import { createClipboard } from "./clipboard";
@@ -2279,12 +2280,6 @@ const _ffiImpl = {
 		webviewSetHidden: (params: { id: number; hidden: boolean }) => {
 			core_.symbols.webviewSetHidden(params.id, params.hidden);
 		},
-		setNativePopupURL: (id: number, url: string) =>
-			nativePopups()?.webviewSetNativePopupURL(id, toCString(url)) ?? false,
-		installIsolatedPreload: (id: number, source: string) =>
-			isolatedPreloads()?.webviewInstallIsolatedPreload(id, toCString(source)) ?? false,
-		webview2SetStatusBar: (id: number, enabled: boolean) =>
-			webview2Settings()?.webview2SetStatusBar(id, enabled) ?? false,
 		webviewSetSpellCheck: (params: { id: number; enabled: boolean }) => {
 			return core_.symbols.webviewSetSpellCheck(params.id, params.enabled);
 		},
@@ -2877,6 +2872,14 @@ const windowRollback = optionalSymbols(coreFileName, {
 });
 
 export const ffi = {
+	// These settings must complete synchronously before the first navigation.
+	// The worker request proxy returns a Promise and cannot provide that guarantee.
+	webviewSetup: createWebviewSetup({
+		trusted: () => trusted,
+		popup: () => nativePopups()?.webviewSetNativePopupURL,
+		preload: () => isolatedPreloads()?.webviewInstallIsolatedPreload,
+		statusBar: () => webview2Settings()?.webview2SetStatusBar,
+	}),
 	// Constructor rollback may suppress app quit. Keep it off the request proxy.
 	rollbackWindow(id: number): boolean {
 		const api = trusted ? windowRollback() : undefined;

@@ -245,13 +245,15 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			this.allowedProtocols = { views: false, appData: false };
 			destination = url.href;
 		}
-		this.id = this.init(isolatedPreload !== undefined || destination !== undefined) as number;
+		const requiresSetup = isolatedPreload !== undefined || destination !== undefined;
+		if (requiresSetup) ffi.webviewSetup.assertAvailable(destination !== undefined, isolatedPreload !== undefined);
+		this.id = this.init(requiresSetup) as number;
 		BrowserViewMap[this.id] = this;
 		let rpcBound = false;
 		try {
-			if (destination !== undefined && !ffi.request.setNativePopupURL(this.id, destination))
-				throw new Error("Unable to configure nativePopupURL before navigation");
-			if (isolatedPreload !== undefined && !ffi.request.installIsolatedPreload(this.id, isolatedPreload))
+			if (destination !== undefined && ffi.webviewSetup.setNativePopupURL(this.id, destination) !== true)
+				throw new Error("Unable to configure nativePopupURL before navigation. WebView2 profiles with network settings are unsupported.");
+			if (isolatedPreload !== undefined && ffi.webviewSetup.installIsolatedPreload(this.id, isolatedPreload) !== true)
 				throw new Error("Unable to install isolatedPreload before navigation");
 			if (options.statusBar !== undefined) this.setStatusBar(options.statusBar);
 			if (prepared) ffi.webviewPolicy.configure(this.id, prepared);
@@ -264,7 +266,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 				this.initializeRpcTransport();
 				rpcBound = true;
 			}
-			if (target || onDownload !== undefined || isolatedPreload !== undefined || destination !== undefined) {
+			if (target || onDownload !== undefined || requiresSetup) {
 				const url = target?.url ?? this.url;
 				if (url && this.html === null) this.loadURL(url);
 			}
@@ -462,7 +464,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	/** Returns true when WebView2 accepted the change or queued it for startup. */
 	setStatusBar(enabled: boolean): boolean {
 		return !this.isRemoved && process.platform === "win32" && this.renderer === "native" &&
-			ffi.request.webview2SetStatusBar(this.id, enabled);
+			ffi.webviewSetup.setStatusBar(this.id, enabled);
 	}
 
 	/**
