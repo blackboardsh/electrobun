@@ -26,7 +26,9 @@ the following checks and record OS, architecture, runtime and display scaling.
 ## #484 live resize comparison
 
 From `package` in an MSVC developer shell with the WebView2 SDK installed, run
-`bun scripts/test-windows-webview2-window.mjs --resize-comparison`.
+`node scripts/test-windows-webview2-window.mjs --resize-comparison`.
+Use Node for the test runner. Bun 1.4.4 can hold a handle on the temporary
+directory after the test completes, causing cleanup to fail.
 First verify the symptom in an opaque native Electrobun window with a dark
 document. Record the installed WebView2 version printed by the probe. Capture
 screen video while repeatedly dragging the bottom right corner in and out.
