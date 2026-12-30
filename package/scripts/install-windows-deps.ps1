@@ -1,5 +1,6 @@
 Param(
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$VisualStudioOnly
 )
 
 function Ensure-RunningAsAdmin {
@@ -9,13 +10,16 @@ function Ensure-RunningAsAdmin {
         Write-Host "Requesting elevation..."
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = 'powershell'
-        $args = @('-ExecutionPolicy','Bypass','-NoProfile','-File', $MyInvocation.MyCommand.Path)
+        $args = @('-ExecutionPolicy','Bypass','-NoProfile','-File', ('"' + $PSCommandPath + '"'))
         if ($Quiet) { $args += '-Quiet' }
+        if ($VisualStudioOnly) { $args += '-VisualStudioOnly' }
+        $psi.UseShellExecute = $true
         $psi.Arguments = $args -join ' '
         $psi.Verb = 'runas'
         try {
-            [System.Diagnostics.Process]::Start($psi) | Out-Null
-            exit
+            $child = [System.Diagnostics.Process]::Start($psi)
+            $child.WaitForExit()
+            exit $child.ExitCode
         } catch {
             Write-Error "Elevation requested but was cancelled. Please run this script as Administrator."
             exit 1
@@ -63,6 +67,8 @@ if ($Quiet) {
     Write-Host "Launching Visual Studio Build Tools installer GUI. Please select 'Desktop development with C++' and install."
     Start-Process -FilePath $vsInstaller -Wait
 }
+
+if ($VisualStudioOnly) { exit 0 }
 
 # Install CMake via winget if available
 if (Get-Command winget -ErrorAction SilentlyContinue) {

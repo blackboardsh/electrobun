@@ -42,6 +42,7 @@ import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTrac
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { canReuseOdinToolchain, goHostTuple, rustHostTriple, verifyGoToolchain, verifyOdinToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
+import { installWindowsDeps } from "./scripts/windows-dependencies.mjs";
 import { findVisualStudioInstallation } from "./scripts/windows-msvc-environment.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
 import { buildWindowsProjects, releaseProjects } from "./scripts/windows-zig-projects.mjs";
@@ -510,30 +511,6 @@ function getWindowsCefWrapperLibPath() {
 	return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0]!;
 }
 
-async function installWindowsDeps() {
-	const scriptPath = join(process.cwd(), "scripts", "install-windows-deps.ps1");
-	if (!existsSync(scriptPath)) {
-		console.error(`Installer script not found: ${scriptPath}`);
-		throw new Error(
-			"Windows installer script missing. Please run the installer manually.",
-		);
-	}
-
-	console.log(
-		"Running Windows dependency installer (may require Administrator privileges)...",
-	);
-	try {
-		// Run the PowerShell helper (it will request elevation if needed)
-		await $`powershell -ExecutionPolicy Bypass -NoProfile -File "${scriptPath}"`;
-		console.log(
-			"Windows dependency installer finished. Re-checking dependencies...",
-		);
-	} catch (err) {
-		console.error("Windows installer failed:", err);
-		throw err;
-	}
-}
-
 async function checkDependencies() {
 	const missingDeps: string[] = [];
 
@@ -571,9 +548,9 @@ async function checkDependencies() {
 				);
 			} else {
 				try {
-					await installWindowsDeps();
-				} catch {
-					console.error("Auto-install failed or was cancelled.");
+					installWindowsDeps(missingDeps, runInherited);
+				} catch (error) {
+					console.error("Auto-install failed or was cancelled.", error);
 				}
 
 				// Re-check cmake
