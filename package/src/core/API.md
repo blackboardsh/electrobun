@@ -1041,6 +1041,11 @@ uint32_t electrobunReadFileDrop(uint32_t view_id, uint8_t *bytes,
 uint32_t electrobunDragFiles(uint32_t view_id, const char *const *paths,
     uint32_t count, uint32_t actions, void (*wake)(uint64_t token),
     uint64_t *out_token);
+// Trusted WebView source, same read/release operations and path limits.
+// Requires an active native primary press owned by the named WebView.
+uint32_t electrobunDragWebviewFilesWithWake(uint32_t webview_id,
+    const char *const *paths, uint32_t count, uint32_t actions,
+    void (*wake)(void), uint64_t *token);
 uint32_t electrobunReadDragFiles(uint32_t view_id, uint64_t token,
     uint32_t *out_action);
 uint32_t electrobunReleaseDragFiles(uint32_t view_id, uint64_t token);

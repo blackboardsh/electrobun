@@ -11757,7 +11757,7 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeSetFileDrop(
     });
 }
 
-ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
+static uint32_t startViewFileDrag(bool browser,
     void* ptr, uint32_t id, const char* const* files, uint32_t count,
     uint32_t actions, uint64_t token, file_drag::Done done) {
     if (!files || !count || count > file_drag::maxFiles || !done || !actions || (actions & ~3u)) return 5;
@@ -11772,6 +11772,34 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
             if (len > file_drag::maxPath || (total += len) > file_drag::maxTotal ||
                 !utf8ToWide({files[i], len}, paths[i]) || !std::filesystem::path(paths[i]).is_absolute())
                 return 5;
+        }
+        if (browser) {
+            const auto owner = retainedWebviewById(id);
+            if (!owner || owner.get() != ptr) return 6;
+            return dispatchWindowOperation([&]() -> uint32_t {
+                if (retainedWebviewById(id) != owner || owner->isHidden()) return 6;
+                HWND child = nullptr;
+                if (auto web = std::dynamic_pointer_cast<WebView2View>(owner)) {
+                    if (web->isRemoved()) return 6;
+                    child = web->getNativeChildWindow();
+                } else if (auto cef = std::dynamic_pointer_cast<CEFView>(owner)) {
+                    auto instance = cef->getBrowser();
+                    if (instance && instance->GetHost()) child = instance->GetHost()->GetWindowHandle();
+                }
+                if (!child || !IsWindowVisible(child)) return 1;
+                const HWND captured = file_drag::browserCapture(child);
+                if (!captured) return 2;
+                const bool posted = MainThreadDispatcher::dispatch_async([=, paths = std::move(paths)] {
+                    uint32_t action = 0, status = 6;
+                    if (g_eventLoopStopping.load()) status = 9;
+                    else if (retainedWebviewById(id) == owner && !owner->isHidden() && IsWindowVisible(child)) {
+                        try { status = file_drag::start(child, paths, actions, action, captured); }
+                        catch (...) { status = 4; }
+                    }
+                    done(token, status, action);
+                });
+                return posted ? 0 : 4;
+            });
         }
         const auto owner = liveWGPUView(ptr);
         // Shell drag runs a nested message loop. Start after the pointer
@@ -11793,6 +11821,18 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
             return posted ? 0 : 4;
         });
     } catch (...) { return 4; }
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
+    void* ptr, uint32_t id, const char* const* files, uint32_t count,
+    uint32_t actions, uint64_t token, file_drag::Done done) {
+    return startViewFileDrag(false, ptr, id, files, count, actions, token, done);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeDragWebviewFiles(
+    void* ptr, uint32_t id, const char* const* files, uint32_t count,
+    uint32_t actions, uint64_t token, file_drag::Done done) {
+    return startViewFileDrag(true, ptr, id, files, count, actions, token, done);
 }
 
 // Request one frame callback at the next display refresh (any thread).

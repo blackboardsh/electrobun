@@ -2448,6 +2448,7 @@ const _ffiImpl = {
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
 			fileDrag.stop();
+			browserDrag.stop();
 			clipboardWatch.stop();
 			webviewOutput.stop();
 			saveDialogs.stop();
@@ -2764,6 +2765,23 @@ const fileDrag = createFileDrag(
 	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
 );
 
+const webDragSymbols = optionalSymbols(coreFileName, {
+	electrobunDragWebviewFilesWithWake: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+});
+// Separate owners: a browser and GPU surface can share the same numeric ID.
+const browserDrag = createFileDrag(
+	() => {
+		const api = trusted ? dragSymbols() : undefined;
+		const start = trusted ? webDragSymbols()?.electrobunDragWebviewFilesWithWake : undefined;
+		return api && start ? { ...api, electrobunDragFilesWithWake: start } : undefined;
+	},
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
+);
+
 const saveSymbols = optionalSymbols(coreFileName, {
 	electrobunSaveAsWithWake: {
 		args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
@@ -2860,6 +2878,7 @@ export const ffi = {
 	clipboardWatch,
 	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
 	fileDrag,
+	browserDrag,
 	saveAs: saveDialogs.saveAs,
 	webviewOutput,
 	// Never route login settings or restart arguments over the worker bridge.
@@ -3071,6 +3090,7 @@ process.on("uncaughtException", (err) => {
 	// NativeWrapper.forceExit bypasses Core and can race sidecar cleanup.
 	forceExitWithSidecars();
 	fileDrag.stop();
+	browserDrag.stop();
 	clipboardWatch.stop();
 	webviewOutput.stop();
 	saveDialogs.stop();

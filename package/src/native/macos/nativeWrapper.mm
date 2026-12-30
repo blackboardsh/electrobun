@@ -8304,6 +8304,49 @@ extern "C" uint32_t electrobunNativeSetFileDrop(void *ptr, uint32_t viewId,
   return status;
 }
 
+extern "C" uint32_t electrobunNativeDragWebviewFiles(void *ptr, uint32_t viewId,
+    const char *const *paths, uint32_t count, uint32_t actions, uint64_t token, EBFileDragDone done) {
+  if (!done || !actions || (actions & ~3u)) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *owner = globalAbstractViews[@(viewId)];
+    if (!owner || owner.isRemoved || (__bridge void *)owner != ptr) return;
+    NSView *view = owner.nsView;
+    if (![view.window isKindOfClass:ElectrobunInputWindow.class]) { status = 1; return; }
+    ElectrobunInputWindow *window = (ElectrobunInputWindow *)view.window;
+    NSEvent *event = window.electrobunMouseDown;
+    if (!event || window.electrobunMouseReleased || !window.keyWindow ||
+        ![window electrobunHasPressedMouseButton] || view.isHiddenOrHasHiddenAncestor) {
+      status = 2;
+      return;
+    }
+    NSView *root = window.contentView;
+    NSView *hit = [root hitTest:[root.superview convertPoint:event.locationInWindow fromView:nil]];
+    if (hit != view && ![hit isDescendantOf:view]) { status = 2; return; }
+    NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    EBFileDrag *source = [EBFileDrag new];
+    @try {
+      NSArray *items = ebFileDragItems(paths, count, point);
+      if (!items) { status = 5; return; }
+      source.actions = actions;
+      source.token = token;
+      source.done = done;
+      [window electrobunClearMouseDown];
+      if ([view beginDraggingSessionWithItems:items event:event source:source] || !source.done) {
+        status = 0;
+        return;
+      }
+    } @catch (NSException *exception) {
+      if (!source.done) { status = 0; return; }
+      NSLog(@"WebView file drag failed: %@", exception.name);
+    }
+    source.done = nullptr;
+    status = 4;
+  });
+  return status;
+}
+
 extern "C" uint32_t electrobunNativeDragFiles(void *ptr, uint32_t viewId,
     const char *const *paths, uint32_t count, uint32_t actions, uint64_t token,
     EBFileDragDone done) {

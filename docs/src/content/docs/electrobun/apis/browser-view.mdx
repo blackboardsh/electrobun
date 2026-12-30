@@ -286,6 +286,27 @@ hold `light` and `dark` variants as base64-encoded 16×16 PNGs, up to 8,192
 characters each. The event bubbles from the original element. The command
 and payload stay in the document and should be treated as page input.
 
+## Drag files to another app
+
+Call `view.dragFiles(paths, actions)` in the trusted main process while the
+primary button is down in that view. The host chooses the absolute paths.
+If a page uses RPC, send an opaque selection ID and check it against the
+host’s export list. Never accept arbitrary file paths from a renderer.
+
+```ts
+import type { BrowserView } from "electrobun/main";
+
+async function exportSelection(view: BrowserView, approvedPaths: string[]) {
+  const result = await view.dragFiles(approvedPaths, ["copy"]);
+  if (result.status === "ok") console.log(result.action);
+}
+```
+
+Specify up to 64 files. Actions are `copy` (default) and `link`. A released
+or unrelated gesture returns `denied`. An unsupported host returns
+`unavailable`. macOS uses AppKit, Windows requires native browser child
+capture, and Linux supports WebKitGTK with an X11 input window.
+
 ## Embedded frames
 
 On macOS and Linux system webviews, Electrobun's privileged bridge wrappers and

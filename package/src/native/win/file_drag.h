@@ -168,14 +168,25 @@ inline bool ownsGesture(HWND hwnd) {
     return GetCapture() == hwnd && (GetKeyState(VK_LBUTTON) & 0x8000);
 }
 
-inline uint32_t start(HWND hwnd, const std::vector<std::wstring>& paths, uint32_t mask, uint32_t& action) {
-    if (!ownsGesture(hwnd)) return 3;
+// Browser input may be captured on a renderer thread. Require a capture
+// belonging to the exact native child at authorization and again on launch.
+inline HWND browserCapture(HWND child) {
+    GUITHREADINFO info{sizeof(GUITHREADINFO)};
+    if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) ||
+        GetForegroundWindow() != GetAncestor(child, GA_ROOT) || !GetGUIThreadInfo(0, &info)) return nullptr;
+    return info.hwndCapture == child || IsChild(child, info.hwndCapture) ? info.hwndCapture : nullptr;
+}
+
+inline uint32_t start(HWND hwnd, const std::vector<std::wstring>& paths, uint32_t mask, uint32_t& action,
+                      HWND browserOwner = nullptr) {
+    auto active = [&] { return browserOwner ? browserCapture(hwnd) == browserOwner : ownsGesture(hwnd); };
+    if (!active()) return 3;
     if (FAILED(OleInitialize(nullptr))) return 1;
     struct Cleanup { ~Cleanup() { OleUninitialize(); } } cleanup;
     auto data = shellData(paths);
     if (!data) return 4;
-    if (!ownsGesture(hwnd)) return 3;
-    ReleaseCapture();
+    if (!active()) return 3;
+    if (!browserOwner || GetCapture() == browserOwner) ReleaseCapture();
     DWORD result = 0;
     HRESULT hr = SHDoDragDrop(hwnd, data.Get(), nullptr, effects(mask), &result);
     if (FAILED(hr)) return 4;

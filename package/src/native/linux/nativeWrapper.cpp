@@ -3173,6 +3173,19 @@ public:
         // Note: Removed visibility override for stability
         
         this->widget = webview;
+        // Observe the page's own native press. A drag cannot borrow a
+        // neighbouring view's gesture just because the pointer moved.
+        g_signal_connect(webview, "button-press-event", G_CALLBACK(+[](
+            GtkWidget* page, GdkEventButton* event, gpointer) -> gboolean {
+            if (event->button == 1 && !event->send_event && GDK_IS_X11_WINDOW(event->window))
+                file_drag::pressed = GDK_WINDOW_XID(gtk_widget_get_window(page));
+            return FALSE;
+        }), nullptr);
+        g_signal_connect(webview, "button-release-event", G_CALLBACK(+[](
+            GtkWidget*, GdkEventButton* event, gpointer) -> gboolean {
+            if (event->button == 1) file_drag::pressed = None;
+            return FALSE;
+        }), nullptr);
         
         // Ensure webview is visible for rendering
         gtk_widget_set_visible(webview, TRUE);
@@ -8560,6 +8573,29 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeSetFileDrop(
         }
         view->fileDrop = {generation, deliver};
         return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeDragWebviewFiles(
+    void* raw, uint32_t id, const char* const* paths, uint32_t count,
+    uint32_t actions, uint64_t token, file_drag::Done done) {
+    if (g_eventLoopStopping.load()) return 9;
+    return dispatch_sync_main([=]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it == g_webviewMap.end() || it->second.get() != raw ||
+                it->second->isRemoved || it->second->removalRequested) return 6;
+            owner = it->second;
+        }
+        auto* page = owner->widget;
+        if (!page || !WEBKIT_IS_WEB_VIEW(page)) return 1;
+        auto* win = gtk_widget_get_window(page);
+        if (!win || !GDK_IS_X11_WINDOW(win) || !gtk_widget_get_has_window(page)) return 1;
+        auto* top = gtk_widget_get_toplevel(page);
+        if (!gtk_widget_get_mapped(page) || !GTK_IS_WINDOW(top) || !gtk_window_is_active(GTK_WINDOW(top))) return 2;
+        return file_drag::begin(top, GDK_WINDOW_XID(win), paths, count, actions, token, done);
     });
 }
 

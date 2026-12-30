@@ -1,3 +1,4 @@
+import type { FileDragAction, FileDragResult } from "../proc/fileDrag";
 import { prepareResources, type WebviewResources } from "../proc/webviewResources";
 import type { DownloadSaveOptions, DownloadStatus, WebviewDownloadHandler } from "../proc/webviewDownloads";
 import { prepareWebviewPolicy, type WebviewPolicy } from "../proc/webviewPolicy";
@@ -725,11 +726,18 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		for (const entry of messages) entry.markSent();
 	}
 
+	/** Export only host-authorized absolute paths during a native primary-button gesture. */
+	dragFiles(paths: readonly string[], actions: readonly FileDragAction[] = ["copy"]): Promise<FileDragResult> {
+		if (this.isRemoved) return Promise.resolve({ status: "invalid_handle" });
+		return ffi.browserDrag.dragFiles(this.id, paths, actions);
+	}
+
 	remove() {
 		if (this.isRemoved) {
 			return;
 		}
 		this.isRemoved = true;
+		ffi.browserDrag.close(this.id);
 		if (this.downloadsEnabled) ffi.downloads.remove(this.id);
 		this.resolveQueuedHostMessages();
 		// Drop JS-side references first so late callbacks cannot target a stale view.

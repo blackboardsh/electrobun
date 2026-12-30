@@ -5290,6 +5290,7 @@ export fn webviewRemove(webview_id: u32) void {
     }
     webview_registry_mutex.unlock(coreIo());
 
+    if (removed != null) retireBrowserDrag(webview_id);
     if (output_cancel) |d| d.run();
     const webview = if (removed) |entry| entry.value.ptr else null;
     const socket_handle = if (removed) |entry| entry.value.socket_handle else null;
@@ -5847,11 +5848,38 @@ fn dragState(id: u32) ?*file_drag.View {
     return state.drag;
 }
 
+// The desktop can own one active WebView drag. Its numeric view ID can
+// coincide with a WGPU ID. Match both the ID and the unique operation token.
+// All source access uses the file drag lock, never held across UI calls.
+var browser_drag: file_drag.View = .{};
+
+fn dragOwner(id: u32, token: u64) ?*file_drag.View {
+    if (id != @as(u32, @truncate(token))) return null;
+    if (browser_drag.find(token) != null) return &browser_drag;
+    return dragState(id);
+}
+
+fn retireBrowserDrag(id: u32) void {
+    const io = coreIo();
+    const source = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const source = browser_drag.source orelse return;
+        if (id != @as(u32, @truncate(source.token))) return;
+        browser_drag.source = null;
+        break :blk source;
+    };
+    if (source.published) {
+        if (source.wake) |wake| wake.dispatch(source.token);
+    }
+}
+
 fn shutdownFileDrags() void {
     const io = coreIo();
     wgpu_view_registry_mutex.lockUncancelable(io);
     defer wgpu_view_registry_mutex.unlock(io);
     file_drags_closed = true;
+    browser_drag.source = null;
     var views = wgpu_view_registry.valueIterator();
     while (views.next()) |view| {
         if (view.drag) |drag| drag.destroy();
@@ -5939,19 +5967,28 @@ export fn electrobunDragFilesWithWake(id: u32, paths: ?file_drag.PathList, count
 }
 
 fn startDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64, comptime lookup: anytype) api.Status {
+    return startViewDrag(false, id, paths, count, actions, wake, out, lookup);
+}
+
+export fn electrobunDragWebviewFilesWithWake(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startViewDrag(true, id, paths, count, actions, if (wake) |call| .{ .plain = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+fn startViewDrag(comptime browser: bool, id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64, comptime lookup: anytype) api.Status {
     const handle = out orelse return .invalid_argument;
     handle.* = 0;
     const files = paths orelse return .invalid_argument;
     if (actions == 0 or actions > 3 or !file_drag.valid(files, count)) return .invalid_argument;
-    const start = lookup(file_drag.Start, "electrobunNativeDragFiles") orelse return .unavailable;
+    const start = lookup(file_drag.Start, if (browser) "electrobunNativeDragWebviewFiles" else "electrobunNativeDragFiles") orelse return .unavailable;
+    const web_ptr = if (browser) lookupWebviewPtr(id) orelse return .invalid_handle else null;
     const io = coreIo();
     const ptr, const token = blk: {
         wgpu_view_registry_mutex.lockUncancelable(io);
         defer wgpu_view_registry_mutex.unlock(io);
         if (file_drags_closed) return .closed;
-        const view = wgpu_view_registry.getPtr(id) orelse return .invalid_handle;
-        const ptr = view.ptr orelse return .invalid_handle;
-        const drag = view.ensureDrag() catch return .failed;
+        const view = if (browser) null else wgpu_view_registry.getPtr(id) orelse return .invalid_handle;
+        const ptr = if (browser) web_ptr else view.ptr orelse return .invalid_handle;
+        const drag = if (browser) &browser_drag else view.ensureDrag() catch return .failed;
         if (drag.source != null) return .would_block;
         const token = nextDragToken(id) orelse return .failed;
         drag.source = .{ .token = token, .actions = actions, .wake = wake };
@@ -5961,7 +5998,7 @@ fn startDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32,
     const notify = blk: {
         wgpu_view_registry_mutex.lockUncancelable(io);
         defer wgpu_view_registry_mutex.unlock(io);
-        const drag = dragState(id) orelse return .invalid_handle;
+        const drag = dragOwner(id, token) orelse return .invalid_handle;
         const source = drag.find(token) orelse return .invalid_handle;
         if (result != .ok) {
             drag.source = null;
@@ -5980,7 +6017,7 @@ fn dragFilesDone(token: u64, status: u32, action: u32) callconv(.c) void {
     const notify = blk: {
         wgpu_view_registry_mutex.lockUncancelable(io);
         defer wgpu_view_registry_mutex.unlock(io);
-        const drag = dragState(@truncate(token)) orelse return;
+        const drag = dragOwner(@truncate(token), token) orelse return;
         const source = drag.find(token) orelse return;
         break :blk source.finish(status, action);
     };
@@ -5993,7 +6030,7 @@ export fn electrobunReadDragFiles(id: u32, token: u64, out_action: ?*u32) api.St
     const io = coreIo();
     wgpu_view_registry_mutex.lockUncancelable(io);
     defer wgpu_view_registry_mutex.unlock(io);
-    const drag = dragState(id) orelse return .invalid_handle;
+    const drag = dragOwner(id, token) orelse return .invalid_handle;
     const source = drag.find(token) orelse return .invalid_handle;
     if (!source.published) return .invalid_handle;
     action.* = source.action;
@@ -6004,11 +6041,47 @@ export fn electrobunReleaseDragFiles(id: u32, token: u64) api.Status {
     const io = coreIo();
     wgpu_view_registry_mutex.lockUncancelable(io);
     defer wgpu_view_registry_mutex.unlock(io);
-    const drag = dragState(id) orelse return .invalid_handle;
+    const drag = dragOwner(id, token) orelse return .invalid_handle;
     const source = drag.find(token) orelse return .invalid_handle;
     if (!source.published) return .invalid_handle;
     drag.source = null;
     return .ok;
+}
+
+test "WebView file drag accepts host paths, isolates owners and retires late completions" {
+    const Mock = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\file.txt" else "/file.txt";
+        const files = [_]?[*:0]const u8{ path, path };
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeDragWebviewFiles")) return start;
+            return null;
+        }
+        fn start(ptr: WebviewPtr, id: u32, _: file_drag.PathList, count: u32, _: u32, handle: u64, done: file_drag.Done) callconv(.c) u32 {
+            std.debug.assert(ptr == lookupWebviewPtr(id) and count == 2);
+            done(handle, 0, 1);
+            return 0;
+        }
+    };
+    const t = std.testing;
+    const previous = webview_registry;
+    webview_registry = .init(t.allocator);
+    defer {
+        browser_drag.source = null;
+        webview_registry.deinit();
+        webview_registry = previous;
+    }
+    var view = std.mem.zeroes(WebviewState);
+    view.ptr = @ptrFromInt(1);
+    try webview_registry.put(12, view);
+    var token: u64 = 0;
+    var action: u32 = 0;
+    try t.expectEqual(.ok, startViewDrag(true, 12, &Mock.files, 2, 1, null, &token, Mock.lookup));
+    try t.expectEqual(.invalid_handle, electrobunReadDragFiles(13, token, &action));
+    try t.expectEqual(.ok, electrobunReadDragFiles(12, token, &action));
+    try t.expectEqual(1, action);
+    retireBrowserDrag(12);
+    dragFilesDone(token, 0, 1);
+    try t.expectEqual(.invalid_handle, electrobunReadDragFiles(12, token, &action));
 }
 
 test "file drag routes only live views, copies payloads, and preserves failed registrations" {
