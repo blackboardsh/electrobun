@@ -18,7 +18,11 @@ mock.module("../proc/native", () => ({ ffi: { request: {
 	activateWindow: () => ++activated,
 } } }));
 mock.module("../events/eventEmitter", () => ({ default: { on: () => {} } }));
-mock.module("../core/BrowserView", () => ({ BrowserView: class { id = 1; } }));
+const partitions: Array<string | null> = [];
+mock.module("../core/BrowserView", () => ({ BrowserView: class {
+	id = 1;
+	constructor(options: { partition: string | null }) { partitions.push(options.partition); }
+} }));
 mock.module("../core/WGPUView", () => ({ WGPUView: class {} }));
 const { BrowserWindow } = await import("../core/BrowserWindow");
 const frame = { x: 10, y: 10, width: 100, height: 100 };
@@ -26,6 +30,12 @@ const window = new BrowserWindow({ frame });
 new BrowserWindow({ frame, activate: true });
 new BrowserWindow({ frame, activate: false });
 assert.deepEqual(created.map(({ activate }) => activate), [configured !== "false", true, false]);
+const empty = new BrowserWindow({ frame, skipDefaultWebview: true });
+assert.equal(empty.webview, undefined);
+assert.equal(empty.webviewId, undefined);
+assert.equal(BrowserWindow.getById(empty.id), empty);
+new BrowserWindow({ frame, partition: "persist:work" });
+assert.deepEqual(partitions, [null, null, null, "persist:work"]);
 window.show();
 window.showInactive();
 window.activate();

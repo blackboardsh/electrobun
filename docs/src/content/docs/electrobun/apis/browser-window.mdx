@@ -302,6 +302,27 @@ void size;
 void buttonPosition;
 ```
 
+## Storage and empty windows
+
+`new BrowserWindow({ partition: "persist:work", url })` forwards the partition
+to its initial view. Use a different partition for a separate session.
+
+For a custom layout, set `skipDefaultWebview: true`. Both `win.webview` and
+`win.webviewId` are then undefined. Pass content, partition and security options
+to each view and keep its reference. Closing the window removes attached views.
+
+```ts
+import { BrowserWindow, BrowserView } from "electrobun/main";
+
+const win = new BrowserWindow({ skipDefaultWebview: true });
+const page = new BrowserView({
+  windowId: win.id,
+  url: "views://mainview/index.html",
+  partition: "persist:work",
+});
+page.focus();
+```
+
 ## Webview access
 
 The initial view is exposed as `win.webview`. Content, developer tools, find,

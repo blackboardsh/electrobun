@@ -15,7 +15,9 @@ ffi.request.setExitOnLastWindowClosed({
 	enabled: buildConfig.runtime?.exitOnLastWindowClosed ?? true,
 });
 
-export type WindowOptionsType<T = undefined> = {
+export type WindowOptionsType<T = undefined, Empty extends boolean = boolean> = {
+	/** Leave the window empty for manually attached BrowserViews. */
+	skipDefaultWebview?: Empty;
 	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
 	policy?: WebviewPolicy;
 	/** Opt into streamed subresources for a single bundled CEF document. Forces sandbox. */
@@ -93,7 +95,7 @@ const defaultOptions: Omit<WindowOptionsType, "rpc"> = {
 };
 
 export const BrowserWindowMap: {
-	[id: number]: BrowserWindow<RPCWithTransport>;
+	[id: number]: BrowserWindow<RPCWithTransport, boolean>;
 } = {};
 
 // Clean up JS wrapper state when a window closes. Native child cleanup is core-owned.
@@ -120,7 +122,7 @@ electrobunEventEmitter.on("close", (event: { data: { id: number } }) => {
 
 });
 
-export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
+export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty extends boolean = false> {
 	id = 0;
 	title: string = "Electrobun";
 	state: "creating" | "created" = "creating";
@@ -153,13 +155,13 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		height: 600,
 	};
 	// todo (yoav): make this an array of ids or something
-	webviewId!: number;
+	webviewId!: Empty extends true ? undefined : number;
 
 	get ptr(): Pointer | null {
 		return ffi.request.getWindowPointer({ winId: this.id }) as Pointer | null;
 	}
 
-	constructor(options: Partial<WindowOptionsType<T>> = defaultOptions) {
+	constructor(options: Partial<WindowOptionsType<T, Empty>> = defaultOptions as Partial<WindowOptionsType<T, Empty>>) {
 		this.title = options.title || "New Window";
 		const centered = options.frame?.x === undefined || options.frame?.y === undefined;
 		this.frame = options.frame
@@ -200,6 +202,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			resources,
 			onDownload,
 			partition,
+			skipDefaultWebview,
 			statusBar,
 			sandbox,
 			styleMask,
@@ -278,8 +281,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 
 		BrowserWindowMap[this.id] = this;
 
-		// todo (yoav): user should be able to override this and pass in their
-		// own webview instance, or instances for attaching to the window.
+		if (skipDefaultWebview) return;
 		const viewOptions = {
 			// TODO: decide whether we want to keep sending url/html
 			// here, if we're manually calling loadURL/loadHTML below
@@ -315,7 +317,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		};
 
 		try {
-			this.webviewId = new BrowserView(viewOptions).id;
+			this.webviewId = new BrowserView(viewOptions).id as typeof this.webviewId;
 		} catch (error) {
 			delete BrowserWindowMap[this.id];
 			// Older Core versions can only perform the normal forced close.
@@ -325,9 +327,8 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	get webview() {
-		// todo (yoav): we don't want this to be undefined, so maybe we should just
-		// link directly to the browserview object instead of a getter
-		return BrowserView.getById(this.webviewId) as BrowserView<T>;
+		const view = this.webviewId === undefined ? undefined : BrowserView.getById(this.webviewId);
+		return view as Empty extends true ? undefined : BrowserView<T>;
 	}
 
 	static getById(id: number) {
