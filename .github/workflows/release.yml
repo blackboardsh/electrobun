@@ -878,7 +878,7 @@ jobs:
         run: |
           node scripts/test-windows-profile-paths.mjs
           if ($LASTEXITCODE -ne 0) { throw "Windows profile path tests failed" }
-          node scripts/run-bun-test.js src/shared/windows-webview2-lifecycle.test.ts src/shared/windows-webview2-initialization.test.ts
+          node scripts/run-bun-test.js src/shared/windows-webview2-lifecycle.test.ts src/shared/windows-webview2-initialization.test.ts src/shared/windows-webview2-context-menu.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 lifecycle tests failed" }
           node scripts/test-windows-webview2-window.mjs --install-missing-runtime
           if ($LASTEXITCODE -ne 0) { throw "Windows WebView2 controller ownership tests failed" }
