@@ -5772,6 +5772,8 @@ typedef struct {
     WindowKeyHandler keyHandler;
     ChromeStyle chromeStyle;
     bool captionOverlay;
+    HICON largeIcon;
+    HICON smallIcon;
     bool bypassShouldClose;
     wchar_t pendingHighSurrogate;
     WindowControls controls;
@@ -5809,6 +5811,28 @@ extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelSaveAs(uint64_t token) {
 static WindowData* checkedWindow(HWND hwnd, uint32_t id) {
     auto* data = appWindowData(hwnd);
     return data && !data->closing && data->windowId == id ? data : nullptr;
+}
+
+// Keep ownership separate from WM_SETICON's return value. A host can
+// replace either icon independently and may supply a shared handle.
+static void setWindowIcons(HWND hwnd, WindowData* data, const wchar_t* path = nullptr) {
+    const auto exe = electrobun::getModuleFileNameWide();
+    const auto bundled = std::filesystem::path(exe).parent_path() / L".." / L"Resources" / L"app.ico";
+    const UINT dpi = electrobun::windowsDpiForWindow(hwnd);
+    auto load = [&](int x, int y) {
+        return static_cast<HICON>(LoadImageW(nullptr, path ? path : bundled.c_str(), IMAGE_ICON,
+            GetSystemMetricsForDpi(x, dpi), GetSystemMetricsForDpi(y, dpi), LR_LOADFROMFILE));
+    };
+    HICON big = load(SM_CXICON, SM_CYICON);
+    HICON small = load(SM_CXSMICON, SM_CYSMICON);
+    if (!path && !big && !small && !exe.empty()) ExtractIconExW(exe.c_str(), 0, &big, &small, 1);
+    if (!big && !small) return;
+    const auto previousLarge = std::exchange(data->largeIcon, big);
+    const auto previousSmall = std::exchange(data->smallIcon, small);
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big ? big : small));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small ? small : big));
+    if (previousLarge) DestroyIcon(previousLarge);
+    if (previousSmall) DestroyIcon(previousSmall);
 }
 
 static void extendCaptionFrame(HWND hwnd) {
@@ -6574,6 +6598,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             
             // Clean up window data
             if (data) {
+                if (data->largeIcon) DestroyIcon(data->largeIcon);
+                if (data->smallIcon) DestroyIcon(data->smallIcon);
                 free(data);
                 SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
             }
@@ -13495,6 +13521,7 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
             // Store our data with the window
             SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)data);
             updateWindowTheme(hwnd);
+            setWindowIcons(hwnd, data);
 
             // Apply transparent window background if requested
             if (transparent) {
@@ -16412,10 +16439,14 @@ extern "C" ELECTROBUN_EXPORT bool isDockIconVisible() {
     return true;
 }
 
-// Window icon - Linux only, no-op for Windows
 extern "C" ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
-    // Not yet implemented on Windows
-    // TODO: Implement using SetWindowIcon/LoadImage APIs
+    std::wstring path;
+    if (iconPath && !electrobun::utf8ToWide(iconPath, path)) return;
+    MainThreadDispatcher::dispatch_sync([=]() {
+        const HWND hwnd = static_cast<HWND>(window);
+        if (auto* data = appWindowData(hwnd))
+            setWindowIcons(hwnd, data, path.empty() ? nullptr : path.c_str());
+    });
 }
 
 // DComp exported API removed — zero-copy bridge is now an internal

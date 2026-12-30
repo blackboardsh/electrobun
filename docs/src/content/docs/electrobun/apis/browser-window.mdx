@@ -167,6 +167,9 @@ only when its content and navigation are trusted; permission persists across
 navigation. Additional `BrowserView` instances have their own settings. See
 [Bundled and app-owned assets](/electrobun/apis/bundled-assets/) for examples.
 
+Windows uses the packaged `build.win.icon` for both large and small window
+icons, falling back to the executable's embedded icon.
+
 `titleBarStyle: "hidden"` removes the system titlebar and native controls.
 Frameless Linux GTK windows support edge and corner resizing. `"hiddenInset"`
 keeps inset native controls on macOS; on Windows
