@@ -111,6 +111,7 @@
 #include "wayland_screen_capture.h"
 #include "window_resize_handles.h"
 #include "pointer_passthrough.h"
+#include "inactive_show.h"
 #include "window_management.h"
 #include "display_observer.h"
 #include "system_appearance.h"
@@ -7740,7 +7741,7 @@ void showX11Window(void* window) {
         if (x11win && x11win->display && x11win->window) {
             // Automatically set icon from standard location
             autoSetWindowIcon(window);
-            XMapWindow(x11win->display, x11win->window);
+            electrobun::mapX11Window(x11win->display, x11win->window, true);
             
             // Raise the window to the front
             XRaiseWindow(x11win->display, x11win->window);
@@ -7761,8 +7762,7 @@ void showX11WindowWithoutActivating(void* window) {
         X11Window* x11win = static_cast<X11Window*>(window);
         if (x11win && x11win->display && x11win->window) {
             autoSetWindowIcon(window);
-            XMapWindow(x11win->display, x11win->window);
-            XRaiseWindow(x11win->display, x11win->window);
+            electrobun::mapX11Window(x11win->display, x11win->window, false);
             XFlush(x11win->display);
             applyApplicationMenuToX11Window(x11win);
         }
@@ -7800,7 +7800,7 @@ void showGTKWindow(void* window) {
 void showGTKWindowWithoutActivating(void* window) {
     dispatch_sync_main_void([&]() {
         autoSetWindowIcon(window);
-        gtk_widget_show_all(GTK_WIDGET(window));
+        electrobun::showGtkInactive(GTK_WINDOW(window));
     });
 }
 
