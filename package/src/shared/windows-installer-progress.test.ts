@@ -262,8 +262,13 @@ describe("Windows adjacent installer streaming contract", () => {
 			"completed install retained partial updater state",
 		);
 		expect(windowsIntegration).toContain(
-			'ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1"',
+			'ELECTROBUN_INSTALLER_UI_AUTOCLOSE: options.silent ? undefined : "1"',
 		);
+		expect(windowsIntegration).toContain('options.silent ? ["--silent"] : []');
+		expect(windowsIntegration).toContain('runExpectingFailure(brokenSetup, ["--silent"]');
+		expect(extractorMain).toContain("metadata.showProgress and !g_silent_setup");
+		expect(extractorMain).toContain("self.native_handle == null and !g_silent_setup");
+		expect(extractorMain.match(/if \(installed and !g_silent_setup\) launchInstalledApp/g)).toHaveLength(2);
 	});
 });
 
