@@ -869,6 +869,11 @@ test("focused Windows GPU diagnostics select native x64 and ARM while preserving
 	assert.match(windowDiagnosticWorkflow, /windows_gpu_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
 	const expression = windowDiagnosticWorkflow.match(/^        include: \$\{\{ fromJSON\((.+)\) \}\}$/m)[1];
 	const selected = inputs => JSON.parse(runInNewContext(expression, { inputs }));
+	assert.deepEqual(selected({ windows_hosted_only: true }), [{ runner: "windows-2022", arch: "x64" }]);
+	const hosted = namedStep(windowDiagnosticWorkflow, "Exercise Windows hosted app renderers");
+	assert.ok(hosted.includes("github.event_name == 'workflow_dispatch' && inputs.windows_hosted_only"));
+	assert.ok(hosted.includes("hutch test:remote-web-app-template"));
+	assert.ok(namedStep(windowDiagnosticWorkflow, "Run VM validation (macOS and Windows desktop)").includes("!(github.event_name == 'workflow_dispatch' && inputs.windows_hosted_only)"));
 	assert.deepEqual(selected({ windows_gpu_only: true }), [
 		{ runner: "windows-2022", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
 	]);
