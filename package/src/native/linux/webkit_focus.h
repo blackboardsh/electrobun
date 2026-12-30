@@ -17,6 +17,12 @@ struct WebKitFocus {
     struct MenuKey {
         using Handler = bool (*)(uint32_t, uint32_t, const char*);
 
+        void move(GtkWidget* source, GtkWidget* destination) {
+            auto callback = handler;
+            set(source, nullptr);
+            set(destination, callback);
+        }
+
         void set(GtkWidget* top, Handler callback) {
             if (handler) g_signal_handlers_disconnect_by_data(top, this);
             handler = callback;
@@ -62,6 +68,22 @@ struct WebKitFocus {
         // XI2 button presses may never pass through the core X11 ButtonPress
         // filter. Observe the actual page without consuming its click.
         g_signal_connect(page, "button-press-event", G_CALLBACK(pressed), nullptr);
+    }
+
+    // A fixed-size page can have a GtkFixed parent carrying its position.
+    // Move that whole layer and keep a reference while GTK drops ownership.
+    template<class Live>
+    static void transfer(GtkWidget* page, GtkWidget* layer, GtkWidget* source,
+                         GtkWidget* destination, bool fullSize, bool focused, Live live) {
+        g_object_ref(layer);
+        gtk_container_remove(GTK_CONTAINER(source), layer);
+        if (live()) {
+            if (fullSize && !gtk_bin_get_child(GTK_BIN(destination)))
+                gtk_container_add(GTK_CONTAINER(destination), layer);
+            else gtk_overlay_add_overlay(GTK_OVERLAY(destination), layer);
+            if (focused && live()) focusPage(page);
+        }
+        g_object_unref(layer);
     }
 
     static void focusPage(GtkWidget* page) {

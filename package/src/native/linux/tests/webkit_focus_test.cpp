@@ -182,5 +182,28 @@ int main(int argc, char** argv) {
     WebKitFocus::focusPage(second);
     gtk_widget_destroy(top);
     expect({});
+    for (bool wrapped : {false, true}) {
+        auto* source = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+        auto* destination = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+        auto* before = gtk_overlay_new();
+        auto* after = gtk_overlay_new();
+        gtk_container_add(GTK_CONTAINER(source), before);
+        gtk_container_add(GTK_CONTAINER(destination), after);
+        auto* page = webkit_web_view_new();
+        auto* layer = wrapped ? gtk_fixed_new() : page;
+        if (wrapped) gtk_fixed_put(GTK_FIXED(layer), page, 0, 0);
+        gtk_container_add(GTK_CONTAINER(before), layer);
+        gtk_widget_show_all(source);
+        gtk_widget_show_all(destination);
+        gtk_widget_grab_focus(page);
+        webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(page), 1.25);
+        WebKitFocus::transfer(page, layer, before, after, !wrapped, true, [] { return true; });
+        gtk_widget_destroy(source);
+        settle();
+        assert(gtk_widget_get_toplevel(page) == destination);
+        assert(gtk_window_get_focus(GTK_WINDOW(destination)) == page);
+        assert(webkit_web_view_get_zoom_level(WEBKIT_WEB_VIEW(page)) == 1.25);
+        gtk_widget_destroy(destination);
+    }
     std::puts("PASS WebKitGTK sibling, GPU, activation, menu keys and destruction focus");
 }

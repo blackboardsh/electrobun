@@ -1,3 +1,4 @@
+import { GpuWindowMap } from "./windowMaps";
 import { ffi } from "../proc/native";
 import type { WindowContentLimits } from "../proc/windowDisplay";
 import electrobunEventEmitter from "../events/eventEmitter";
@@ -38,9 +39,7 @@ ffi.request.setExitOnLastWindowClosed({
 	enabled: buildConfig.runtime?.exitOnLastWindowClosed ?? true,
 });
 
-export const GpuWindowMap: {
-	[id: number]: GpuWindow;
-} = {};
+export { GpuWindowMap };
 
 // Clean up JS wrapper state when a window closes. Native child cleanup is core-owned.
 electrobunEventEmitter.on("close", (event: { data: { id: number } }) => {

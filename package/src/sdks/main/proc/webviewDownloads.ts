@@ -231,6 +231,10 @@ export function createDownloads(
 	return {
 		assertAvailable(handler: WebviewDownloadHandler) { available(handler); },
 		configure, control, save, remove,
+		move(view: number, windowId: number) {
+			const session = sessions.get(view);
+			if (session) session.windowId = windowId;
+		},
 		stop() {
 			stopped = true;
 			for (const view of sessions.keys()) remove(view);

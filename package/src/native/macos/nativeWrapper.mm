@@ -1171,6 +1171,7 @@ static void trackBrowserView(AbstractView *view);
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
 @property(nonatomic, strong) WKUserScript *isolatedPreload;
+@property(nonatomic, strong) WKUserScript *runtimePreload;
 @property(nonatomic, strong) EBNativePopup *nativePopup;
 @property(nonatomic, strong) EBDownloads *downloads;
 @property(nonatomic) BOOL downloadsClosed;
@@ -3207,7 +3208,10 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
         [self setPassthrough:YES];
       }
 
-      [self addPreloadScriptToWebView:inputs->preload.c_str()];
+      self.runtimePreload = [[WKUserScript alloc]
+          initWithSource:[NSString stringWithUTF8String:inputs->preload.c_str()] ?: @""
+          injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+      [self.webView.configuration.userContentController addUserScript:self.runtimePreload];
 
       // Note: For custom preload scripts we support either inline js or a
       // views:// style url to a js file in the bundled views folder.
@@ -5236,6 +5240,7 @@ private:
   int view_height_ = 600;
   bool osr_enabled_ = false;
 
+  std::mutex preload_mutex_;
   PreloadScript electrobun_script_;
   PreloadScript custom_script_;
   static const int MENU_ID_DEV_TOOLS = 1;
@@ -5538,10 +5543,19 @@ public:
         navigation_callback_(navigationCallback), is_sandboxed_(sandbox) {}
 
   void AddPreloadScript(const std::string &script, bool mainFrameOnly = false) {
+    std::lock_guard lock(preload_mutex_);
     electrobun_script_ = {script, false};
   }
 
+  void MoveWindow(const std::string &before, const std::string &after) {
+    std::lock_guard lock(preload_mutex_);
+    auto &code = electrobun_script_.code;
+    auto pos = code.find(before);
+    if (pos != std::string::npos) code.replace(pos, before.size(), after);
+  }
+
   void UpdateCustomPreloadScript(const std::string &script) {
+    std::lock_guard lock(preload_mutex_);
     custom_script_ = {script, true};
   }
 
@@ -5902,6 +5916,7 @@ public:
     if (frame->IsMain() &&
         response->GetMimeType().ToString().find("html") != std::string::npos) {
       NSLog(@"Creating response filter for HTML content");
+      std::lock_guard lock(preload_mutex_);
       return new ElectrobunResponseFilter(electrobun_script_, custom_script_);
     }
 
@@ -7960,6 +7975,8 @@ extern "C" AbstractView *initWebview(
   __block AbstractView *impl = nil;
 
   impl = (__bridge AbstractView *)runOnMainThreadSyncPtr(^{
+    // Embedders can create windows before starting the managed event loop.
+    if (!globalAbstractViews) globalAbstractViews = [NSMutableDictionary new];
     Class ImplClass = (strcmp(renderer, "cef") == 0 && useCEF)
                           ? [CEFWebViewImpl class]
                           : [WKWebViewImpl class];
@@ -9711,6 +9728,71 @@ extern "C" uint32_t electrobunNativeSetWindowParent(void *child, uint32_t childI
     NSWindow *owner = electrobun::liveWindow(parent, parentId, identifyWindow);
     if ((parent || parentId) && !owner) return 6;
     return electrobun::setOwner(window, owner, modal);
+  });
+}
+
+// Update the built-in preload in place in the script order. Appending a
+// second preload would initialize bridges twice or run after custom code.
+static void movePageWindow(AbstractView *owner, uint32_t from, uint32_t to) {
+  NSString *before = [NSString stringWithFormat:@"window.__electrobunWindowId = %u;", from];
+  NSString *after = [NSString stringWithFormat:@"window.__electrobunWindowId = %u;", to];
+  if ([owner isKindOfClass:WKWebViewImpl.class]) {
+    WKWebViewImpl *wk = (WKWebViewImpl *)owner;
+    WKUserContentController *controller = wk.webView.configuration.userContentController;
+    NSArray<WKUserScript *> *scripts = [controller.userScripts mutableCopy];
+    [controller removeAllUserScripts];
+    for (WKUserScript *script in scripts) {
+      // An isolated-world script can contain arbitrary text, even the
+      // complete bootstrap. Preserve every other WKUserScript verbatim.
+      if (script == wk.runtimePreload) {
+        NSString *source = [script.source stringByReplacingOccurrencesOfString:before withString:after];
+        wk.runtimePreload = [[WKUserScript alloc] initWithSource:source
+            injectionTime:script.injectionTime forMainFrameOnly:YES];
+        [controller addUserScript:wk.runtimePreload];
+      } else {
+        [controller addUserScript:script];
+      }
+    }
+  } else if ([owner isKindOfClass:CEFWebViewImpl.class]) {
+    auto client = ((CEFWebViewImpl *)owner).client;
+    if (client) client->MoveWindow(before.UTF8String, after.UTF8String);
+  }
+  [owner evaluateJavaScriptWithNoCompletion:after.UTF8String];
+}
+
+extern "C" uint32_t electrobunNativeMoveView(bool gpu, uint32_t id, void *raw,
+    uint32_t from, void *target, uint32_t to, const void *context,
+    uint32_t (*commit)(const void *)) {
+  return withLiveWindow(target, to, ^uint32_t(NSWindow *window) {
+    AbstractView *owner = gpu ? globalWGPUViews[@(id)] : globalAbstractViews[@(id)];
+    if (!owner || (__bridge void *)owner != raw || owner.isRemoved) return 6;
+    NSView *child = owner.nsView;
+    if (!child || owner.isInFullscreen) return 8;
+    NSWindow *previous = child.window;
+    ContainerView *source = (ContainerView *)child.superview;
+    ContainerView *destination = (ContainerView *)window.contentView;
+    if (identifyWindow(previous) != from || source != previous.contentView ||
+        ![source isKindOfClass:ContainerView.class] ||
+        ![destination isKindOfClass:ContainerView.class] ||
+        ![source.abstractViews containsObject:owner]) return 6;
+
+    uint32_t status = commit(context);
+    if (status || source == destination) return status;
+    NSResponder *responder = previous.firstResponder;
+    BOOL focused = [responder isKindOfClass:NSView.class] &&
+        [(NSView *)responder isDescendantOf:child];
+    NSResponder *existing = window.firstResponder;
+    NSRect frame = owner.renderFrame;
+    frame.origin.y = NSHeight(source.bounds) - NSMaxY(frame);
+    // removeAbstractView permanently cancels resize delivery on teardown.
+    [source.abstractViews removeObjectIdenticalTo:owner];
+    [destination addAbstractView:owner];
+    [destination addSubview:child];
+    [owner resize:owner.fullSize ? destination.bounds : frame withMasksJSON:nullptr];
+    if (!gpu) movePageWindow(owner, from, to);
+    if (focused && !child.hidden) [window makeFirstResponder:responder];
+    else if (window.firstResponder == child) [window makeFirstResponder:existing];
+    return 0;
   });
 }
 

@@ -2260,6 +2260,7 @@ pub const Core = struct {
     const IsDockIconVisibleFn = *const fn () callconv(.c) bool;
     const SetWindowContentLimitsFn = *const fn (u32, f64, f64, f64, f64) callconv(.c) u32;
     const SetWindowResizableFn = *const fn (u32, bool) callconv(.c) u32;
+    const MoveViewFn = *const fn (bool, u32, u32, u32) callconv(.c) u32;
     const SetWindowParentFn = *const fn (u32, u32, bool) callconv(.c) u32;
     const SetPowerEventHandlerFn = *const fn (?PowerCallback) callconv(.c) u32;
     const AcquireSleepInhibitorFn = *const fn (u32, [*:0]const u8, *u64) callconv(.c) u32;
@@ -2459,6 +2460,7 @@ pub const Core = struct {
         is_dock_icon_visible: IsDockIconVisibleFn,
         set_window_content_limits: ?SetWindowContentLimitsFn,
         set_window_resizable: ?SetWindowResizableFn,
+        move_view: ?MoveViewFn,
         set_window_parent: ?SetWindowParentFn,
         get_power_state: ?GetSystemStateFn,
         set_power_event_handler: ?SetPowerEventHandlerFn,
@@ -2688,6 +2690,7 @@ pub const Core = struct {
                 .is_dock_icon_visible = lib.lookup(IsDockIconVisibleFn, "isDockIconVisible") orelse return error.MissingCoreSymbol,
                 .set_window_content_limits = lib.lookup(SetWindowContentLimitsFn, "electrobunSetWindowContentLimits"),
                 .set_window_resizable = lib.lookup(SetWindowResizableFn, "electrobunSetWindowResizable"),
+                .move_view = lib.lookup(MoveViewFn, "electrobunMoveView"),
                 .set_window_parent = lib.lookup(SetWindowParentFn, "electrobunSetWindowParent"),
                 .get_power_state = lib.lookup(GetSystemStateFn, "electrobunGetPowerState"),
                 .set_power_event_handler = lib.lookup(SetPowerEventHandlerFn, "electrobunSetPowerEventHandler"),
@@ -3490,6 +3493,18 @@ pub const Core = struct {
         const result = try self.dupeZ(result_json);
         defer self.allocator.free(result);
         try checkCoreStatus(reply(webview_id, request_id, success, result.ptr));
+    }
+
+    /// Pass zero for an independent page or a live host in the destination
+    /// window for a child view. The caller owns any host-side routing maps.
+    pub fn moveWebviewToWindow(self: *Core, id: u32, window_id: u32, host_webview_id: u32) !void {
+        const move = self.symbols.move_view orelse return error.Unavailable;
+        try checkCoreStatus(move(false, id, window_id, host_webview_id));
+    }
+
+    pub fn moveWGPUViewToWindow(self: *Core, id: u32, window_id: u32) !void {
+        const move = self.symbols.move_view orelse return error.Unavailable;
+        try checkCoreStatus(move(true, id, window_id, 0));
     }
 
     pub fn resizeWebview(self: *Core, webview_id: u32, frame: Rect, masks_json: []const u8) !void {

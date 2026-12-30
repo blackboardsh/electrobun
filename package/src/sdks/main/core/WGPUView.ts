@@ -3,6 +3,8 @@ import { ffi } from "../proc/native";
 import electrobunEventEmitter from "../events/eventEmitter";
 import { type Pointer } from "bun:ffi";
 import { releaseWebgpuContext } from "../webgpuContextRegistry";
+import { GpuWindowMap } from "./windowMaps";
+import { DesktopError } from "../proc/windowDisplay";
 import { BeforeRemoveHooks } from "./beforeRemoveHooks";
 
 const WGPUViewMap: {
@@ -181,6 +183,16 @@ export class WGPUView {
 
 	getNativeHandle() {
 		return ffi.request.wgpuViewGetNativeHandle({ id: this.id });
+	}
+
+	/** Move the existing native surface and its input handlers together. */
+	moveToWindow(window: { readonly id: number }) {
+		if (this.isRemoved) throw new DesktopError("invalid_handle");
+		const destination = window.id;
+		ffi.moveView(true, this.id, destination);
+		const source = GpuWindowMap[this.windowId];
+		if (source && source.id !== destination && source.wgpuViewId === this.id) source.wgpuViewId = 0;
+		this.windowId = destination;
 	}
 
 	static getById(id: number) {

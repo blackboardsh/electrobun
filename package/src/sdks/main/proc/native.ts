@@ -45,7 +45,7 @@ import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { forceExitWithSidecars } from "./sidecarExit";
 import { readRpcTransport } from "../core/RpcTransportConfig";
-import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { check as checkDesktopStatus, DesktopError, bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
 import { createWebviewSetup } from "./webviewSetup";
 import { createPointerLock } from "./pointerLock";
 import { createClipboardWatch } from "./clipboardWatch";
@@ -1328,6 +1328,9 @@ const isolatedPreloads = optionalSymbols(`libNativeWrapper.${suffix}`, {
 });
 const webview2Settings = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	webview2SetStatusBar: { args: [FFIType.u32, FFIType.bool], returns: FFIType.bool },
+});
+const viewTransfer = optionalSymbols(coreFileName, {
+	electrobunMoveView: { args: [FFIType.bool, FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.u32 },
 });
 const viewFocus = optionalSymbols(coreFileName, {
 	webviewFocus: { args: [FFIType.u32], returns: FFIType.void },
@@ -2956,6 +2959,11 @@ export const ffi = {
 			if (!handle || !captionOps()?.getWindowCaptionBounds(handle, winId, rect)) return null;
 			return { x: rect[0]!, y: rect[1]!, width: rect[2]!, height: rect[3]! };
 		},
+	},
+	moveView(gpu: boolean, id: number, destination: number, host = 0) {
+		if (![id, destination, host].every(value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff)
+			|| !id || !destination) throw new DesktopError("invalid_handle");
+		checkDesktopStatus(trusted ? viewTransfer()?.electrobunMoveView(gpu, id, destination, host) : undefined);
 	},
 	windowControls: createWindowControls(() => trusted ? windowOps() : undefined),
 	request: createFfiRequestProxy(_ffiImpl.request as unknown as Record<string, Function>) as typeof _ffiImpl.request,

@@ -52,6 +52,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
   services: `startSidecar getInstallationId insightsTrack insightsTrackJson insightsIdentify insightsReset insightsSetEnabled
     insightsGetInstallationId insightsFlush updaterAvailable updaterCheck updaterDownload updaterRequestApply
     updaterApproveApply updaterReconcile updaterCancel updaterGetState updaterGetEvents`,
+  // Moving a live native child changes window ownership and bridge routing.
+  hostViewTransfer: 'moveWebviewToWindow moveWGPUViewToWindow',
   hostOwned: `getSecret setSecret deleteSecret freeSecret
     readClipboard writeClipboard readClipboardFiles
     createPolicyWebview readWebviewRequest replyWebviewRequest

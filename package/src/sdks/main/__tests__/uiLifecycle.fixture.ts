@@ -11,7 +11,7 @@ let attach = true;
 const destroyed: number[] = [];
 mock.module("../proc/native", () => ({
 	...noWebviewLifecycle,
-	ffi: { request: {
+	ffi: { moveView() {}, request: {
 		createWindow: () => 5,
 		createWGPUView: () => ++nextView,
 		getWGPUViewPointer: () => 1,
@@ -67,11 +67,17 @@ assert.deepEqual(destroyed, [ui.id]);
 const window = new GpuWindow({ frame: { width: 100, height: 100, x: 0, y: 0 } });
 const baseline = events.listenerCount("close-5");
 const explicit = new UI(window);
-assert.equal(events.listenerCount("close-5"), baseline + 1);
+assert.equal(events.listenerCount("close-5"), baseline);
 explicit.destroy();
 assert.equal(events.listenerCount("close-5"), baseline);
 const automatic = new UI(window);
+const moved = window.wgpuView;
+moved.moveToWindow({ id: 6 });
 events.emitEvent(events.events.window.close({ id: 5 }), 5);
+events.emitEvent(events.events.window.close({ id: 5 }));
+assert.deepEqual(destroyed, [ui.id, explicit.id]);
+assert.equal(moved.isRemoved, false);
+events.emitEvent(events.events.window.close({ id: 6 }));
 assert.deepEqual(destroyed, [ui.id, explicit.id, automatic.id]);
 assert.equal(events.listenerCount("close-5"), baseline);
 

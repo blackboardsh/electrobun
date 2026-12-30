@@ -5,8 +5,8 @@ description: "Create, attach, navigate, and communicate with native webviews."
 import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
 
 `BrowserView` is Electrobun's main-process wrapper around a native or CEF
-webview. Every `BrowserWindow` creates one initial view, available as
-`window.webview`. Create additional views when a window needs independently
+webview. By default, `BrowserWindow` creates an initial view at
+`window.webview`. Set `skipDefaultWebview: true` to start empty. Create additional views when a window needs independently
 positioned web content. In the native SDKs there is no view class:
 `createWebview` returns a `u32` id and every operation is a `Core` call keyed
 by that id.
@@ -202,6 +202,46 @@ the view relative to its window in logical units. Supply all four finite values.
 Width and height can be zero. A negative dimension throws a `RangeError`.
 The call leaves `autoResize` unchanged. Set it to `false` at construction
 to keep the window's next resize from replacing your layout.
+
+## Move a view to another window
+
+Use `moveToWindow` from a trusted Bun or Cottontail main process to detach
+a tab without reloading its page. Keep the returned window and the existing
+view reference. The destination's default view, if any, stays in place.
+
+```ts
+const page = source.webview;
+const destination = new BrowserWindow({ skipDefaultWebview: true });
+page.moveToWindow(destination);
+destination.activate();
+page.focus();
+```
+
+The move preserves the native view ID and page state. After success,
+`page.windowId` points to the destination. Closing the source leaves the
+page alive. Moving the initial view clears the source's `webview` getter.
+Full-window views fit their new parent. Use `setFrame` to reposition a
+fixed-size view. The move itself never activates a background window.
+
+For a native child managed by a host page, pass the destination host's
+webview ID as the second argument. Omit it for an independent page.
+A page with live hosted browser children returns `denied`. Move or remove
+those children first. Transfer one view at a time and update your own host
+routing and layout bindings. DOM-managed GPU tags remain tied to their
+element. Use a directly created surface for transfers. Stop any previous UI anchor before binding the new one.
+
+```zig
+try core.moveWebviewToWindow(page_id, destination_id, 0);
+try core.moveWGPUViewToWindow(surface_id, destination_id);
+```
+
+`WGPUView.moveToWindow(destination)` moves a GPU surface with its input
+handlers. Keep a reference to the surface before moving it out of a
+`GpuWindow`. On Linux, use GTK windows and X11-backed GPU surfaces.
+Bare Linux CEF windows and Windows windowless CEF views cannot transfer.
+Older runtimes and unsupported backends report `unavailable`. A native
+view still being created can report `would_block`. Wait for the view to
+be ready before trying again. Only close the source after a successful move.
 
 ## Loading and scripting
 

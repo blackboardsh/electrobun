@@ -39,6 +39,7 @@
 }
 @end
 @interface WindowDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic) uint32_t windowId;
 @end
 extern "C" AbstractView *initWebview(
     uint32_t, NSWindow *, const char *, const char *, double, double, double,
@@ -227,6 +228,107 @@ static void checkFrameTimers(ContainerView *container) {
   require(next == 2 && old == 4, "no retired callback");
 }
 
+extern "C" uint32_t electrobunNativeMoveView(bool, uint32_t, void *, uint32_t,
+    void *, uint32_t, const void *, uint32_t (*)(const void *));
+extern "C" AbstractView *initWGPUView(uint32_t, NSWindow *, double, double,
+    double, double, bool, bool, bool);
+
+static void checkPageState(WKWebView *page, NSString *expression) {
+  __block BOOL complete = NO;
+  [page evaluateJavaScript:expression completionHandler:^(id result, NSError *error) {
+    if (error || ![result boolValue]) NSLog(@"Failed probe %@ %@", expression, error);
+    require(!error && [result boolValue], "retained page state and current window ID");
+    complete = YES;
+  }];
+  NSDate *end = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (!complete && end.timeIntervalSinceNow > 0) {
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  require(complete, "WebKit page-state probe timed out");
+}
+
+extern "C" bool webviewInstallIsolatedPreload(uint32_t, const char *);
+
+@interface TransferLoad : NSObject <WKNavigationDelegate>
+@property(nonatomic) int completed;
+@end
+@implementation TransferLoad
+- (void)webView:(WKWebView *)page didFinishNavigation:(WKNavigation *)navigation {
+  self.completed++;
+}
+@end
+
+static void checkPreload(WKWebView *page, bool moved) {
+  TransferLoad *probe = [TransferLoad new];
+  page.navigationDelegate = probe;
+  if (moved) [page reload];
+  else [page loadHTMLString:@"<html><body>test</body></html>" baseURL:nil];
+  NSDate *end = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (!probe.completed && end.timeIntervalSinceNow > 0) {
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  require(probe.completed, "load transfer test page");
+  checkPageState(page, [NSString stringWithFormat:
+      @"window.__electrobunWindowId === %d && window.secret === undefined"
+       " && document.documentElement.dataset.isolated === 'ok'", moved ? 9 : 8]);
+}
+
+static void checkMove(bool gpu) {
+  auto makeWindow = [](WindowDelegate *delegate, uint32_t id) {
+    FocusTestWindow *window = [[FocusTestWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, 600, id * 40)
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.contentView = [[ContainerView alloc] initWithFrame:window.frame];
+    delegate.windowId = id;
+    window.delegate = delegate;
+    return window;
+  };
+  __attribute__((objc_precise_lifetime)) WindowDelegate *first = [WindowDelegate new];
+  __attribute__((objc_precise_lifetime)) WindowDelegate *second = [WindowDelegate new];
+  auto source = makeWindow(first, 8);
+  auto destination = makeWindow(second, 9);
+  AbstractView *view = gpu ? initWGPUView(1, source, 0, 0, 200, 180, false, false, false)
+                           : initWebview(1, source, "native", "", 0, 0, 200, 180,
+                               false, "ephemeral-focus-test", nullptr, event, nullptr, nullptr, nullptr,
+                               "window.__electrobunPlatform = 'macos'; window.__electrobunWindowId = 8;",
+                               "", "", false, true);
+  if (!gpu) require(webviewInstallIsolatedPreload(1,
+      "window.__electrobunPlatform = 'macos'; window.__electrobunWindowId = 8;"
+      "window.secret = 42; document.documentElement.dataset.isolated = 'ok';"),
+      "install an isolated script with the same prefix");
+  drain();
+  NSView *child = view.nsView;
+  child.identifier = @"retained";
+  if (!gpu) {
+    checkPreload((WKWebView *)child, false);
+    checkPageState((WKWebView *)child, @"window.retainedState = {answer: 42}; true");
+  }
+  require([source makeFirstResponder:child], "focus before move");
+  auto transfer = [&](uint32_t status) {
+    return electrobunNativeMoveView(gpu, 1, (__bridge void *)view, 8,
+        (__bridge void *)destination, 9, &status,
+        [](const void *ctx) { return *static_cast<const uint32_t *>(ctx); });
+  };
+  require(transfer(6) == 6 && child.window == source, "stale move does not detach");
+  require(transfer(0) == 0, "move to second window");
+  [source close];
+  drain();
+  require(view.nsView == child && [child.identifier isEqual:@"retained"] &&
+          child.window == destination, "same native view after closing source");
+  require(destination.firstResponder == child, "keyboard responder survives source close");
+  if (!gpu) checkPageState((WKWebView *)child,
+      @"window.retainedState.answer === 42 && window.__electrobunWindowId === 9");
+  if (!gpu) checkPreload((WKWebView *)child, true);
+  require(transfer(0) == 6, "stale source refused");
+  [view remove];
+  [destination close];
+  drain();
+}
+
 int main() {
   @autoreleasepool {
     [NSApplication sharedApplication];
@@ -239,6 +341,8 @@ int main() {
     window.releasedWhenClosed = NO;
     ContainerView *container = [[ContainerView alloc] initWithFrame:window.frame];
     window.contentView = container;
+    checkMove(false);
+    checkMove(true);
     checkFrameTimers(container);
     WindowDelegate *delegate = [WindowDelegate new];
     WGPUInputView *gpu = [[WGPUInputView alloc] initWithFrame:NSMakeRect(400, 0, 200, 180)];

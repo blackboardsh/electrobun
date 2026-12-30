@@ -116,6 +116,7 @@
 #include "../shared/webview2_download.h"
 #include "../shared/webview2_network.h"
 #include "../shared/webview2_window.h"
+#include "../shared/view_transfer.h"
 #include "../shared/webview2_clip.h"
 #include "../shared/windows_overlay.h"
 #include "../shared/webview2_session.h"
@@ -2137,11 +2138,18 @@ public:
 
     void AddPreloadScript(const std::string& script) {
         if (resources && !script.empty()) resources->routes.revoke();
+        std::lock_guard lock(preloadMutex);
         electrobun_script_ = script;
+    }
+
+    void MoveWindow(uint32_t from, uint32_t to) {
+        std::lock_guard lock(preloadMutex);
+        electrobun::movePreload(electrobun_script_, from, to);
     }
 
     void UpdateCustomPreloadScript(const std::string& script) {
         if (resources && !script.empty()) resources->routes.revoke();
+        std::lock_guard lock(preloadMutex);
         custom_script_ = script;
     }
     
@@ -2221,6 +2229,7 @@ public:
     std::string GetCombinedScript() const {
         // Inject webviewId into global scope before other scripts
         std::string combined_script = "window.webviewId = " + std::to_string(webview_id_) + ";\n";
+        std::lock_guard lock(preloadMutex);
         combined_script += electrobun_script_;
         if (!custom_script_.empty()) {
             combined_script += "\n" + custom_script_;
@@ -2609,6 +2618,7 @@ private:
     HandlePostMessage bun_bridge_handler_;
     HandlePostMessage webview_tag_handler_;
     bool is_sandboxed_;
+    mutable std::mutex preloadMutex;
     std::string electrobun_script_;
     std::string custom_script_;
     CefRefPtr<CefBrowser> browser_;
@@ -2875,6 +2885,10 @@ private:
     bool m_quiet;
 
 public:
+    // Read by the runtime bootstrap before any app preload. A synchronous
+    // read avoids an async AddScript race on move followed by reload.
+    std::atomic<uint32_t> currentWindow{0};
+
     BridgeHandler(const std::string& bridgeName, HandlePostMessage callback, uint32_t webviewId,
                   bool quiet = false)
         : m_refCount(1), m_callback(callback), m_webviewId(webviewId), m_bridgeName(bridgeName),
@@ -2919,10 +2933,21 @@ public:
             rgDispId[0] = 1; // DISPID for postMessage method
             return S_OK;
         }
+        if (cNames == 1 && currentWindow.load() && wcscmp(rgszNames[0], L"getWindowId") == 0) {
+            rgDispId[0] = 2;
+            return S_OK;
+        }
         return DISP_E_UNKNOWNNAME;
     }
 
     HRESULT STDMETHODCALLTYPE Invoke(DISPID dispIdMember, REFIID riid, LCID lcid, WORD wFlags, DISPPARAMS* pDispParams, VARIANT* pVarResult, EXCEPINFO* pExcepInfo, UINT* puArgErr) override {
+        if (dispIdMember == 2 && currentWindow.load()) {
+            if (!(wFlags & DISPATCH_METHOD)) return DISP_E_MEMBERNOTFOUND;
+            if (!pVarResult || pDispParams->cArgs) return DISP_E_BADPARAMCOUNT;
+            pVarResult->vt = VT_UI4;
+            pVarResult->ulVal = currentWindow.load();
+            return S_OK;
+        }
         if (dispIdMember == 1 && !(wFlags & DISPATCH_METHOD)) {
             // WebView2 may probe a known method as a property before invoking it.
             return DISP_E_MEMBERNOTFOUND;
@@ -3845,6 +3870,12 @@ public:
     
     void setWebView(ComPtr<ICoreWebView2> wv) {
         webview = wv;
+    }
+
+    ContainerView* focusContainer = nullptr;
+    bool moveController(HWND parent) {
+        if (HWND host = clip.host()) return SetParent(host, parent) != nullptr;
+        return controller && SUCCEEDED(controller->put_ParentWindow(parent));
     }
 
     void setContainerHwnd(HWND hwnd) {
@@ -7549,8 +7580,10 @@ static bool isCurrentWebView2Container(WebView2View* view, ContainerView* contai
 void WebView2View::observeKeyboardFocus(std::weak_ptr<WebView2View> owner, ContainerView* container) {
     // A controller owns the handlers. Retain neither it nor the view, and
     // ignore queued callbacks from a replaced or disposed controller.
-    const auto changed = [owner, container](ICoreWebView2Controller* sender, bool focused) {
+    focusContainer = container;
+    const auto changed = [owner](ICoreWebView2Controller* sender, bool focused) {
         const auto view = owner.lock();
+        auto* container = view ? view->focusContainer : nullptr;
         if (!view || sender != view->controller.Get() || !isCurrentWebView2Container(view.get(), container) ||
             !findRetainedAbstractView(view.get())) return;
         // Remember the last sibling even when leaving the window. Native
@@ -8178,6 +8211,16 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
                             // Set up JavaScript bridge objects
                             view->setupJavaScriptBridges();
+                            if (auto* window = appWindowData(view->parentWindow)) {
+                                const auto assignment = electrobun::windowAssignment(window->windowId);
+                                auto& script = view->electrobunScript;
+                                auto pos = script.find(assignment);
+                                view->eventBridgeHandler->currentWindow.store(window->windowId);
+                                if (pos != std::string::npos) {
+                                    script.replace(pos, assignment.size(),
+                                        "window.__electrobunWindowId = window.chrome.webview.hostObjects.sync.eventBridge.getWindowId();");
+                                }
+                            }
                             
                             // Set initial bounds from the latest requested state.
                             // Full-size views retain the live client-area path.
@@ -13870,6 +13913,82 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowResizable(void* window, uint
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED)) {
             if (checkedWindow(hwnd, id)) SetWindowLongW(hwnd, GWL_STYLE, style);
             return 4;
+        }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeMoveView(bool gpu, uint32_t id, void* raw,
+    uint32_t from, void* target, uint32_t to, const void* context, electrobun::CommitViewMove commit) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto view = gpu ? findRetainedWGPUView(raw) : retainedWebviewById(id);
+        if (!view || view.get() != raw || view->webviewId != id || view->creationFailed) return 6;
+        HWND oldWindow = view->parentWindow;
+        HWND newWindow = static_cast<HWND>(target);
+        if (!checkedWindow(oldWindow, from) || !checkedWindow(newWindow, to)) return 6;
+        if (oldWindow == newWindow) return commit(context);
+        auto* destination = GetOrCreateContainer(newWindow);
+        auto source = g_containerViews.find(oldWindow);
+        if (!destination || source == g_containerViews.end()) return 6;
+        const HWND previous = source->second->GetHwnd();
+        const HWND next = destination->GetHwnd();
+        auto web = std::dynamic_pointer_cast<WebView2View>(view);
+        auto cef = std::dynamic_pointer_cast<CEFView>(view);
+        HWND child = view->hwnd;
+        if (web) {
+            if (!web->isReady()) return 8;
+            child = web->getNativeChildWindow();
+        } else if (cef) {
+            if (cef->isOSRMode()) return 1;
+            if (!cef->getBrowser()) return 8;
+            child = cef->getBrowser()->GetHost()->GetWindowHandle();
+        }
+        if (!child || !IsChild(previous, child)) return 6;
+        HWND focus = GetFocus();
+        bool focused = focus == child || IsChild(child, focus);
+        const auto attach = [&](HWND parent) {
+            if (web) return web->moveController(parent);
+            return SetParent(child, parent) != nullptr;
+        };
+        // Controller reparenting is fallible and may run nested messages.
+        // Revalidate both containers after the move, before publishing it.
+        if (!attach(next)) return 4;
+        const auto current = [&](HWND window, uint32_t windowId, HWND container) {
+            auto it = g_containerViews.find(window);
+            return checkedWindow(window, windowId) && it != g_containerViews.end() &&
+                   it->second->GetHwnd() == container;
+        };
+        const auto status = current(oldWindow, from, previous) && current(newWindow, to, next)
+            ? commit(context) : 6u;
+        if (status) {
+            if (IsWindow(previous)) attach(previous);
+            return status;
+        }
+        g_containerViews.at(oldWindow)->RemoveAbstractView(view.get());
+        view->parentWindow = newWindow;
+        if (!gpu) view->hwnd = newWindow;
+        if (web) {
+            web->setContainerHwnd(next);
+            web->focusContainer = destination;
+            web->eventBridgeHandler->currentWindow.store(to);
+            std::erase_if(g_webview2Views, [&](const auto& entry) { return entry.second == raw; });
+            g_webview2Views[next] = raw;
+        } else if (cef) {
+            std::erase_if(g_cefViews, [&](const auto& entry) { return entry.second == raw; });
+            g_cefViews[next] = raw;
+        }
+        destination->AddAbstractView(view);
+        if (focused) destination->RememberFocusedView(view.get());
+        RECT bounds{};
+        if (view->fullSize ? GetClientRect(next, &bounds) : view->physicalFrameForDpi(view->parentDpi(), bounds))
+            view->resize(bounds, nullptr);
+        view->applyVisualMask();
+        view->notifyParentWindowPositionChanged();
+        if (cef && cef->getClient()) cef->getClient()->MoveWindow(from, to);
+        if (!gpu) view->evaluateJavaScriptWithNoCompletion(electrobun::windowAssignment(to).c_str());
+        if (focused && GetActiveWindow() == newWindow) {
+            if (gpu) SetFocus(child);
+            else view->focus();
         }
         return 0;
     });

@@ -124,7 +124,10 @@ static void nativeEvent(uint32_t id, const char* name, const char* detail) {
 }
 static std::atomic<uint32_t> documentReplyId{0};
 static std::atomic<int> documentFocus{-1};
+static std::atomic<uint32_t> preloadWindow{0};
 static void message(uint32_t id, const char* value) {
+    if (std::string(value).starts_with("owner:"))
+        preloadWindow = static_cast<uint32_t>(std::stoul(value + 6));
     if (std::string(value) == "focused" || std::string(value) == "blurred") {
         documentFocus = std::string(value) == "focused" ? 1 : 0;
         documentReplyId = id;
@@ -244,6 +247,44 @@ int wmain(int argc, wchar_t** argv) {
                 // becoming the foreground application. Do not request desktop
                 // activation. These are real controller callbacks, independent
                 // of the separate interactive document/activation suite.
+                test("WebView2 owner transfer survives source close", [&](HWND host, auto& views) {
+                    using Move = uint32_t(*)(bool, uint32_t, void*, uint32_t, void*, uint32_t,
+                        const void*, uint32_t(*)(const void*));
+                    auto move = symbol<Move>(module, "electrobunNativeMoveView");
+                    auto targetId = nextId - 1, sourceId = nextId++, id = nextId++;
+                    auto source = create(sourceId, 50, 50, 400, 300, 0, "default", false, 0, 0,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    require(source != nullptr, "Create transfer source");
+                    auto bootstrap = "window.__electrobunWindowId = " + std::to_string(sourceId) + ";";
+                    auto view = init(id, source, "native", "about:blank", 0, 0, 360, 220, false,
+                        "persist:focus-regression", nullptr, nativeEvent, message, nullptr, nullptr,
+                        bootstrap.c_str(),
+                        "chrome.webview.hostObjects.sync.eventBridge.postMessage('owner:' + window.__electrobunWindowId);",
+                        "", false, true);
+                    require(view != nullptr, "Create a view with an owner-sensitive preload");
+                    views.push_back(view);
+                    auto child = ready(id);
+                    auto transfer = [&](uint32_t status) {
+                        return move(false, id, view, sourceId, host, targetId, &status,
+                            [](const void* p) { return *static_cast<const uint32_t*>(p); });
+                    };
+                    require(transfer(6) == 6 && IsChild(source, child), "Failed transfer rolls back");
+                    require(transfer(0) == 0 && IsChild(host, child), "Same controller child transferred");
+                    auto reload = symbol<void(*)(void*)>(module, "webviewReload");
+                    reload(view);
+                    until([&] { return preloadWindow == targetId; }, "Preload observed stale owner after reload");
+                    require(move(false, id, view, targetId, source, sourceId, nullptr,
+                        [](const void*) -> uint32_t { return 0; }) == 0, "Transfer back to source");
+                    reload(view);
+                    until([&] { return preloadWindow == sourceId; }, "Preload missed second transfer");
+                    require(transfer(0) == 0, "Transfer again before closing source");
+                    SendMessageW(source, WM_CLOSE, 0, 0);
+                    require(ready(id) == child, "Source close preserves native child");
+                    onUI([&] { ShowWindow(host, SW_SHOWNOACTIVATE); SetFocus(host); });
+                    focus(view);
+                    until([&] { return ownsFocus(child, host) && nativeFocused == id; },
+                        "Controller focus follows new window", 5000);
+                });
                 test("Local WebView2 sibling native focus, blur and retirement", [&](HWND host, auto& views) {
                     onUI([&] {
                         ShowWindow(host, SW_SHOWNOACTIVATE);

@@ -97,6 +97,7 @@ export class UI {
 	private poll: ReturnType<typeof setInterval> | null = null;
 	private sheets: number[] = [];
 	private unsubscribeOwner?: () => void;
+	private readonly owner?: WGPUView;
 	private readonly mounts = new Set<() => void>();
 
 	constructor(target: ViewLike, options: UIOptions = {}) {
@@ -123,12 +124,11 @@ export class UI {
 			for (const css of ([] as string[]).concat(options.css ?? [])) this.addStylesheet(css);
 			if (options.dark !== undefined) lib.ebui_set_dark(this.id, options.dark);
 			this.startEventPump();
-			// Window and view IDs are independent. A view's on() listens to
-			// frame events, so a window close must never be keyed by a view ID.
-			if (target instanceof WGPUView) {
-				this.unsubscribeOwner = target.onBeforeRemove(() => this.destroy());
-			} else if (target instanceof GpuWindow) {
-				this.unsubscribeOwner = target.on("close", () => this.destroy());
+			// The surface can outlive its original window after a transfer.
+			const owner = target instanceof GpuWindow ? target.wgpuView : target;
+			if (owner instanceof WGPUView) {
+				this.owner = owner;
+				this.unsubscribeOwner = owner.onBeforeRemove(() => this.destroy());
 			}
 		} catch (error) {
 			if (this.poll) clearInterval(this.poll);
@@ -209,6 +209,9 @@ export class UI {
 	anchor(element: NativeElement, target: AnchorTarget, options: AnchorOptions = {}): () => void {
 		let visible = true;
 		const stop = this.document.watchRect(element, (r) => {
+			// Late source layout cannot reposition or hide a transferred overlay.
+			if (this.owner && (target instanceof BrowserView || target instanceof WGPUView)
+				&& this.owner.windowId !== target.windowId) return;
 			placeTarget(target, r, visible);
 			visible = r.visible;
 			options.onFrame?.(r);

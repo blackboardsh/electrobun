@@ -64,6 +64,7 @@ static constexpr bool webKitAvailable() { return true; }
 #include "webkit_session_network.h"
 #include "webkit_mask.h"
 #include "webkit_focus.h"
+#include "../shared/view_transfer.h"
 #include "webkit_lifecycle.h"
 #include "webkit_navigation_guard.h"
 #include <gio/gio.h>
@@ -12396,6 +12397,85 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowResizable(void* raw, uint32_
         policy.resizable = enabled;
         if (!policy.apply(x->display, x->window)) return 4;
         x->policy = policy;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeMoveView(bool gpu, uint32_t id, void* raw,
+    uint32_t from, void* target, uint32_t to, const void* context, electrobun::CommitViewMove commit) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        std::shared_ptr<ContainerView> source, destination;
+        {
+            std::lock_guard lock(g_containersMutex);
+            auto a = g_containers.find(from), b = g_containers.find(to);
+            // Bare CEF windows have independent X connections and lifetime
+            // fences. Never transfer a child across those connections.
+            if (a == g_containers.end() || b == g_containers.end()) return 1;
+            source = a->second;
+            destination = b->second;
+        }
+        if (destination->window != target || source->retiring || destination->retiring ||
+            gtk_widget_in_destruction(source->window) || gtk_widget_in_destruction(destination->window)) return 6;
+        auto it = std::find_if(source->abstractViews.begin(), source->abstractViews.end(),
+            [raw](const auto& owner) { return owner.get() == raw; });
+        if (it == source->abstractViews.end()) return 6;
+        auto owner = *it;
+        if (owner->webviewId != id || owner->isRemoved) return 6;
+        auto* page = dynamic_cast<WebKitWebViewImpl*>(owner.get());
+        auto* surface = dynamic_cast<WGPUViewImpl*>(owner.get());
+        if (gpu ? !surface : !page) return 6;
+        if (source == destination) return commit(context);
+
+        GtkWidget* layer = nullptr;
+        bool focused = false;
+        Window parent = None;
+        if (page) {
+            if (!page->webview || page->focusRetired.load()) return 6;
+            layer = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(page->webview), "wrapper"));
+            if (!layer) layer = page->webview;
+            if (gtk_widget_get_parent(layer) != source->overlay) return 6;
+            focused = gtk_window_get_focus(GTK_WINDOW(source->window)) == page->webview;
+        } else {
+            if (!surface->xWindow || surface->connection || surface->cubeSessions) return 1;
+            auto* window = gtk_widget_get_window(destination->window);
+            if (!window || !GDK_IS_X11_WINDOW(window) ||
+                GDK_WINDOW_XDISPLAY(window) != surface->xDisplay) return 1;
+            parent = GDK_WINDOW_XID(window);
+        }
+        auto status = commit(context);
+        if (status) return status;
+        if (source->activeWebView == raw) source->activeWebView = nullptr;
+        source->abstractViews.erase(it);
+        destination->abstractViews.insert(destination->abstractViews.begin(), owner);
+        if (page) {
+            electrobun::movePreload(page->electrobunPreloadScript, from, to);
+            webkit_user_content_manager_remove_all_scripts(page->manager);
+            page->installPreloadScripts();
+            page->evaluateJavaScriptWithNoCompletion(electrobun::windowAssignment(to).c_str());
+            electrobun::WebKitFocus::transfer(page->webview, layer, source->overlay,
+                destination->overlay, page->fullSize, focused, [&] {
+                    return !destination->retiring && !page->isRemoved && page->webview;
+                });
+        } else {
+            surface->container = destination;
+            surface->webKitMenuKey.move(source->window, destination->window);
+            if (surface->focusHandler) g_signal_handler_disconnect(source->window, surface->focusHandler);
+            surface->focusHandler = g_signal_connect(destination->window, "focus-in-event",
+                G_CALLBACK(uiOnToplevelFocusIn), GUINT_TO_POINTER(id));
+            const auto frame = surface->visualBounds;
+            for (auto child : {surface->xWindow, surface->inputXWindow}) {
+                if (child) XReparentWindow(surface->xDisplay, child, parent, frame.x, frame.y);
+            }
+            surface->parentXWindow = parent;
+            if (surface->fullSize) {
+                surface->resize({0, 0, gtk_widget_get_allocated_width(destination->overlay),
+                    gtk_widget_get_allocated_height(destination->overlay)}, nullptr);
+            }
+            uiOnToplevelFocusIn(destination->window, nullptr, GUINT_TO_POINTER(id));
+            XFlush(surface->xDisplay);
+        }
         return 0;
     });
 }

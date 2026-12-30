@@ -15,7 +15,7 @@ export class DesktopError extends Error {
 	}
 }
 
-function check(code: number | undefined) {
+export function check(code: number | undefined) {
 	const status = code === undefined ? "unavailable" : statuses[code];
 	if (status !== "ok") throw new DesktopError(status ?? "failed");
 }

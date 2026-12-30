@@ -1,3 +1,4 @@
+import { BrowserWindowMap } from "./windowMaps";
 import type { WebviewResources } from "../proc/webviewResources";
 import type { WebviewDownloadHandler } from "../proc/webviewDownloads";
 import type { WebviewPolicy } from "../proc/webviewPolicy";
@@ -107,9 +108,7 @@ const defaultOptions: Omit<WindowOptionsType, "rpc"> = {
 	sandbox: false,
 };
 
-export const BrowserWindowMap: {
-	[id: number]: BrowserWindow<RPCWithTransport, boolean>;
-} = {};
+export { BrowserWindowMap };
 
 const stopForwarding = new Map<number, () => void>();
 

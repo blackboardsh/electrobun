@@ -176,6 +176,7 @@ const PendingHostTransportSend = struct {
 };
 
 const WebviewState = struct {
+    moving: bool = false,
     sandbox: bool = false,
     policy_eligible: bool = false,
     has_custom_preload: bool = false,
@@ -198,6 +199,7 @@ const WebviewState = struct {
 };
 
 const WgpuViewState = struct {
+    moving: bool = false,
     ptr: WgpuViewPtr,
     window_id: u32,
     drag: ?*file_drag.View = null,
@@ -4099,6 +4101,16 @@ export fn createWebview(
     const socket_token = std.fmt.bytesToHex(socket_token_bytes, .lower);
 
     webview_registry_mutex.lockUncancelable(coreIo());
+    // Don't let a delayed tag creation attach a child to the window
+    // its host just left. Commit checks children under this same lock.
+    if (host_webview_id != 0) {
+        const parent = webview_registry.get(host_webview_id);
+        if (parent == null or parent.?.window_id != window_id or parent.?.moving) {
+            webview_registry_mutex.unlock(coreIo());
+            setLastError("Webview host is unavailable in window {d}", .{window_id});
+            return 0;
+        }
+    }
     const start_id = next_webview_id;
     var webview_id = next_webview_id;
 
@@ -4285,6 +4297,151 @@ test "WebView protocol grants are thread-local, consumed on failure and fail clo
 export fn getWebviewPointer(webview_id: u32) WebviewPtr {
     clearLastError();
     return lookupWebviewPtr(webview_id);
+}
+
+// A synchronous wrapper invokes commit on its UI thread after validating the
+// attachment and before any focus notifications. Never hold locks across UI
+// dispatch. Window close removes the window before walking its children.
+const ViewMove = struct {
+    gpu: bool,
+    id: u32,
+    view: *anyopaque,
+    from: u32,
+    to: u32,
+    target: *anyopaque,
+    host: u32,
+
+    // A focus or resize callback can attempt another move, or close the
+    // destination, before dispatch returns to the SDK. Only reserve the
+    // individual view and verify it survived before publishing SDK state.
+    fn reserve(self: *const ViewMove, active: bool) api.Status {
+        const mutex = if (self.gpu) &wgpu_view_registry_mutex else &webview_registry_mutex;
+        mutex.lockUncancelable(coreIo());
+        defer mutex.unlock(coreIo());
+        if (self.gpu) return self.reserveState(wgpu_view_registry.getPtr(self.id) orelse return .closed, active);
+        return self.reserveState(webview_registry.getPtr(self.id) orelse return .closed, active);
+    }
+
+    fn reserveState(self: *const ViewMove, state: anytype, active: bool) api.Status {
+        if (state.ptr != self.view) return .invalid_handle;
+        if (active and state.moving) return .would_block;
+        if (active and state.window_id != self.from) return .invalid_handle;
+        state.moving = active;
+        return if (active or state.window_id == self.to) .ok else .closed;
+    }
+
+    fn commit(self: *const ViewMove) callconv(.c) api.Status {
+        const io = coreIo();
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        if (!window_registry.contains(self.from)) return .invalid_handle;
+        const target = window_registry.get(self.to) orelse return .invalid_handle;
+        if (target.ptr != self.target or target.rolling_back) return .invalid_handle;
+
+        if (self.gpu) {
+            wgpu_view_registry_mutex.lockUncancelable(io);
+            defer wgpu_view_registry_mutex.unlock(io);
+            const state = wgpu_view_registry.getPtr(self.id) orelse return .invalid_handle;
+            if (state.ptr != self.view or state.window_id != self.from) return .invalid_handle;
+            state.window_id = self.to;
+        } else {
+            webview_registry_mutex.lockUncancelable(io);
+            defer webview_registry_mutex.unlock(io);
+            const state = webview_registry.getPtr(self.id) orelse return .invalid_handle;
+            if (state.ptr != self.view or state.window_id != self.from) return .invalid_handle;
+            // Only leaf pages can move. This also excludes every transfer
+            // into a descendant, even when both views share a window.
+            var pages = webview_registry.valueIterator();
+            while (pages.next()) |child| {
+                if (child.host_webview_id == self.id) return .denied;
+            }
+            if (self.host != 0) {
+                const host = webview_registry.get(self.host) orelse return .invalid_handle;
+                if (self.host == self.id or host.ptr == null or host.window_id != self.to) return .invalid_handle;
+            }
+            state.window_id = self.to;
+            state.host_webview_id = if (self.host == 0) null else self.host;
+        }
+        return .ok;
+    }
+};
+
+const NativeMoveView = *const fn (bool, u32, *anyopaque, u32, *anyopaque, u32, *const ViewMove, *const fn (*const ViewMove) callconv(.c) api.Status) callconv(.c) u32;
+
+export fn electrobunMoveView(gpu: bool, id: u32, destination: u32, host: u32) api.Status {
+    if (gpu and host != 0) return .invalid_argument;
+    const target = getWindowPointer(destination) orelse return .invalid_handle;
+    const ptr, const from = if (gpu) blk: {
+        const state = lookupWgpuViewState(id) orelse return .invalid_handle;
+        break :blk .{ state.ptr, state.window_id };
+    } else blk: {
+        const state = lookupWebviewState(id) orelse return .invalid_handle;
+        break :blk .{ state.ptr, state.window_id };
+    };
+    const view = ptr orelse return .invalid_handle;
+    const move: ViewMove = .{ .gpu = gpu, .id = id, .view = view, .from = from, .to = destination, .target = target, .host = host };
+    const dispatch = lookupOptionalNativeSymbol(NativeMoveView, "electrobunNativeMoveView") orelse return .unavailable;
+    const reserved = move.reserve(true);
+    if (reserved != .ok) return reserved;
+    const status = windowStatus(dispatch(gpu, id, view, from, target, destination, &move, ViewMove.commit));
+    const released = move.reserve(false);
+    if (status != .ok) return status;
+    if (getWindowPointer(destination) != target) return .closed;
+    return released;
+}
+
+test "move view changes close ownership for both registries and validates host before mutation" {
+    var token: u8 = 0;
+    var window = std.mem.zeroes(WindowState);
+    window.ptr = &token;
+    try window_registry.put(71, window);
+    defer _ = window_registry.remove(71);
+    try window_registry.put(72, window);
+    defer _ = window_registry.remove(72);
+    var page = std.mem.zeroes(WebviewState);
+    page.ptr = &token;
+    page.window_id = 71;
+    try webview_registry.put(70, page);
+    defer _ = webview_registry.remove(70);
+    try wgpu_view_registry.put(70, .{ .ptr = &token, .window_id = 71 });
+    defer _ = wgpu_view_registry.remove(70);
+    var move = ViewMove{ .gpu = false, .id = 70, .view = &token, .from = 71, .to = 72, .target = &token, .host = 75 };
+    try std.testing.expectEqual(.invalid_handle, move.commit());
+    try std.testing.expectEqual(71, lookupWebviewState(70).?.window_id);
+    page.window_id = 72;
+    try webview_registry.put(75, page);
+    defer _ = webview_registry.remove(75);
+    try std.testing.expectEqual(.ok, move.commit());
+    try std.testing.expectEqual(75, lookupWebviewHostId(70).?);
+    var parent = ViewMove{ .gpu = false, .id = 75, .view = &token, .from = 72, .to = 71, .target = &token, .host = 0 };
+    try std.testing.expectEqual(.denied, parent.commit());
+    parent.to = 72;
+    parent.host = 70;
+    try std.testing.expectEqual(.denied, parent.commit());
+    try std.testing.expectEqual(72, lookupWebviewState(75).?.window_id);
+    try std.testing.expectEqual(null, lookupWebviewHostId(75));
+    try std.testing.expectEqual(.invalid_handle, move.commit());
+    move.gpu = true;
+    move.host = 0;
+    try std.testing.expectEqual(.ok, move.commit());
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(allocator);
+    collectWebviewIdsForWindow(71, &ids);
+    collectWgpuViewIdsForWindow(71, &ids);
+    try std.testing.expectEqual(0, ids.items.len);
+    collectWebviewIdsForWindow(72, &ids);
+    collectWgpuViewIdsForWindow(72, &ids);
+    try std.testing.expectEqual(3, ids.items.len);
+
+    move.from = 72;
+    move.to = 71;
+    try std.testing.expectEqual(.ok, move.reserve(true));
+    try std.testing.expectEqual(.would_block, move.reserve(true));
+    _ = window_registry.remove(71);
+    try std.testing.expectEqual(.invalid_handle, move.commit());
+    try std.testing.expectEqual(.closed, move.reserve(false));
+    try std.testing.expect(!lookupWgpuViewState(70).?.moving);
+    try std.testing.expectEqual(72, lookupWgpuViewState(70).?.window_id);
 }
 
 export fn resizeWebview(

@@ -2,6 +2,7 @@ import type { FileDragAction, FileDragResult } from "../proc/fileDrag";
 import { prepareResources, type WebviewResources } from "../proc/webviewResources";
 import type { DownloadSaveOptions, DownloadStatus, WebviewDownloadHandler } from "../proc/webviewDownloads";
 import { prepareWebviewPolicy, type WebviewPolicy } from "../proc/webviewPolicy";
+import { BrowserWindowMap } from "./windowMaps";
 import { DesktopError } from "../proc/windowDisplay";
 import { ffi, getWebviewLifecycleState, onWebviewLifecycle } from "../proc/native";
 import type { WebviewLifecycleHandler, WebviewLifecycleState } from "../proc/webviewLifecycle";
@@ -791,6 +792,18 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	 * if no state has been observed, the view was removed or Core lacks support. */
 	getLifecycleState(): WebviewLifecycleState | null {
 		return this.isRemoved ? null : getWebviewLifecycleState(this.id);
+	}
+
+	/** Keep this page alive in another window. A child may specify a new host. */
+	moveToWindow(window: { readonly id: number }, hostWebviewId?: number) {
+		if (this.isRemoved) throw new DesktopError("invalid_handle");
+		const destination = window.id;
+		ffi.moveView(false, this.id, destination, hostWebviewId);
+		const source = BrowserWindowMap[this.windowId];
+		if (source && source.id !== destination && source.webviewId === this.id) source.webviewId = undefined;
+		this.windowId = destination;
+		this.hostWebviewId = hostWebviewId || undefined;
+		if (this.downloadsEnabled) ffi.downloads.move(this.id, destination);
 	}
 
 	static getById(id: number) {
