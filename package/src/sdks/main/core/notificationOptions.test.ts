@@ -10,6 +10,19 @@ import {
 } from "./notificationOptions";
 
 describe("notification options", () => {
+	test("copies button definitions and rejects ambiguous or oversized actions", () => {
+		const button = { id: "open", title: "Open ✓" };
+		const normalized = normalizeNotificationOptions({ title: "Ready", actions: [button] });
+		button.title = "Changed";
+		expect(normalized.actions).toEqual([{ id: "open", title: "Open ✓" }]);
+		for (const actions of [[button, button], [null], new Array(1), Array(5).fill(button),
+			[{ ...button, id: "default" }], [{ ...button, title: "" }], [{ ...button, id: "é".repeat(129) }]]) {
+			expect(() => normalizeNotificationOptions({ title: "Ready", actions } as NotificationOptions)).toThrow();
+		}
+		expect(() => normalizeNotificationOptions({ title: "Ready",
+			actions: [{ ...button, title: "x".repeat(MAX_NOTIFICATION_BYTES) }] })).toThrow("64 KiB");
+	});
+
 	test("keeps existing calls valid and generates independent identifiers", () => {
 		const first = normalizeNotificationOptions({ title: "Complete" });
 		const second = normalizeNotificationOptions({ title: "Complete" });

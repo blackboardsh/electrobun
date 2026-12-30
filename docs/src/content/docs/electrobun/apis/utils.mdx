@@ -496,6 +496,7 @@ const unsubscribe = Utils.onNotificationClick(({ id, data, actionIdentifier }) =
 
 const id = Utils.showNotification({
   id: "export-quarterly-report",
+  actions: [{ id: "reveal", title: "Show in Finder" }],
   title: "Export complete",
   body: "Click to view the report.",
   data: { reportId: "quarterly-report" },
@@ -505,6 +506,14 @@ const id = Utils.showNotification({
 
 // Call unsubscribe() when the listener's owner is disposed.
 ```
+
+On macOS, `Utils.notificationCapabilities.actions` reports whether the modern
+notification center supports buttons. Supply up to four `{ id, title }` actions.
+Each button needs a nonempty title and a unique ID of 1–256 UTF-8 bytes.
+Reserve `default` and Apple's default and dismiss identifiers for system clicks.
+Selecting a button returns its ID as `actionIdentifier` alongside the original
+notification ID and data. macOS controls how many buttons are visible. Windows,
+Linux and legacy macOS hosts show the notification without buttons.
 
 `showWhenFocused` defaults to `true`. Set it to `false` to suppress presentation
 while the app is active. `silent` controls sound independently. The

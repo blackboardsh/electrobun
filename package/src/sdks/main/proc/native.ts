@@ -1190,6 +1190,10 @@ function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FF
 	};
 }
 
+const notificationActions = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	supportsNotificationActions: { args: [], returns: FFIType.bool },
+});
+
 const imageSymbols = optionalSymbols(coreFileName, {
 	electrobunImageCreate: {
 		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
@@ -2505,6 +2509,8 @@ const _ffiImpl = {
 			const { path } = params;
 			return core_.symbols.openPath(toCString(path));
 		},
+		supportsNotificationActions: (): boolean =>
+			process.platform === "darwin" && !!notificationActions()?.supportsNotificationActions(),
 		showNotification: (params: NormalizedNotificationOptions): void => {
 			if (hasNotificationCallbacks) {
 				if (!core_.symbols.showNotificationWithOptions(toCString(JSON.stringify(params)))) {

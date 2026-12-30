@@ -8,6 +8,11 @@
 @property(nonatomic, weak) id<UNUserNotificationCenterDelegate> delegate;
 @property(nonatomic, copy) void (^authorization)(BOOL, NSError *);
 @property(nonatomic) NSUInteger authorizationCount;
+@property(nonatomic, copy) NSSet<UNNotificationCategory *> *categories;
+@property(nonatomic, copy) NSArray<UNNotificationRequest *> *pending;
+@property(nonatomic, copy) NSArray<UNNotification *> *delivered;
+@property(nonatomic) BOOL defer;
+@property(nonatomic, copy) void (^finish)(NSError *);
 @property(nonatomic, strong) NSMutableArray<UNNotificationRequest *> *requests;
 @end
 @implementation TestNotificationCenter
@@ -17,10 +22,23 @@
   self.authorizationCount++;
   self.authorization = completion;
 }
+- (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet<UNNotificationCategory *> *))completion {
+  completion(self.categories);
+}
+- (void)setNotificationCategories:(NSSet<UNNotificationCategory *> *)categories { self.categories = categories; }
+- (void)getPendingNotificationRequestsWithCompletionHandler:(void (^)(NSArray<UNNotificationRequest *> *))completion {
+  completion(self.pending);
+}
+- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray<UNNotification *> *))completion {
+  completion(self.delivered);
+}
 - (void)addNotificationRequest:(UNNotificationRequest *)request withCompletionHandler:(void (^)(NSError *))completion {
   CHECK([NSThread isMainThread]);
   [self.requests addObject:request];
-  completion(nil);
+  if (request.content.categoryIdentifier.length)
+    CHECK([[self.categories valueForKey:@"identifier"] containsObject:request.content.categoryIdentifier]);
+  if (self.defer) self.finish = completion;
+  else completion(nil);
 }
 @end
 
@@ -92,8 +110,57 @@ static void pumpUntil(BOOL (^ready)(void)) {
   CHECK(ready());
 }
 
+static NSDictionary *withButton(NSString *key) {
+  NSMutableDictionary *result = [options(key, NO, YES) mutableCopy];
+  result[@"actions"] = @[@{@"id": key, @"title": @"Open ✓"}];
+  return result;
+}
+
+static void checkActions() {
+  TestNotificationCenter *center = [TestNotificationCenter new];
+  UNNotificationCategory *foreign = [UNNotificationCategory categoryWithIdentifier:@"other" actions:@[] intentIdentifiers:@[] options:0];
+  center.categories = [NSSet setWithObject:foreign];
+  ElectrobunNotificationController *controller = [[ElectrobunNotificationController alloc] initWithCenter:center legacyCenter:nil];
+  CHECK(![controller submit:withButton(@"default")]);
+  CHECK(![controller submit:withButton(UNNotificationDismissActionIdentifier)]);
+  CHECK([controller submit:withButton(@"one")]);
+  center.defer = YES;
+  center.authorization(YES, nil);
+  CHECK(center.categories.count == 2);
+  NSString *first = center.requests.firstObject.content.categoryIdentifier;
+  center.defer = NO;
+  CHECK([controller submit:withButton(@"two")]);
+  center.authorization(YES, nil);
+  CHECK(center.categories.count == 3);
+  CHECK([center.categories containsObject:foreign]);
+  for (UNNotificationCategory *category in center.categories) {
+    if ([category.identifier isEqual:first]) {
+      CHECK([category.actions.firstObject.identifier isEqual:@"one"]);
+      CHECK([category.actions.firstObject.title isEqual:@"Open ✓"]);
+    }
+  }
+  CHECK([[center.categories valueForKey:@"identifier"] containsObject:first]);
+  center.finish(nil);
+  TestNotification *visible = [TestNotification new];
+  visible.request = center.requests[0];
+  center.delivered = @[(UNNotification *)visible];
+  center.pending = @[center.requests[1]];
+  CHECK([controller submit:withButton(@"three")]);
+  center.authorization(YES, nil);
+  CHECK(center.categories.count == 4);
+  center.delivered = nil;
+  center.pending = nil;
+  CHECK([controller submit:withButton(@"three")]);
+  center.authorization(YES, nil);
+  CHECK(center.categories.count == 2);
+  CHECK([center.requests[2].content.categoryIdentifier isEqual:center.requests[3].content.categoryIdentifier]);
+  CHECK([center.categories containsObject:foreign]);
+  [controller shutdown];
+}
+
 int main() {
   @autoreleasepool {
+    checkActions();
     TestNotificationCenter *center = [TestNotificationCenter new];
     TestLegacyCenter *legacy = [TestLegacyCenter new];
     ElectrobunNotificationController *controller = [[ElectrobunNotificationController alloc] initWithCenter:center legacyCenter:legacy];
@@ -157,7 +224,7 @@ int main() {
       NSDictionary *event = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
       [events addObject:event];
     };
-    CHECK([development submit:options(@"legacy", NO, YES)]);
+    CHECK([development submit:withButton(@"legacy")]);
     CHECK(legacy.requests.count == 1);
     CHECK(legacy.requests[0].soundName == nil);
     CHECK(![development userNotificationCenter:(NSUserNotificationCenter *)legacy shouldPresentNotification:legacy.requests[0]]);

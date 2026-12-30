@@ -10,7 +10,11 @@ export type NotificationData =
 	| NotificationData[]
 	| { [key: string]: NotificationData };
 
+export type NotificationAction = { id: string; title: string };
+
 export type NotificationOptions = {
+	/** Up to four macOS buttons. Other hosts present a regular notification. */
+	actions?: readonly NotificationAction[];
 	/** The notification title. */
 	title: string;
 	body?: string;
@@ -33,6 +37,7 @@ export type NotificationClick = {
 };
 
 export type NormalizedNotificationOptions = {
+	actions?: NotificationAction[];
 	id: string;
 	title: string;
 	body: string;
@@ -123,6 +128,24 @@ export function normalizeNotificationOptions(
 		showWhenFocused: options.showWhenFocused ?? true,
 		...(options.data === undefined ? {} : { data: copyJsonData(options.data) }),
 	};
+	if (options.actions !== undefined) {
+		if (!Array.isArray(options.actions) || options.actions.length > 4) {
+			throw new TypeError("Notification actions must be an array of up to four buttons");
+		}
+		const ids = new Set(["default", "com.apple.UNNotificationDefaultActionIdentifier",
+			"com.apple.UNNotificationDismissActionIdentifier"]);
+		normalized.actions = Array.from(options.actions, (action) => {
+			const { id, title } = action ?? {};
+			if (typeof id !== "string" || !id || encoder.encode(id).length > 256 || ids.has(id)) {
+				throw new TypeError("Notification action ids must be unique, non-reserved and 1–256 UTF-8 bytes");
+			}
+			if (typeof title !== "string" || !title) {
+				throw new TypeError("Notification actions need a nonempty title");
+			}
+			ids.add(id);
+			return { id, title };
+		});
+	}
 	if (encoder.encode(JSON.stringify(normalized)).length > MAX_NOTIFICATION_BYTES) {
 		throw new RangeError("Notification options must fit within 64 KiB of JSON");
 	}

@@ -19,7 +19,7 @@ import {
 	type NotificationClick,
 	type NotificationOptions,
 } from "./notificationOptions";
-export type { NotificationClick, NotificationData, NotificationOptions } from "./notificationOptions";
+export type { NotificationAction, NotificationClick, NotificationData, NotificationOptions } from "./notificationOptions";
 
 /**
  * Snapshot live BrowserWindow and GpuWindow IDs in ascending order, including
@@ -119,6 +119,7 @@ export const isDockIconVisible = (): boolean => {
  */
 export const showNotification = (options: NotificationOptions): string => {
 	const normalized = normalizeNotificationOptions(options);
+	if (normalized.actions && !notificationCapabilities.actions) delete normalized.actions;
 	ffi.request.showNotification(normalized);
 	return normalized.id;
 };
@@ -132,6 +133,7 @@ export const onNotificationClick = (
 export const notificationCapabilities = Object.freeze({
 	// The native module imports Utils during bootstrap. Read its negotiated
 	// capabilities only after the entry point has finished loading.
+	get actions() { return hasNotificationCallbacks && ffi.request.supportsNotificationActions(); },
 	get clickEvents() { return hasNotificationCallbacks; },
 	get foregroundPresentation() { return hasNotificationCallbacks; },
 });

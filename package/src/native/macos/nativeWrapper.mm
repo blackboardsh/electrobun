@@ -9755,6 +9755,10 @@ extern "C" uint32_t electrobunNativeSetLoginItem(bool enabled, uint32_t *state) 
                                  : electrobun::LoginOperation::Disable, state);
 }
 
+extern "C" bool supportsNotificationActions() {
+  return NSBundle.mainBundle.bundleIdentifier.length > 0;
+}
+
 typedef void (*NotificationEventHandler)(const char *);
 extern "C" void setNotificationHandler(NotificationEventHandler handler) {
   runOnMainThreadSyncVoid(^{
