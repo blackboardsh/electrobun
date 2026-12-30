@@ -6,6 +6,7 @@ export type BuildConfigType = {
 	defaultRenderer: "native" | "cef";
 	availableRenderers: ("native" | "cef")[];
 	buildEnvironment?: RuntimeBuildChannel;
+	webview2PasswordAutosave?: boolean;
 	chromiumFlags?: Record<string, string | boolean>;
 	autoGrantPermissions?: WindowsWebView2Permission[];
 	/** The updater authority is independent from the stable/canary build channel. */

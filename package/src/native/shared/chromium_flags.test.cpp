@@ -1,4 +1,5 @@
 #include "chromium_flags.h"
+#include "webview2_options.h"
 
 #include <cassert>
 #include <iostream>
@@ -87,6 +88,29 @@ int main() {
     assert(commandLine.switches.size() == 1);
     assert(commandLine.switches[0].first == "user-agent");
     assert(commandLine.switches[0].second == "Electrobun/Test");
+
+    electrobun::WebView2Options options;
+    const std::wstring proxy = L"--proxy-server=http://localhost:9000";
+    assert(options.arguments(&proxy, "work") == proxy);
+    assert(options.arguments(nullptr, "") == L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+    auto freePort = [](int port) { return port != 9300; };
+    assert(!electrobun::webView2DebugPort(nullptr, 9222, freePort));
+    assert(!electrobun::webView2DebugPort("9222", 9222, freePort));
+    assert(!electrobun::webView2DebugPort("9300", 9222, freePort));
+    assert(!electrobun::webView2DebugPort("9333 x", 9222, freePort));
+    options.debugPort = electrobun::webView2DebugPort("9333", 9222, freePort);
+    options.readBackgroundFlags(electrobun::parseChromiumFlags(R"({"chromiumFlags":{
+        "disable-renderer-backgrounding":true,"disable-background-timer-throttling":true,
+        "disable-backgrounding-occluded-windows":true,"disable-web-security":true,
+        "disable-features":"Other, CalculateNativeWinOcclusion,CalculateNativeWinOcclusion"}})"));
+    const std::wstring background = L" --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding";
+    const auto first = options.arguments(nullptr, "persist:default");
+    assert(first == options.arguments(nullptr, "persist:default"));
+    assert(first == L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --allow-insecure-localhost" + background + L" --remote-debugging-port=9333");
+    assert(options.arguments(&proxy, "work") == proxy + L" --disable-features=CalculateNativeWinOcclusion" + background);
+    assert(!electrobun::webView2PasswordAutosave(false, "persist:default"));
+    assert(electrobun::webView2PasswordAutosave(true, "persist:work"));
+    assert(!electrobun::webView2PasswordAutosave(true, "private"));
 
     std::cout << "CEF remote debugging policy tests passed\n";
     return 0;

@@ -107,6 +107,7 @@
 #include "../shared/accelerator_parser.h"
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
+#include "../shared/webview2_options.h"
 #include "../shared/webview2_download.h"
 #include "../shared/webview2_network.h"
 #include "../shared/webview2_window.h"
@@ -475,6 +476,7 @@ static void configurePerMonitorDpiAwareness() {
 
 // Remote DevTools port
 static int g_remoteDebugPort = 0;
+static electrobun::WebView2Options g_webView2Options;
 
 static bool IsPortAvailable(int port) {
     WSADATA wsaData;
@@ -487,7 +489,7 @@ static bool IsPortAvailable(int port) {
         return false;
     }
     int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+    setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&opt, sizeof(opt));
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
@@ -517,8 +519,19 @@ static void loadWebView2PermissionPolicy() {
     const std::filesystem::path buildJsonPath =
         std::filesystem::path(executablePath).parent_path() /
         L".." / L"Resources" / L"build.json";
-    g_autoGrantPermissions = electrobun::parseAutoGrantPermissions(
-        electrobun::readFileToString(buildJsonPath));
+    const auto json = electrobun::readFileToString(buildJsonPath);
+    g_autoGrantPermissions = electrobun::parseAutoGrantPermissions(json);
+    g_webView2Options.readBackgroundFlags(electrobun::parseChromiumFlags(json));
+    try {
+        const auto build = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(json));
+        g_webView2Options.passwordAutosave = build.GetNamedBoolean(L"webview2PasswordAutosave", false);
+    } catch (...) {
+        g_webView2Options.passwordAutosave = false;
+    }
+    const auto port = getenv("ELECTROBUN_WEBVIEW2_REMOTE_DEBUGGING_PORT");
+    g_webView2Options.debugPort = electrobun::webView2DebugPort(port, g_remoteDebugPort, IsPortAvailable);
+    if (const auto profile = getenv("ELECTROBUN_WEBVIEW2_REMOTE_DEBUGGING_PARTITION"))
+        g_webView2Options.debugPartition = profile;
 
     if (!g_autoGrantPermissions.empty()) {
         printf(
@@ -7403,7 +7416,12 @@ ELECTROBUN_EXPORT bool initCEF() {
         getenv(electrobun::kRemoteDebuggingPortEnvironment));
     const int selectedPort = electrobun::selectRemoteDebuggingPort(
         remoteDebugging,
-        IsPortAvailable);
+        [](int port) { return port != g_webView2Options.debugPort && IsPortAvailable(port); });
+    // An explicit CEF port takes precedence over a conflicting WebView2 request.
+    if (selectedPort && selectedPort == g_webView2Options.debugPort) {
+        g_webView2Options.debugPort = 0;
+        ::log("[WebView2] Debug port already reserved by CEF");
+    }
     g_remoteDebugPort = selectedPort;
     if (selectedPort != 0) {
         settings.remote_debugging_port = selectedPort;
@@ -7822,14 +7840,12 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
 
 static WebView2NetworkProfiles networkProfiles;
 
-static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions(const WebView2Network* network) {
+static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions(
+    const WebView2Network* network, const std::string& partition) {
+            if (network && WebView2NetworkProfiles::overridden()) return {};
             auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            if (network) {
-                if (WebView2NetworkProfiles::overridden() ||
-                    FAILED(options->put_AdditionalBrowserArguments(network->arguments.c_str()))) return {};
-            } else {
-                options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
-            }
+            const auto arguments = g_webView2Options.arguments(network ? &network->arguments : nullptr, partition);
+            if (!options || FAILED(options->put_AdditionalBrowserArguments(arguments.c_str()))) return {};
 
             // Get the interface that supports custom scheme registration
             Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
@@ -8058,6 +8074,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // simply fail QueryInterface and retain the JS fallback.
                             ComPtr<ICoreWebView2Settings> settings;
                             if (webview && SUCCEEDED(webview->get_Settings(&settings)) && settings) {
+                                ComPtr<ICoreWebView2Settings4> passwords;
+                                const bool save = electrobun::webView2PasswordAutosave(
+                                    g_webView2Options.passwordAutosave, view->partitionIdentifier);
+                                if (FAILED(settings.As(&passwords)) ||
+                                    FAILED(passwords->put_IsPasswordAutosaveEnabled(save ? TRUE : FALSE))) {
+                                    if (save) ::log("[WebView2] Password autosave is unavailable");
+                                }
                                 ComPtr<ICoreWebView2Settings9> settings9;
                                 if (SUCCEEDED(settings.As(&settings9)) && settings9) {
                                     settings9->put_IsNonClientRegionSupportEnabled(TRUE);
@@ -8645,7 +8668,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
         
         // Create WebView2 environment with custom scheme support
         try {
-            auto options = createWebView2EnvironmentOptions(view->network);
+            auto options = createWebView2EnvironmentOptions(view->network, partitionStr);
             if (!options) {
                 view->setCreationFailed(true);
                 return;
@@ -16058,7 +16081,7 @@ static void startWebView2SessionOperation(const std::string& partition,
         return;
     }
     electrobun::traceWebView2Session("creating offline environment");
-    auto options = createWebView2EnvironmentOptions(network);
+    auto options = createWebView2EnvironmentOptions(network, partition);
     if (!options) { completion->finish(E_FAIL); return; }
     const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(

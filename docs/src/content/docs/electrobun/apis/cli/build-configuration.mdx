@@ -677,8 +677,15 @@ Signing](/electrobun/guides/code-signing).
 | `bundleWGPU` | `boolean` | `false` |
 | `defaultRenderer` | `"native" \| "cef"` | `"native"` |
 | `chromiumFlags` | `Record<string, string \| boolean>` | none |
+| `webview2PasswordAutosave` | `boolean` | `false` |
 | `autoGrantPermissions` | `WindowsWebView2Permission[]` | `[]` |
 | `icon` | `string` | none |
+
+Enable `build.win.webview2PasswordAutosave` to let WebView2 offer to save
+credentials in the default and `persist:` profiles. Every view sharing a profile
+shares this setting. Private partitions keep autosave off. Turning it off does
+not delete saved passwords or disable autofill of existing credentials.
+[WebView2 password settings](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2settings4)
 
 `autoGrantPermissions` applies to every origin in native WebView2 views and
 does not affect CEF. Grant only capabilities the application intentionally
@@ -760,7 +767,34 @@ export default {
 
 ## Chromium Flags
 
-`chromiumFlags` is used only by CEF. Keys omit the `--` prefix. A `true` value
+Windows WebView2 honors the following subset of `build.win.chromiumFlags`.
+To keep timers active when hidden, use this configuration. It may increase
+power usage. Omit it to preserve normal background throttling.
+
+```typescript
+win: {
+  chromiumFlags: {
+    "disable-background-timer-throttling": true,
+    "disable-renderer-backgrounding": true,
+    "disable-backgrounding-occluded-windows": true,
+    "disable-features": "CalculateNativeWinOcclusion",
+  },
+}
+```
+
+WebView2 merges that feature once with the profile's defaults, preserving
+named network profiles and their proxy settings. Other flags remain CEF-only.
+For WebView2 automation, set `ELECTROBUN_WEBVIEW2_REMOTE_DEBUGGING_PORT` to
+an available port from 1024 through 65535 before launching. This opt-in uses
+the WebView2 options API even for elevated runners. Only `persist:default` is
+targeted unless `ELECTROBUN_WEBVIEW2_REMOTE_DEBUGGING_PARTITION` specifies
+another partition. Use a separate port for CEF. Explicit CEF ports take
+precedence on collision. Keep debugging off outside trusted automation since
+a local debugger can read and control pages in the target profile.
+
+### CEF flags
+
+For CEF, keys omit the `--` prefix. A `true` value
 adds a switch, a string adds a switch with a value, and `false` suppresses an
 Electrobun default with the same name.
 

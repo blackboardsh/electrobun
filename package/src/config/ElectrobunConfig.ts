@@ -653,6 +653,9 @@ export interface ElectrobunConfig {
 			 */
 			chromiumFlags?: Record<string, string | boolean>;
 
+			/** Offer to save passwords in persistent WebView2 profiles. Default false. */
+			webview2PasswordAutosave?: boolean;
+
 			/**
 			 * WebView2 permissions to grant automatically without showing a prompt.
 			 * This applies to every origin loaded in a native Windows webview, so only
