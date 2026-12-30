@@ -250,6 +250,9 @@ describe("private devkit SDK exports", () => {
 			"setApplicationMenu",
 		);
 
+		// The generated preload module is loaded on first webview creation,
+		// but remains a static bundle dependency of the window entry.
+		expect(browserWindow.inputs).toContain("dist/api/preload/.generated/compiled.ts");
 		for (const graph of [browserWindow, appMenu]) {
 			expect(graph.inputs).not.toContain("dist/api/sdks/main/core/Updater.ts");
 			expect(graph.inputs).not.toContain("dist/api/sdks/main/webGPU.ts");

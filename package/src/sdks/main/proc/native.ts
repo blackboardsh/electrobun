@@ -15,10 +15,6 @@ import {
 	emitWebviewTagBrowserViewCreated,
 } from "../core/BrowserView";
 import { WGPUView } from "../core/WGPUView";
-import {
-	preloadScript,
-	preloadScriptSandboxed,
-} from "../../../preload/.generated/compiled";
 
 import { createTrayControls } from "./trayControls";
 import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
@@ -120,6 +116,12 @@ function ensureWebviewRuntimeConfigured() {
 		return;
 	}
 
+	// Source-only tools can use Utils before the preload build runs. Keep
+	// the path literal so app bundlers still include both generated scripts.
+	const { preloadScript, preloadScriptSandboxed } = require("../../../preload/.generated/compiled") as {
+		preloadScript: string;
+		preloadScriptSandboxed: string;
+	};
 	const transport = readRpcTransport();
 	if (!core?.symbols.setWebviewHostTransportEnabled(transport !== "native")) {
 		throw new Error(getCoreLastError() || "Failed to select webview RPC transport");

@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const temporaryDirectories: string[] = [];
@@ -18,10 +17,13 @@ describe("Utils.quit exit codes", () => {
 		const directory = mkdtempSync(join(tmpdir(), "electrobun-quit-test-"));
 		temporaryDirectories.push(directory);
 		const fixture = join(directory, "quit.mjs");
-		const utilsUrl = pathToFileURL(
-			join(import.meta.dirname, "../core/Utils.ts"),
-		).href;
-		writeFileSync(fixture, `import { quit } from ${JSON.stringify(utilsUrl)};\nquit(7);\n`);
+		// Stage only the sources a headless caller needs. A local devkit build
+		// can otherwise mask an eager dependency on preload/.generated.
+		const src = join(import.meta.dirname, "../../..");
+		for (const path of ["sdks/main", "shared"]) {
+			cpSync(join(src, path), join(directory, path), { recursive: true });
+		}
+		writeFileSync(fixture, 'import { quit } from "./sdks/main/core/Utils.ts";\nquit(7);\n');
 
 		const result = spawnSync(process.execPath, [fixture], {
 			cwd: directory,

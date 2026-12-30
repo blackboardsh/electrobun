@@ -1314,7 +1314,7 @@ test("generated full and sandboxed preload reach the consumer even without built
 		const r = check("shared/bridge.ts", {
 			"shared/bridge.ts": "",
 			["preload/" + entry]: 'export * from "../shared/bridge.js"',
-			"sdks/main/proc/native.ts": 'import { preload } from "../../../preload/.generated/compiled"',
+			"sdks/main/proc/native.ts": 'function configure() { return require("../../../preload/.generated/compiled"); }',
 			"sdks/main/proc/client.test.ts": 'import("./native")',
 		});
 		assert.deepEqual(targets(r, "desktop-smoke"), ["linux", "macos", "win"]);
