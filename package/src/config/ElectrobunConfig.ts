@@ -501,6 +501,10 @@ export interface ElectrobunConfig {
 		 * macOS-specific build configuration
 		 */
 		mac?: {
+			/** Build a sandboxed Mac App Store package instead of a direct release. */
+			packageTarget?: "pkg";
+			/** Provisioning profile for the signed Store application. */
+			provisioningProfile?: string;
 			/**
 			 * Release bundle layout. "expanded" ships the runnable app directly,
 			 * with no first-launch self-extraction. Update archives are still built.
@@ -596,6 +600,13 @@ export interface ElectrobunConfig {
 		 * Windows-specific build configuration
 		 */
 		win?: {
+			/** Replace Setup and update artifacts with one external distribution. */
+			packageTarget?: "portable" | "msix";
+			/** Retain bspatch and zig-zstd in portable folders. Defaults to false. */
+			portableUpdateTools?: boolean;
+			/** Store manifest file and directory copied to the MSIX Assets folder. */
+			msixManifest?: string;
+			msixAssets?: string;
 			/**
 			 * Sign Windows canary/stable app binaries, wrappers, and Setup.exe.
 			 * Requires signing configuration. Dev builds skip signing.

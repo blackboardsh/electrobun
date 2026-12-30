@@ -389,6 +389,19 @@ fn signalHandler(sig: c_int) callconv(.c) void {
     }
 }
 
+// The portable root executable is a copy of the same launcher. Resolve
+// bin only for a marked portable bundle, independent of the caller's cwd.
+fn launcherRuntimeDirectory(allocator: std.mem.Allocator, io: std.Io, directory: []const u8) ![]const u8 {
+    const version = try std.fs.path.join(allocator, &.{ directory, "Resources", "version.json" });
+    defer allocator.free(version);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, version, allocator, .limited(1024 * 1024)) catch return directory;
+    defer allocator.free(bytes);
+    const parsed = std.json.parseFromSlice(struct { packageTarget: []const u8 }, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return directory;
+    defer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.packageTarget, "portable")) return directory;
+    return std.fs.path.join(allocator, &.{ directory, "bin" });
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.gpa;
@@ -398,7 +411,8 @@ pub fn main(init: std.process.Init) !void {
     const arena_alloc = arena.allocator();
 
     const exe_path = try std.process.executablePathAlloc(io, arena_alloc);
-    const exe_dir = std.fs.path.dirname(exe_path) orelse return error.InvalidExePath;
+    const directory = std.fs.path.dirname(exe_path) orelse return error.InvalidExePath;
+    const exe_dir = if (builtin.os.tag == .windows) try launcherRuntimeDirectory(arena_alloc, io, directory) else directory;
 
     std.debug.print("Launcher starting on {s}...\n", .{@tagName(builtin.os.tag)});
     std.debug.print("Current directory: {s}\n", .{exe_dir});
@@ -421,6 +435,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (try uninstall.parseRequest(launcher_args)) |request| {
+        if (!std.mem.eql(u8, directory, exe_dir)) return error.UnmanagedPackage;
         try delegateUninstall(alloc, io, init.environ_map, exe_path, request);
         return;
     }

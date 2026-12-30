@@ -56,14 +56,16 @@ for (const channel of ["dev", "canary"]) for (const { mainProcess, fast, aot } o
       const bin = join(directory, "bin");
       const resources = join(directory, "Resources");
       const isScript = !aot && ["bun", "cottontail", "spark", "hop"].includes(mainProcess);
+      const portable = process.platform === "win32" && channel === "canary" && mainProcess === "bun" && !aot;
+      const executable = portable ? join(directory, "Branded App.exe") : join(bin, `launcher${extension}`);
       const metadata = aot ? { mainProcess, bunAotVersion: 1 } : { mainProcess };
       await Promise.all([mkdir(bin), mkdir(resources)]);
       await Promise.all([
-        copyFile(launcher, join(bin, `launcher${extension}`)),
+        copyFile(launcher, executable),
         copyFile(process.execPath, join(bin, `${isScript || aot ? mainProcess : "main"}${extension}`)),
         writeFile(join(resources, "build.json"), JSON.stringify(metadata)),
         // This unmanaged fixture must never register an installed application.
-        writeFile(join(resources, "version.json"), JSON.stringify({ channel })),
+        writeFile(join(resources, "version.json"), JSON.stringify({ channel, packageTarget: portable ? "portable" : undefined })),
         isScript && writeFile(join(resources, "main.js"), reportScript),
       ]);
       const env = {
@@ -98,7 +100,7 @@ for (const channel of ["dev", "canary"]) for (const { mainProcess, fast, aot } o
           ...(isScript ? [] : ["--eval", reportScript, "--"]),
           ...scenario.args,
         ];
-        const result = spawnSync(join(bin, `launcher${extension}`), args, {
+        const result = spawnSync(executable, args, {
           cwd: directory, env, encoding: "utf8", timeout: 15_000, windowsHide: true,
           stdio: [scenario.stdin, "pipe", "pipe"], input: scenario.input,
         });

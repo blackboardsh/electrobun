@@ -115,6 +115,7 @@ pub fn parseInstallIdentity(allocator: std.mem.Allocator, version_json: []const 
 pub fn parseInstallMetadata(allocator: std.mem.Allocator, version_json: []const u8) !InstallMetadata {
     const parsed = try std.json.parseFromSlice(
         struct {
+            packageTarget: ?[]const u8 = null,
             identifier: []const u8,
             channel: []const u8,
             name: ?[]const u8 = null,
@@ -127,6 +128,9 @@ pub fn parseInstallMetadata(allocator: std.mem.Allocator, version_json: []const 
     );
     defer parsed.deinit();
 
+    // A Store or portable payload must never bootstrap or delegate to
+    // another install's manager, even if it has the same identity.
+    if (parsed.value.packageTarget != null) return error.UnmanagedPackage;
     if (!isSafePathComponent(parsed.value.identifier) or
         !isBuildChannel(parsed.value.channel) or
         (parsed.value.name != null and !isSafePathComponent(parsed.value.name.?)) or
@@ -728,4 +732,13 @@ test "uninstall metadata requires identifier and channel" {
         error.InvalidInstallIdentity,
         parseInstallIdentity(allocator, "{\"identifier\":\"com.example.app\",\"channel\":\"production\"}"),
     );
+}
+
+test "externally distributed payloads never enter manager discovery" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "portable", "msix", "pkg" }) |target| {
+        const json = try std.fmt.allocPrint(a, "{{\"identifier\":\"com.example.app\",\"channel\":\"stable\",\"packageTarget\":\"{s}\"}}", .{target});
+        defer a.free(json);
+        try std.testing.expectError(error.UnmanagedPackage, parseInstallMetadata(a, json));
+    }
 }

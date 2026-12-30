@@ -93,6 +93,79 @@ This installs for the current user with the same shortcuts, Installed Apps
 entry and update support as interactive Setup. Use `--quiet` only with the
 installed uninstaller. The separate headless installer downloads its payload.
 
+## Portable folders and store packages
+
+These opt-in targets require matching Electrobun and Hutch builds with
+`packageTarget` support. A canary or stable build emits one distribution in
+the artifacts directory. It skips Setup, DMG, uninstall registration, the
+headless installer, and the direct update feed. Dev builds are unchanged.
+Use a separate application identifier for each distribution if you want to
+isolate app data from a direct installation.
+
+### Windows portable folder
+
+```typescript docs=syntax
+export default {
+  build: { win: { packageTarget: "portable" } },
+};
+```
+
+Move the entire folder anywhere and run the branded EXE at its root. Keep
+`bin` and `Resources` together. This does not install the app under LocalAppData.
+WebView profiles and application data still use their normal locations.
+Replace the folder to upgrade, or delete it to remove the binaries.
+Set `build.win.portableUpdateTools` to `true` to retain the bundled patch and
+compression tools. The managed updater remains disabled.
+
+### Microsoft Store MSIX
+
+```typescript docs=syntax
+export default {
+  build: {
+    win: {
+      packageTarget: "msix",
+      msixManifest: "store/AppxManifest.xml",
+      msixAssets: "store/Assets",
+    },
+  },
+};
+```
+
+Use a Windows SDK shell with MakeAppx on PATH or set `ELECTROBUN_MAKEAPPX`
+to its executable path. Provide your own Store identity, version, architecture,
+desktop application entry for `bin\launcher.exe`, capabilities and artwork.
+Hutch places the manifest and `Assets` at the package root. With Windows code
+signing enabled it signs the binaries and MSIX and verifies the signatures.
+The signing certificate must match the manifest publisher. Without signing,
+the MSIX is for Store submission, not direct installation.
+
+### Mac App Store PKG
+
+```typescript docs=syntax
+export default {
+  build: {
+    mac: {
+      packageTarget: "pkg",
+      provisioningProfile: "store/App.provisionprofile",
+      entitlements: { "com.apple.security.app-sandbox": true },
+    },
+  },
+};
+```
+
+Build on macOS with the app distribution identity in `ELECTROBUN_DEVELOPER_ID`
+and the installer distribution identity in `ELECTROBUN_INSTALLER_ID`. Both
+identities must be available in the signing keychain. Use a matching profile
+and set the application identifier, team identifier and capabilities required
+by your app in its entitlements. The example only shows the required sandbox
+flag. Hutch embeds the profile, signs the app, runs productbuild and checks the
+package signature.
+
+For either store, test the packaged runtime and permissions with your own
+credentials before submission. The store owns updates. Packaging does not
+validate store acceptance or guarantee that an app's runtime, helpers, JIT
+or file access work under store restrictions.
+
 ## Cottontail capability packaging
 
 For `build.mainProcess: "cottontail"`, Hutch scans the final main-process bundle
