@@ -581,6 +581,35 @@ export default {
 } satisfies ElectrobunConfig;
 ```
 
+### Bundle a page with Bun
+
+With a Hutch release that supports HTML views, use a `.html` entry to bundle
+a browser page without Vite. Hutch `0.32.0-canary.16` and earlier still
+assume a JavaScript entry. Select the Bun build helper for this feature.
+
+```ts docs=syntax
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+  app: { name: "Desk", identifier: "com.example.desk", version: "1.0.0" },
+  build: {
+    views: { main: { entrypoint: "src/mainview/page.html" } },
+  },
+} satisfies ElectrobunConfig;
+```
+
+In `page.html`, link local stylesheets, scripts and images using relative
+paths. For example, use `<script type="module" src="./app.ts"></script>`.
+Bun rewrites the references and Hutch stages the page as
+`views://main/index.html` with the generated files beside it. Open that URL
+from your window. Avoid copying another file over the generated page.
+
+For a JavaScript or TypeScript entry, a direct or transitive CSS import emits
+`index.css` alongside `index.js`. Link `./index.css` from your own HTML and
+remove any overlapping `build.copy` rule. A CSS import in a Bun main process
+also produces a separate stylesheet. It has no effect on a webview unless
+the view loads it.
+
 ## Static Files And Output
 
 `build.copy` maps project-relative source paths to safe relative paths inside

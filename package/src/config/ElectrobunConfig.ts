@@ -432,7 +432,7 @@ export interface ElectrobunConfig {
 		views?: {
 			[viewName: string]: {
 				/**
-				 * Entry point for this view's TypeScript code
+				 * JavaScript or TypeScript entry, or a .html page with Bun bundling.
 				 */
 				entrypoint: string;
 			} & ViewBundlerOptions;

@@ -126,6 +126,60 @@ project README. The underlying pattern is the same in all seven templates. For
 external-bundler SDK aliases, see
 [Project Ownership and Devkit: External bundlers](/electrobun/guides/project-ownership/#external-bundlers).
 
+### Connect an existing single-page app
+
+Use the React template’s `hutch.config.ts` tasks as a starting point.
+Install Vite, your framework plugin and `concurrently` as development
+dependencies. Configure Vite with a fixed port, `strictPort: true` and an
+output directory at the project’s `dist/`. Keep the port in sync with
+your main process.
+
+```ts docs=syntax
+export default {
+  scripts: {
+    hmr: "hutch electrobun prepare && hutch pm exec -- vite --port 5173",
+    start: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun dev",
+    "dev:hmr": ["hutch", "pm", "exec", "--", "concurrently", "hutch run hmr", "hutch run start"],
+    build: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun build --env=stable",
+  },
+};
+```
+
+In `electrobun.config.ts`, set `build.copy` to
+`{ "dist": "views/mainview" }` and `build.watchIgnore` to `["dist/**"]`.
+The copy includes public files as well as Vite’s generated assets. If you
+also run `hutch electrobun dev --watch`, the exclusion keeps a Vite build
+from restarting your native process.
+
+Choose the URL when your main process creates the window.
+
+```ts docs=syntax
+import { BrowserWindow, Updater } from "electrobun/main";
+
+let url = "views://mainview/index.html";
+if ((await Updater.localInfo.channel()) === "dev") {
+  const server = "http://localhost:5173";
+  try {
+    const response = await fetch(server, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(1000),
+    });
+    if (response.ok) url = server;
+  } catch {
+    // Keep the bundled fallback when Vite is offline.
+  }
+}
+new BrowserWindow({ title: "Desk", url });
+```
+
+Run `hutch run dev:hmr` to edit the UI. If Vite starts slowly and the
+window opens the fallback, start Vite first with `hutch run hmr` and run
+`hutch run start` in another terminal. Before shipping, stop Vite, run
+`hutch run build`, open the installed app and reload a nested route.
+Use hash history so the webview still requests the same HTML file.
+The [React template’s TanStack Router example](https://github.com/blackboardsh/electrobun/tree/main/templates/react-tailwind-vite#tanstack-router-hello-world)
+includes a two-page app and a reload check.
+
 ### What `dev:hmr` does not watch
 
 The stock `dev:hmr` task is webview-only. It starts the main process once while
