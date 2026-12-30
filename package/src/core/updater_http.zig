@@ -39,7 +39,8 @@ pub fn resolve(a: A, io: Io, options: Options) !Resolved {
     if (!std.mem.eql(u8, options.local.channel, "stable") and
         !std.mem.eql(u8, options.local.channel, "canary")) return error.InvalidUpdateChannel;
     const base = std.mem.trimEnd(u8, options.base_url, "/");
-    const uri = try checkedUri(base);
+    const configured_http = options.local.managed == null and std.mem.eql(u8, base, std.mem.trimEnd(u8, options.local.baseUrl, "/")) and std.ascii.startsWithIgnoreCase(base, "http://");
+    const uri = try protocol.updateUri(base, false, configured_http);
     if (uri.query != null) return error.InvalidUpdateUrl;
     // A self-hosted folder must never receive the installation header, even if
     // an internal caller accidentally supplied the identity.
@@ -58,17 +59,17 @@ pub fn resolve(a: A, io: Io, options: Options) !Resolved {
         io.random(&nonce);
         const suffix = std.fmt.bytesToHex(nonce, .lower);
         const manifest_url = try std.fmt.allocPrint(owned, "{s}-update.json?{s}", .{ prefix, suffix });
-        const response = try fetchDocument(owned, io, manifest_url, .{ .installation_id = identity, .timeout_ms = options.timeout_ms });
+        const response = try fetchDocument(owned, io, manifest_url, .{ .configured_http = configured_http, .installation_id = identity, .timeout_ms = options.timeout_ms });
         if (response.status < 200 or response.status >= 300) return error.UpdateHttpStatus;
         var manifest = try parseManifest(owned, response.body);
         try protocol.validateManifest(owned, manifest, options.local, options.platform, options.arch);
         if (!std.mem.eql(u8, manifest.hash, options.local.hash) and manifest.artifact.tarSha256 == null) {
             const checksum_url = try std.fmt.allocPrint(owned, "{s}-checksum.json?{s}", .{ prefix, suffix });
-            var checksum_response = try fetchDocument(owned, io, checksum_url, .{ .installation_id = identity, .timeout_ms = options.timeout_ms });
+            var checksum_response = try fetchDocument(owned, io, checksum_url, .{ .configured_http = configured_http, .installation_id = identity, .timeout_ms = options.timeout_ms });
             const legacy = checksum_response.status == 404;
             if (legacy) {
                 const legacy_url = try std.fmt.allocPrint(owned, "{s}-{s}-checksum.json?{s}", .{ prefix, manifest.hash, suffix });
-                checksum_response = try fetchDocument(owned, io, legacy_url, .{ .installation_id = identity, .timeout_ms = options.timeout_ms });
+                checksum_response = try fetchDocument(owned, io, legacy_url, .{ .configured_http = configured_http, .installation_id = identity, .timeout_ms = options.timeout_ms });
             }
             if (checksum_response.status != 404) {
                 if (checksum_response.status < 200 or checksum_response.status >= 300) return error.UpdateHttpStatus;
@@ -133,19 +134,7 @@ pub fn validInstallationId(value: []const u8) bool {
 }
 
 pub fn checkedUri(url: []const u8) !std.Uri {
-    if (url.len == 0 or url.len > 8192) return error.InvalidUpdateUrl;
-    for (url) |byte| if (byte < 0x21 or byte == 0x7f or byte == '\\') return error.InvalidUpdateUrl;
-    const uri = std.Uri.parse(url) catch return error.InvalidUpdateUrl;
-    if (uri.user != null or uri.password != null or uri.fragment != null or uri.port == 0) return error.InvalidUpdateUrl;
-    const host = uriHost(uri) orelse return error.InvalidUpdateUrl;
-    if (host.len == 0 or std.mem.indexOfScalar(u8, host, '%') != null) return error.InvalidUpdateUrl;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
-        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
-            (!std.ascii.eqlIgnoreCase(host, "localhost") and
-                !std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "::1") and !std.mem.eql(u8, host, "[::1]")))
-            return error.InsecureUpdateUrl;
-    }
-    return uri;
+    return protocol.checkedUpdateUri(url, true);
 }
 
 fn uriHost(uri: std.Uri) ?[]const u8 {
@@ -165,27 +154,32 @@ fn redirectedInstallationId(id: ?[]const u8, previous: []const u8, next: []const
         std.ascii.eqlIgnoreCase(uriHost(from).?, uriHost(to).?) and effectivePort(from) == effectivePort(to)) id else null;
 }
 fn redirectUrl(a: A, previous: []const u8, location: []const u8) ![]u8 {
+    return redirectWithPolicy(a, previous, location, false);
+}
+fn redirectWithPolicy(a: A, previous: []const u8, location: []const u8, configured_http: bool) ![]u8 {
     if (location.len == 0 or location.len > 8192) return error.InvalidUpdateRedirect;
     for (location) |byte| if (byte < 0x21 or byte == 0x7f or byte == '\\') return error.InvalidUpdateRedirect;
-    const base = try checkedUri(previous);
+    const base = try protocol.updateUri(previous, true, configured_http);
     var storage: [3 * 8192]u8 = undefined;
     @memcpy(storage[0..location.len], location);
     var auxiliary: []u8 = &storage;
     const resolved = base.resolveInPlace(location.len, &auxiliary) catch return error.InvalidUpdateRedirect;
     const url = try std.fmt.allocPrint(a, "{f}", .{resolved});
     errdefer a.free(url);
-    const destination = try checkedUri(url);
+    const destination = try protocol.updateUri(url, true, configured_http);
     if (std.ascii.eqlIgnoreCase(base.scheme, "https") and !std.ascii.eqlIgnoreCase(destination.scheme, "https"))
         return error.UpdateRedirectDowngrade;
+    if (configured_http and std.ascii.eqlIgnoreCase(destination.scheme, "http") and
+        (!std.ascii.eqlIgnoreCase(uriHost(base).?, uriHost(destination).?) or effectivePort(base) != effectivePort(destination))) return error.UnsafeUpdateRedirect;
     return url;
 }
 
-pub const FetchOptions = struct { installation_id: ?[]const u8 = null, timeout_ms: u32 = 30_000, max_bytes: usize = max_document_bytes };
+pub const FetchOptions = struct { configured_http: bool = false, installation_id: ?[]const u8 = null, timeout_ms: u32 = 30_000, max_bytes: usize = max_document_bytes };
 pub const Response = struct { status: u16, body: []u8 };
 /// Caller owns the returned body. The deadline covers headers, redirects and
 /// complete body reads; cancellation joins the transfer before returning.
 pub fn fetchDocument(a: A, io: Io, url: []const u8, options: FetchOptions) !Response {
-    _ = try checkedUri(url);
+    _ = try protocol.updateUri(url, true, options.configured_http);
     if (options.installation_id) |id| if (!validInstallationId(id)) return error.InvalidInstallationId;
     const Transfer = struct {
         a: A,
@@ -237,7 +231,7 @@ fn exchange(a: A, io: Io, url: []const u8, options: FetchOptions) !Response {
     while (true) {
         try io.checkCancel();
         const headers: [1]std.http.Header = .{.{ .name = "X-Electrobun-Installation-Id", .value = identity orelse "" }};
-        var uri = try checkedUri(current_url);
+        var uri = try protocol.updateUri(current_url, true, options.configured_http);
         if (std.ascii.eqlIgnoreCase(uriHost(uri).?, "localhost")) uri.host = .{ .raw = "127.0.0.1" };
         var request = try client.request(.GET, uri, .{
             .redirect_behavior = .unhandled,
@@ -257,7 +251,7 @@ fn exchange(a: A, io: Io, url: []const u8, options: FetchOptions) !Response {
             .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                 if (followed == max_redirects) return error.TooManyUpdateRedirects;
                 const location = response.head.location orelse return error.UpdateRedirectLocationMissing;
-                const next = try redirectUrl(redirects.allocator(), current_url, location);
+                const next = try redirectWithPolicy(redirects.allocator(), current_url, location, options.configured_http);
                 identity = try redirectedInstallationId(identity, current_url, next);
                 current_url = next;
                 followed += 1;
@@ -828,4 +822,15 @@ test "variant feeds scope both documents and reject unrelated artifacts" {
     local.feedName = "Lite";
     try std.testing.expectError(error.UpdateArtifactPlatformMismatch, protocol.validateManifest(std.testing.allocator, resolved.manifest.?, local, .linux, .x64));
     try std.testing.expectError(error.InvalidReleaseFeedName, protocol.feedPrefix(std.testing.allocator, "stable", .linux, .x64, "../other"));
+}
+
+test "explicit static HTTP allows relative redirects but pins cleartext authority" {
+    const a = std.testing.allocator;
+    const base = "http://192.168.1.20:8080/release/";
+    try std.testing.expectError(error.InsecureUpdateUrl, checkedUri(base));
+    const url = try redirectWithPolicy(a, base, "next", true);
+    defer a.free(url);
+    try std.testing.expectEqualStrings("http://192.168.1.20:8080/release/next", url);
+    try std.testing.expectError(error.UnsafeUpdateRedirect, redirectWithPolicy(a, base, "http://192.168.1.20:8081/next", true));
+    try std.testing.expectError(error.UpdateRedirectDowngrade, redirectWithPolicy(a, "https://secure.test/", base, true));
 }

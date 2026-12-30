@@ -10,6 +10,7 @@ const TransferKind = enum { patch, full };
 const progress_prefix = "ELECTROBUN_UPDATE_BYTES_V1 ";
 pub const Options = struct {
     progress: ?TransferKind = null,
+    configured_http: bool = false,
     max_bytes: u64 = 16 * 1024 * 1024 * 1024,
     timeout_ms: u32 = 600_000,
     /// Managed routing only; callers validate the initial URL against installed configuration.
@@ -23,6 +24,10 @@ pub fn validInstallationId(value: []const u8) bool {
 }
 
 pub fn checkedUri(url: []const u8) !std.Uri {
+    return updateUri(url, false);
+}
+
+pub fn updateUri(url: []const u8, configured_http: bool) !std.Uri {
     if (url.len == 0 or url.len > 8192) return error.InvalidUpdateUrl;
     for (url) |byte| if (byte < 0x21 or byte == 0x7f or byte == '\\') return error.InvalidUpdateUrl;
     var uri = std.Uri.parse(url) catch return error.InvalidUpdateUrl;
@@ -33,7 +38,7 @@ pub fn checkedUri(url: []const u8) !std.Uri {
     if (host.len == 0 or std.mem.indexOfScalar(u8, host, '%') != null) return error.InvalidUpdateUrl;
     if (!std.mem.eql(u8, uri.scheme, "https")) {
         if (!std.mem.eql(u8, uri.scheme, "http")) return error.InsecureUpdateUrl;
-        if (std.ascii.eqlIgnoreCase(host, "localhost")) uri.host = .{ .raw = "127.0.0.1" } else {
+        if (std.ascii.eqlIgnoreCase(host, "localhost")) uri.host = .{ .raw = "127.0.0.1" } else if (!configured_http) {
             const address = Io.net.IpAddress.parseLiteral(host) catch return error.InsecureUpdateUrl;
             if (!switch (address) {
                 .ip4 => |ip| ip.bytes[0] == 127,
@@ -45,7 +50,7 @@ pub fn checkedUri(url: []const u8) !std.Uri {
 }
 
 pub fn fetch(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume: Consumer, options: Options) !void {
-    _ = try checkedUri(url);
+    _ = try updateUri(url, options.configured_http);
     if (options.installation_id) |id| if (!validInstallationId(id)) return error.InvalidInstallationId;
     if (builtin.os.tag == .windows) {
         const executable = if (builtin.is_test)
@@ -121,7 +126,7 @@ fn workerRun(init: std.process.Init) !void {
     const bytes = try input.interface.takeDelimiterExclusive('\n');
     var request = try std.json.parseFromSlice(WorkerRequest, init.gpa, bytes, .{});
     defer request.deinit();
-    _ = try checkedUri(request.value.url);
+    _ = try updateUri(request.value.url, request.value.options.configured_http);
     if (request.value.options.installation_id) |id| if (!validInstallationId(id)) return error.InvalidInstallationId;
     const Output = struct {
         io: Io,
@@ -313,7 +318,7 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
         try io.checkCancel();
         const headers: [1]std.http.Header = .{.{ .name = "X-Electrobun-Installation-Id", .value = installation_id orelse "" }};
         stage(io, .connect_tls);
-        var request = try client.request(.GET, try checkedUri(current_url), .{
+        var request = try client.request(.GET, try updateUri(current_url, options.configured_http), .{
             // Inspect every destination before connecting. Automatic redirects
             // cannot enforce our HTTPS and loopback-origin restrictions.
             .redirect_behavior = .unhandled,
@@ -335,7 +340,7 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
             .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                 if (followed == max_redirects) return error.TooManyUpdateRedirects;
                 const location = response.head.location orelse return error.UpdateRedirectLocationMissing;
-                const next_url = try redirectUrl(redirects.allocator(), current_url, location);
+                const next_url = try redirectWithPolicy(redirects.allocator(), current_url, location, options.configured_http);
                 installation_id = try redirectedInstallationId(installation_id, current_url, next_url);
                 current_url = next_url;
                 followed += 1;
@@ -381,20 +386,22 @@ fn redirectedInstallationId(id: ?[]const u8, previous: []const u8, next: []const
 }
 
 fn redirectUrl(allocator: A, previous: []const u8, location: []const u8) ![]u8 {
+    return redirectWithPolicy(allocator, previous, location, false);
+}
+fn redirectWithPolicy(allocator: A, previous: []const u8, location: []const u8, configured_http: bool) ![]u8 {
     if (location.len == 0 or location.len > 8192) return error.InvalidUpdateRedirect;
     for (location) |byte| if (byte < 0x21 or byte == 0x7f or byte == '\\') return error.InvalidUpdateRedirect;
-    const base = try checkedUri(previous);
+    const base = try updateUri(previous, configured_http);
     var storage: [3 * 8192]u8 = undefined;
     @memcpy(storage[0..location.len], location);
     var auxiliary: []u8 = &storage;
     const resolved = base.resolveInPlace(location.len, &auxiliary) catch return error.InvalidUpdateRedirect;
     const url = try std.fmt.allocPrint(allocator, "{f}", .{resolved});
     errdefer allocator.free(url);
-    const destination = try checkedUri(url);
+    const destination = try updateUri(url, configured_http);
     if (std.mem.eql(u8, base.scheme, "https") and !std.mem.eql(u8, destination.scheme, "https"))
         return error.UpdateRedirectDowngrade;
-    // Plain HTTP is solely a local-development transport. It cannot redirect
-    // to another local service, even though that service is also loopback.
+    // HTTP grants access to one configured origin only.
     if (std.mem.eql(u8, destination.scheme, "http") and
         (!std.ascii.eqlIgnoreCase(uriHost(base), uriHost(destination)) or (base.port orelse 80) != (destination.port orelse 80)))
         return error.UnsafeUpdateRedirect;
@@ -961,4 +968,14 @@ test "HTTPS smoke diagnoses only known worker stages without accepting incomplet
     try t.expectEqualStrings("report_result", d.lastStage());
     try d.result(0);
     try t.expectError(error.UpdateHttpWorkerFailed, d.result(1));
+}
+
+test "artifact downloads keep configured HTTP on the installed host and port" {
+    const a = std.testing.allocator;
+    const base = "http://updates.lan:8080/release/";
+    try std.testing.expectError(error.InsecureUpdateUrl, checkedUri(base));
+    const url = try redirectWithPolicy(a, base, "next", true);
+    defer a.free(url);
+    try std.testing.expectEqualStrings("http://updates.lan:8080/release/next", url);
+    try std.testing.expectError(error.UnsafeUpdateRedirect, redirectWithPolicy(a, base, "http://other.lan:8080/next", true));
 }

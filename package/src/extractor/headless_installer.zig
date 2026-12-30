@@ -90,7 +90,7 @@ fn validateConfig(config: Config, platform: protocol.Platform, arch: protocol.Ar
         if (value != .object) return error.InvalidInstallerDefaults;
         validateSettingsDepth(value, 0) catch return error.InvalidInstallerDefaults;
     }
-    const uri = try http.checkedUri(config.baseUrl);
+    const uri = try http.updateUri(config.baseUrl, true);
     if (uri.query != null) return error.InvalidUpdateUrl;
 }
 
@@ -163,7 +163,7 @@ fn fetchDocument(a: A, io: Io, url: []const u8) ![]u8 {
     };
     var context: Context = .{ .allocator = a };
     errdefer if (context.bytes) |bytes| a.free(bytes);
-    try http.fetch(a, io, url, &context, Context.consume, .{ .max_bytes = max_document_bytes, .timeout_ms = 60_000 });
+    try http.fetch(a, io, url, &context, Context.consume, .{ .configured_http = true, .max_bytes = max_document_bytes, .timeout_ms = 60_000 });
     return context.bytes orelse error.EmptyUpdateDownload;
 }
 
@@ -421,6 +421,8 @@ test "installer config binds target and rejects unsafe identity and origins" {
     config.baseUrl = "https://example.com/releases?token=ignored";
     try std.testing.expectError(error.InvalidUpdateUrl, validateConfig(config, .macos, .arm64));
     config.baseUrl = "http://example.com/releases/";
+    try validateConfig(config, .macos, .arm64);
+    config.baseUrl = "ftp://example.com/releases/";
     try std.testing.expectError(error.InsecureUpdateUrl, validateConfig(config, .macos, .arm64));
     config.baseUrl = "https://example.com/releases/";
     config.defaults = .{ .bool = true };

@@ -277,7 +277,7 @@ pub fn install(init: std.process.Init, request: Request, integrate: Integrate, p
     defer if (stage_open) stage.close(io);
     var download: Download = .{ .a = a, .io = io, .stage = stage, .request = request };
     defer if (download.result) |*receipt| receipt.deinit();
-    try http.fetch(a, io, request.artifact_url, &download, Download.consume, .{});
+    try http.fetch(a, io, request.artifact_url, &download, Download.consume, .{ .configured_http = true });
     const receipt = download.result.?.value;
     const bundle_name = receipt.root;
     if (builtin.os.tag == .macos and !std.mem.endsWith(u8, bundle_name, ".app")) return error.InstallPayloadIdentityMismatch;

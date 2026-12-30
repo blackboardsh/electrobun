@@ -356,9 +356,9 @@ fn validateRequest(a: A, io: Io, env: *const std.process.Environ.Map, request_pa
     if (request.tar_sha256) |digest| if (!archive.isDigest(digest)) return error.InvalidPrepareRequest;
     if (request.tar_size) |size| if (size < 1024 or size > max_archive_bytes or size % 512 != 0) return error.InvalidPrepareRequest;
     if ((request.tar_sha256 == null) != (request.tar_size == null)) return error.InvalidPrepareRequest;
-    const base_uri = try http.checkedUri(request.base_url);
+    const base_uri = try http.updateUri(request.base_url, request.download_base_url == null);
     if (base_uri.query != null) return error.InvalidUpdateUrl;
-    const download_uri = try http.checkedUri(request.downloadBaseUrl());
+    const download_uri = try http.updateUri(request.downloadBaseUrl(), request.download_base_url == null);
     if (download_uri.query != null) return error.InvalidUpdateUrl;
     try requireCanonical(a, request_path);
     try requireCanonical(a, request.channel_root);
@@ -737,7 +737,7 @@ const Engine = struct {
             defer patch_file.close(self.io);
             const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}{s}{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, if (self.request.feed_name == null) "" else "-feed_", self.request.feed_name orelse "", hash });
             const url = try artifactUrl(a, self.request.downloadBaseUrl(), remote_name, self.request.transaction_id);
-            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .progress = .patch });
+            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .configured_http = self.request.download_base_url == null, .progress = .patch });
             // Network stalls never retain a full baseline in memory. Space
             // selection also accounts for this downloaded patch's actual size.
             const next_size = try patch.outputSize(self.io, patch_file);
@@ -798,7 +798,7 @@ const Engine = struct {
         errdefer if (context.result) |*record| record.deinit();
         const url = try artifactUrl(self.allocator, self.request.downloadBaseUrl(), self.request.artifact_file, self.request.transaction_id);
         defer self.allocator.free(url);
-        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .progress = .full });
+        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms, .configured_http = self.request.download_base_url == null, .progress = .full });
         var identity = try self.stageIdentity(context.result.?.value);
         defer identity.deinit();
         try self.validateFinal(context.result.?.value, identity.value);

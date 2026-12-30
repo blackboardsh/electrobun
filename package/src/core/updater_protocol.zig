@@ -641,6 +641,12 @@ pub fn validatePlan(a: A, plan: Plan) !void {
 }
 
 pub fn checkedUpdateUri(url: []const u8, allow_query: bool) !std.Uri {
+    return updateUri(url, allow_query, false);
+}
+
+/// Only installed, self-hosted release.baseUrl can opt into cleartext.
+/// Managed endpoints and callers without an installed origin stay strict.
+pub fn updateUri(url: []const u8, allow_query: bool, configured_http: bool) !std.Uri {
     if (url.len == 0 or url.len > 8192) return error.InvalidUpdateUrl;
     for (url) |c| if (c < 0x21 or c == 0x7f or c == '\\') return error.InvalidUpdateUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidUpdateUrl;
@@ -650,7 +656,7 @@ pub fn checkedUpdateUri(url: []const u8, allow_query: bool) !std.Uri {
     };
     if (host.len == 0 or std.mem.indexOfScalar(u8, host, '%') != null) return error.InvalidUpdateUrl;
     const loopback = std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1");
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !(std.ascii.eqlIgnoreCase(uri.scheme, "http") and loopback)) return error.InsecureUpdateUrl;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !(std.ascii.eqlIgnoreCase(uri.scheme, "http") and (loopback or configured_http))) return error.InsecureUpdateUrl;
     return uri;
 }
 
@@ -827,7 +833,7 @@ pub fn loadConfigForRuntime(a: A, io: Io, json: []const u8, env: *const std.proc
     const enabled = local.updateAuthority == .direct and !std.mem.eql(u8, local.channel, "dev");
     const base = if (enabled) blk: {
         if (local.managed) |managed| break :blk try managedUpdateBaseUrl(own, managed);
-        if (local.baseUrl.len != 0) _ = try checkedUpdateUri(local.baseUrl, false);
+        if (local.baseUrl.len != 0) _ = try updateUri(local.baseUrl, false, true);
         break :blk local.baseUrl;
     } else local.baseUrl;
     // Finish allocating before transferring ownership of the arena state.
