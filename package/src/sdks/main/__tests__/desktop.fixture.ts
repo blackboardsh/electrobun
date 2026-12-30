@@ -21,6 +21,7 @@ mock.module("../proc/native", () => ({
 		return snapshot;
 	},
 	native: null,
+	hasFFI: false,
 	hasNotificationCallbacks: false,
 	ffi: {
 		browserDrag: { close: () => {} },
@@ -42,7 +43,22 @@ mock.module("../proc/native", () => ({
 				if (frame.width === 9) throw new Error("resize failed");
 			},
 			getWebviewPointer: () => 1,
-			createWebview: () => 47,
+			createWebview: (options: { sandbox: boolean; url: string | null; preload: string | null }) => {
+				if (options.sandbox) {
+					assert.equal(options.url, null);
+					assert.equal(options.preload, null);
+					calls.push(["empty", 47]);
+				}
+				return 47;
+			},
+			installIsolatedPreload(id: number, text: string) {
+				calls.push(["isolated", id]);
+				return text === "window.marker = 1";
+			},
+			setNativePopupURL(id: number, url: string) {
+				calls.push(["popup", id]);
+				return url === "https://example.org/submit";
+			},
 			setWebviewHTMLContent: record("setHTML"),
 			loadHTMLInWebView: record("nativeHTML"),
 			loadURLInWebView: record("loadURL"),
@@ -113,6 +129,27 @@ for (const renderer of ["cef", "native"] as const) {
 	assert.deepEqual(calls, ["state", ...expected].map(name => [name, 46]));
 }
 calls.length = 0;
+const sandboxed = { sandbox: true, url: "https://example.org" };
+const nativePopupURL = "https://example.org/submit";
+const isolatedPreload = "window.marker = 1";
+assert.throws(() => new BrowserView({ ...sandboxed, renderer: "cef", isolatedPreload }), /WKWebView/);
+assert.throws(() => new BrowserView({ ...sandboxed, renderer: "cef", nativePopupURL }), /WKWebView/);
+assert.equal(calls.length, 0);
+if (process.platform === "darwin" || process.platform === "win32") {
+	assert.throws(() => new BrowserView({ ...sandboxed, nativePopupURL: "file:///private" }), TypeError);
+	const popup = new BrowserView({ ...sandboxed, nativePopupURL });
+	popup.remove();
+	assert.deepEqual(calls.splice(0), [["empty", 47], ["popup", 47], ["loadURL", 47], ["remove", 47]]);
+}
+if (process.platform === "darwin") {
+	assert.throws(() => new BrowserView({ isolatedPreload }), TypeError);
+	assert.throws(() => new BrowserView({ ...sandboxed, isolatedPreload, preload: "page()" }), TypeError);
+	assert.throws(() => new BrowserView({ ...sandboxed, isolatedPreload: "reject()" }), /Unable to install/);
+	assert.deepEqual(calls.splice(0), [["empty", 47], ["isolated", 47], ["remove", 47]]);
+	const isolated = new BrowserView({ ...sandboxed, isolatedPreload });
+	isolated.remove();
+	assert.deepEqual(calls.splice(0), [["empty", 47], ["isolated", 47], ["loadURL", 47], ["remove", 47]]);
+}
 const startup = new BrowserView({ html: "initial", renderer: "native" });
 startup.loadURL("https://example.org/");
 await new Promise(resolve => setTimeout(resolve, 150));
