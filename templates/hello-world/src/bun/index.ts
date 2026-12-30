@@ -1,7 +1,7 @@
 import { BrowserWindow } from "electrobun/main";
 
 // Create the main application window
-const mainWindow = new BrowserWindow({
+new BrowserWindow({
 	title: "Hello Electrobun!",
 	url: "views://mainview/index.html",
 	frame: {

@@ -1281,6 +1281,11 @@ jobs:
         with:
           node-version: '24.22.1'
 
+      - name: Build declarations from the tagged SDK
+        run: |
+          npm ci --prefix package --ignore-scripts --include=dev
+          node npm/scripts/build-sdk-types.mjs
+
       - name: Prepare canonical npm README
         run: node npm/scripts/sync-bootstrap-readme.mjs
 
@@ -1531,6 +1536,11 @@ jobs:
           EXPLICIT_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
         run: node package/scripts/verify-release-version.mjs
 
+      - name: Build declarations from the tagged SDK
+        run: |
+          npm ci --prefix package --ignore-scripts --include=dev
+          node npm/scripts/build-sdk-types.mjs
+
       - name: Prepare canonical npm README
         run: node npm/scripts/sync-bootstrap-readme.mjs
 
@@ -1676,6 +1686,11 @@ jobs:
         uses: ./.github/actions/install-hutch
         with:
           channel: ${{ steps.release-type.outputs.prerelease == 'true' && 'canary' || 'production' }}
+
+      - name: Build declarations from the tagged SDK
+        run: |
+          npm ci --prefix package --ignore-scripts --include=dev
+          node npm/scripts/build-sdk-types.mjs
 
       - name: Prepare canonical npm README
         run: node npm/scripts/sync-bootstrap-readme.mjs

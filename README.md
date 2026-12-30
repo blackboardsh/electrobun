@@ -79,6 +79,13 @@ manages the SDKs and toolchains needed to build them. See the
 [Hutch guide](https://docs.electrobun.dev/electrobun/guides/hutch/) for
 project configuration and version management.
 
+For standalone TypeScript checks, install the exact `electrobun` version pinned
+in `hutch.config.ts` alongside `@types/bun` as development dependencies. Use
+`moduleResolution: "bundler"`. The npm package includes SDK declarations only.
+If your tsconfig extends `./.hutch/devkit/tsconfig.json`, run
+`hutch electrobun prepare` first. Those generated paths take precedence over
+npm declarations. Running the app still requires the Hutch devkit.
+
 Hutch's built-in npm-compatible resolver installs JavaScript dependencies by
 default and writes `hutch.lock`; `hutch pm exec` runs project-local package
 binaries. A project's `hutch.config.ts` may instead select npm, Bun, pnpm, Yarn,

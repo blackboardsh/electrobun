@@ -20,18 +20,221 @@
 	"bin": {
 		"electrobun": "bin/electrobun.cjs"
 	},
+	"scripts": {
+		"prepack": "node ../scripts/build-sdk-types.mjs"
+	},
 	"files": [
 		"bin/electrobun.cjs",
 		"bin/resolve-hutch.cjs",
 		"lib/moved.cjs",
 		"README.md",
-		"LICENSE"
+		"LICENSE",
+		"types"
 	],
 	"engines": {
 		"node": ">=18"
 	},
 	"exports": {
-		".": "./lib/moved.cjs",
+		".": {
+			"types": "./types/sdks/main/index.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main": {
+			"types": "./types/sdks/main/index.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/app-menu": {
+			"types": "./types/sdks/main/entries/app-menu.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/browser-view": {
+			"types": "./types/sdks/main/entries/browser-view.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/browser-window": {
+			"types": "./types/sdks/main/entries/browser-window.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/build-config": {
+			"types": "./types/sdks/main/entries/build-config.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/context-menu": {
+			"types": "./types/sdks/main/entries/context-menu.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/dock": {
+			"types": "./types/sdks/main/entries/dock.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/events": {
+			"types": "./types/sdks/main/entries/events.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/gpu-window": {
+			"types": "./types/sdks/main/entries/gpu-window.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/insights": {
+			"types": "./types/sdks/main/entries/insights.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/native": {
+			"types": "./types/sdks/main/entries/native.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/paths": {
+			"types": "./types/sdks/main/entries/paths.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/rpc": {
+			"types": "./types/sdks/main/entries/rpc.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/socket": {
+			"types": "./types/sdks/main/entries/socket.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/tray": {
+			"types": "./types/sdks/main/entries/tray.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/ui": {
+			"types": "./types/sdks/main/entries/ui.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/ui/jsx-runtime": {
+			"types": "./types/sdks/main/ui/jsx-runtime.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/ui/jsx-dev-runtime": {
+			"types": "./types/sdks/main/ui/jsx-dev-runtime.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/updater": {
+			"types": "./types/sdks/main/entries/updater.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/utils": {
+			"types": "./types/sdks/main/entries/utils.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/webgpu": {
+			"types": "./types/sdks/main/entries/webgpu.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./main/wgpu-view": {
+			"types": "./types/sdks/main/entries/wgpu-view.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun": {
+			"types": "./types/sdks/main/index.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/app-menu": {
+			"types": "./types/sdks/main/entries/app-menu.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/browser-view": {
+			"types": "./types/sdks/main/entries/browser-view.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/browser-window": {
+			"types": "./types/sdks/main/entries/browser-window.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/build-config": {
+			"types": "./types/sdks/main/entries/build-config.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/context-menu": {
+			"types": "./types/sdks/main/entries/context-menu.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/dock": {
+			"types": "./types/sdks/main/entries/dock.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/events": {
+			"types": "./types/sdks/main/entries/events.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/gpu-window": {
+			"types": "./types/sdks/main/entries/gpu-window.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/insights": {
+			"types": "./types/sdks/main/entries/insights.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/native": {
+			"types": "./types/sdks/main/entries/native.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/paths": {
+			"types": "./types/sdks/main/entries/paths.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/rpc": {
+			"types": "./types/sdks/main/entries/rpc.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/socket": {
+			"types": "./types/sdks/main/entries/socket.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/tray": {
+			"types": "./types/sdks/main/entries/tray.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/ui": {
+			"types": "./types/sdks/main/entries/ui.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/ui/jsx-runtime": {
+			"types": "./types/sdks/main/ui/jsx-runtime.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/ui/jsx-dev-runtime": {
+			"types": "./types/sdks/main/ui/jsx-dev-runtime.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/updater": {
+			"types": "./types/sdks/main/entries/updater.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/utils": {
+			"types": "./types/sdks/main/entries/utils.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/webgpu": {
+			"types": "./types/sdks/main/entries/webgpu.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./bun/wgpu-view": {
+			"types": "./types/sdks/main/entries/wgpu-view.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./rpc": {
+			"types": "./types/sdks/main/entries/rpc.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./view": {
+			"types": "./types/browser/index.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./browser/ui": {
+			"types": "./types/browser/ui/index.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./browser/ui/jsx-runtime": {
+			"types": "./types/browser/ui/jsx-runtime.d.ts",
+			"default": "./lib/moved.cjs"
+		},
+		"./browser/ui/jsx-dev-runtime": {
+			"types": "./types/browser/ui/jsx-dev-runtime.d.ts",
+			"default": "./lib/moved.cjs"
+		},
 		"./package.json": "./package.json",
 		"./*": "./lib/moved.cjs"
 	}

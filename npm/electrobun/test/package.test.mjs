@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { buildSdkTypes } from "../../scripts/build-sdk-types.mjs";
 import { syncBootstrapReadme } from "../../scripts/sync-bootstrap-readme.mjs";
 import { systemTarBinary } from "../../../package/scripts/windows-tar.mjs";
 
@@ -41,15 +42,20 @@ test("shares the product release version and remains dependency-free", () => {
 		"lib/moved.cjs",
 		"README.md",
 		"LICENSE",
+		"types",
 	]);
 
-	// Application APIs are not distributed through npm: every import path
-	// resolves to the tombstone that points at the Hutch devkit.
-	assert.deepEqual(manifest.exports, {
-		".": "./lib/moved.cjs",
-		"./package.json": "./package.json",
-		"./*": "./lib/moved.cjs",
-	});
+	// Only TypeScript gets SDK exports. Runtime imports keep the migration guidance.
+	assert.deepEqual(Object.keys(manifest.exports).sort(),
+		[...Object.keys(productSourceManifest.exports), "./package.json", "./*"].sort());
+	for (const [name, source] of Object.entries(productSourceManifest.exports)) {
+		assert.deepEqual(manifest.exports[name], {
+			types: source.replace("./dist/api/", "./types/").replace(/\.ts$/, ".d.ts"),
+			default: "./lib/moved.cjs",
+		});
+	}
+	assert.equal(manifest.exports["./package.json"], "./package.json");
+	assert.equal(manifest.exports["./*"], "./lib/moved.cjs");
 
 	for (const field of [
 		"dependencies",
@@ -70,7 +76,7 @@ test("shares the product release version and remains dependency-free", () => {
 	}
 });
 
-test("packs the current canonical README with only the allowlisted bootstrap files and stays tiny", (t) => {
+test("packs the canonical README, bootstrap and type-only SDK for a standalone consumer", (t) => {
 	const temporary = mkdtempSync(join(tmpdir(), "electrobun-npm-readme-"));
 	t.after(() => rmSync(temporary, { recursive: true, force: true }));
 	const stagedPackage = join(temporary, "npm/electrobun");
@@ -80,6 +86,7 @@ test("packs the current canonical README with only the allowlisted bootstrap fil
 	writeFileSync(join(temporary, "README.md"), canonicalReadme);
 	writeFileSync(join(stagedPackage, "README.md"), "Outdated npm bootstrap README\n");
 	syncBootstrapReadme(temporary);
+	buildSdkTypes(stagedPackage);
 	const packArguments = ["pack", "--json", "--ignore-scripts"];
 	const command =
 		process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "npm";
@@ -104,7 +111,7 @@ test("packs the current canonical README with only the allowlisted bootstrap fil
 	assert.equal(readme.status, 0, readme.stderr);
 	assert.equal(readme.stdout, canonicalReadme, "the published tarball must contain the release's canonical README");
 	assert.deepEqual(
-		report.files.map(({ path }) => path).sort(),
+		report.files.map(({ path }) => path).filter(path => !/^types\/.*\.d\.ts$/.test(path)).sort(),
 		[
 			"LICENSE",
 			"README.md",
@@ -114,11 +121,59 @@ test("packs the current canonical README with only the allowlisted bootstrap fil
 			"package.json",
 		],
 	);
-	assert.ok(report.size < 24 * 1024, `packed size was ${report.size} bytes`);
+	assert.ok(report.size < 160 * 1024, `packed size was ${report.size} bytes`);
 	assert.ok(
-		report.unpackedSize < 64 * 1024,
+		report.unpackedSize < 1024 * 1024,
 		`unpacked size was ${report.unpackedSize} bytes`,
 	);
+	const consumer = join(temporary, "consumer");
+	const installed = join(consumer, "node_modules/electrobun");
+	mkdirSync(installed, { recursive: true });
+	const extraction = spawnSync(systemTarBinary(), [
+		"-xzf", join(temporary, report.filename), "--strip-components=1", "-C", installed,
+	], { encoding: "utf8" });
+	assert.equal(extraction.status, 0, extraction.stderr);
+	for (const { types } of Object.values(manifest.exports)) {
+		if (types) assert.ok(existsSync(join(installed, types)), types);
+	}
+	const template = join(repositoryRoot, "templates/hello-world");
+	for (const file of ["src", "electrobun.config.ts"]) {
+		cpSync(join(template, file), join(consumer, file), { recursive: true });
+	}
+	writeFileSync(join(consumer, "src/mainview/index.ts"), `
+		import { Electroview } from "electrobun/view";
+		void Electroview;
+		// @ts-expect-error declarations must reject unknown exports
+		import { UnknownView } from "electrobun/view";
+		void UnknownView;
+	`);
+	const config = JSON.parse(readFileSync(join(template, "tsconfig.json"), "utf8"));
+	delete config.extends;
+	config.compilerOptions.noImplicitReturns = true;
+	config.compilerOptions.typeRoots = [join(repositoryRoot, "package/node_modules/@types")];
+	writeFileSync(join(consumer, "tsconfig.json"), JSON.stringify(config));
+	const check = spawnSync(process.execPath, [
+		join(repositoryRoot, "package/node_modules/typescript/bin/tsc"), "--noEmit", "--listFiles",
+	], { cwd: consumer, encoding: "utf8" });
+	assert.equal(check.status, 0, check.stdout + check.stderr);
+	assert.match(check.stdout, /electrobun\.config\.ts/);
+	assert.match(check.stdout, /src\/bun\/index\.ts/);
+	assert.match(check.stdout, /src\/mainview\/index\.ts/);
+
+});
+
+test("explicit template projects include the app, config and environment declarations", () => {
+	const templates = join(repositoryRoot, "templates");
+	for (const name of readdirSync(templates)) {
+		const root = join(templates, name);
+		const path = join(root, "tsconfig.json");
+		if (!existsSync(path)) continue;
+		const { include } = JSON.parse(readFileSync(path, "utf8"));
+		if (!include) continue;
+		assert.ok(include.includes("electrobun.config.ts"), name);
+		assert.ok(include.includes("src") || include.includes("src/**/*"), name);
+		if (existsSync(join(root, "env.d.ts"))) assert.ok(include.includes("env.d.ts"), name);
+	}
 });
 
 test("ships executable CommonJS entry points", () => {
@@ -198,6 +253,8 @@ test("publishes from the unified product release lane before templates", () => {
 	]) {
 		const section = productWorkflow.split(`\n  ${job}:\n`)[1]?.split(/\n  [\w-]+:\n/)[0];
 		assert.ok(section, `missing ${job} job`);
+		const declarations = section.indexOf("node npm/scripts/build-sdk-types.mjs");
+		assert.ok(declarations >= 0 && declarations < section.indexOf(`- name: ${beforeStep}`));
 		const prepare = section.indexOf("run: node npm/scripts/sync-bootstrap-readme.mjs");
 		assert.ok(prepare >= 0 && prepare < section.indexOf(`- name: ${beforeStep}`),
 			`${job} must prepare the same README before packing or comparing npm integrity`);

@@ -3871,6 +3871,7 @@ class SessionCookies {
 }
 
 // Session class representing a storage partition
+export type { SessionInstance };
 class SessionInstance {
 	readonly partition: string;
 	readonly cookies: SessionCookies;

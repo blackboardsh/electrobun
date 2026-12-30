@@ -1,3 +1,5 @@
+/// <reference types="bun" preserve="true" />
+
 import electobunEventEmmitter from "./events/eventEmitter";
 import { WindowState } from "./core/WindowState";
 export type { WindowMode, WindowPlacement } from "./core/WindowState";
