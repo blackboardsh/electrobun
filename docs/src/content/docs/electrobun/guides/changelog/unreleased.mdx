@@ -4,6 +4,96 @@ title: "Unreleased"
 
 Changes since [v2.0.8](/electrobun/guides/changelog/v2-0-8/).
 
+## 2.5.0 preview
+
+These changes are in development. The beta versions and benchmark results
+below describe earlier builds. Use matching Electrobun, devkit and Hutch
+builds when trying the new options.
+
+### Migration notes
+
+- **Bun apps.** Omit `build.bun.version` to keep the devkit default or
+  [pin an exact version](/electrobun/apis/cli/build-configuration/#buildbunversion-and-runtimebunflags).
+  Older devkits with an embedded Bun ignore the override. Pass runtime
+  options in `runtime.bunFlags`, one argument per string. AOT apps ignore
+  these flags. Read app arguments from `process.argv.slice(2)` in the worker.
+- **Standalone TypeScript checks.** Match the `electrobun` npm version to
+  your SDK, include `@types/bun` and use bundler module resolution. Projects
+  that extend `.hutch/devkit/tsconfig.json` still need a prepared devkit.
+- **Web assets.** The updated Hutch bundler accepts an
+  [HTML entry point](/electrobun/apis/cli/build-configuration/#bundle-a-page-with-bun).
+  For a script entry that imports CSS, link the emitted stylesheet from
+  your HTML and remove any copy rule that overwrites it.
+- **Self-hosted updates.** Omit [`release.feedName`](/electrobun/guides/updates/#separate-builds-on-one-release-host)
+  to keep existing filenames. If you split variants into separate feeds,
+  keep the old feed available for installed clients. Use different app
+  identifiers when variants need independent installations or data.
+- **Windows WebView2.** The default arguments no longer disable web
+  security. Test cross-origin requests with your server’s CORS policy.
+  Password saving is off by default. Persistent profiles can opt in with
+  `build.win.webview2PasswordAutosave`.
+
+### Packaging and updates
+
+- Windows offline Setup accepts [`--silent`](/electrobun/guides/bundling-and-distribution/#silent-windows-installation)
+  for unattended installation without launching the app. Keep the
+  `.installer` directory alongside Setup.
+- The opt-in [portable folder, MSIX and Mac App Store PKG targets](/electrobun/guides/bundling-and-distribution/#portable-folders-and-store-packages)
+  skip the direct update feed. Move a portable app’s entire folder together.
+  Store packages require your own identity and platform-specific signing
+  setup. Verify installation and updates on your target devices.
+- The [native updater](/electrobun/apis/updater/) reports downloaded bytes
+  for patches and full bundles. Counters restart when a patch falls back to
+  a full download. For managed networks, see the
+  [proxy settings](/electrobun/guides/updates/#proxy-settings).
+- [Linux CEF-only apps](/electrobun/guides/bundling-and-distribution/#linux-desktop-dependencies)
+  can start without WebKitGTK. Keep GTK 3 and libsoup 3, and include Ayatana
+  for tray menus. Apps using system webviews still need WebKitGTK.
+
+### Desktop windows, views and input
+
+- Start a [window without a default view](/electrobun/apis/browser-window/#storage-and-empty-windows)
+  with `skipDefaultWebview: true`. Keep references to your own views and
+  position them with `BrowserView.setFrame()`. Embedded webviews can now
+  initialize while hidden and transfer keyboard focus to and from the host.
+- [BrowserWindow](/electrobun/apis/browser-window/) adds opacity, native
+  background materials and reversible click-through. Browser and GPU
+  windows can [capture relative pointer movement](/electrobun/apis/browser-window/#relative-pointer-movement).
+  Escape or loss of focus releases capture. Linux capture requires X11.
+- On Windows, tray menus now dispatch commands by ID and replacement icons
+  keep their dimensions. You can hide a window from the taskbar, auto-hide
+  the application menu and use a caption overlay on opaque WebView2 windows.
+  The `hiddenInset` maximize calculation now uses the destination monitor.
+- On macOS, universal links reach `open-url` after you configure Associated
+  Domains and the website association file. Notifications support up to
+  four action buttons. Apps can change appearance and request Dock attention.
+- [Sandboxed native views](/electrobun/apis/browser-view/#preserving-a-post-form-in-a-popup)
+  on macOS and Windows can allow an exact initial popup URL to preserve
+  form submissions. Later redirects remain browser-controlled. macOS WebKit
+  also supports isolated preload scripts. Page scripts still share the DOM.
+- Give [parallel CEF processes](/electrobun/apis/bundling-cef/#running-parallel-cef-instances)
+  distinct `ELECTROBUN_CEF_WORKER` values to isolate their browser profiles.
+  Other app data stays shared.
+- The [Bun utilities](/electrobun/apis/utils/) can report CPU, memory and
+  graphics adapter details and observe clipboard changes without reading
+  clipboard contents.
+
+### Experimental features
+
+- Try [native Wayland](/electrobun/guides/bundling-and-distribution/#testing-native-wayland)
+  in apps that use WebKitGTK exclusively. Spark, GPU windows and CEF still require X11.
+- On macOS, [`showWhenPainted()`](/electrobun/apis/browser-window/#showing-a-hidden-webkit-window)
+  uses a brief WebKit snapshot after your page signals readiness. For bundled
+  CEF, the opt-in [renderer sandbox](/electrobun/apis/bundling-cef/#opting-into-the-macos-cef-process-sandbox)
+  controls process isolation. Keep `sandbox: true` on untrusted views to
+  restrict access to host APIs.
+- The [desktop test driver](/electrobun/guides/desktop-tests/) runs typed
+  specs against a built app using real input. Use an isolated, unlocked
+  desktop. Screenshots can include other apps.
+- The [mobile starters](/electrobun/guides/mobile/) cover Spark, Zig and
+  Rust. Generated iOS projects now target both iPhone and iPad. Test signing,
+  installation and device behavior separately from simulator runs.
+
 ## Runtime and toolchain updates
 
 [Electrobun 2.0.9-beta.65](https://github.com/blackboardsh/electrobun/releases/tag/v2.0.9-beta.65)
@@ -45,6 +135,11 @@ without bundling Dawn. **Thumper** is an optional scene library for 3D content.
 
 ### GPU UI rendering and large lists
 
+- Desktop UI mounts can supply a native `createTextRenderer` backend for
+  text metrics, shaping and glyph bitmaps. The host retains control of
+  clipping and drawing order.
+- Native WebGPU apps can record texture copies and replay render bundles.
+  These operations have been tested with Dawn on macOS.
 - Paint-only changes can skip layout. Hover styles now update fewer unrelated
   descendants. GPU UI can reuse drawing commands and hit targets for unchanged
   groups of labels and rows, with a cache capped at 256 KiB per display list.
