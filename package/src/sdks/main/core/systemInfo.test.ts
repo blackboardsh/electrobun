@@ -35,10 +35,11 @@ test("Windows preserves multiple adapters and 64-bit VRAM", async () => {
 	const info = await systemSnapshot("win32", {
 		read: unavailable, list: unavailable,
 		command: async () => JSON.stringify({
-			os: "Windows 11", manufacturer: "AMD", model: "Ryzen", cores: 8, logical: 16,
+			os: "Windows 11", architecture: "AMD64", manufacturer: "AMD", model: "Ryzen", cores: 8, logical: 16,
 			gpus: [{ vendor: "NVIDIA", vramBytes: 25769803776 }, { model: "Integrated" }],
 		}),
 	});
+	expect(info.architecture).toBe("x64");
 	expect(info.cpu).toEqual({ manufacturer: "AMD", model: "Ryzen", physicalCores: 8, logicalProcessors: 16 });
 	expect(info.gpus).toHaveLength(2);
 	expect(info.gpus[0]?.vramBytes).toBe(25769803776);

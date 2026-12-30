@@ -64,6 +64,7 @@ $gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object {
 })
 @{
     os = $system.Caption; osVersion = $system.Version
+    architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     manufacturer = $cpu[0].Manufacturer; model = $cpu[0].Name
     cores = ($cpu | Measure-Object NumberOfCores -Sum).Sum
     logical = ($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum
@@ -125,11 +126,12 @@ async function linuxAdapters(io: typeof probes): Promise<GPUInfo[]> {
 // restricted user account must not discard the OS and CPU snapshot.
 export async function systemSnapshot(platform: string, io = probes): Promise<SystemInfo> {
 	const cpus = optional(() => os.cpus());
+	const machine = optional(() => (os as typeof os & { machine?: () => string }).machine?.());
 	const info: SystemInfo = {
 		hostname: optional(() => os.hostname()),
 		username: optional(() => os.userInfo().username),
 		platform,
-		architecture: optional(() => (os as typeof os & { machine?: () => string }).machine?.()) || process.arch,
+		architecture: machine && machine !== "unknown" ? machine : process.arch,
 		os: optional(() => os.type()),
 		osVersion: optional(() => os.release()),
 		cpu: {
@@ -165,6 +167,8 @@ export async function systemSnapshot(platform: string, io = probes): Promise<Sys
 		const output = await io.command(shell, ["-NoProfile", "-NonInteractive", "-Command", windowsInventory]).catch(() => "");
 		const data = optional(() => JSON.parse(output));
 		if (!data) return info;
+		const architecture = string(data.architecture)?.toLowerCase();
+		if (architecture) info.architecture = architecture === "amd64" ? "x64" : architecture;
 		info.os = string(data.os) ?? info.os;
 		info.osVersion = string(data.osVersion) ?? info.osVersion;
 		info.cpu.manufacturer = string(data.manufacturer);
