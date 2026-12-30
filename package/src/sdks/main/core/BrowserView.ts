@@ -415,15 +415,16 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		ffi.request.setWebviewNavigationRules({ id: this.id, rulesJson });
 	}
 
-	/**
-	 * Toggles macOS system spell checking for native WKWebView content.
-	 * Returns false when the current renderer/platform does not support it.
-	 */
+	/** Returns true when WebView2 accepted the change or queued it for startup. */
 	setStatusBar(enabled: boolean): boolean {
 		return !this.isRemoved && process.platform === "win32" && this.renderer === "native" &&
 			ffi.request.webview2SetStatusBar(this.id, enabled);
 	}
 
+	/**
+	 * Toggles macOS system spell checking for native WKWebView content.
+	 * Returns false when the current renderer/platform does not support it.
+	 */
 	setSpellCheck(enabled: boolean): boolean {
 		this.spellCheck = enabled;
 		return ffi.request.webviewSetSpellCheck({ id: this.id, enabled });
