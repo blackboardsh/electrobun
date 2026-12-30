@@ -1,6 +1,7 @@
 export default {
 	scripts: {
 		install: ["hutch", "install", "--frozen-lockfile"],
+		"update:lock": ["hutch", "install"],
 		start: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun dev",
 		dev: "hutch electrobun prepare && hutch pm exec -- vite build && hutch electrobun dev --watch",
 		"dev:hmr": ["hutch", "pm", "exec", "--", "concurrently", "hutch run hmr", "hutch run start"],

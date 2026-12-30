@@ -60,7 +60,7 @@ When you run `hutch run dev` (without HMR):
 
 This two-page example uses the existing Vite, React and Tailwind setup.
 Add `"@tanstack/react-router": "1.172.1"` to `dependencies` in `package.json`
-and run `hutch install` to update `hutch.lock`. Replace `src/mainview/App.tsx`
+and run `hutch run update:lock` to update `hutch.lock`. Replace `src/mainview/App.tsx`
 with the following code.
 
 ```tsx
