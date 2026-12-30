@@ -51,6 +51,7 @@ const webviewResources = createWebviewResources(() => remote ? undefined : ({
 mock.module("../proc/native", () => ({
 	...noWebviewLifecycle,
 	ffi: {
+		browserDrag: { close() {} },
 		webviewPolicy,
 		webviewResources,
 		downloads,
