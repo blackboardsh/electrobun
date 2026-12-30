@@ -65,6 +65,21 @@ from read-only storage. In expanded mode, `postWrap` runs before the final
 payload hash, signing, and archive creation so the distributed app matches its
 update archive. The default `"self-extracting"` mode is unchanged.
 
+For a CLI or hybrid app, choose `"expanded"` and invoke the launcher directly
+on every run, including the first. For example:
+
+```sh
+"/Applications/My App.app/Contents/MacOS/launcher" --import "my file.json"
+```
+
+The launcher forwards arguments and inherits stdin, stdout and stderr. The
+runtime starts in `Contents/MacOS`. Resolve caller-relative paths against
+`ELECTROBUN_LAUNCH_CWD`. Launcher diagnostics also use stderr. The launcher
+waits for the app, forwards SIGTERM and SIGHUP, and returns its exit code
+(or 128 plus the terminating signal). Ctrl+C reaches the foreground process group.
+Finder and the default self-extractor use Launch Services, which does not
+preserve this shell contract on first install.
+
 To keep self-extraction but hide its routine progress window, use:
 
 ```typescript docs=syntax
@@ -417,6 +432,54 @@ Hutch emits a `.tar.gz` installer containing a self-extracting setup and a
 `.tar.zst` update archive. Optional Flatpak configuration emits a separate
 expanded payload and `flatpak-builder` manifest; Hutch does not run
 `flatpak-builder`.
+
+#### Linux desktop dependencies
+
+For a CEF-only app, set `build.linux.bundleCEF: true` and select the CEF
+renderer. The existing CEF wrapper requires GTK 3 and libsoup 3. It can
+start without WebKitGTK or JavaScriptCoreGTK. Install WebKitGTK 4.1 for
+system webviews, WebKit cookies and storage, or WebKit proxy settings. A
+package using both engines should include both sets of dependencies.
+The standard GTK wrapper still requires WebKitGTK at launch.
+
+Both wrappers load `libayatana-appindicator3.so.1` on first tray creation.
+Include it for apps that rely on tray menus. Keep another way to reopen or
+quit the app when no tray is available.
+
+#### Testing native Wayland
+
+For an app that uses only WebKitGTK windows, launch with
+`ELECTROBUN_LINUX_WEBKIT_WAYLAND=1` in the environment **before** GTK
+initializes. With `WAYLAND_DISPLAY` set, GTK tries Wayland first and X11
+second. Leave the variable unset for Spark or GPU views, which require
+X11. CEF always uses X11. On Wayland, the compositor controls window
+placement and activation. Test resizing across displays with different
+scale factors, scrolling, and any custom title bar before opting in.
+
+#### Troubleshooting blank WebKitGTK windows in Flatpak
+
+These workarounds come from [GNOME 51 app reports](https://github.com/blackboardsh/electrobun/issues/653).
+Test each separately in the target runtime. Electrobun leaves both settings
+to the packager.
+
+- For a blank window on NVIDIA, try disabling the WebKit DMA-BUF renderer.
+  Compare scrolling and GPU use with the default renderer.
+- If `WebKitWebProcess` consumes a CPU core, run `fc-match sans-serif` in
+  the sandbox. If it selects a web font such as `KaTeX_AMS-Regular.woff`,
+  package a private `/app/etc/fonts/fonts.conf`. Include the runtime rules
+  from `/etc/fonts/conf.d` except `50-flatpak.conf`. Keep the host font
+  directories `/run/host/fonts`, `/run/host/local-fonts`, and
+  `/run/host/user-fonts`. Reject `*.woff` and `*.woff2` in `selectfont`.
+  Use `/usr/lib/fontconfig/cache` and an app-private XDG cache directory
+  instead of host caches. Check `fc-match` again before launching.
+
+Apply only the relevant lines in the Flatpak launcher script. These shell
+defaults preserve explicit user values, including `0`.
+
+```sh
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER-1}"
+export FONTCONFIG_FILE="${FONTCONFIG_FILE-/app/etc/fonts/fonts.conf}"
+```
 
 ## Build Hooks
 
