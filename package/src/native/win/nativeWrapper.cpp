@@ -6151,7 +6151,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     // we still strip the caption bar without pushing content
                     // above the visible screen.
                     MONITORINFO mi = { sizeof(MONITORINFO) };
-                    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    // The HWND may still be on the source display. Use the
+                    // proposed outer bounds saved before DefWindowProc.
+                    HMONITOR hmon = MonitorFromRect(&original, MONITOR_DEFAULTTONEAREST);
                     if (GetMonitorInfo(hmon, &mi)) {
                         p->rgrc[0].top = mi.rcWork.top;
                     }

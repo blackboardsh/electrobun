@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 #include "callbacks.h"
 #pragma comment(lib, "windowsapp.lib")
 
@@ -187,9 +188,30 @@ int wmain(int argc, wchar_t** argv) {
             MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&client), 2);
             MONITORINFO monitor{sizeof(MONITORINFO)};
             GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-            require(client.left >= monitor.rcWork.left && client.top >= monitor.rcWork.top &&
+            require(client.left >= monitor.rcWork.left && client.top == monitor.rcWork.top &&
                 client.right <= monitor.rcWork.right && client.bottom <= monitor.rcWork.bottom,
                 "Maximized hiddenInset client extends behind the taskbar");
+            // Calculate for every destination while the HWND remains on its
+            // original display. Offset monitors catch stale HWND selection.
+            std::vector<RECT> destinations;
+            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR display, HDC, LPRECT, LPARAM context) -> BOOL {
+                MONITORINFO info{sizeof(info)};
+                if (GetMonitorInfoW(display, &info))
+                    reinterpret_cast<std::vector<RECT>*>(context)->push_back(info.rcWork);
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&destinations));
+            require(!destinations.empty(), "No monitor work areas");
+            for (auto work : destinations) {
+                NCCALCSIZE_PARAMS params{};
+                WINDOWPOS pos{window, nullptr, work.left, work.top,
+                    work.right - work.left, work.bottom - work.top, SWP_NOZORDER};
+                params.rgrc[0] = work;
+                GetWindowRect(window, &params.rgrc[1]);
+                params.rgrc[2] = client;
+                params.lppos = &pos;
+                SendMessageW(window, WM_NCCALCSIZE, TRUE, reinterpret_cast<LPARAM>(&params));
+                require(params.rgrc[0].top == work.top, "Used previous monitor for proposed maximize");
+            }
             require((GetWindowLongPtrW(window, GWL_STYLE) & (WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU)) ==
                 (WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU), "Missing standard frame capabilities");
             SendMessageW(window, WM_CLOSE, 0, 0);
