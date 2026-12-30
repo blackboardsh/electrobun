@@ -1306,6 +1306,9 @@ const displayGeometry = optionalSymbols(coreFileName, {
 	electrobunLogicalToPhysical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
 	electrobunPhysicalToLogical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
 });
+const isolatedPreloads = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	webviewInstallIsolatedPreload: { args: [FFIType.u32, FFIType.cstring], returns: FFIType.bool },
+});
 const webview2Settings = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	webview2SetStatusBar: { args: [FFIType.u32, FFIType.bool], returns: FFIType.bool },
 });
@@ -2257,6 +2260,8 @@ const _ffiImpl = {
 		webviewSetHidden: (params: { id: number; hidden: boolean }) => {
 			core_.symbols.webviewSetHidden(params.id, params.hidden);
 		},
+		installIsolatedPreload: (id: number, source: string) =>
+			isolatedPreloads()?.webviewInstallIsolatedPreload(id, toCString(source)) ?? false,
 		webview2SetStatusBar: (id: number, enabled: boolean) =>
 			webview2Settings()?.webview2SetStatusBar(id, enabled) ?? false,
 		webviewSetSpellCheck: (params: { id: number; enabled: boolean }) => {

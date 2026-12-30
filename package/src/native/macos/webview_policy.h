@@ -2,6 +2,14 @@
 
 #import <WebKit/WebKit.h>
 
+// Custom scripts never enter the page world or the policy ticket world.
+// As with ordinary preloads this applies only to the main frame.
+static inline WKUserScript *EBIsolatedPreload(NSString *source) {
+  return [[WKUserScript alloc] initWithSource:source
+      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+      forMainFrameOnly:YES inContentWorld:[WKContentWorld worldWithName:@"electrobun.user.preload"]];
+}
+
 using EBCurrentDocument = uint64_t (*)(uint32_t, const char *, bool);
 using EBGrant = uint32_t (*)(uint32_t, uint64_t, const char *, bool, const char *);
 using EBRequest = uint32_t (*)(uint32_t, uint64_t, const char *, bool, uint64_t,

@@ -1167,6 +1167,7 @@ static void trackBrowserView(AbstractView *view);
 
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
+@property(nonatomic, strong) WKUserScript *isolatedPreload;
 @property(nonatomic, strong) EBDownloads *downloads;
 @property(nonatomic) BOOL downloadsClosed;
 - (BOOL)canDownload;
@@ -3019,6 +3020,9 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
                             forURLScheme:@"views"];
       [configuration setURLSchemeHandler:assetSchemeHandler
                             forURLScheme:@"appdata"];
+
+      if (self.isolatedPreload)
+        [configuration.userContentController addUserScript:self.isolatedPreload];
 
       // create WKWebView
       self.webView = [[ElectrobunWebView alloc] initWithFrame:frame
@@ -8830,6 +8834,25 @@ extern "C" void webviewSetPassthrough(AbstractView *abstractView,
 extern "C" void webviewSetHidden(AbstractView *abstractView, BOOL hidden) {
   runOnMainThreadAsyncVoid(^{
     [abstractView setHidden:hidden];
+  });
+}
+
+extern "C" bool webviewInstallIsolatedPreload(uint32_t idValue, const char *source) {
+  if (!source || !*source || g_eventLoopStopping.load()) return false;
+  NSString *text = [NSString stringWithUTF8String:source];
+  if (!text) return false;
+  return runOnMainThreadSyncBool(^bool {
+    AbstractView *view = globalAbstractViews[@(idValue)];
+    if (![view isKindOfClass:WKWebViewImpl.class] || view.isRemoved || !view.isSandboxed)
+      return false;
+    WKWebViewImpl *owner = (WKWebViewImpl *)view;
+    if (owner.isolatedPreload || owner.strictPolicy || owner.navigationGuard ||
+        !owner.policyEligible || owner.webView.URL) return false;
+    owner.isolatedPreload = EBIsolatedPreload(text);
+    // Creation is deferred. Either the configuration above or the existing
+    // content controller gets the script, always before initial navigation.
+    [owner.webView.configuration.userContentController addUserScript:owner.isolatedPreload];
+    return true;
   });
 }
 

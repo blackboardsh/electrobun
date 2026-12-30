@@ -568,3 +568,31 @@ and response envelope themselves. Register navigation, event and bridge
 callbacks at creation. JavaScript evaluation is fire-and-forget. For
 native download approval, progress and cancellation, see the
 [desktop SDK entry points](/electrobun/apis/desktop/#native-sdk-names).
+
+## Isolated preloads on macOS
+
+Use `isolatedPreload` on a new BrowserView or BrowserWindow with
+`renderer: "native"` and `sandbox: true`. WebKit evaluates the inline
+JavaScript at document start in a private main-frame content world on
+every navigation. Page scripts cannot read globals created in that world.
+Both worlds share the DOM, so treat DOM data and events as untrusted.
+
+```ts
+new BrowserWindow({
+  renderer: "native",
+  sandbox: true,
+  url: "https://example.org/",
+  isolatedPreload: `
+    const marker = "loaded";
+    document.addEventListener("DOMContentLoaded", () => {
+      document.body.dataset.status = marker;
+    });
+  `,
+});
+```
+
+This isolates the custom script only. The built-in sandbox preload and
+event bridge remain in the page world. Host RPC is unavailable. Do not
+combine this option with `preload`, `rpc`, `policy` or `resources`.
+CEF, Windows and Linux reject it without running the script in the page.
+It is unavailable on webview tags and existing views.

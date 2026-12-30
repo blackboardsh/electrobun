@@ -79,6 +79,12 @@ int main() {
     fixture.webviewId = 7;
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
     configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    [configuration.userContentController addUserScript:EBIsolatedPreload(@R"JS(
+      globalThis.privateMarker = "private";
+      document.addEventListener("DOMContentLoaded", () => {
+        document.body.dataset.fromPreload = globalThis.privateMarker;
+      });
+    )JS")];
     [configuration setURLSchemeHandler:fixture forURLScheme:@"views"];
     WKWebView *view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 500, 300) configuration:configuration];
     view.navigationDelegate = fixture;
@@ -97,6 +103,9 @@ int main() {
     [view loadRequest:url];
     waitFor(^BOOL{ return fixture.finished && requests; });
     assert(proofs == 1 && requests == 1);
+    assert([js(view, @"return typeof privateMarker") isEqual:@"undefined"]);
+    assert([js(view, @"return document.body.dataset.fromPreload") isEqual:@"private"]);
+    assert([js(view, @"return typeof frames[0].document.body.dataset.fromPreload") isEqual:@"undefined"]);
     assert([js(view, @"return typeof webkit.messageHandlers.ebDocument") isEqual:@"undefined"]);
     assert([js(view, @"return typeof frames[0].electrobunPolicy") isEqual:@"undefined"]);
     NSString *reuse = @"try { await webkit.messageHandlers.ebRequest.postMessage({ticket,method:'theme',params:'42'}); return false } catch { return true }";
@@ -119,6 +128,7 @@ int main() {
     waitFor(^BOOL{ return requests == 3 && fixture.finished == 2; });
     assert([js(view, [NSString stringWithFormat:@"window.ticket='%@';%@", unspent, reuse]) boolValue]);
     assert(requests == 3);
+    assert([js(view, @"return document.body.dataset.fromPreload") isEqual:@"private"]);
     uint64_t stale = lastRequest, previous = epoch;
     [view loadRequest:url];
     waitFor(^BOOL{ return requests == 4 && fixture.finished == 3; });

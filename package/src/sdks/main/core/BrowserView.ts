@@ -61,6 +61,8 @@ export type BrowserViewOptions<T = undefined> = {
 	onDownload?: WebviewDownloadHandler;
 	url: string | null;
 	html: string | null;
+	/** Inline main-frame script in a private WKContentWorld. Requires macOS native and sandbox: true. */
+	isolatedPreload?: string;
 	preload: string | null;
 	viewsRoot: string | null;
 	allowedProtocols: {
@@ -222,10 +224,19 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			this.hostWebviewId = undefined;
 			this.allowedProtocols = { views: target.origin.startsWith("views://"), appData: false };
 		}
-		this.id = this.init() as number;
+		const { isolatedPreload } = options;
+		if (isolatedPreload !== undefined) {
+			if (process.platform !== "darwin" || this.renderer !== "native")
+				throw new Error("isolatedPreload requires macOS WKWebView");
+			if (target || !this.sandbox || this.preload || this.rpc || !isolatedPreload || isolatedPreload.includes("\0"))
+				throw new TypeError("isolatedPreload requires nonempty inline code and sandbox: true without preload, rpc, policy or resources");
+		}
+		this.id = this.init(isolatedPreload !== undefined) as number;
 		BrowserViewMap[this.id] = this;
 		let rpcBound = false;
 		try {
+			if (isolatedPreload !== undefined && !ffi.request.installIsolatedPreload(this.id, isolatedPreload))
+				throw new Error("Unable to install isolatedPreload before navigation");
 			if (options.statusBar !== undefined) this.setStatusBar(options.statusBar);
 			if (prepared) ffi.webviewPolicy.configure(this.id, prepared);
 			if (stream) ffi.webviewResources.install(this.id, stream);
@@ -237,7 +248,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 				this.initializeRpcTransport();
 				rpcBound = true;
 			}
-			if (target || onDownload !== undefined) {
+			if (target || onDownload !== undefined || isolatedPreload !== undefined) {
 				const url = target?.url ?? this.url;
 				if (url && this.html === null) this.loadURL(url);
 			}
@@ -257,7 +268,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		}
 	}
 
-	init() {
+	init(deferNavigation = false) {
 		return ffi.request.createWebview({
 			windowId: this.windowId,
 			hostWebviewId: this.hostWebviewId ?? null,
@@ -266,7 +277,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			secretKey: this.secretKey.toString(),
 			partition: this.partition,
 			// Defer navigation until all requested native controls are installed.
-			url: this.html !== null || this.downloadsEnabled ? null : this.url,
+			url: deferNavigation || this.html !== null || this.downloadsEnabled ? null : this.url,
 			preload: this.preload,
 			viewsRoot: this.viewsRoot,
 			allowedProtocols: this.allowedProtocols,
@@ -768,6 +779,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
 		if (options.policy !== undefined || options.resources !== undefined || options.onDownload !== undefined) throw new DesktopError("denied");
+		if (options.isolatedPreload !== undefined) throw new DesktopError("denied");
 		return (
 			(BrowserViewMap[id] as BrowserView<T> | undefined) ??
 			BrowserView.adoptExisting(id, options)
@@ -779,6 +791,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		options: Partial<BrowserViewOptions<T>> = {},
 	) {
 		if (options.policy !== undefined || options.resources !== undefined || options.onDownload !== undefined) throw new DesktopError("denied");
+		if (options.isolatedPreload !== undefined) throw new DesktopError("denied");
 		const existing = BrowserViewMap[id] as BrowserView<T> | undefined;
 		if (existing) {
 			return existing;

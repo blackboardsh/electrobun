@@ -47,6 +47,8 @@ export type WindowOptionsType<T = undefined, Empty extends boolean = boolean> = 
 	};
 	url: string | null;
 	html: string | null;
+	/** Inline main-frame script in a private WKContentWorld. Requires macOS native and sandbox: true. */
+	isolatedPreload?: string;
 	preload: string | null;
 	viewsRoot: string | null;
 	allowedProtocols: {
@@ -217,6 +219,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			onDownload,
 			partition,
 			skipDefaultWebview,
+			isolatedPreload,
 			statusBar,
 			sandbox,
 			styleMask,
@@ -315,6 +318,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 			url: this.url,
 			html: this.html,
 			preload: this.preload,
+			...(isolatedPreload === undefined ? {} : { isolatedPreload }),
 			viewsRoot: this.viewsRoot,
 			allowedProtocols: this.allowedProtocols,
 			// frame: this.frame,
