@@ -565,14 +565,9 @@ static void loadWebView2PermissionPolicy() {
         std::filesystem::path(executablePath).parent_path() /
         L".." / L"Resources" / L"build.json";
     const auto json = electrobun::readFileToString(buildJsonPath);
-    g_autoGrantPermissions = electrobun::parseAutoGrantPermissions(json);
+    // The dispatcher may start before the first controller initializes COM.
+    g_autoGrantPermissions = electrobun::parseAutoGrantPermissions(json, &g_webView2Options.passwordAutosave);
     g_webView2Options.readBackgroundFlags(electrobun::parseChromiumFlags(json));
-    try {
-        const auto build = winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(json));
-        g_webView2Options.passwordAutosave = build.GetNamedBoolean(L"webview2PasswordAutosave", false);
-    } catch (...) {
-        g_webView2Options.passwordAutosave = false;
-    }
     const auto port = getenv("ELECTROBUN_WEBVIEW2_REMOTE_DEBUGGING_PORT");
     g_webView2Options.debugPort = electrobun::webView2DebugPort(port, g_remoteDebugPort, IsPortAvailable);
     if (const auto profile = getenv("ELECTROBUN_WEBVIEW2_REMOTE_DEBUGGING_PARTITION"))

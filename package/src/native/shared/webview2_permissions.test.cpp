@@ -50,6 +50,19 @@ int main() {
     assert(electrobun::hasAutoGrantPermission(
         escaped, AutoGrantPermission::microphone));
 
+    bool autosave = false;
+    electrobun::parseAutoGrantPermissions(R"({"webview2PasswordAutosave":true})", &autosave);
+    assert(autosave);
+    for (auto invalid : {R"({"webview2PasswordAutosave":false})",
+                         R"({"runtime":{"webview2PasswordAutosave":true}})",
+                         R"({"webview2PasswordAutosave":"true"})",
+                         R"({"webview2PasswordAutosave":true} trailing)",
+                         R"({"webview2PasswordAutosave":false,"webview2PasswordAutosave":true})"}) {
+        autosave = true;
+        electrobun::parseAutoGrantPermissions(invalid, &autosave);
+        assert(!autosave);
+    }
+
     std::cout << "WebView2 auto-grant permission parser tests passed\n";
     return 0;
 }

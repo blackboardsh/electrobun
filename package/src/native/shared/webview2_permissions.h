@@ -198,12 +198,15 @@ inline bool parsePermissionArray(
 } // namespace webview2_permission_detail
 
 inline AutoGrantPermissionSet parseAutoGrantPermissions(
-    const std::string& buildJson) {
+    const std::string& buildJson, bool* passwordAutosave = nullptr) {
     using namespace webview2_permission_detail;
 
     size_t position = 0;
     AutoGrantPermissionSet parsedPermissions;
     bool foundPermissions = false;
+    bool foundAutosave = false;
+    bool autosave = false;
+    if (passwordAutosave) *passwordAutosave = false;
     skipWhitespace(buildJson, position);
     if (position >= buildJson.size() || buildJson[position++] != '{') return {};
 
@@ -229,6 +232,16 @@ inline AutoGrantPermissionSet parseAutoGrantPermissions(
                 return {};
             }
             foundPermissions = true;
+        } else if (key == "webview2PasswordAutosave") {
+            if (foundAutosave) return {};
+            foundAutosave = true;
+            skipWhitespace(buildJson, position);
+            if (buildJson.compare(position, 4, "true") == 0) {
+                autosave = true;
+                position += 4;
+            } else if (buildJson.compare(position, 5, "false") == 0) {
+                position += 5;
+            } else return {};
         } else if (!skipJsonValue(buildJson, position)) {
             return {};
         }
@@ -238,9 +251,9 @@ inline AutoGrantPermissionSet parseAutoGrantPermissions(
         if (buildJson[position] == '}') {
             ++position;
             skipWhitespace(buildJson, position);
-            return position == buildJson.size()
-                ? parsedPermissions
-                : AutoGrantPermissionSet{};
+            if (position != buildJson.size()) return {};
+            if (passwordAutosave) *passwordAutosave = autosave;
+            return parsedPermissions;
         }
         if (buildJson[position++] != ',') return {};
         skipWhitespace(buildJson, position);

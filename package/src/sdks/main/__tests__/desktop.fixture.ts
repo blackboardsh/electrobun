@@ -37,6 +37,7 @@ mock.module("../proc/native", () => ({
 			webviewReload: record("reload"),
 			webviewFocus: record("focus"),
 			getWebviewPointer: () => 1,
+			createWebview: () => 47,
 			setWebviewHTMLContent: record("setHTML"),
 			loadHTMLInWebView: record("nativeHTML"),
 			loadURLInWebView: record("loadURL"),
@@ -86,6 +87,17 @@ for (const renderer of ["cef", "native"] as const) {
 	const expected = renderer === "cef" ? ["setHTML", "loadURL", "remove"] : ["nativeHTML", "remove"];
 	assert.deepEqual(calls, ["state", ...expected].map(name => [name, 46]));
 }
+calls.length = 0;
+const startup = new BrowserView({ html: "initial", renderer: "native" });
+startup.loadURL("https://example.org/");
+await new Promise(resolve => setTimeout(resolve, 150));
+assert.deepEqual(calls, [["loadURL", 47]]);
+startup.remove();
+calls.length = 0;
+const empty = new BrowserView({ html: "", renderer: "native" });
+await new Promise(resolve => setTimeout(resolve, 150));
+assert.deepEqual(calls, [["nativeHTML", 47]]);
+empty.remove();
 assert.deepEqual(listWindowIds(), [27, 28]);
 for (const Window of [BrowserWindow, GpuWindow]) {
 	const win = Object.assign(Object.create(Window.prototype), { id: 27 });
