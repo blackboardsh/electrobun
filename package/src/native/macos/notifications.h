@@ -11,6 +11,9 @@
                      completionHandler:(void (^)(BOOL, NSError *))completion;
 - (void)addNotificationRequest:(UNNotificationRequest *)request
         withCompletionHandler:(void (^)(NSError *))completion;
+- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray<UNNotification *> *))completion;
+- (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet<UNNotificationCategory *> *))completion;
+- (void)setNotificationCategories:(NSSet<UNNotificationCategory *> *)categories;
 @end
 
 #pragma clang diagnostic push
@@ -22,6 +25,7 @@
 
 static NSString *const ElectrobunNotificationMetadataKey = @"electrobunNotification";
 static NSString *const ElectrobunNotificationForegroundKey = @"electrobunShowWhenFocused";
+static NSString *const ElectrobunNotificationCategoryPrefix = @"electrobunNotification.";
 
 static void ElectrobunNotificationOnMain(void (^block)(void)) {
   if ([NSThread isMainThread]) block();
@@ -41,6 +45,7 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
   id<ElectrobunNotificationCenter> _center;
   id<ElectrobunLegacyNotificationCenter> _legacyCenter;
   NSMutableArray<UNNotificationRequest *> *_pending;
+  NSMutableDictionary<NSString *, UNNotificationCategory *> *_pendingCategories;
   BOOL _requestingAuthorization;
   BOOL _stopped;
 }
@@ -51,6 +56,7 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
     _center = center;
     _legacyCenter = legacyCenter;
     _pending = [NSMutableArray array];
+    _pendingCategories = [NSMutableDictionary dictionary];
     _center.delegate = self;
     _legacyCenter.delegate = self;
   }
@@ -70,6 +76,8 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
   for (NSString *key in @[@"silent", @"showWhenFocused"]) {
     if (options[key] && ![options[key] isKindOfClass:[NSNumber class]]) return NO;
   }
+  NSArray<UNNotificationAction *> *actions = [self parseActions:options[@"actions"]];
+  if (!actions) return NO;
   NSMutableDictionary *metadata = [@{@"id": options[@"id"]} mutableCopy];
   if (options[@"data"]) metadata[@"data"] = options[@"data"];
   if (![NSJSONSerialization isValidJSONObject:metadata]) return NO;
@@ -87,15 +95,24 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
     ElectrobunNotificationMetadataKey: metadataJSON,
     ElectrobunNotificationForegroundKey: options[@"showWhenFocused"] ?: @YES,
   };
+  if (actions.count) {
+    content.categoryIdentifier = [ElectrobunNotificationCategoryPrefix stringByAppendingString:options[@"id"]];
+  }
   UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:options[@"id"]
                                                                      content:content trigger:nil];
   if (!_center) {
     if (!_legacyCenter) return NO;
+    if (actions.count) NSLog(@"[Electrobun notifications] Actions require an app with a bundle identifier");
     [self deliverLegacy:request];
     return YES;
   }
   if (_pending.count >= 1024) return NO;
   [_pending addObject:request];
+  if (actions.count) {
+    _pendingCategories[content.categoryIdentifier] =
+        [UNNotificationCategory categoryWithIdentifier:content.categoryIdentifier actions:actions
+                                     intentIdentifiers:@[] options:UNNotificationCategoryOptionNone];
+  }
   if (_requestingAuthorization) return YES;
   _requestingAuthorization = YES;
   __weak ElectrobunNotificationController *weakSelf = self;
@@ -104,22 +121,76 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
     ElectrobunNotificationOnMain(^{
       ElectrobunNotificationController *controller = weakSelf;
       if (!controller || controller->_stopped) return;
-      controller->_requestingAuthorization = NO;
-      NSArray<UNNotificationRequest *> *requests = [controller->_pending copy];
-      [controller->_pending removeAllObjects];
       // Denial is final. A legacy fallback must never bypass user consent.
       if (!granted || error) {
         if (error) NSLog(@"[Electrobun notifications] Authorization failed: %@", error);
+        controller->_requestingAuthorization = NO;
+        [controller->_pending removeAllObjects];
+        [controller->_pendingCategories removeAllObjects];
         return;
       }
-      for (UNNotificationRequest *pending in requests) {
-        [controller->_center addNotificationRequest:pending withCompletionHandler:^(NSError *deliveryError) {
-          if (deliveryError) NSLog(@"[Electrobun notifications] Delivery failed: %@", deliveryError);
-        }];
-      }
+      if (controller->_pendingCategories.count) [controller registerCategoriesAndDeliver];
+      else [controller deliverPending];
     });
   }];
   return YES;
+}
+
+// Returns nil when the actions are invalid and an empty array when there are none.
+- (NSArray<UNNotificationAction *> *)parseActions:(id)value {
+  if (value && ![value isKindOfClass:[NSArray class]]) return nil;
+  NSMutableArray<UNNotificationAction *> *actions = [NSMutableArray array];
+  NSMutableSet<NSString *> *ids = [NSMutableSet setWithObject:@"default"];
+  for (NSDictionary *action in value) {
+    if (![action isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *identifier = action[@"id"], *title = action[@"title"];
+    if (![identifier isKindOfClass:[NSString class]] || ![title isKindOfClass:[NSString class]]) return nil;
+    if (!identifier.length || [identifier lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 256) return nil;
+    if (!title.length || [ids containsObject:identifier]) return nil;
+    [ids addObject:identifier];
+    [actions addObject:[UNNotificationAction actionWithIdentifier:identifier title:title
+                                                          options:UNNotificationActionOptionNone]];
+  }
+  return actions;
+}
+
+// Setting categories replaces the whole set, which outlives this process. Keep
+// those still used by delivered notifications and drop the rest of our own.
+// Submissions made meanwhile stay pending, so they are delivered in order.
+- (void)registerCategoriesAndDeliver {
+  id<ElectrobunNotificationCenter> center = _center;
+  __weak ElectrobunNotificationController *weakSelf = self;
+  [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *delivered) {
+    NSArray *used = [delivered valueForKeyPath:@"request.content.categoryIdentifier"];
+    [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory *> *existing) {
+      ElectrobunNotificationOnMain(^{
+        ElectrobunNotificationController *controller = weakSelf;
+        if (!controller || controller->_stopped) return;
+        NSMutableSet *categories = [NSMutableSet setWithArray:controller->_pendingCategories.allValues];
+        for (UNNotificationCategory *category in existing) {
+          NSString *identifier = category.identifier;
+          if (controller->_pendingCategories[identifier]) continue;
+          if (![identifier hasPrefix:ElectrobunNotificationCategoryPrefix] || [used containsObject:identifier]) {
+            [categories addObject:category];
+          }
+        }
+        [center setNotificationCategories:categories];
+        [controller deliverPending];
+      });
+    }];
+  }];
+}
+
+- (void)deliverPending {
+  _requestingAuthorization = NO;
+  NSArray<UNNotificationRequest *> *requests = [_pending copy];
+  [_pending removeAllObjects];
+  [_pendingCategories removeAllObjects];
+  for (UNNotificationRequest *request in requests) {
+    [_center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+      if (error) NSLog(@"[Electrobun notifications] Delivery failed: %@", error);
+    }];
+  }
 }
 
 - (void)deliverLegacy:(UNNotificationRequest *)request {
@@ -189,6 +260,7 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
   _stopped = YES;
   self.eventHandler = nil;
   [_pending removeAllObjects];
+  [_pendingCategories removeAllObjects];
   if (_center.delegate == self) _center.delegate = nil;
   if (_legacyCenter.delegate == self) _legacyCenter.delegate = nil;
 }

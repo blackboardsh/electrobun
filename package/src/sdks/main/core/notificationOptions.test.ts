@@ -95,6 +95,29 @@ describe("notification options", () => {
 			expect(() => normalizeNotificationOptions(options as unknown as NotificationOptions)).toThrow(TypeError);
 		}
 	});
+
+	test("copies actions in order and keeps only their documented fields", () => {
+		const actions = [{ id: "open", title: "Open", extra: 1 }, { id: "later", title: "Later" }];
+		const result = normalizeNotificationOptions({ title: "Export", actions });
+		actions[0]!.title = "Changed";
+		expect(result.actions).toEqual([{ id: "open", title: "Open" }, { id: "later", title: "Later" }]);
+	});
+
+	test("rejects malformed, duplicate and reserved actions", () => {
+		const action = { id: "a", title: "A" };
+		for (const actions of [null, {}, "a", [null], new Array(1), [{ id: 1, title: "A" }], [{ id: "a" }]]) {
+			expect(() => normalizeNotificationOptions({ title: "T", actions } as unknown as NotificationOptions)).toThrow(TypeError);
+		}
+		for (const actions of [
+			[action, action], [{ id: "default", title: "A" }], [{ id: "", title: "A" }],
+			[{ id: "a", title: "" }], [{ id: "é".repeat(129), title: "A" }],
+		]) {
+			expect(() => normalizeNotificationOptions({ title: "T", actions })).toThrow(RangeError);
+		}
+		expect(() => normalizeNotificationOptions({
+			title: "T", actions: [{ id: "a", title: "a".repeat(MAX_NOTIFICATION_BYTES) }],
+		})).toThrow("64 KiB");
+	});
 });
 
 describe("notification click subscriptions", () => {
