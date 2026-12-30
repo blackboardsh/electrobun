@@ -1636,3 +1636,34 @@ test("the cold offline executable performs no HTTPS request", () => {
 		rmSync(temporary, { recursive: true, force: true });
 	}
 });
+
+test("an archive mirror never supplies the paired Hutch catalog or overrides its digest", async () => {
+	const temporary = mkdtempSync(join(tmpdir(), "electrobun-mirror-"));
+	try {
+		const origin = "https://github.com/blackboardsh/electrobun/releases/download";
+		const mirror = "https://mirror.test/releases";
+		const archive = makeArchive(temporary, "linux-x64", "linux");
+		const index = artifactIndex(origin, "linux-x64", archive);
+		const { url } = JSON.parse(index).platforms["linux-x64"].archive;
+		const requests = [];
+		let corrupt = true;
+		const options = {
+			installHutch: async () => { throw new Error("no global fallback"); },
+			arch: "x64", platform: "linux", userHome: temporary,
+			cacheRoot: join(temporary, "cache"),
+			environment: { HUTCH_HOME: join(temporary, "home"), ELECTROBUN_RELEASES_MIRROR_URL: mirror + "/" },
+			download: async (target) => {
+				requests.push(target);
+				if (target.endsWith("/hutch-artifacts.json")) return index;
+				return corrupt ? Buffer.alloc(archive.length) : archive;
+			},
+		};
+		await assert.rejects(resolver.resolveHutchBinary(options), /SHA-256/);
+		corrupt = false;
+		await resolver.resolveHutchBinary(options);
+		const pair = [url.slice(0, url.lastIndexOf("/")) + "/hutch-artifacts.json", url.replace(origin, mirror)];
+		assert.deepEqual(requests, [...pair, ...pair]);
+	} finally {
+		rmSync(temporary, { recursive: true, force: true });
+	}
+});

@@ -178,6 +178,21 @@ Hutch defaults to the host operating system and architecture. See
 for supported same-OS `--arch` builds and the runtime test matrix for a complete
 cross-platform release.
 
+## Optional archive mirror
+
+For a shared cache, set `ELECTROBUN_RELEASES_MIRROR_URL` to an HTTPS base such as
+`https://mirror.example.org/electrobun`. Copy release archives unchanged under
+`v<version>/<filename>` on that server. The npm bootstrap uses it for paired
+Hutch archives. Hutch uses it for Electrobun core and CEF archives.
+
+Keep access to GitHub releases for the small artifact indexes. The tools check
+each archive against the size and SHA-256 from the original index before
+extracting it. This setting does not redirect the global Hutch installer or
+third-party toolchains.
+
+Leave `ELECTROBUN_RELEASES_BASE_URL` unset for a third-party mirror. That
+separate setting replaces the trusted source of the indexes themselves.
+
 ## Next steps
 
 - [Hello World](/electrobun/guides/hello-world/) builds the smallest app from

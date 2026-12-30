@@ -1208,7 +1208,18 @@ async function downloadPairedHutch(options) {
 	console.error(
 		`Downloading Hutch ${PAIRED_HUTCH_VERSION} for Electrobun ${ELECTROBUN_VERSION} (${options.platformKey})...`,
 	);
-	const archive = await fetchBytes(descriptor.url, {
+	// Keep the catalog and its checksums on the trusted origin. A mirror
+	// supplies only the archive named by the validated release descriptor.
+	let archiveUrl = descriptor.url;
+	const mirror = options.environment.ELECTROBUN_RELEASES_MIRROR_URL;
+	if (mirror !== undefined) {
+		const url = validatedHttpsUrl(mirror, "Electrobun archive mirror");
+		if (url.protocol !== "https:" || url.username || url.password || /[?#]/.test(url.href)) {
+			throw new Error("Electrobun archive mirror must be an HTTPS base URL without credentials, query or fragment");
+		}
+		archiveUrl = url.href.replace(/\/+$/, "") + descriptor.url.slice(baseUrl.length);
+	}
+	const archive = await fetchBytes(archiveUrl, {
 		label: `${options.platformKey} Hutch archive`,
 		maxBytes: maxArchiveBytes,
 	});
