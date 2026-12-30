@@ -122,6 +122,7 @@
 #include "../shared/console_forwarding.h"
 #include "../shared/dialog_paths.h"
 #include "../shared/cef_find_session.h"
+#include "cef_page_zoom.h"
 #include "../shared/menu_commands.h"
 
 // DirectComposition compositor (GPU surface compositing for Windows)
@@ -2021,6 +2022,7 @@ private:
 // CEF Client class with load and life span handlers
 class ElectrobunCefClient : public CefClient, public CefDisplayHandler {
 public:
+    std::shared_ptr<electrobun::CefPageZoom> pageZoom;
     std::shared_ptr<CefResourceOwner> resources;
     std::shared_ptr<CefWebviewOutput> output;
     WebviewEventHandler webview_event_handler_ = nullptr;
@@ -2718,6 +2720,9 @@ void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr
     // NOTE: OnLoadStart is now a fallback - primary injection happens via GetResourceResponseFilter
     // This ensures preload scripts are in the HTML before parsing, guaranteeing execution order
     if (frame->IsMain()) {
+        // Chromium can restore an origin's prior zoom on main-frame commit.
+        if (client_ && client_->pageZoom && client_->navigationFor(browser.get()))
+            client_->pageZoom->apply(browser);
         if (output) output->commit(browser, frame);
         if (resources) resources->routes.commit(browser, frame);
         auto* navigation = cefNavigation(client_.get(), browser.get());
@@ -4346,6 +4351,8 @@ private:
     bool has_pending_html = false;
 
 public:
+    const std::shared_ptr<electrobun::CefPageZoom> pageZoom = std::make_shared<electrobun::CefPageZoom>();
+
     CEFView(uint32_t webviewId) : osr_window(nullptr), is_osr_mode(false) {
         this->webviewId = webviewId;
     }
@@ -4601,6 +4608,7 @@ public:
     void setBrowser(CefRefPtr<CefBrowser> br) {
         findSession.reset();
         browser = br;
+        pageZoom->apply(browser);
         // If OSR mode, also set the browser on the OSR window for event handling
         if (osr_window) {
             osr_window->SetBrowser(br);
@@ -4627,6 +4635,7 @@ public:
     
     void setClient(CefRefPtr<ElectrobunCefClient> cl) {
         client = cl;
+        if (client) client->pageZoom = pageZoom;
     }
     
     CefRefPtr<CefBrowser> getBrowser() {
@@ -13469,10 +13478,7 @@ ELECTROBUN_EXPORT void webviewSetPageZoom(AbstractView *abstractView, double zoo
         }
 
         if (auto cefView = dynamic_cast<CEFView*>(abstractView)) {
-            if (auto browser = cefView->getBrowser()) {
-                double cefZoomLevel = std::log(zoomLevel) / std::log(1.2);
-                browser->GetHost()->SetZoomLevel(cefZoomLevel);
-            }
+            cefView->pageZoom->set(zoomLevel, cefView->getBrowser());
         }
     });
 }
@@ -13486,10 +13492,7 @@ ELECTROBUN_EXPORT double webviewGetPageZoom(AbstractView *abstractView) {
         }
 
         if (auto cefView = dynamic_cast<CEFView*>(abstractView)) {
-            if (auto browser = cefView->getBrowser()) {
-                double cefZoomLevel = browser->GetHost()->GetZoomLevel();
-                return std::pow(1.2, cefZoomLevel);
-            }
+            return cefView->pageZoom->get(cefView->getBrowser());
         }
 
         return 1.0;
