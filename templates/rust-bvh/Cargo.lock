@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "electrobun"
-version = "2.5.0-beta.1"
+version = "2.5.0-beta.2"
 
 [[package]]
 name = "find-msvc-tools"
