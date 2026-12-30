@@ -256,6 +256,19 @@ Do not attach privileged RPC handlers to a view that can navigate to untrusted
 content. Use `sandbox: true` and restrictive navigation rules for remote pages.
 </Aside>
 
+## Showing a hidden WebKit window
+
+On macOS, call the experimental `win.showWhenPainted()` after the main page
+signals readiness. For example, use `if (!win.showWhenPainted()) win.show()`
+to fall back on CEF, other platforms, or windows without a default view.
+
+A `true` result means a show was scheduled. WebKit takes a snapshot of the
+default page before activation and displays it for the first 120 ms while
+live layers resume. This can hide a blank first frame but can briefly freeze
+animations. Nested views paint separately. A snapshot error or one-second
+timeout falls back to ordinary presentation. Hiding or closing cancels the
+pending show. This method does not wait for navigation or app readiness.
+
 ## Window lifecycle
 
 ```ts

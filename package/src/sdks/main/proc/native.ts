@@ -1191,6 +1191,10 @@ function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FF
 	};
 }
 
+const paintedShow = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	showWindowWhenPainted: { args: [FFIType.u32, FFIType.u32], returns: FFIType.bool },
+});
+
 const appKitControls = optionalSymbols(`libNativeWrapper.${suffix}`, {
 	setAppAppearance: { args: [FFIType.u32], returns: FFIType.bool },
 	requestDockAttention: { args: [FFIType.bool], returns: FFIType.i64 },
@@ -1775,6 +1779,9 @@ const _ffiImpl = {
 			if (!getWindowPtr(params.winId)) return;
 			core_.symbols.requestWindowClose(params.winId);
 		},
+
+		showWindowWhenPainted: (winId: number, webviewId: number): boolean =>
+			process.platform === "darwin" && !!paintedShow()?.showWindowWhenPainted(winId, webviewId),
 
 		showWindow: (params: { winId: number; activate?: boolean }) => {
 			const { winId } = params;

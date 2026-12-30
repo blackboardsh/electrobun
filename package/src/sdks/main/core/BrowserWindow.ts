@@ -410,6 +410,12 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport, Empty 
 		return ffi.request.presentWindowWithToken(this.id, token);
 	}
 
+	/** Opt in to a WebKit snapshot while revealing a hidden macOS window.
+	 * False means no show was scheduled. Call show() for the normal fallback. */
+	showWhenPainted(): boolean {
+		return this.webviewId !== undefined && ffi.request.showWindowWhenPainted(this.id, this.webviewId);
+	}
+
 	showInactive() {
 		return ffi.request.showWindow({ winId: this.id, activate: false });
 	}

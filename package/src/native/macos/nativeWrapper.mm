@@ -59,6 +59,7 @@ static bool wgpuDebugEnabled() {
 #include "save_as.h"
 #include "webview_output.h"
 #include "window_input.h"
+#include "painted_show.h"
 #include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
 #include <atomic>
@@ -7582,6 +7583,7 @@ static void closeGPUInteractions(NSWindow *owner) {
   return YES;
 }
 - (void)windowWillClose:(NSNotification *)notification {
+  electrobun::cancelPaintedShow(notification.object);
   traceFullscreenState("will-close", self, notification.object);
   self.hasPendingFullscreenTarget = NO;
   NSWindow *window = [notification object];
@@ -9327,7 +9329,7 @@ extern "C" NSWindow *createWindowWithFrameAndStyleFromWorker(
   return window;
 }
 
-extern "C" void showWindow(NSWindow *window, bool activate) {
+static void orderElectrobunWindow(NSWindow *window, bool activate) {
   runOnMainThreadSyncVoid(^{
     if (activate) {
       [window orderFront:nil];
@@ -9350,6 +9352,26 @@ extern "C" void showWindow(NSWindow *window, bool activate) {
   });
 }
 
+extern "C" void showWindow(NSWindow *window, bool activate) {
+  runOnMainThreadSyncVoid(^{
+    electrobun::cancelPaintedShow(window);
+    orderElectrobunWindow(window, activate);
+  });
+}
+
+extern "C" bool showWindowWhenPainted(uint32_t windowId, uint32_t webviewId) {
+  return runOnMainThreadSyncBool(^{
+    AbstractView *owner = globalAbstractViews[@(webviewId)];
+    if (g_eventLoopStopping.load() || owner.isRemoved || ![owner isKindOfClass:WKWebViewImpl.class]) return false;
+    WKWebView *page = ((WKWebViewImpl *)owner).webView;
+    WindowDelegate *delegate = (WindowDelegate *)page.window.delegate;
+    if (![delegate isKindOfClass:WindowDelegate.class] || delegate.windowId != windowId) return false;
+    return electrobun::showWhenPainted(page, ^(NSWindow *window) {
+      if (!g_eventLoopStopping.load()) orderElectrobunWindow(window, true);
+    });
+  });
+}
+
 extern "C" void activateWindow(NSWindow *window) {
   runOnMainThreadSyncVoid(^{
     if (![window isVisible]) {
@@ -9363,6 +9385,7 @@ extern "C" void activateWindow(NSWindow *window) {
 
 extern "C" void hideWindow(NSWindow *window) {
   runOnMainThreadSyncVoid(^{
+    electrobun::cancelPaintedShow(window);
     electrobun::suspendOwnership(window);
     [window orderOut:nil];
   });

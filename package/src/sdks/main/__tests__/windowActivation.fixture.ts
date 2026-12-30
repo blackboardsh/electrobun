@@ -17,6 +17,7 @@ mock.module("../proc/native", () => ({ ffi: { request: {
 	createWindow: (options: { activate: boolean }) => { created.push(options); return created.length; },
 	showWindow: (options: { activate: boolean }) => shown.push(options),
 	activateWindow: () => ++activated,
+	showWindowWhenPainted: (winId: number, viewId: number) => winId === 1 && viewId === 1,
 	presentWindowWithToken: (_id: number, token: string) => {
 		tokens.push(token);
 		return token !== "unavailable";
@@ -38,6 +39,8 @@ assert.deepEqual(created.map(({ activate }) => activate), [configured !== "false
 const empty = new BrowserWindow({ frame, skipDefaultWebview: true });
 assert.equal(empty.webview, undefined);
 assert.equal(empty.webviewId, undefined);
+assert.equal(empty.showWhenPainted(), false);
+assert.equal(window.showWhenPainted(), true);
 assert.equal(BrowserWindow.getById(empty.id), empty);
 new BrowserWindow({ frame, partition: "persist:work" });
 assert.deepEqual(partitions, [null, null, null, "persist:work"]);
