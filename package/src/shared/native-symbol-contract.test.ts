@@ -306,6 +306,28 @@ describe("ElectrobunCore to NativeWrapper ABI", () => {
 	);
 });
 
+describe("GTK activation ABI", () => {
+	test("keeps token presentation optional and requires a Linux implementation", () => {
+		const symbol = "presentWindowWithToken";
+		expect(coreExports).toContain(symbol);
+		expect(coreLazyWrapperSymbols).not.toContain(symbol);
+		expect(coreOptionalWrapperSymbols).toContain(symbol);
+		expect(eagerCoreDemands.typescript).not.toContain(symbol);
+		expect(sources.typescript).toMatch(
+			/activationSymbols = optionalSymbols\(coreFileName, \{\s*presentWindowWithToken:/,
+		);
+		const present = sourceSection(sources.core, "export fn presentWindowWithToken(",
+			"export fn activateWindow(", "GTK window presentation");
+		expect(present).toContain("if (builtin.os.tag != .linux) return false;");
+		expect(present).toContain('lookupOptionalNativeSymbol(PresentFn, "presentWindowWithToken") orelse return false');
+		expect(sources.wrappers.linux).toMatch(
+			/ELECTROBUN_EXPORT\s+bool\s+presentWindowWithToken\(void\* window, const char\* token\)\s*\{/,
+		);
+		expect(definesNativeFunction(sources.wrappers.darwin, symbol)).toBe(false);
+		expect(definesNativeFunction(sources.wrappers.win32, symbol)).toBe(false);
+	});
+});
+
 describe("WGPU surface release ABI", () => {
 	test("keeps the Windows cleanup hook optional behind ElectrobunCore", () => {
 		expect(eagerCoreDemands.typescript).toContain("wgpuReleaseSurfaceForView");

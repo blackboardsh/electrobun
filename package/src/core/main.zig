@@ -3776,9 +3776,10 @@ export fn showWindow(window_id: u32, activate: bool) void {
 }
 
 export fn presentWindowWithToken(window_id: u32, token: [*:0]const u8) bool {
+    if (builtin.os.tag != .linux) return false;
     const PresentFn = *const fn (WindowPtr, [*:0]const u8) callconv(.c) bool;
     const window = requireWindowPtr(window_id) orelse return false;
-    const present = lookupNativeSymbol(PresentFn, "presentWindowWithToken") orelse return false;
+    const present = lookupOptionalNativeSymbol(PresentFn, "presentWindowWithToken") orelse return false;
     return present(window, token);
 }
 
