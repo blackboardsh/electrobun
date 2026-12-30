@@ -35,5 +35,6 @@ review('Bun Utils', await runtimeExports('main/core/Utils.ts'), {
   nativeLifecycle: 'getLoginItem setLoginItem relaunch',
   lifecycleDifferences: 'requestQuitApproval cancelQuitApproval quitAfterApproval',
   desktopNotifications: 'onNotificationClick notificationCapabilities',
+  nativeHostOnly: "getSystemInfo onClipboardChange setAppearance",
   hostOwned: "clipboardRead clipboardWrite resolveInstalledRootNameForPaths",
 })

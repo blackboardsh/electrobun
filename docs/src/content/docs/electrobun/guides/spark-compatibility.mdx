@@ -39,6 +39,12 @@ To evaluate Spark, keep the existing app intact and port one complete interactio
 
 ## Port desktop calls
 
+Spark can read the system theme with `SystemAppearance.get()` and subscribe
+with `SystemAppearance.onChange()`. Apply your theme to your own UI. Bun’s
+`Utils.setAppearance()` override, `Utils.getSystemInfo()` hardware inventory
+and `Utils.onClipboardChange()` subscription have no direct Spark equivalent.
+For paste actions, read the clipboard when the user requests it.
+
 - Use `listWindowIds()` and `BrowserWindow` handles to address live windows. Import `WindowState` from `electrobun/window-state` to record normal bounds and restore a placement against the current displays.
 - Subscribe with `BrowserView.onLifecycle` when constructing the view to receive native navigation failures and renderer exits. Read `getLifecycleState()` after a sequence gap to recover the latest main-document state without consuming events. [Recover with a fresh view](/electrobun/guides/spark-views/#observe-navigation-and-recover-a-lost-renderer) after a renderer exit.
 - For single-instance applications, use `claimInstance` and `onLaunch`. Read `launchEventJSON()` during the callback. Import `getLoginItem`, `setLoginItem` and `relaunch` from `electrobun/lifecycle`. Check returned status values for unsupported operations.
