@@ -277,4 +277,35 @@ inline uint32_t begin(GtkWidget* w, Window input, const char* const* paths, uint
     gtk_drag_set_icon_name(drag, "text-x-generic", 0, 0);
     return 0;
 }
+// A GTK page can share a GdkWindow with its siblings. Require both an
+// event delivered to this page and a physical press still in progress.
+inline void watchPage(GtkWidget* page) {
+    g_signal_connect(page, "button-press-event", G_CALLBACK(+[](
+        GtkWidget* page, GdkEventButton* event, gpointer) -> gboolean {
+        if (event->button == 1 && !event->send_event && GDK_IS_X11_WINDOW(event->window)) {
+            g_object_set_data(G_OBJECT(page), "eb-page-pressed", GINT_TO_POINTER(1));
+            pressed = GDK_WINDOW_XID(gtk_widget_get_window(page));
+        }
+        return FALSE;
+    }), nullptr);
+    g_signal_connect(page, "button-release-event", G_CALLBACK(+[](
+        GtkWidget* page, GdkEventButton* event, gpointer) -> gboolean {
+        if (event->button == 1) g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+        return FALSE;
+    }), nullptr);
+    g_signal_connect(page, "unmap", G_CALLBACK(+[](GtkWidget* page, gpointer) {
+        g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+    }), nullptr);
+}
+
+inline uint32_t beginPage(GtkWidget* page, const char* const* files, uint32_t count,
+                          uint32_t actions, uint64_t token, Done done) {
+    auto* win = gtk_widget_get_window(page);
+    if (!win || !GDK_IS_X11_WINDOW(win)) return 1;
+    auto* top = gtk_widget_get_toplevel(page);
+    if (!gtk_widget_get_mapped(page) || !GTK_IS_WINDOW(top) || !gtk_window_is_active(GTK_WINDOW(top)) ||
+        !g_object_get_data(G_OBJECT(page), "eb-page-pressed")) return 2;
+    g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+    return begin(top, GDK_WINDOW_XID(win), files, count, actions, token, done);
+}
 } // namespace electrobun::file_drag
