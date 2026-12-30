@@ -2067,6 +2067,20 @@ class SurfaceImageTests(unittest.TestCase):
 
 
 class ButtonOCRTests(unittest.TestCase):
+    def test_spark_webview_white_label_on_cyan_button(self):
+        # Linux arm64 WebKitGTK. Sparse-page and band OCR both missed Count.
+        from PIL import Image
+        import pytesseract
+        if os.environ.get('SMOKE_TESSERACT'):
+            pytesseract.pytesseract.tesseract_cmd = os.environ['SMOKE_TESSERACT']
+        with Image.open(Path(__file__).parent / 'fixtures' / 'spark-count.png') as frame:
+            x, y = desktop.locate_text_pixels('Count', frame)
+            self.assertTrue(32 < x < 143 and 26 < y < 74, (x, y))
+            labels = [pytesseract.image_to_string(region, config=config)
+                      for region, _, config, scale, _ in ocr_regions(frame) if scale > 1]
+            self.assertIn('count:0', desktop.normalized_text(' '.join(labels)))
+
+
     def test_go_maze_click_targets_generate_button_not_speed_label(self):
         # Linux ARM64 release run 52065090738. Generate speed is at y=137.
         from PIL import Image

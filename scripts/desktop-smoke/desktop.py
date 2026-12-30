@@ -843,12 +843,27 @@ def ocr_regions(image):
         # Tesseract's adaptive threshold. Keep a fixed-contrast pass as well.
         yield band.convert('L').point(lambda value: 255 if value > 140 else 0), top, '--psm 6', 1, 0
 
-    # Detect light button backgrounds, then OCR each label without unrelated
-    # text or animated pixels. Work at quarter resolution to keep this cheap.
+    # Isolate filled buttons at quarter resolution. A saturated background
+    # with white type can disappear entirely into a surrounding white card.
     small = image.convert('RGB').resize((max(1, image.width // 4), max(1, image.height // 4)))
     pixels = small.load()
-    remaining = {(x, y) for y in range(small.height) for x in range(small.width)
-                 if min(pixels[x, y]) > 120}
+    for saturated in (False, True):
+        def candidate(rgb):
+            return max(rgb) - min(rgb) > 90 if saturated else min(rgb) > 120
+
+        remaining = {(x, y) for y in range(small.height) for x in range(small.width)
+                     if candidate(pixels[x, y])}
+        for left, top, right, bottom in button_boxes(remaining, saturated):
+            padding = 6 if saturated else 2
+            left, top = left+padding, top+padding
+            button = image.crop((left, top, right-padding, bottom-padding)).convert('L')
+            if saturated:
+                button = button.point(lambda value: 0 if value > 185 else 255)
+            button = ImageOps.expand(button, 10, fill=255)
+            yield button.resize((button.width*2, button.height*2)), top-10, '--psm 7', 2, left-10
+
+
+def button_boxes(remaining, saturated):
     while remaining:
         seed = remaining.pop()
         component, pending = [seed], [seed]
@@ -862,10 +877,9 @@ def ocr_regions(image):
         xs, ys = zip(*component)
         left, top, right, bottom = min(xs)*4, min(ys)*4, (max(xs)+1)*4, (max(ys)+1)*4
         if 35 <= right-left <= 300 and 18 <= bottom-top <= 100:
-            left, top = left+2, top+2
-            button = image.crop((left, top, right-2, bottom-2)).convert('L')
-            button = ImageOps.expand(button, 10, fill=255)
-            yield button.resize((button.width*2, button.height*2)), top-10, '--psm 7', 2, left-10
+            if saturated and len(component) * 16 < (right-left) * (bottom-top) * 0.5:
+                continue
+            yield left, top, right, bottom
 
 
 def app_failure(log_text):
