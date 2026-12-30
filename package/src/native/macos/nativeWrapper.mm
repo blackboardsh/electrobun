@@ -6628,6 +6628,17 @@ static void closeAllWebviewOutputs() {
   electrobun::closeWebviewOutputs();
 }
 
+// Keep existing applications unchanged. Only an explicit boolean false
+// removes the no-sandbox default. Use the real JSON parser for this choice.
+static bool macCefSandboxEnabled(const std::string &content) {
+  if (content.empty()) return false;
+  NSData *data = [NSData dataWithBytes:content.data() length:content.size()];
+  id build = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![build isKindOfClass:NSDictionary.class]) return false;
+  id flags = build[@"chromiumFlags"];
+  return [flags isKindOfClass:NSDictionary.class] && flags[@"no-sandbox"] == (__bridge id)kCFBooleanFalse;
+}
+
 bool initializeCEF() {
   static bool initialized = false;
   if (initialized)
@@ -6659,7 +6670,7 @@ bool initializeCEF() {
   }
 
   CefSettings settings;
-  settings.no_sandbox = true;
+  settings.no_sandbox = !macCefSandboxEnabled(buildJsonContent);
   settings.multi_threaded_message_loop =
       false; // Use single threaded message loop on macOS
   settings.windowless_rendering_enabled =

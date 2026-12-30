@@ -180,3 +180,23 @@ the usual CEF directory. Worker directories persist until removed.
 This setting only separates CEF storage and its process lock. To run
 parallel automation, also avoid a shared `app.claimInstance` lock and give
 each process a distinct debugging port. Other app storage remains shared.
+
+## Opting into the macOS CEF process sandbox
+
+For bundled CEF on macOS, set
+`build.mac.chromiumFlags: { "no-sandbox": false }` in the build
+configuration. Use the boolean value. Rebuild the app with matching native
+libraries and helper executables. The helper loads the sandbox from the
+bundled framework before loading Chromium. Keep the framework inside
+the app bundle. Links to a shared framework outside the app can fail at
+startup. Avoid conflicting command-line switches that disable sandboxing.
+
+This option is experimental. The default stays unchanged. Windows and
+Linux CEF do not support this opt-in. BrowserView's `sandbox: true`
+controls access to host bridges separately. Keep it enabled for untrusted
+pages even when the renderer process is sandboxed.
+
+To test a native build on macOS, run
+`ELECTROBUN_CEF_SANDBOX_TEST=1 bash scripts/test-macos-webview-resources.sh`
+from `package`. The test launches a bundled fixture and checks that the
+renderer cannot read a file accessible to the parent outside the bundle.

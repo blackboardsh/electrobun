@@ -787,7 +787,11 @@ int main(int argc, char **argv) {
     [NSApp setActivationPolicy:(viewportTest ? NSApplicationActivationPolicyAccessory
                                             : NSApplicationActivationPolicyProhibited)];
     CefSettings settings;
-    settings.no_sandbox = true;
+    assert(!macCefSandboxEnabled("{}"));
+    assert(!macCefSandboxEnabled(R"({"chromiumFlags":{"no-sandbox":"false"}})"));
+    assert(!macCefSandboxEnabled(R"({"chromiumFlags":{"no-sandbox":true}})"));
+    settings.no_sandbox = !macCefSandboxEnabled(
+        getenv("ELECTROBUN_CEF_SANDBOX_TEST") ? R"({"chromiumFlags":{"no-sandbox":false}})" : "{}");
     settings.windowless_rendering_enabled = true;
     NSString *container = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
     CefString(&settings.root_cache_path) = [container stringByAppendingPathComponent:@"profile"].UTF8String;

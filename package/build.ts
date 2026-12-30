@@ -1850,13 +1850,9 @@ async function vendorCEF() {
 				console.log("CEF wrapper library built successfully");
 			}
 
-			// build helper
-			await $`xcrun --sdk macosx clang++ ${macosClangTargetFlags} -std=c++20 -ObjC++ -fobjc-arc -I./vendors/cef -c src/native/macos/cef_process_helper_mac.cc -o src/native/build/process_helper_mac.o`;
-			// link
-			await $`xcrun --sdk macosx clang++ ${macosClangTargetFlags} -std=c++20 src/native/build/process_helper_mac.o -o src/native/build/process_helper -framework Cocoa -framework WebKit -framework QuartzCore -F./vendors/cef/Release -framework "Chromium Embedded Framework" -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++`;
-			// fix internal path
-			// Note: Can use `otool -L src/native/build/process_helper` to check the value
-			await $`install_name_tool -change "@executable_path/../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" "@executable_path/../../../../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" src/native/build/process_helper`;
+			// CefScopedSandboxContext loads libcef_sandbox.dylib before Chromium.
+			// A direct framework dependency would load Chromium too early.
+			await $`xcrun --sdk macosx clang++ ${macosClangTargetFlags} -std=c++20 -ObjC++ -fobjc-arc -I./vendors/cef src/native/macos/cef_process_helper_mac.cc -o src/native/build/process_helper -framework Cocoa -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++`;
 		}
 		if (seedKey) stageWrapper(archiveDir, identity(seedKey), wrapperPath);
 	} else if (recipe?.platform === "win") {

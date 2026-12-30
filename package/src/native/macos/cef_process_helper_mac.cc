@@ -4,9 +4,7 @@
 #include <map>
 #include <mutex>
 
-#if defined(CEF_USE_SANDBOX)
 #include "include/cef_sandbox_mac.h"
-#endif
 
 class HelperApp : public CefApp, public CefRenderProcessHandler {
 public:
@@ -50,6 +48,12 @@ public:
     virtual void OnContextCreated(CefRefPtr<CefBrowser> browser,
                                 CefRefPtr<CefFrame> frame,
                                 CefRefPtr<CefV8Context> context) override {
+#ifdef ELECTROBUN_TEST_SANDBOX_FILE
+        // Only in the isolation fixture. The parent can read this exact file.
+        FILE* probe = fopen(ELECTROBUN_TEST_SANDBOX_FILE, "r");
+        if (probe || (errno != EPERM && errno != EACCES)) abort();
+        fprintf(stderr, "PASS CEF renderer denied fixture file\n");
+#endif
         // Check if this browser is sandboxed
         bool is_sandboxed = false;
         {
@@ -140,13 +144,11 @@ private:
 
 // Entry point function for sub-processes.
 int main(int argc, char* argv[]) {
-#if defined(CEF_USE_SANDBOX)
     // Initialize the macOS sandbox for this helper process.
     CefScopedSandboxContext sandbox_context;
     if (!sandbox_context.Initialize(argc, argv)) {
         return 1;
     }
-#endif
 
     // Load the CEF framework library at runtime instead of linking directly
     // as required by the macOS sandbox implementation.

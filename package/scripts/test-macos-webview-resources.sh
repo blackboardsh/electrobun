@@ -14,7 +14,19 @@ H="$C/Frameworks/Fixture Helper.app/Contents"
 D="$C/Resources/app/views/fixture"
 mkdir -p "$C/MacOS" "$H/MacOS" "$D/__electrobun_resource"
 cp "${ELECTROBUN_PROCESS_HELPER:-src/native/build/process_helper}" "$H/MacOS/Fixture Helper"
-ln -s "$V/cef/Release/Chromium Embedded Framework.framework" "$C/Frameworks/"
+framework="$V/cef/Release/Chromium Embedded Framework.framework"
+if [[ -n "${ELECTROBUN_CEF_SANDBOX_TEST:-}" ]]; then
+  # The system sandbox denies links outside the application bundle.
+  cp -cR "$framework" "$C/Frameworks/" || cp -R "$framework" "$C/Frameworks/"
+  echo probe > "$tmp/private.txt"
+  test -r "$tmp/private.txt"
+  xcrun clang++ -std=c++20 -ObjC++ -fobjc-arc -I"$V/cef" \
+    -DELECTROBUN_TEST_SANDBOX_FILE=\""$tmp/private.txt"\" \
+    "$P/cef_process_helper_mac.cc" -o "$H/MacOS/Fixture Helper" \
+    -framework Cocoa -L"$V/cef/build/libcef_dll_wrapper" -lcef_dll_wrapper
+else
+  ln -s "$framework" "$C/Frameworks/"
+fi
 ln -s "$V/zig-asar/libasar.dylib" "$C/MacOS/"
 for bundle in "$C" "$H"; do
   name=Fixture
@@ -113,11 +125,18 @@ xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgse
 run_fixture() (
   cd "$1/MacOS"
   export ELECTROBUN_CEF_OUTPUT_TEST="$2"
-  /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture \
+  # macOS denies nested sandbox initialization. Use Chromium's own
+  # sandbox for this run, retaining the offline proxy and resolver rules.
+  local runner=(/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture)
+  if [[ -n "${ELECTROBUN_CEF_SANDBOX_TEST:-}" ]]; then runner=(./Fixture); fi
+  "${runner[@]}" \
     --disable-background-networking --disable-component-update --disable-domain-reliability \
     --disable-sync --disable-default-apps '--host-resolver-rules=MAP * ~NOTFOUND' \
     --proxy-server=127.0.0.1:9 --disable-gpu --no-first-run --disable-breakpad \
-    --disable-crash-reporter --use-mock-keychain
+    --disable-crash-reporter --use-mock-keychain 2>&1 | tee "$tmp/fixture.log"
+  if [[ -n "${ELECTROBUN_CEF_SANDBOX_TEST:-}" ]]; then
+    grep -q 'PASS CEF renderer denied fixture file' "$tmp/fixture.log"
+  fi
 )
 if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
   # Reuse the compiled test while keeping the two profiles, activation
