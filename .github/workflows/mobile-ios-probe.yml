@@ -1,5 +1,6 @@
 name: Spark iOS simulator probe
 on:
+  workflow_dispatch:
   push:
     branches: [prototype/mobile-combined]
     paths:
@@ -73,10 +74,15 @@ jobs:
               "$HUTCH" electrobun build --target=ios
               "$HUTCH" electrobun build --target=ios --device
               file build/device-ios/*.app/Spark | grep arm64
+              plutil -extract UIDeviceFamily json -o - build/device-ios/*.app/Info.plist | jq -e 'sort == [1,2]'
               ditto -c -k --keepParent build/dev-ios/*.app "../../simulator/$app.zip"
             )
           done
       - name: Launch all six apps in one iPhone Simulator
+        run: node package/src/mobile/ios/smoke.mjs templates/{spark-mobile*,mobile-zig,mobile-rust}/build/dev-ios/*.app
+      - name: Launch all six apps in one iPad Simulator
+        env:
+          SPARK_SMOKE_FAMILY: iPad
         run: node package/src/mobile/ios/smoke.mjs templates/{spark-mobile*,mobile-zig,mobile-rust}/build/dev-ios/*.app
       - uses: actions/upload-artifact@v4
         if: always()
