@@ -307,3 +307,36 @@ test "system text drag respects a veto, cancellation and opt-in removal" {
     try s.expect(&.{ .dragstart, .dragenter, .dragover, .dragleave, .dragend });
     try t.expectEqualStrings("none", s.log[4].data);
 }
+
+test "internal drag reports external only for opted-in outside release, never cancellation" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.ui.destroy();
+    const ix = &s.ui.ix;
+    try s.ui.doc.setAttribute(s.source, "data-drag-out", "external");
+    for (0..6) |i| {
+        s.count = 0;
+        s.start();
+        ix.pointerLeaveWindow();
+        try t.expect(ix.dragging());
+        ix.pointerMove(-20, 10, .{});
+        switch (i) {
+            0 => ix.keyDown("Escape", .{}),
+            1 => ix.windowBlur(),
+            2 => ix.cancelPress(0),
+            3 => ix.pointerUp(10, 10, 0, .{}), // rejected inside
+            4 => ix.pointerUp(110, 10, 0, .{}), // accepted after reentry
+            else => {},
+        }
+        ix.pointerUp(-20, 10, 0, .{});
+        const last = s.log[s.count - 1];
+        try t.expectEqual(events.EventType.dragend, last.type);
+        try t.expectEqualStrings(if (i == 5) "external" else if (i == 4) "move" else "none", last.data);
+        try t.expect(!ix.dragging());
+    }
+    // No intermediate move outside the view is required.
+    s.count = 0;
+    s.start();
+    ix.pointerUp(300, 10, 0, .{});
+    try t.expectEqualStrings("external", s.log[s.count - 1].data);
+}

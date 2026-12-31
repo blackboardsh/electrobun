@@ -270,6 +270,16 @@ coordinates to find a valid target. Ignore releases over unrelated controls.
 Outside releases also have empty `event.data`, so treating them as tree
 background drops can accidentally move files to the root.
 
+### Releasing outside the view
+
+For an internal drag that may cross into another window, set
+`draggable="true" data-drag-out="external"` on the source. Moving outside
+keeps the gesture active. A primary-button release outside the viewport
+sets `dragend` data to `"external"` (Spark event `value`). Escape, focus
+loss and cancellation still report `"none"`. Reentering and dropping on an
+accepted target keeps the usual `"move"` or `"copy"` result. The host must
+validate the destination. This mode never exports data to the OS.
+
 ### Dragging plain text to another application
 
 A retained element with `draggable="true" data-drag-out="text/plain"`

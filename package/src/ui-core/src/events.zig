@@ -174,7 +174,7 @@ pub const Event = struct {
     /// W3C `key` value ("a", "Enter", "ArrowLeft", ...)
     key: []const u8 = "",
     from_clipboard: bool = false,
-    /// Input text, or the final effect ("none", "copy", "move") on dragend.
+    /// Input text, or the final effect ("none", "copy", "move", opt-in "external") on dragend.
     data: []const u8 = "",
     /// Document-local source for internal drags. No field values or paths
     /// are copied between nodes.
@@ -1033,13 +1033,25 @@ pub const Interaction = struct {
         return true;
     }
 
+    // An outside release is useful to a host moving content between its
+    // own windows. It is not an OS drop or a request to export any payload.
+    fn tracksExternalRelease(ix: *Interaction) bool {
+        const source = ix.internal_drag.source;
+        if (source == null_id or !ix.liveEndpoint(source)) return false;
+        const mode = ix.doc.getAttribute(source, "data-drag-out") orelse return false;
+        return std.mem.eql(u8, mode, "external") and ix.dragSource(source) == source;
+    }
+
     fn endDrag(ix: *Interaction, release: bool) void {
         // Drop handlers may remove or reparent either endpoint.
         const drag = ix.internal_drag;
+        const external = release and drag.started and drag.target == null_id and
+            (ix.pointer_x < 0 or ix.pointer_y < 0 or ix.pointer_x >= ix.L.viewport_w or ix.pointer_y >= ix.L.viewport_h) and
+            ix.tracksExternalRelease();
         ix.internal_drag = .{};
         if (!drag.started) return;
         if (ix.host.drag_text) |send| send(ix.host.ctx, "", false);
-        var effect: []const u8 = "none";
+        var effect: []const u8 = if (external) "external" else "none";
         if (release and drag.accepted and ix.liveEndpoint(drag.source) and ix.liveEndpoint(drag.target)) {
             if (!ix.dragEvent(drag, .drop, drag.target, null_id, "")) {
                 effect = if (drag.mods.alt or drag.mods.ctrl) "copy" else "move";
@@ -1363,7 +1375,7 @@ pub const Interaction = struct {
     pub fn pointerLeaveWindow(ix: *Interaction) void {
         // A captured mouse drag can leave and re-enter the window. The
         // host sends cancellation separately when it loses the gesture.
-        if (ix.hasPointerCapture() or ix.hasScrollbarDrag()) return;
+        if (ix.hasPointerCapture() or ix.hasScrollbarDrag() or ix.tracksExternalRelease()) return;
         if (ix.hasInternalDrag()) ix.cancelPress(0);
         ix.task_press = null;
         ix.updateHover(null_id);
