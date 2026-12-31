@@ -7988,6 +7988,23 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
 
 static WebView2NetworkProfiles networkProfiles;
 
+// Select an app-local Microsoft Fixed Version runtime consistently for live
+// views and offline sessions. Some loaders ignore the environment override.
+// Resolve from the executable only, never the working directory or PATH.
+static PCWSTR bundledWebView2Folder() {
+    static const std::wstring folder = []() -> std::wstring {
+        std::wstring exe(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (!length || length >= exe.size()) return {};
+        exe.resize(length);
+        const auto path = std::filesystem::path(exe).parent_path() / L"WebView2Runtime";
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path / L"msedgewebview2.exe", error)) return {};
+        return path.wstring();
+    }();
+    return folder.empty() ? nullptr : folder.c_str();
+}
+
 // The NuGet SDK version doesn't identify the runtime installed on a desktop.
 // Capture the selected environment and actual Win32 classes before navigation
 // so a fatal mixed-engine startup still leaves useful evidence in the log.
@@ -8196,10 +8213,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                     LPWSTR runtime = nullptr;
                     const HRESULT status = env->get_BrowserVersionString(&runtime);
                     fprintf(stderr, "[Windows renderer] WebView2 runtime=%ls hr=0x%08lX "
-                                    "cefInitialized=%d browserFolderOverride=%d argumentsOverride=%d\n",
+                                    "cefInitialized=%d bundledRuntime=%d argumentsOverride=%d\n",
                             runtime ? runtime : L"unknown", static_cast<unsigned long>(status),
                             g_cef_initialized.load(),
-                            GetEnvironmentVariableW(L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", nullptr, 0) != 0,
+                            bundledWebView2Folder() != nullptr,
                             GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", nullptr, 0) != 0);
                     fflush(stderr);
                     CoTaskMemFree(runtime);
@@ -8960,7 +8977,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
             // Use partition-specific user data folder (nullptr if empty for default behavior)
             LPCWSTR userDataFolderPtr = userDataFolder.empty() ? nullptr : userDataFolder.c_str();
 
-            HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, userDataFolderPtr, options.Get(), environmentCompletedHandler.Get());
+            HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(bundledWebView2Folder(), userDataFolderPtr, options.Get(), environmentCompletedHandler.Get());
             
             
             if (FAILED(hr)) {
@@ -16554,7 +16571,7 @@ static void startWebView2SessionOperation(const std::string& partition,
     electrobun::traceWebView2Session("creating offline environment");
     auto options = createWebView2EnvironmentOptions(network, partition);
     if (!options) { completion->finish(E_FAIL); return; }
-    const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), options.Get(),
+    const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(bundledWebView2Folder(), folder.c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [completion, operation, network](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
                 electrobun::traceWebView2Session("offline environment created", result);

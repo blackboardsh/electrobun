@@ -25,6 +25,10 @@ try {
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)' -or $exe.VersionInfo.ProductVersion -ne $version) {
         throw 'Unexpected WebView2 executable signature or version'
     }
+    # Microsoft requires read/execute for sandboxed child processes on
+    # unpackaged Fixed Version installations. Scope this to the test runtime.
+    & icacls.exe $runtime /grant '*S-1-15-2-1:(OI)(CI)(RX)' '*S-1-15-2-2:(OI)(CI)(RX)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "WebView2 permissions failed ($LASTEXITCODE)" }
     Write-Host "Verified WebView2 $version for the mixed-renderer fixture"
     "ELECTROBUN_TEST_MIXED_WEBVIEW2=$runtime" >> $env:GITHUB_ENV
 } finally {

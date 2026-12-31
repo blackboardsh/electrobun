@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {spawn,spawnSync} from 'node:child_process';
-import {cpSync,readFileSync,writeFileSync,mkdtempSync,existsSync,readdirSync} from 'node:fs';
+import {symlinkSync,cpSync,readFileSync,writeFileSync,mkdtempSync,existsSync,readdirSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
 import {join,dirname,resolve,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -26,11 +26,6 @@ if (!renderer) {
  for (const variant of ['native','cef']) {
   const status=await new Promise((resolve,reject)=>{
    const env={...process.env,ELECTROBUN_REMOTE_TEMPLATE_RENDERER:variant};
-   // Keep the stock runtime for the native template. Only mixed CEF apps
-   // require WebView2's module-specific window classes.
-   if(windows && variant==='cef' && env.ELECTROBUN_TEST_MIXED_WEBVIEW2){
-    env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=env.ELECTROBUN_TEST_MIXED_WEBVIEW2;
-   }
    const child=spawn(process.execPath,[fileURLToPath(import.meta.url)],{stdio:'inherit',env});
    child.once('error',reject);child.once('close',code=>resolve(code));
   });
@@ -233,6 +228,11 @@ void(async()=>{while(true){try{
  assert.equal((await build.exited).code,0,`build failed: ${root}/build.log`);
  const launcher=findLauncher(join(root,'build'));assert.ok(launcher);
  console.log('BUILD_PASS',launcher);
+ if(windows && renderer==='cef' && process.env.ELECTROBUN_TEST_MIXED_WEBVIEW2){
+  // Keep stock WebView2 for native coverage. Only the mixed fixture uses
+  // the pinned runtime, beside the executable in this disposable bundle.
+  symlinkSync(process.env.ELECTROBUN_TEST_MIXED_WEBVIEW2,join(dirname(launcher),'WebView2Runtime'),'junction');
+ }
  if(process.env.ELECTROBUN_REMOTE_TEMPLATE_WAIT_FOR_GUI==='1'){
   console.log('WAITING_FOR_GUI',join(root,'go'));
   writeFileSync('/tmp/electrobun-remote-template-current-root',root);
@@ -290,7 +290,7 @@ void(async()=>{while(true){try{
   assert.ok(version,'expected a versioned fixed WebView2 runtime');
   for(const stage of ['seed','verify']){
    const trace=readFileSync(join(root,stage+'.log'),'utf8');
-   check(trace.includes('WebView2 runtime='+version+' ') && trace.includes('class=Chrome_WidgetWin_0_EmbeddedBrowserWebView ') && trace.includes('browserFolderOverride=1'),
+   check(trace.includes('WebView2 runtime='+version+' ') && trace.includes('class=Chrome_WidgetWin_0_EmbeddedBrowserWebView ') && trace.includes('bundledRuntime=1'),
     'uses the fixed WebView2 runtime during '+stage);
   }
  }
