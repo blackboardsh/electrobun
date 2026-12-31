@@ -1,3 +1,4 @@
+import { validatePublishedManifest } from "./accept-published-bootstrap.mjs";
 import { createRequire } from "node:module";
 import { copyFileSync, realpathSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve, relative, isAbsolute } from "node:path";
@@ -9,7 +10,8 @@ const manifest = JSON.parse(readFileSync(join(sdk, "package.json"), "utf8"));
 
 export function buildSdkTypes(target = resolve(sdk, "../npm/electrobun")) {
 	const bootstrap = JSON.parse(readFileSync(join(target, "package.json"), "utf8"));
-	if (bootstrap.version !== manifest.version) throw new Error("Bootstrap and SDK versions must match");
+	// Run the public install contract before creating any release artifacts.
+	validatePublishedManifest(bootstrap, manifest.version);
 	const rootDir = join(sdk, "src");
 	const outDir = join(target, "types");
 	const rootNames = Object.entries(manifest.exports).map(([name, api]) => {

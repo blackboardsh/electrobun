@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { buildSdkTypes } from "../../scripts/build-sdk-types.mjs";
-import { syncBootstrapReadme } from "../../scripts/sync-bootstrap-readme.mjs";
+import { validatePublishedManifest } from "../../scripts/accept-published-bootstrap.mjs";
+import { packBootstrap } from "../../scripts/pack-bootstrap.mjs";
 import { systemTarBinary } from "../../../package/scripts/windows-tar.mjs";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -67,43 +67,14 @@ test("shares the product release version and remains dependency-free", () => {
 		assert.equal(manifest[field], undefined, `${field} must not be published`);
 	}
 
-	for (const lifecycle of ["preinstall", "install", "postinstall"]) {
-		assert.equal(
-			manifest.scripts?.[lifecycle],
-			undefined,
-			`${lifecycle} must not run during package installation`,
-		);
-	}
+	assert.equal(manifest.scripts, undefined, "the published bootstrap must have no scripts");
 });
 
 test("packs the canonical README, bootstrap and type-only SDK for a standalone consumer", (t) => {
 	const temporary = mkdtempSync(join(tmpdir(), "electrobun-npm-readme-"));
 	t.after(() => rmSync(temporary, { recursive: true, force: true }));
-	const stagedPackage = join(temporary, "npm/electrobun");
-	mkdirSync(dirname(stagedPackage), { recursive: true });
-	cpSync(packageRoot, stagedPackage, { recursive: true });
 	const canonicalReadme = readFileSync(join(repositoryRoot, "README.md"), "utf8");
-	writeFileSync(join(temporary, "README.md"), canonicalReadme);
-	writeFileSync(join(stagedPackage, "README.md"), "Outdated npm bootstrap README\n");
-	syncBootstrapReadme(temporary);
-	buildSdkTypes(stagedPackage);
-	const packArguments = ["pack", "--json", "--ignore-scripts"];
-	const command =
-		process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "npm";
-	const arguments_ =
-		process.platform === "win32"
-			? ["/d", "/s", "/c", ["npm.cmd", ...packArguments].join(" ")]
-			: packArguments;
-	const result = spawnSync(command, arguments_, {
-		cwd: stagedPackage,
-		encoding: "utf8",
-		env: { ...process.env, npm_config_pack_destination: temporary },
-		timeout: 30_000,
-	});
-
-	if (result.error) throw result.error;
-	assert.equal(result.status, 0, result.stderr);
-	const [report] = JSON.parse(result.stdout);
+	const report = packBootstrap(temporary);
 	const readme = spawnSync(systemTarBinary(), [
 		"-xOzf", join(temporary, report.filename), "package/README.md",
 	], { encoding: "utf8", timeout: 30_000 });
@@ -133,7 +104,13 @@ test("packs the canonical README, bootstrap and type-only SDK for a standalone c
 		"-xzf", join(temporary, report.filename), "--strip-components=1", "-C", installed,
 	], { encoding: "utf8" });
 	assert.equal(extraction.status, 0, extraction.stderr);
-	for (const { types } of Object.values(manifest.exports)) {
+	const packed = validatePublishedManifest(
+		JSON.parse(readFileSync(join(installed, "package.json"), "utf8")),
+		productSourceManifest.version,
+	);
+	assert.equal(packed.scripts, undefined);
+	assert.deepEqual(packed.exports, manifest.exports);
+	for (const { types } of Object.values(packed.exports)) {
 		if (types) assert.ok(existsSync(join(installed, types)), types);
 	}
 	const template = join(repositoryRoot, "templates/hello-world");

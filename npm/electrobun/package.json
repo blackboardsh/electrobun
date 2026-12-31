@@ -20,9 +20,6 @@
 	"bin": {
 		"electrobun": "bin/electrobun.cjs"
 	},
-	"scripts": {
-		"prepack": "node ../scripts/build-sdk-types.mjs"
-	},
 	"files": [
 		"bin/electrobun.cjs",
 		"bin/resolve-hutch.cjs",

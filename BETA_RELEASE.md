@@ -123,10 +123,26 @@ session (or Xvfb on Linux) is required. The private fixture lives under
 `scripts/fixtures/template-acceptance` and is not listed in the public catalog.
 
 Stable tags use the same path and publish the npm package under `latest` plus
-the stable template catalog. The npm package remains only a small command that
-downloads, verifies, caches, and invokes its paired Hutch archive from the
-Electrobun GitHub Release; it contains no Electrobun runtime or SDK and has no
-platform-specific npm packages.
+the stable template catalog. The npm package ships the bootstrap command and
+SDK type declarations. The command downloads, verifies, caches and invokes
+its paired Hutch archive from the Electrobun GitHub Release.
+
+### Inspect the npm package locally
+
+From the repository root, use the local packer to generate SDK declarations,
+sync the release README and pack a temporary copy. It writes the tarball to the
+current directory or to an existing directory passed as the first argument.
+
+```sh
+npm ci --prefix package --ignore-scripts --include=dev
+node npm/scripts/pack-bootstrap.mjs
+node --test npm/electrobun/test/package.test.mjs
+```
+
+The published manifest has no scripts. Running `npm pack` directly in
+`npm/electrobun` skips preparation and can omit declarations or include stale
+ones. Each release job runs the same declaration builder and README sync
+explicitly before packing or comparing integrity.
 
 Installing the npm beta still does not implicitly select beta templates:
 

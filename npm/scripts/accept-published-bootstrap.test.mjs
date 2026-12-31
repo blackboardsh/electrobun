@@ -99,6 +99,7 @@ test("accepts only the dependency-free single-package bootstrap manifest", () =>
 		],
 		[{ bundledDependencies: ["@electrobun/hutch-linux-x64"] }, /bundledDependencies/],
 		[{ scripts: { postinstall: "node install.js" } }, /lifecycle scripts/],
+		[{ scripts: { prepack: "node ../scripts/build-sdk-types.mjs" } }, /lifecycle scripts/],
 	]) {
 		assert.throws(
 			() => validatePublishedManifest(manifest(overrides), "2.3.4-beta.5"),
