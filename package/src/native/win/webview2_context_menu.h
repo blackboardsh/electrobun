@@ -38,14 +38,15 @@ inline constexpr wchar_t script[] = LR"MENU(
                 (item.enabled === undefined || typeof item.enabled === "boolean"))) return;
             const token = Array.from(crypto.getRandomValues(new Uint8Array(16)),
                 byte => byte.toString(16).padStart(2, "0")).join("");
-            pending = { token, items, row, event, time: performance.now(), taken: false };
+            pending = { token, items, row, event, singleFrame: window.length === 0, time: performance.now(), taken: false };
         } catch {}
     }, true);
     Object.defineProperty(window, "__electrobunContextMenu", { value: Object.freeze({
-        take() {
+        take(requireSingleFrame = false) {
             if (!pending || pending.taken || pending.event.defaultPrevented ||
                 performance.now() - pending.time > 2000) return null;
             pending.taken = true;
+            if (requireSingleFrame && (!pending.singleFrame || window.length !== 0)) return null;
             return { token: pending.token, items: pending.items.map(({ label, enabled, icon }) =>
                 ({ label, enabled: enabled !== false, icon })) };
         },
@@ -157,7 +158,18 @@ inline void install(ICoreWebView2* browser, ICoreWebView2Environment* environmen
             ComPtr<ICoreWebView2ContextMenuTarget> target;
             BOOL mainFrame = FALSE;
             if (!document || FAILED(args->get_ContextMenuTarget(&target)) ||
-                FAILED(target->get_IsRequestedForMainFrame(&mainFrame)) || !mainFrame) return S_OK;
+                FAILED(target->get_IsRequestedForMainFrame(&mainFrame))) return S_OK;
+            // WebView2 159 can report FALSE for a top-level click even on a
+            // page with no frames. Require matching URIs AND a trusted event
+            // in a frame-free top document. Same-URL iframes are ambiguous.
+            if (!mainFrame) {
+                LPWSTR frame = nullptr, page = nullptr;
+                const bool matches = SUCCEEDED(target->get_FrameUri(&frame)) && frame && *frame &&
+                    SUCCEEDED(target->get_PageUri(&page)) && page && wcscmp(frame, page) == 0;
+                CoTaskMemFree(frame);
+                CoTaskMemFree(page);
+                if (!matches) return S_OK;
+            }
             ComPtr<ICoreWebView2ContextMenuItemCollection> menu;
             if (FAILED(args->get_MenuItems(&menu))) return S_OK;
             auto deferred = std::make_shared<Deferral>();
@@ -174,7 +186,9 @@ inline void install(ICoreWebView2* browser, ICoreWebView2Environment* environmen
                     deferred->complete();
                     return S_OK;
                 });
-            if (!result || FAILED(sender->ExecuteScript(L"window.__electrobunContextMenu?.take()", result.Get())))
+            const auto take = mainFrame ? L"window.__electrobunContextMenu?.take()" :
+                L"window.__electrobunContextMenu?.take(true)";
+            if (!result || FAILED(sender->ExecuteScript(take, result.Get())))
                 deferred->complete();
             return S_OK;
           } catch (...) { return S_OK; }

@@ -186,7 +186,7 @@ The constructor accepts `Partial<BrowserViewOptions>`.
 | `sandbox` | `boolean` | `false` | Disable RPC for untrusted content. |
 | `startTransparent` | `boolean` | `false` | Create the native layer transparent. |
 | `startPassthrough` | `boolean` | `false` | Create with input passthrough enabled. |
-| `statusBar` | `boolean` | `true` | Show link destinations on hover in Windows WebView2. Change it later with `view.setStatusBar(false)`. |
+| `statusBar` | `boolean` | `true` | Show link destinations on hover in Windows WebView2. Set `statusBar: false` before loading the page, or call `view.setStatusBar(false)` for the next navigation. |
 | `spellCheck` | `boolean` | `false` | Enable native spell checking where supported. |
 
 <Aside type="note">
@@ -319,6 +319,11 @@ if (window.__electrobunContextMenu) {
   });
 }
 ```
+
+WebView2 159 sometimes reports a top-document click as a subframe click.
+Electrobun accepts it when the frame URL matches the page URL and the top
+document has no child frames. If frame ownership is ambiguous, the menu
+keeps only the standard browser entries.
 
 Use up to 16 commands and 65,536 characters in total. Labels and command
 names must be nonempty strings of up to 128 characters. Optional `icon` objects

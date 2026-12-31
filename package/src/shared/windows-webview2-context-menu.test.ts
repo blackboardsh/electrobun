@@ -8,12 +8,13 @@ function page() {
 	const events: CustomEvent[] = [];
 	let listen: (event: unknown) => void;
 	const window = {
+		length: 0,
 		addEventListener(name: string, listener: typeof listen) {
 			if (name === "contextmenu") listen = listener;
 		},
 		get top() { return this; },
 		__electrobunContextMenu: undefined as unknown as {
-			take(): { token: string; items: unknown[] } | null;
+			take(requireSingleFrame?: boolean): { token: string; items: unknown[] } | null;
 			select(token: string, index: number): void;
 		},
 	};
@@ -21,15 +22,17 @@ function page() {
 	const menu = window.__electrobunContextMenu;
 	return {
 		menu, events,
-		open(items: unknown[], defaultPrevented = false) {
+		open(items: unknown[], defaultPrevented = false, frames?: [number, number]) {
 			const row = {
 				isConnected: true,
 				hasAttribute: () => true,
 				getAttribute: () => JSON.stringify(items),
 				dispatchEvent: (event: CustomEvent) => events.push(event),
 			};
+			window.length = frames?.[0] ?? 0;
 			listen({ isTrusted: true, defaultPrevented, composedPath: () => [{}, row] });
-			return menu.take();
+			window.length = frames?.[1] ?? 0;
+			return menu.take(!!frames);
 		},
 	};
 }
@@ -46,6 +49,20 @@ test("context commands retain payloads locally and dispatch exactly once", () =>
 	expect(events).toHaveLength(1);
 	expect(events[0]!.type).toBe("electrobun-context-menu-select");
 	expect(events[0]!.detail).toEqual({ command: "pin", payload: { id: 42 } });
+});
+
+test("a false main-frame flag only recovers a trusted click in an unframed document", () => {
+	const { open, menu, events } = page();
+	const request = open([command], false, [0, 0])!;
+	menu.select(request.token, 0);
+	expect(events).toHaveLength(1);
+	for (const frames of [[1, 1], [1, 0], [0, 1]] as [number, number][]) {
+		expect(open([command], false, frames)).toBeNull();
+		expect(menu.take()).toBeNull();
+	}
+	expect(open([command], true, [0, 0])).toBeNull();
+	expect(source).toContain("wcscmp(frame, page) == 0");
+	expect(source).toContain("window.__electrobunContextMenu?.take(true)");
 });
 
 test("a stale selection cannot reach a new document or a newer menu", () => {
