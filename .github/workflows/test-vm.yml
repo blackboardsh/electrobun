@@ -373,6 +373,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/electrobun-macos-crash-reports"
           touch "$RUNNER_TEMP/electrobun-macos-crash-reports/suite-started"
 
+      - name: Prepare the fixed WebView2 runtime for mixed Chromium tests
+        if: matrix.runner == 'windows-2022' && !inputs.windows_gpu_only && !inputs.windows_native_ui_only
+        shell: pwsh
+        run: ./package/scripts/ci-mixed-webview2.ps1
+
       - name: Build Windows hosted app devkit
         if: github.event_name == 'workflow_dispatch' && inputs.windows_hosted_only
         working-directory: package

@@ -25,7 +25,13 @@ const renderer=process.env.ELECTROBUN_REMOTE_TEMPLATE_RENDERER;
 if (!renderer) {
  for (const variant of ['native','cef']) {
   const status=await new Promise((resolve,reject)=>{
-   const child=spawn(process.execPath,[fileURLToPath(import.meta.url)],{stdio:'inherit',env:{...process.env,ELECTROBUN_REMOTE_TEMPLATE_RENDERER:variant}});
+   const env={...process.env,ELECTROBUN_REMOTE_TEMPLATE_RENDERER:variant};
+   // Keep the stock runtime for the native template. Only mixed CEF apps
+   // require WebView2's module-specific window classes.
+   if(windows && variant==='cef' && env.ELECTROBUN_TEST_MIXED_WEBVIEW2){
+    env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=env.ELECTROBUN_TEST_MIXED_WEBVIEW2;
+   }
+   const child=spawn(process.execPath,[fileURLToPath(import.meta.url)],{stdio:'inherit',env});
    child.once('error',reject);child.once('close',code=>resolve(code));
   });
   assert.equal(status,0,`Remote template ${variant} acceptance failed`);
@@ -279,6 +285,15 @@ void(async()=>{while(true){try{
  const restored=await expectPage('/home',mark);
  check(restored.phase==='verify'&&restored.origin===home&&restored.storage===token&&restored.cookie.includes(token),'persistent cookie and localStorage survive fresh process restart');
  await quit();
+ if(windows && renderer==='cef' && process.env.ELECTROBUN_TEST_MIXED_WEBVIEW2){
+  const version=process.env.ELECTROBUN_TEST_MIXED_WEBVIEW2.match(/FixedVersionRuntime\.([0-9.]+)\.x64$/)?.[1];
+  assert.ok(version,'expected a versioned fixed WebView2 runtime');
+  for(const stage of ['seed','verify']){
+   const trace=readFileSync(join(root,stage+'.log'),'utf8');
+   check(trace.includes('WebView2 runtime='+version+' ') && trace.includes('class=Chrome_WidgetWin_0_EmbeddedBrowserWebView ') && trace.includes('browserFolderOverride=1'),
+    'uses the fixed WebView2 runtime during '+stage);
+  }
+ }
  writeFileSync(join(root,'result.json'),JSON.stringify({ok:failures.length===0,failures,reports,requests},null,2));
  console.log('RESULT',JSON.stringify({ok:failures.length===0,failures,root}));
  success=failures.length===0;
