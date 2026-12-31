@@ -33,6 +33,9 @@ builds when trying the new options. The 2.5.0 beta pairs with Hutch
   security. Test cross-origin requests with your server’s CORS policy.
   Password saving is off by default. Persistent profiles can opt in with
   `build.win.webview2PasswordAutosave`.
+  Mixed WebView2 and CEF apps request distinct window classes. Update older
+  WebView2 installations before mixing engines or supply an
+  [app-local runtime](/electrobun/apis/bundling-cef/#windows).
 
 ### Packaging and updates
 

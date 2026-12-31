@@ -132,9 +132,18 @@ When CEF is bundled, Electrobun passes `--edge-webview-unique-window-class`
 to WebView2 during environment creation. This keeps the WebView2 client
 and CEF from registering the same Win32 window classes in one process.
 The switch requires a [compatible WebView2 runtime](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5540#issuecomment-4304339356).
-If a machine running an older fixed runtime crashes with `hwnd_util.cc`
+If a machine running an older runtime crashes with `hwnd_util.cc`
 and error 1400, update WebView2 or use the same renderer for the shell
 and embedded views.
+
+For controlled deployments, you can place Microsoft's extracted Fixed
+Version distribution in `WebView2Runtime` next to the Windows app executable.
+The directory must contain `msedgewebview2.exe` and its supporting files for
+the target architecture. Electrobun uses this directory for both live views
+and offline session operations. Hutch does not fetch this runtime for you.
+Follow [Microsoft’s distribution and permissions instructions](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution#the-fixed-version-runtime-distribution-mode)
+and include security updates when you ship new builds. Leave the folder out
+to use the system runtime.
 
 ### Linux
 
