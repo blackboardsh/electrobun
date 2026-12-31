@@ -157,21 +157,26 @@ inline void install(GtkWidget* w, Resolve resolve) {
 // Raw GPU surfaces don't necessarily have a UI-core pointer callback.
 // Observe the primary press without consuming any X events.
 inline Window pressed = None;
+inline GtkWidget* pressedPage = nullptr; // borrowed until release or unmap
+inline void recordPress(Window input, GtkWidget* page = nullptr) {
+    pressed = input;
+    pressedPage = page;
+}
 inline void observePresses(Display* display) {
     static const auto filter = [](GdkXEvent* raw, GdkEvent*, gpointer opcode) -> GdkFilterReturn {
         const auto* event = static_cast<XEvent*>(raw);
         if ((event->type == ButtonPress || event->type == ButtonRelease) &&
             event->xbutton.button == Button1)
-            pressed = event->type == ButtonPress && !event->xbutton.send_event ?
-                (event->xbutton.subwindow ? event->xbutton.subwindow : event->xbutton.window) : None;
+            recordPress(event->type == ButtonPress && !event->xbutton.send_event ?
+                (event->xbutton.subwindow ? event->xbutton.subwindow : event->xbutton.window) : None);
         // GTK usually selects XI2 on the parent instead of core events on
         // the raw input child. GDK has already populated the event cookie.
         if (event->type == GenericEvent && event->xcookie.extension == GPOINTER_TO_INT(opcode) &&
             (event->xcookie.evtype == XI_ButtonPress || event->xcookie.evtype == XI_ButtonRelease)) {
             const auto* button = static_cast<XIDeviceEvent*>(event->xcookie.data);
             if (button && button->detail == Button1)
-                pressed = button->evtype == XI_ButtonPress && !button->send_event ?
-                    (button->child ? button->child : button->event) : None;
+                recordPress(button->evtype == XI_ButtonPress && !button->send_event ?
+                    (button->child ? button->child : button->event) : None);
         }
         return GDK_FILTER_CONTINUE;
     };
@@ -234,12 +239,12 @@ inline void ended(GtkWidget*, GdkDragContext* drag, gpointer raw) {
     state.finish(!state.failed && (selected == copy || selected == link) ? selected : 0);
 }
 inline void cancel(GtkWidget* w, Window owner) {
-    if (pressed == owner) pressed = None;
+    if (pressed == owner) recordPress(None);
     auto* state = w ? source(w) : nullptr;
     if (state && !state->page && owner == state->owner) state->cancel();
 }
 inline void cancelPage(GtkWidget* page) {
-    g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+    if (pressedPage == page) recordPress(None);
     auto* state = source(gtk_widget_get_toplevel(page));
     if (state && state->page == page) state->cancel();
 }
@@ -286,7 +291,7 @@ inline uint32_t begin(GtkWidget* w, Window input, const char* const* paths, uint
     auto* drag = gtk_drag_begin_with_coordinates(w, targets, toGtk(actions), 1, nullptr, x / scale, y / scale);
     gtk_target_list_unref(targets);
     if (!drag) return 4;
-    pressed = None;
+    recordPress(None);
     *state = {drag, input, token, done, actions, false, std::move(uris), page};
     gtk_drag_set_icon_name(drag, "text-x-generic", 0, 0);
     return 0;
@@ -297,14 +302,16 @@ inline void watchPage(GtkWidget* page) {
     g_signal_connect(page, "button-press-event", G_CALLBACK(+[](
         GtkWidget* page, GdkEventButton* event, gpointer) -> gboolean {
         if (event->button == 1 && !event->send_event && GDK_IS_X11_WINDOW(event->window)) {
-            g_object_set_data(G_OBJECT(page), "eb-page-pressed", GINT_TO_POINTER(1));
-            pressed = GDK_WINDOW_XID(gtk_widget_get_window(page));
+            // Asking for the XID of a virtual WebKit window promotes it to
+            // a native child above sibling GPU surfaces, freezing their paint.
+            // The drag belongs to the toplevel. Track the exact page separately.
+            recordPress(GDK_WINDOW_XID(gtk_widget_get_window(gtk_widget_get_toplevel(page))), page);
         }
         return FALSE;
     }), nullptr);
     g_signal_connect(page, "button-release-event", G_CALLBACK(+[](
         GtkWidget* page, GdkEventButton* event, gpointer) -> gboolean {
-        if (event->button == 1) g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
+        if (event->button == 1 && pressedPage == page) recordPress(None);
         return FALSE;
     }), nullptr);
     g_signal_connect(page, "unmap", G_CALLBACK(+[](GtkWidget* page, gpointer) {
@@ -318,8 +325,8 @@ inline uint32_t beginPage(GtkWidget* page, const char* const* files, uint32_t co
     if (!win || !GDK_IS_X11_WINDOW(win)) return 1;
     auto* top = gtk_widget_get_toplevel(page);
     if (!gtk_widget_get_mapped(page) || !GTK_IS_WINDOW(top) || !gtk_window_is_active(GTK_WINDOW(top)) ||
-        !g_object_get_data(G_OBJECT(page), "eb-page-pressed")) return 2;
-    g_object_set_data(G_OBJECT(page), "eb-page-pressed", nullptr);
-    return begin(top, GDK_WINDOW_XID(win), files, count, actions, token, done, page);
+        pressedPage != page) return 2;
+    pressedPage = nullptr;
+    return begin(top, GDK_WINDOW_XID(gtk_widget_get_window(top)), files, count, actions, token, done, page);
 }
 } // namespace electrobun::file_drag

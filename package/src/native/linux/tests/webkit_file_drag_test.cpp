@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
     auto* other = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_move(GTK_WINDOW(other), 600, 0);
     gtk_widget_show(other);
+    drag::observePresses(display); // as installed by the first GPU surface
     auto start = [&](uint64_t token, drag::Done done) {
         auto* page = webkit_web_view_new();
         auto* sibling = webkit_web_view_new();
@@ -91,9 +92,15 @@ int main(int argc, char** argv) {
         };
         for (int attempt = 0; attempt < 20 && !ready(); ++attempt) settle();
         assert(ready());
+        // An ordinary click must leave WebKit's virtual window intact.
+        // Promoting it creates an X11 sibling above embedded GPU surfaces.
+        assert(!gdk_window_has_native(gtk_widget_get_window(page)));
         XTestFakeButtonEvent(display, 1, True, 0);
         settle();
+        assert(!gdk_window_has_native(gtk_widget_get_window(page)));
+        assert(drag::beginPage(sibling, files, 2, 1, token, done) == 2);
         assert(drag::beginPage(page, files, 2, 1, token, done) == 0);
+        assert(!gdk_window_has_native(gtk_widget_get_window(page)));
         settle();
         // Another page can share the same XID. Its removal must not cancel.
         gtk_widget_destroy(sibling);
