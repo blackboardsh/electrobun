@@ -1,4 +1,4 @@
-body { margin:0; background:transparent; color:white; font-family:Roboto,sans-serif; font-size:14px; }
+body { min-width:480px; min-height:570px; margin:0; background:transparent; color:white; font-family:Roboto,sans-serif; font-size:14px; }
 gpuview { display:block; width:100vw; height:100vh; }
 .top,.tray { position:absolute; left:20px; display:flex; gap:10px; }
 .top { top:20px; }
