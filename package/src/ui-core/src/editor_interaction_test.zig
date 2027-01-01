@@ -719,3 +719,51 @@ test "markdown find exposes source markup in raw mode but never enables code ope
     try t.expect(!ix.revealEditorRange(id, 0, 1));
     try t.expectEqualStrings("[dog](https://hidden.test)", ix.value(id));
 }
+
+test "text marks paint on matching glyphs and only opt-in pointer moves receive the label" {
+    const Color = @import("geom.zig").Color;
+    const patch = @import("patch.zig");
+    const ui = try makeUi("<textarea id='field' style='padding:0;border:0;width:220px;height:100px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("field");
+    const value = "éA\nBC";
+    try ui.ix.setValue(id, value);
+    try ui.doc.setAttribute(id, "data-text-marks", "0:2:aa6600:Accent\n2:5:137af4:Multiline:AB\n5:5:88bbcc:Empty");
+    _ = try ui.update();
+    const origin = ui.ix.contentOrigin(id).?;
+    const il = @import("layout.zig").boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const b = il.caretAt(id, .of(4)).?;
+    var event = @import("events.zig").Event{ .type = .pointermove, .target = id, .x = origin[0] + b.x + 1, .y = origin[1] + b.y + b.h / 2 };
+    try t.expectEqualStrings(value, patch.inputForEvent(ui, &event).?.value);
+    try ui.doc.setAttribute(id, "data-text-mark-hover", "");
+    ui.ix.focus(id, false);
+    try t.expect(ui.ix.setSelectionRange(id, 2, 5));
+    _ = try ui.update();
+    try t.expectEqualStrings("Multiline:AB", patch.inputForEvent(ui, &event).?.value);
+    try t.expectEqualStrings("Accent", ui.ix.textMarkAt(id, origin[0] + 1, origin[1] + 5).?);
+    try t.expect(ui.ix.textMarkAt(id, origin[0] + 190, origin[1] + 5) == null);
+    var fills: u32 = 0;
+    var underlines: u32 = 0;
+    var markers: u32 = 0;
+    var selected: bool = false;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        const c = cmd.rect.color;
+        if (c.eql(Color.hex(0x137af4).withAlpha(0.23))) fills += 1;
+        if (c.eql(Color.hex(0x137af4))) underlines += 1;
+        if (c.eql(Color.hex(0x88bbcc))) markers += 1;
+        if (c.eql(Color.rgba(0, 117, 255, 70))) selected = true;
+    }
+    try t.expect(fills >= 2 and underlines == fills and selected and markers == 1);
+    event.type = .input;
+    try t.expectEqualStrings(value, patch.inputForEvent(ui, &event).?.value);
+    event.type = .pointermove;
+    try ui.doc.setAttribute(id, "data-private", "");
+    _ = try ui.update();
+    try t.expectEqualStrings("", patch.inputForEvent(ui, &event).?.value);
+    try t.expect(ui.ix.textMarkAt(id, event.x, event.y) == null);
+    try ui.doc.removeAttribute(id, "data-private");
+    try ui.doc.removeAttribute(id, "data-text-marks");
+    _ = try ui.update();
+    try t.expectEqualStrings("", patch.inputForEvent(ui, &event).?.value);
+}

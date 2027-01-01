@@ -143,6 +143,8 @@ pub fn inputForEvent(engine: *Ui, event: *const events.Event) ?Input {
         (if (target.state.checked) "true" else "false")
     else if (event.type == .drop or event.type == .beforeinput or event.type == .compositionupdate)
         event.data
+    else if (event.type == .pointermove and target.tag == doc.atoms.textarea and doc.getAttribute(event.target, "data-text-mark-hover") != null)
+        engine.ix.textMarkAt(event.target, event.x, event.y) orelse ""
     else if (target.tag == doc.atoms.input or target.tag == doc.atoms.textarea or target.tag == doc.atoms.select)
         engine.ix.value(event.target)
     else

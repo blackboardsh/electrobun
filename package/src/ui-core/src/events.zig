@@ -5086,6 +5086,14 @@ pub const Interaction = struct {
         return null;
     }
 
+    /// Tooltip for a marked glyph. Copy it before modifying the document.
+    pub fn textMarkAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?[]const u8 {
+        if (ix.doc.get(id) == null) return null;
+        const raw = ix.doc.getAttribute(id, "data-text-marks") orelse return null;
+        const at = ix.textByteAt(id, x, y) orelse return null;
+        return @import("text_marks.zig").tooltip(raw, ix.value(id), at);
+    }
+
     /// UTF-8 offset under a visible glyph. Unlike a caret, never snap blank space.
     pub fn textByteAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?u32 {
         const n = ix.doc.get(id) orelse return null;

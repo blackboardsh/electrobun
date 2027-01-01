@@ -823,6 +823,13 @@ export fn setMarkdownImage(id: u32, index: usize, start: u32, end: u32, mode: u3
     };
     return ui.setMarkdownImage(id, index, start, end, value, if (p) |ptr| ptr[0..len] else "", occurrence);
 }
+var text_mark_target: [2]u32 = undefined;
+export fn textMarkAt(id: u32, x: f32, y: f32) ?*[2]u32 {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    const tip = ui.ix.textMarkAt(id, x, y) orelse return null;
+    text_mark_target = .{ @intFromPtr(tip.ptr), @intCast(tip.len) };
+    return &text_mark_target;
+}
 var markdown_target: [2]u32 = undefined;
 export fn markdownLinkAt(id: u32, x: f32, y: f32) ?*[2]u32 {
     if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;

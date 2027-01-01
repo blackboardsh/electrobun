@@ -377,6 +377,38 @@ and the `eb-sheet` modifier on `eb-overlay`.
 | `eb-muted` | Muted text color |
 | `eb-title` | Large page title |
 
+## Highlight ranges in a textarea
+
+Use `data-text-marks` on a plain GPU UI textarea to highlight matches while
+the user edits. Each mark adds a translucent fill and an underline. The
+selection, text and undo history stay intact.
+
+```html
+<textarea data-text-marks="0:3:4e98dc:Method GET"
+  data-text-mark-hover aria-label="Request">GET /tasks</textarea>
+```
+
+Write one `start:end:rrggbb:label` per line. Offsets count **UTF-8 bytes**
+from zero and exclude the end. In `café`, the last letter occupies bytes 3
+through 4, so its range is `3:5`. Labels may contain colons. Separate rows
+with a newline and keep each label on a single line.
+
+Supply sorted, non-overlapping ranges at code point boundaries. A nonempty
+textarea can also show a zero-length range as a vertical marker. Update
+the marks when the value changes. Remove the attribute to clear them.
+Invalid lists are ignored. The limits are 1,024 marks, 1,024 bytes per
+label and 64 KiB for the full attribute.
+
+To show a tooltip, bind `pointermove` and add `data-text-mark-hover`.
+In Spark's patch event, `value` carries the label under the pointer or an
+empty string over unmarked text. Clear the tooltip on `pointerleave`.
+Only visible glyphs provide a label. Empty ranges have no glyph.
+Private fields and `data-key-only` controls suppress pointer event values.
+The ordinary `input` event still reports the edited value for public fields.
+
+Native Zig hosts can call `ui.ix.textMarkAt(id, x, y)`. Copy the returned
+slice before changing the document.
+
 ## Code editor
 
 Use the GPU UI text field directly from a markup template. The Zig engine owns

@@ -5,6 +5,7 @@
 const std = @import("std");
 const dom = @import("dom.zig");
 const geom = @import("geom.zig");
+const text_marks = @import("text_marks.zig");
 const style_mod = @import("style.zig");
 const layout = @import("layout.zig");
 const inline_mod = @import("inline.zig");
@@ -1315,6 +1316,12 @@ pub const Painter = struct {
                     try p.paintMarkdownImage(&il.markdown_images[i], area, st);
                 }
             }
+            if (n.tag == w.textarea and il.markdown == null and runs.len == 0) {
+                if (doc.getAttribute(it.node, "data-text-marks")) |raw| {
+                    const marks = try text_marks.rangesFor(p.a(), raw, p.L.controlText(it.node));
+                    if (marks.len > 0) try p.paintEditorSelections(il, it.node, marks, ox, oy, clip.rect, null, search_color);
+                }
+            }
             var carets: std.ArrayList(Rect) = .empty;
             if (ts) |s| if (s.search_hits.len != 0) {
                 try p.paintEditorSelections(il, it.node, s.search_hits, ox, oy, clip.rect, null, if (editor_accent) |color| color.withAlpha(0.15) else search_color);
@@ -1646,6 +1653,7 @@ pub const Painter = struct {
     // carets. A zero-width match has its own persistent amber marker.
     const search_color = Color.rgba(245, 168, 32, 90);
     fn paintEditorSelections(p: *Painter, il: *const inline_mod.InlineLayout, node: NodeId, ranges: anytype, ox: f32, oy: f32, clip: Rect, carets: ?*std.ArrayList(Rect), color: Color) !void {
+        const marks = @TypeOf(ranges) == []const text_marks.Range;
         var start: usize = 0;
         var end = il.lines.len;
         while (start < end) {
@@ -1659,7 +1667,7 @@ pub const Painter = struct {
             if (line.empty_offset) |at| {
                 const idx = selectionAt(ranges, at);
                 if (idx < ranges.len and ranges[idx].anchor == at and ranges[idx].caret == at)
-                    try p.appendCaret(carets, clip, ox + line.x, y, line.h);
+                    try p.appendCaret(carets, clip, ox + line.x, y, line.h, if (marks) ranges[idx].color else search_color);
                 continue;
             }
             for (il.frags[line.frag_start..line.frag_end], line.frag_start..) |f, fi| {
@@ -1675,7 +1683,7 @@ pub const Painter = struct {
                         // At soft wraps or rich run boundaries the cursor
                         // belongs to the next fragment, as in caretAt.
                         if (r.anchor == f.text_end and fi + 1 < il.frags.len and il.frags[fi + 1].text_start == r.anchor) continue;
-                        try p.appendCaret(carets, clip, x, y, line.h);
+                        try p.appendCaret(carets, clip, x, y, line.h, if (marks) r.color else search_color);
                         continue;
                     }
                     if (gi >= glyphs.len or glyphs[gi].src >= r.caret) continue;
@@ -1683,7 +1691,12 @@ pub const Painter = struct {
                     while (gi < glyphs.len and glyphs[gi].src < r.caret) : (gi += 1)
                         x = ox + f.x + glyphs[gi].x + glyphs[gi].advance;
                     const rect = clip.intersect(.{ .x = sx, .y = y, .w = x - sx, .h = line.h });
-                    if (!rect.isEmpty()) try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = color } });
+                    if (rect.isEmpty()) continue;
+                    try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = if (marks) r.color.withAlpha(0.23) else color } });
+                    if (marks) {
+                        const rule = clip.intersect(.{ .x = sx, .y = y + line.h - 1.5, .w = x - sx, .h = 1.5 });
+                        if (!rule.isEmpty()) try p.dl.push(.{ .rect = .{ .rect = rule, .radii = .{}, .color = r.color } });
+                    }
                 }
             }
         }
@@ -1697,13 +1710,13 @@ pub const Painter = struct {
         }
         return lo;
     }
-    fn appendCaret(p: *Painter, carets: ?*std.ArrayList(Rect), clip: Rect, x: f32, y: f32, h: f32) !void {
+    fn appendCaret(p: *Painter, carets: ?*std.ArrayList(Rect), clip: Rect, x: f32, y: f32, h: f32, marker: Color) !void {
         if (carets != null and !p.hooks.caret_visible) return;
         const rect = clip.intersect(.{ .x = @round(x * p.scale) / p.scale, .y = y, .w = 1.5, .h = h });
         if (rect.isEmpty()) return;
         if (carets) |list| {
             try list.append(p.a(), rect);
-        } else try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = search_color } });
+        } else try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = marker } });
     }
 
     const md_image = @import("markdown_image.zig");
