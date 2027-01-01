@@ -21,7 +21,10 @@ pub fn rasterizeSvg(gpa: Allocator, pic: *const svg.Picture, w: u32, h: u32) ?[]
         return null;
     };
     defer r.deinit(gpa);
-    const cov = gpa.alloc(u8, @as(usize, w) * h) catch {
+    // Keep a single coverage scanline and restrict work to each shape.
+    // A small drawing or a failed span allocation can use full rows.
+    if (w >= 64 and pic.shapes.len > 1) r.trackSpans(gpa) catch {};
+    const cov = gpa.alloc(u8, w) catch {
         gpa.free(px);
         return null;
     };
@@ -41,8 +44,7 @@ pub fn rasterizeSvg(gpa: Allocator, pic: *const svg.Picture, w: u32, h: u32) ?[]
         if (shape.fill) |f| if (f.a > 0) {
             r.reset();
             r.fill(&path, t);
-            r.coverage(cov, if (shape.even_odd) .even_odd else .nonzero);
-            composite(px, cov, f.toF32());
+            compositeShape(&r, px, cov, if (shape.even_odd) .even_odd else .nonzero, f.toF32());
         };
         if (shape.stroke) |sc| if (sc.a > 0 and shape.stroke_width > 0) {
             outline.clear();
@@ -63,8 +65,7 @@ pub fn rasterizeSvg(gpa: Allocator, pic: *const svg.Picture, w: u32, h: u32) ?[]
             }, user_tol, &outline) catch continue;
             r.reset();
             r.fill(&outline, t);
-            r.coverage(cov, .nonzero);
-            composite(px, cov, sc.toF32());
+            compositeShape(&r, px, cov, .nonzero, sc.toF32());
         };
     }
     return px;
@@ -100,6 +101,13 @@ fn buildPath(gpa: Allocator, p: *raster.Path, segs: []const svg.Seg) !void {
         .cubic => |c| if (open) try p.cubicTo(gpa, c[0], c[1], c[2], c[3], c[4], c[5]),
         .close => if (open) try p.close(gpa),
     };
+}
+
+fn compositeShape(r: *const raster.Rasterizer, px: []u8, cov: []u8, rule: raster.FillRule, color: [4]f32) void {
+    for (0..r.h) |y| {
+        const span = r.coverageRow(y, cov, rule);
+        if (span.start < span.end) composite(px[(y * r.w + span.start) * 4 ..], cov[span.start..span.end], color);
+    }
 }
 
 /// Source-over a solid color (straight RGBA floats) through `cov` into

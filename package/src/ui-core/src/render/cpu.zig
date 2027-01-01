@@ -936,6 +936,9 @@ const Ctx = struct {
         const inv = c.xf().invert() orelse return;
         const s = scaleOf(inv);
         const img = c.top();
+        // A device pixel wholly inside the rounded destination and every
+        // ancestor clip has unit coverage. Only edge pixels need SDF work.
+        const span = Span.inside(c.clipInterior(covered(c.xf(), dst, radii)), b);
         var y = b[1];
         while (y < b[3]) : (y += 1) {
             var x = b[0];
@@ -943,13 +946,17 @@ const Ctx = struct {
                 const dx = @as(f32, @floatFromInt(x)) + 0.5;
                 const dy = @as(f32, @floatFromInt(y)) + 0.5;
                 const lp = inv.apply(.{ .x = dx, .y = dy });
-                const d = sdf.roundedRect(lp.x, lp.y, dst, radii) / s;
-                var cov = std.math.clamp(0.5 - d, 0, 1);
-                if (cov <= 0) continue;
-                if (c.clips.items.len > 0) cov *= c.clipCoverage(dx, dy);
+                var cov: f32 = 1;
+                if (x < span.x0 or x >= span.x1 or y < span.y0 or y >= span.y1) {
+                    const d = sdf.roundedRect(lp.x, lp.y, dst, radii) / s;
+                    cov = std.math.clamp(0.5 - d, 0, 1);
+                    if (cov <= 0) continue;
+                    if (c.clips.items.len > 0) cov *= c.clipCoverage(dx, dy);
+                }
                 const u = src.x + (lp.x - dst.x) / dst.w * src.w;
                 const v = src.y + (lp.y - dst.y) / dst.h * src.h;
                 const texel = if (pixelated) sampleNearest(tex, u, v) else sampleBilinear(tex, u, v);
+                if (texel[3] == 0) continue;
                 blend(img, x, y, .{ texel[0] * opacity, texel[1] * opacity, texel[2] * opacity, texel[3] * opacity }, cov);
             }
         }
@@ -1054,6 +1061,9 @@ fn sampleBilinear(img: *const Image, u: f32, v: f32) [4]f32 {
     const p10 = img.get(x1, y0);
     const p01 = img.get(x0, y1);
     const p11 = img.get(x1, y1);
+    // The pixel store is premultiplied. Sparse artwork commonly has
+    // transparent runs that need neither interpolation nor blending.
+    if ((p00[3] | p01[3] | p10[3] | p11[3]) == 0) return .{ 0, 0, 0, 0 };
     for (0..4) |k| {
         const top = @as(f32, @floatFromInt(p00[k])) * (1 - tx) + @as(f32, @floatFromInt(p10[k])) * tx;
         const bot = @as(f32, @floatFromInt(p01[k])) * (1 - tx) + @as(f32, @floatFromInt(p11[k])) * tx;
@@ -1658,5 +1668,47 @@ test "rounded rows and columns keep their straight spans without losing clip or 
                 try std.testing.expectEqualSlices(u8, expected.px, result.px);
             }
         }
+    }
+}
+
+test "sparse image sampling retains fractional coverage under rounded clips and damage" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var renderer = Renderer.init(gpa, fonts);
+    defer renderer.deinit();
+    var store = images.Store.init(gpa);
+    defer store.deinit();
+    renderer.store = &store;
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    const pixels = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 100, 72, 31, 175, 0, 0, 0, 0, 0, 0, 0, 0, 80, 41, 23, 93 };
+    const id = try store.addPixels(3, 2, &pixels);
+    const tex = Image{ .px = store.get(id).?.px, .w = 3, .h = 2 };
+    const panel = Rect{ .x = 13.5, .y = 9.25, .w = 64.5, .h = 48 };
+    const radii = Corners{ .tl = 4, .tr = 6, .bl = 2 };
+    const clip = Rect{ .x = 14.5, .y = 9, .w = 61.75, .h = 45.5 };
+    var result = try Image.init(gpa, 80, 60);
+    defer result.deinit(gpa);
+    var expected = try Image.init(gpa, 80, 60);
+    defer expected.deinit(gpa);
+    for ([_]bool{ false, true }) |pixelated| {
+        dl.reset();
+        for (0..2) |_| try dl.push(.{ .push_clip = .{ .rect = clip, .radii = .all(3) } });
+        try dl.push(.{ .image = .{ .rect = panel, .radii = radii, .image = id, .src = .{ .w = 3, .h = 2 }, .pixelated = pixelated } });
+        for (0..2) |_| try dl.push(.pop_clip);
+        try renderer.renderAt(&dl, &result, 1, 10, 8);
+        @memset(expected.px, 255);
+        for (0..result.h) |y| for (0..result.w) |x| {
+            const dx = @as(f32, @floatFromInt(x + 10)) + 0.5;
+            const dy = @as(f32, @floatFromInt(y + 8)) + 0.5;
+            const coverage = std.math.clamp(0.5 - sdf.roundedRect(dx, dy, panel, radii), 0, 1);
+            const mask = std.math.clamp(0.5 - sdf.roundedRect(dx, dy, clip, .all(3)), 0, 1);
+            const u = (dx - panel.x) / panel.w * 3;
+            const v = (dy - panel.y) / panel.h * 2;
+            const texel = if (pixelated) sampleNearest(&tex, u, v) else sampleBilinear(&tex, u, v);
+            Ctx.blend(&expected, @intCast(x), @intCast(y), texel, coverage * (mask * mask));
+        };
+        try std.testing.expectEqualSlices(u8, expected.px, result.px);
     }
 }

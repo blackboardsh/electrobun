@@ -221,6 +221,22 @@ pub const Rasterizer = struct {
     h: u32,
     /// one extra cell per row so edges at the right border have somewhere to land
     acc: []f32,
+    // Optional for pictures with many small shapes. Glyphs still use the
+    // dense path without allocating any span storage.
+    spans: ?[]Span = null,
+
+    pub const Span = struct {
+        start: usize = std.math.maxInt(usize),
+        end: usize = 0,
+    };
+
+    /// Call on an empty rasterizer before adding any edges. Use the same allocator as init.
+    pub fn trackSpans(r: *Rasterizer, gpa: Allocator) !void {
+        if (r.spans != null) return;
+        const spans = try gpa.alloc(Span, r.h);
+        @memset(spans, .{});
+        r.spans = spans;
+    }
 
     pub fn init(gpa: Allocator, w: u32, h: u32) !Rasterizer {
         const acc = try gpa.alloc(f32, @as(usize, w + 1) * h);
@@ -229,10 +245,19 @@ pub const Rasterizer = struct {
     }
 
     pub fn deinit(r: *Rasterizer, gpa: Allocator) void {
+        if (r.spans) |spans| gpa.free(spans);
         gpa.free(r.acc);
     }
 
     pub fn reset(r: *Rasterizer) void {
+        if (r.spans) |spans| {
+            for (spans, 0..) |*span, y| {
+                if (span.end == 0) continue;
+                @memset(r.acc[y * (r.w + 1) ..][span.start..span.end], 0);
+                span.* = .{};
+            }
+            return;
+        }
         @memset(r.acc, 0);
     }
 
@@ -275,6 +300,16 @@ pub const Rasterizer = struct {
             const lo = @min(x, xnext);
             const hi = @max(x, xnext);
             const d = dy * dir;
+            if (r.spans) |spans| {
+                if (lo < wf) {
+                    // spanCells can carry into the neighboring cell. Include
+                    // the extra column beyond the right edge for reset().
+                    const first: usize = @intFromFloat(@max(0, lo));
+                    const last: usize = @intFromFloat(std.math.clamp(hi, 0, wf));
+                    spans[y_row].start = @min(spans[y_row].start, first);
+                    spans[y_row].end = @max(spans[y_row].end, @min(last + 2, stride));
+                }
+            }
             if (hi <= 0) {
                 row[0] += d;
             } else if (lo >= wf) {
@@ -321,23 +356,44 @@ pub const Rasterizer = struct {
         }
     }
 
+    fn alpha(sum: f32, rule: FillRule) u8 {
+        const v = switch (rule) {
+            .nonzero => @min(1, @abs(sum)),
+            .even_odd => blk: {
+                const m = @mod(@abs(sum), 2);
+                break :blk if (m > 1) 2 - m else m;
+            },
+        };
+        return if (std.math.isFinite(v)) @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255)) else 0;
+    }
+
+    /// Only the returned half-open range in the scratch row is initialized.
+    pub fn coverageRow(r: *const Rasterizer, y: usize, out: []u8, rule: FillRule) Span {
+        const span = if (r.spans) |spans| spans[y] else Span{ .start = 0, .end = r.w };
+        if (span.start >= r.w) return .{ .start = 0 };
+        const row = r.acc[y * (r.w + 1) ..][0..r.w];
+        var end = @min(span.end, r.w);
+        var sum: f32 = 0;
+        for (span.start..end) |x| {
+            sum += row[x];
+            out[x] = alpha(sum, rule);
+        }
+        // A path crossing the right clip edge keeps its winding until
+        // the end of the row, even if no more edges touch the bitmap.
+        if (end < r.w and out[end - 1] != 0) {
+            @memset(out[end..r.w], out[end - 1]);
+            end = r.w;
+        }
+        return .{ .start = span.start, .end = end };
+    }
+
     /// Resolve accumulated area into A8 coverage (`out` is w*h).
     pub fn coverage(r: *const Rasterizer, out: []u8, rule: FillRule) void {
-        const stride = r.w + 1;
         for (0..r.h) |y| {
-            var sum: f32 = 0;
-            const row = r.acc[y * stride ..][0..stride];
-            for (0..r.w) |x| {
-                sum += row[x];
-                const v = switch (rule) {
-                    .nonzero => @min(1, @abs(sum)),
-                    .even_odd => blk: {
-                        const m = @mod(@abs(sum), 2);
-                        break :blk if (m > 1) 2 - m else m;
-                    },
-                };
-                out[y * r.w + x] = if (std.math.isFinite(v)) @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255)) else 0;
-            }
+            const row = out[y * r.w ..][0..r.w];
+            const span = r.coverageRow(y, row, rule);
+            @memset(row[0..span.start], 0);
+            @memset(row[span.end..], 0);
         }
     }
 };
@@ -506,4 +562,47 @@ test "edges outside the grid are clipped without crashing" {
     const out = try render(gpa, &p, 4, 4, .nonzero);
     defer gpa.free(out);
     for (out) |v| try std.testing.expectEqual(@as(u8, 255), v);
+}
+
+test "sparse coverage exactly matches full rows through clipping, edges and repeated resets" {
+    const a = std.testing.allocator;
+    const w = 127;
+    const h = 63;
+    var dense = try Rasterizer.init(a, w, h);
+    defer dense.deinit(a);
+    var sparse = try Rasterizer.init(a, w, h);
+    defer sparse.deinit(a);
+    try sparse.trackSpans(a);
+    var p: Path = .{};
+    defer p.deinit(a);
+    var full: [w * h]u8 = undefined;
+    var actual: [w * h]u8 = undefined;
+    const boxes = [_][4]f32{
+        .{ 19.25, 30, 24.625, 36.125 }, // tiny island and fractional carry
+        .{ -15, -15, 151, 55 }, // winding reaches right clip edge
+        .{ 117.75, 3, 126.8, 62.9 }, // carry into sentinel
+        .{ -10, 16, 70, 80 },
+        .{ 130, 5, 180, 10 }, // fully outside
+    };
+    for (boxes, 0..) |bounds, i| {
+        p.clear();
+        try rect(a, &p, bounds[0], bounds[1], bounds[2], bounds[3]);
+        if (i == 1) try rect(a, &p, 27.3, 14.5, 33.125, 41);
+        sparse.reset();
+        dense.reset();
+        sparse.fill(&p, .identity);
+        dense.fill(&p, .identity);
+        try std.testing.expectEqualSlices(f32, dense.acc, sparse.acc);
+        for ([_]FillRule{ .nonzero, .even_odd }) |rule| {
+            dense.coverage(&full, rule);
+            @memset(&actual, 71);
+            sparse.coverage(&actual, rule);
+            try std.testing.expectEqualSlices(u8, &full, &actual);
+        }
+        if (i == 0) {
+            const span = sparse.coverageRow(31, actual[0..w], .nonzero);
+            try std.testing.expect(span.start == 19 and span.end <= 26);
+            try std.testing.expectEqual(0, sparse.coverageRow(0, actual[0..w], .nonzero).end);
+        }
+    }
 }
