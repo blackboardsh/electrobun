@@ -348,6 +348,8 @@ target platform. Hutch resolves the executable before packaging and signing.
 Ranges and aliases such as `latest` are unsupported.
 
 ```typescript
+import type { ElectrobunConfig } from "electrobun";
+
 export default {
   app: { name: "Desk", identifier: "com.example.desk", version: "1.0.0" },
   build: { bun: { version: "1.5.0" } },
@@ -878,14 +880,18 @@ To keep timers active when hidden, use this configuration. It may increase
 power usage. Omit it to preserve normal background throttling.
 
 ```typescript
-win: {
-  chromiumFlags: {
-    "disable-background-timer-throttling": true,
-    "disable-renderer-backgrounding": true,
-    "disable-backgrounding-occluded-windows": true,
-    "disable-features": "CalculateNativeWinOcclusion",
+import type { ElectrobunConfig } from "electrobun";
+
+const build = {
+  win: {
+    chromiumFlags: {
+      "disable-background-timer-throttling": true,
+      "disable-renderer-backgrounding": true,
+      "disable-backgrounding-occluded-windows": true,
+      "disable-features": "CalculateNativeWinOcclusion",
+    },
   },
-}
+} satisfies ElectrobunConfig["build"];
 ```
 
 WebView2 merges that feature once with the profile's defaults, preserving
