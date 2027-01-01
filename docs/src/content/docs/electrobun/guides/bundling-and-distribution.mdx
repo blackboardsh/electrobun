@@ -420,6 +420,11 @@ Hutch emits a DMG by default and an `.app.tar.zst` update archive. Release
 signing and notarization run when configured. Set `build.mac.createDmg: false`
 when a release only needs the app and update archive.
 
+To customize the drag-to-install window in Finder, set
+[`build.mac.dmg`](/electrobun/apis/cli/build-configuration/#custom-dmg-artwork)
+with your background image and icon positions. Open the finished DMG and
+check that both filenames are readable against the artwork.
+
 ### Windows
 
 Hutch emits a zip containing a setup executable and adjacent hidden payload.

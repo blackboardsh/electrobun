@@ -708,6 +708,7 @@ export default {
 | --- | --- | --- |
 | `codesign` | `boolean` | `false` |
 | `createDmg` | `boolean` | `true` |
+| [`dmg`](#custom-dmg-artwork) | object | Finder defaults |
 | `bundleMode` | `"self-extracting" \| "expanded"` | `"self-extracting"` |
 | `notarize` | `boolean` | `false` |
 | `bundleCEF` | `boolean` | `false` |
@@ -724,6 +725,52 @@ engine (`libElectrobunUI.dylib`) next to Dawn.
 An icon source can be an `.iconset` directory or an Icon Composer `.icon`
 file. `notarize` requires signing credentials; see [Code
 Signing](/electrobun/guides/code-signing).
+
+#### Custom DMG artwork
+
+Use `build.mac.dmg` to line up artwork with the app and the Applications
+shortcut in Finder. For a 680 × 380 point window, export a 680 × 380 or
+1360 × 760 pixel background. Leave space for both icons and their names.
+Finder draws them over your image.
+
+```typescript
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+  app: { name: "Meadow", identifier: "com.example.meadow", version: "1.0.0" },
+  build: {
+    mac: {
+      createDmg: true,
+      dmg: {
+        background: "assets/installer.png",
+        width: 680,
+        height: 380,
+        iconSize: 96,
+        app: { x: 160, y: 174 },
+        applications: { x: 520, y: 174 },
+      },
+    },
+  },
+} satisfies ElectrobunConfig;
+```
+
+Only `background` is required. Supply a project-relative or absolute path to
+a PNG or JPEG. The artwork goes in the disk image, so you can leave it out
+of `build.copy`.
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `width` | Window content width, 320–4096 points | `680` |
+| `height` | Window content height, 180–2160 points | `380` |
+| `iconSize` | Size of both icons, 32–128 points | `96` |
+| `app` | Center of the app icon | One quarter across, 16 points above center |
+| `applications` | Center of the Applications shortcut | Three quarters across, 16 points above center |
+
+Use whole points measured from the upper left of the content area. Increase
+`x` to move right and `y` to move down. Keep the same coordinates for 2×
+artwork. Allow 24 points below each icon for its label. Hutch rejects
+overlapping or out-of-bounds placements and mismatched image dimensions.
+Set `createDmg: false` to skip the disk image and its layout.
 
 ### Windows
 

@@ -14,6 +14,9 @@ export type InstallerJSONValue =
 	| InstallerJSONValue[]
 	| { [key: string]: InstallerJSONValue };
 
+/** Finder icon center in points, measured right and down from the content area's top left. */
+type DmgIconCenter = { x: number; y: number };
+
 type AppBuild = NonNullable<ElectrobunConfig["build"]>;
 type SidecarSource = NonNullable<AppBuild["mainProcess"]>;
 export type SidecarTarget = `${"macos" | "win" | "linux"}-${"arm64" | "x64"}`;
@@ -523,6 +526,22 @@ export interface ElectrobunConfig {
 			 * @default true
 			 */
 			createDmg?: boolean;
+
+			/** Customize the installer window. Ignored when createDmg is false. */
+			dmg?: {
+				/** PNG or JPEG at 1× or 2× the window dimensions. Relative paths start at the project root. */
+				background: string;
+				/** Content width in points (320–4096). @default 680 */
+				width?: number;
+				/** Content height in points (180–2160). @default 380 */
+				height?: number;
+				/** Finder icon size in points (32–128). @default 96 */
+				iconSize?: number;
+				/** App icon center. Defaults to ¼ of the width and 16 points above the midline. */
+				app?: DmgIconCenter;
+				/** Applications shortcut center. Defaults to ¾ of the width and 16 points above the midline. */
+				applications?: DmgIconCenter;
+			};
 
 			/**
 			 * Enable notarization for macOS builds (requires codesign)
