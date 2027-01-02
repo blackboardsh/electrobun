@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFileSync, execSync } from "child_process";
+import { execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -9,6 +9,7 @@ import { MACOS_DEPLOYMENT_TARGET } from "./macos-release.js";
 import { validateCoreEntries, validateNativeDevkitManifest } from "./validate-native-devkit.mjs";
 import { parseAppCottontailVersion } from "./verify-release-toolchain.mjs";
 import { validateWindowsReleaseArchitecture } from "./windows-binary-architecture.mjs";
+import { systemTarBinary } from "./windows-tar.mjs";
 import { stageSparkShaders } from "./stage-spark-shaders.mjs";
 import { verifySparkArchive, verifySparkExports, verifySparkFiles } from "./verify-spark-devkit.mjs";
 import { selectHutchBinary } from "./hutch-launcher.mjs";
@@ -156,15 +157,10 @@ if (platform === "win32") {
 	console.log(`Verified ${count} Windows ${archName} executables and DLLs`);
 }
 
-// Create a tar.gz file using system tar (preserves file permissions)
+// Use the same native tar as archive verification. MSYS tar treats an
+// absolute Windows drive letter as a remote host.
 function createTarGz(tarGzPath, cwd, entries) {
-	execSync(
-		`tar -czf "${tarGzPath}" ${entries.map((e) => `"${e}"`).join(" ")}`,
-		{
-			cwd,
-			stdio: "pipe",
-		},
-	);
+	execFileSync(systemTarBinary(), ["-czf", tarGzPath, "--", ...entries], { cwd });
 }
 
 async function createTarballs() {

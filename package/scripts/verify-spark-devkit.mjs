@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { componentFiles, zigSdkFiles } from "./stage-zig-sdk.mjs";
 import { msvcEnvironment } from "./windows-msvc-environment.mjs";
+import { systemTarBinary } from "./windows-tar.mjs";
 
 // The Zig host opens the core and the GPU UI host resolves its own symbols
 // from the native wrapper. Inspect both without loading either library.
@@ -91,7 +92,7 @@ export function verifySparkFiles(root, manifest) {
 }
 
 export function verifySparkArchive(archive, expected) {
-	const paths = execFileSync("tar", ["-tzf", archive], options).split(/\r?\n/);
+	const paths = execFileSync(systemTarBinary(), ["-tzf", archive], options).split(/\r?\n/);
 	const files = new Set(paths.map(path => path.replaceAll("\\", "/").replace(/^\.\//, "")));
 	for (const file of expected) {
 		if (!files.has(file)) throw Error("Missing from Spark devkit archive: " + file);

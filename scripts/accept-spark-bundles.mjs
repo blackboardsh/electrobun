@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, basename } from 'node:path'
 import { promisify } from 'node:util'
 import { compileCompact, bundleCompact, launchCompact } from '../package/scripts/test-spark-compact.mjs'
+import { systemTarBinary } from '../package/scripts/windows-tar.mjs'
 
 const [mode, tag, directory, target] = process.argv.slice(2)
 assert.match(tag, /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/)
@@ -49,7 +50,7 @@ function build() {
     assert.equal(statSync(archive).size, size)
     assert.equal(sha(archive), sha256)
     mkdirSync(kit)
-    execFileSync('tar', ['-xzf', archive, '-C', kit])
+    execFileSync(systemTarBinary(), ['-xzf', archive, '-C', kit])
     assert.equal(kitTarget(kit), key)
     if (key === 'linux-x64') {
       scene = compileCompact(host, work)
@@ -64,7 +65,7 @@ function build() {
     const compact = bundleCompact(host, kit, scene, out, key)
     const wasm = sha(join(resources, 'main.wasm'))
     const tar = join(dir, key + '.tar.gz')
-    execFileSync('tar', ['-czf', tar, '-C', out, '.'])
+    execFileSync(systemTarBinary(), ['-czf', tar, '-C', out, '.'])
     const receipt = { key, tag, wasm, compact, archive: sha(tar), core: sha256 }
     console.log(receipt)
     writeFileSync(join(dir, key + '.json'), JSON.stringify(receipt))
@@ -78,7 +79,7 @@ async function run() {
   assert.equal(receipt.key, target)
   const tar = join(dir, target + '.tar.gz')
   assert.equal(sha(tar), receipt.archive)
-  execFileSync('tar', ['-xzf', tar, '-C', work])
+  execFileSync(systemTarBinary(), ['-xzf', tar, '-C', work])
   for (const optimize of ['releaseSmall', 'releaseFast']) {
     await launch(os, receipt, optimize)
   }

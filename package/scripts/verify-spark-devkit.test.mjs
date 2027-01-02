@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { stageZigSdk } from "./stage-zig-sdk.mjs";
+import { systemTarBinary } from "./windows-tar.mjs";
 import { aotTools, verifySparkArchive, verifySparkExports, verifySparkFiles } from "./verify-spark-devkit.mjs";
 
 const supervisor = { win: "ElectrobunSidecars.dll", linux: "libElectrobunSidecars.so", macos: "libElectrobunSidecars.dylib" };
@@ -34,13 +35,20 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 	assert.ok(required.has("spark-treeshake.mjs"));
 	const archive = join(dir, "release.tar.gz");
 	const contents = [...required].filter(name => !name.startsWith("zig-sdk/"));
-	execFileSync("tar", ["-czf", archive, "zig-sdk", ...contents], { cwd: dir });
+	const pack = entries => execFileSync(systemTarBinary(), ["-czf", archive, "--", ...entries], { cwd: dir });
+	pack(["zig-sdk", ...contents]);
 	verifySparkArchive(archive, required);
 	for (const name of ["window_state.zig", "sidecar_rpc.zig", "ui/root.zig", "ui/render/ui.wgsl", "spark-native/component_vm.zig", "spark-native/component_presenter.zig", "spark-native/component_device.zig"]) {
 		assert.ok(required.has("zig-sdk/" + name));
 	}
-	execFileSync("tar", ["-czf", archive, ...contents], { cwd: dir });
+	// The bundled CLI imports the selector even if tree shaking is disabled.
+	pack(["zig-sdk", ...contents.filter(file => file !== "spark-treeshake.mjs")]);
+	assert.throws(() => verifySparkArchive(archive, required), /Missing.*spark-treeshake\.mjs/);
+	pack(contents);
 	assert.throws(() => verifySparkArchive(archive, required), /Missing.*zig-sdk/);
+	writeFileSync(join(dir, "spark-treeshake.mjs"), "stale");
+	assert.throws(() => verifySparkFiles(dir, release), /Stale.*spark-treeshake\.mjs/);
+	copyFileSync(join(host, "spark-treeshake.mjs"), join(dir, "spark-treeshake.mjs"));
 	writeFileSync(join(sdk, "spark-native/component_vm.zig"), "stale");
 	assert.throws(() => verifySparkFiles(dir, release), /Stale.*component_vm.zig/);
 	stageZigSdk(fileURLToPath(new URL("../src", import.meta.url)), sdk);

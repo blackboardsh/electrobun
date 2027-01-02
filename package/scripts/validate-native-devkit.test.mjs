@@ -220,7 +220,7 @@ test("the packaging entrypoint rejects stale app metadata before creating archiv
 	mkdirSync(sharedRoot, { recursive: true });
 	for (const name of [
 		"package-release.js", "hutch-launcher.mjs", "validate-native-devkit.mjs",
-		"verify-release-toolchain.mjs", "macos-release.js", "windows-binary-architecture.mjs",
+		"verify-release-toolchain.mjs", "macos-release.js", "windows-binary-architecture.mjs", "windows-tar.mjs",
 		"verify-spark-devkit.mjs", "stage-zig-sdk.mjs", "stage-spark-shaders.mjs", "windows-msvc-environment.mjs",
 	]) {
 		cpSync(new URL(`./${name}`, import.meta.url), join(scriptsRoot, name));
