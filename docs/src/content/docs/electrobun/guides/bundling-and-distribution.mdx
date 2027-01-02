@@ -140,13 +140,13 @@ export default {
 | --- | --- | --- |
 | macOS | A DMG containing the expanded `.app`. Set `build.mac.createDmg: false` to emit the `.app` directly. | Drag the app to Applications and open it. |
 | Windows | An unpacked `-portable` folder. | Run the branded EXE at the root of the folder. |
-| Linux | An unpacked `-portable` folder. | Open the folder in a terminal and run `./bin/launcher`. |
+| Linux | An unpacked `-portable` folder. | Run `./AppRun`, a relative link to `./bin/launcher`. |
 
 On macOS, signing and notarization still run when configured. If you want
 the same expanded layout **with** install registration and updates, omit
 `packageTarget` and use [`build.mac.bundleMode: "expanded"`](#macos-bundle-layout-and-installer-progress).
 
-Keep the entire app or folder together. On Linux, preserve execute permissions
+Keep the entire app or folder together. On Linux, preserve links and execute permissions
 when transferring it. Build [Flatpak](#linux) separately. Hutch rejects
 `packageTarget: "portable"` together with `flatpak.enabled: true` in a Linux release.
 

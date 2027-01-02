@@ -858,7 +858,7 @@ for complete examples, build-machine setup, and local test instructions.
 | `flatpak` | `FlatpakConfig` | disabled |
 
 `build.linux.packageTarget: "portable"` emits an unpacked `-portable`
-folder. Run `./bin/launcher` inside it. A release build rejects portable
+folder. Run `./AppRun` or `./bin/launcher` inside it. A release build rejects portable
 packaging together with `build.linux.flatpak.enabled: true`. To generate
 a Flatpak recipe, omit `packageTarget` and enable `flatpak`. Hutch writes
 the manifest and `/app` payload. Run `flatpak-builder` separately.
