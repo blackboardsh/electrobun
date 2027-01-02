@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
 	parseHutchPragma,
@@ -381,10 +381,17 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 			{ cwd: repositoryRoot },
 		);
 		assert.deepEqual(archivedHutch, Buffer.from(stagedHutch), template.id);
+		const stagedConfig = join(stagedRoot, "electrobun.config.ts");
 		assert.doesNotMatch(
-			readFileSync(join(stagedRoot, "electrobun.config.ts"), "utf8"),
+			readFileSync(stagedConfig, "utf8"),
 			/(?:^|[{,]\s*)(?:electrobun|["']electrobun["'])\s*:/s,
 		);
+		if (template.mainProcess === "spark") {
+			const { default: { build } } = await import(pathToFileURL(stagedConfig).href);
+			assert.equal(build.mainProcess, "spark", template.id);
+			assert.equal(build.spark.treeshake, true, `${template.id} must opt in to tree shaking`);
+			assert.equal(build.spark.managedUpdateControls, true, `${template.id} must retain managed updates`);
+		}
 	}
 });
 

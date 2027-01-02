@@ -8,7 +8,7 @@ export default {
 	},
 	build: {
 		mainProcess: "spark",
-		spark: { entrypoint: "main.ts", managedUpdateControls: true },
+		spark: { entrypoint: "main.ts", treeshake: true, managedUpdateControls: true },
 		copy: { "pages": "views/mainview" },
 	},
 } satisfies ElectrobunConfig;

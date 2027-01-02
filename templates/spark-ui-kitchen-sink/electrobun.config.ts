@@ -8,9 +8,6 @@ export default {
 	},
 	build: {
 		mainProcess: "spark",
-		spark: { entrypoint: "main.ts", managedUpdateControls: true },
-		mac: { bundleThunder: false },
-		win: { bundleThunder: false },
-		linux: { bundleThunder: false },
+		spark: { entrypoint: "main.ts", treeshake: true, managedUpdateControls: true },
 	},
 } satisfies ElectrobunConfig;
