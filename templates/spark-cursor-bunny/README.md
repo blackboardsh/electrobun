@@ -15,6 +15,13 @@ The rabbit leaves your cursor visible and clicks pass through to the window unde
 - **Size** cycles through Small, Medium and Large.
 - **Quit Cursor Bunny** closes the companion.
 
+## Packaging
+
+The compact Thunder host supports this app's tray, pointer tracking and
+transparent window. Hutch checks the compiled app on each build with
+`build.spark.treeshake` enabled. For a standalone copy without an installer
+or updater, choose a [portable release](https://docs.electrobun.dev/electrobun/guides/bundling-and-distribution/#portable-apps).
+
 ## Make it yours
 
 In `main.ts`, edit `coats` and `names` together to add a new color. In `artwork.ts`, `paint()` draws the parts once and `pose()` animates them with Thunder. All artwork is generated locally. The app uses the current pointer position and display bounds. It does not read clicks, inspect other apps or save a movement history.

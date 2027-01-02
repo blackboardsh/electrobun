@@ -85,7 +85,7 @@ and Vulkan respectively for opaque windows and uses the CPU for transparent
 ones. All three hosts support software fallback. Linux requires GTK 3
 and X11 or XWayland.
 
-Hutch keeps the normal desktop services for projects with a configured
+Hutch keeps the normal desktop services for projects with an active
 update feed, Insights, sidecars, webviews or launch associations. The
 template's `managedUpdateControls` flag by itself doesn't activate updates.
 Explicit `bundleThunder: false` continues to select the UI runner directly.
@@ -96,6 +96,27 @@ The launcher stays in every bundle. Tree-shaken development builds omit
 the patch and compression executables and the bundled uninstall manager.
 Direct installers keep the uninstall manager for installation and repair.
 See [distribution formats](/electrobun/guides/bundling-and-distribution/#portable-folders-and-store-packages).
+
+### Check your bundle
+
+Try Bunny or Cursor Bunny. Run `hutch electrobun build --env=dev` and look
+for `Spark treeshake: spark-compact`. Add a button alongside the scene in
+`view.html` and build again. Hutch reports why it selected the full host.
+Remove the button to return to the compact host. You can keep
+`treeshake: true` as your app grows.
+
+For an app that people replace manually, set `packageTarget: "portable"`
+under each desktop platform you distribute to. Run
+`hutch electrobun build --env=canary`. Check the output under `artifacts/`.
+The portable app has no direct update feed even if you publish other
+builds of the same project with managed hosting.
+
+To inspect the app, open `Contents/MacOS` inside the Mac app bundle or
+`bin` in a Windows or Linux folder. The compact AOT build contains the
+launcher, the `spark` executable and the `spark-guest` native library.
+The interpreted build puts the guest in `Resources/main.wasm`. Compare the
+actual downloads for both modes. A small app can be smaller with AOT
+because the AOT runner omits the interpreter.
 
 ## Cross-compile a native guest
 
