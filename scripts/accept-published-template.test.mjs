@@ -4,13 +4,38 @@ import { BUN_VERSION } from "../package/src/shared/bun-version.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, parse } from "node:path";
 import { tmpdir } from "node:os";
-import { acceptanceEnvironment, createAcceptanceCommands, installProductionHutch, requiredChecks, run, validateCatalog, validateHutchSource, validateReport, withAcceptanceScratch } from "./accept-published-template.mjs";
+import { acceptanceEnvironment, checkSparkRebuild, createAcceptanceCommands, installProductionHutch, requiredChecks, run, validateCatalog, validateHutchSource, validateReport, withAcceptanceScratch } from "./accept-published-template.mjs";
 import hutchResolver from "../npm/electrobun/bin/resolve-hutch.cjs";
 
 import { verifyBuiltMacOSApp } from "./desktop-smoke/run.mjs";
 
 const pins = { hutch: "0.27.1", cottontail: "0.7.1" };
 const catalog = { schema: 1, kind: "electrobun-template-channel", channel: "stable", version: "2.0.2", tools: pins, templates: [{ id: "hello-world" }] };
+
+test("Spark template acceptance detects a stale compact bundle even when the rebuild logs report a fallback", async () => {
+	await withAcceptanceScratch(async project => {
+		const view = join(project, "view.html");
+		const original = '<gpuview id="scene"></gpuview>';
+		writeFileSync(view, original);
+		const dir = join(project, "build", "Bunny-dev", "bin");
+		mkdirSync(dir, { recursive: true });
+		for (const file of ["spark.exe", "main.wasm"]) writeFileSync(join(dir, file), "fixture");
+		const invoke = async (label, args, cwd) => {
+			assert.equal(cwd, project);
+			assert.deepEqual(args, ["electrobun", "build", "--env=dev"]);
+			const mixed = label === "spark-mixed";
+			assert.equal(readFileSync(view, "utf8").includes("<button>"), mixed);
+			return mixed ? "Spark treeshake using the full runtime (view requires GPU UI)" : "Spark treeshake: spark-compact.exe";
+		};
+		await assert.rejects(checkSparkRebuild(project, invoke), /wrong native wrapper selection/);
+		assert.equal(readFileSync(view, "utf8"), original);
+		await checkSparkRebuild(project, async (...args) => {
+			if (args[0] === "spark-mixed") writeFileSync(join(dir, "libNativeWrapper.dll"), "fixture");
+			return invoke(...args);
+		});
+		assert.equal(readFileSync(view, "utf8"), original);
+	});
+});
 
 test("acceptance rejects a stale channel or mismatched toolchain instead of testing another release", () => {
 	validateCatalog(catalog, "2.0.2", pins);

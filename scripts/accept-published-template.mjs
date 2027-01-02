@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { npmInvocation, validateRunnerPlatform } from "../npm/scripts/accept-published-bootstrap.mjs";
 import { BUN_VERSION } from "../package/src/shared/bun-version.ts";
@@ -184,6 +184,26 @@ function verifyProject(project, version, pins) {
 	assert.equal(projection.product.version, version);
 }
 
+// Exercise the public Hutch path too. A fresh scene should omit the wrapper,
+// then a rebuild in the same directory must restore it as soon as UI is added.
+export async function checkSparkRebuild(project, invoke) {
+	const view = join(project, "view.html");
+	const original = readFileSync(view);
+	try {
+		for (const compact of [true, false]) {
+			if (!compact) appendFileSync(view, "\n<button>Settings</button>\n");
+			const log = await invoke(compact ? "spark-scene" : "spark-mixed", ["electrobun", "build", "--env=dev"], project);
+			assert.match(log, compact ? /Spark treeshake: spark-compact\b/ : /Spark treeshake using the full runtime/);
+			const files = readdirSync(join(project, "build"), { recursive: true }).map(file => basename(file));
+			assert.equal(files.filter(name => /^spark(?:\.exe)?$/.test(name)).length, 1, "expected a single Spark executable");
+			assert.ok(files.includes("main.wasm"), "development build must keep the guest");
+			assert.equal(files.some(name => /^libNativeWrapper\.(dylib|so|dll)$/.test(name)), !compact, "wrong native wrapper selection");
+		}
+	} finally {
+		writeFileSync(view, original);
+	}
+}
+
 async function fixtureCatalog(work, version, pins, revision) {
 	const id = "template-acceptance";
 	const staging = join(work, "fixture-source");
@@ -248,6 +268,10 @@ async function acceptInScratch({ version, platform, work, hutchSource, pins, scr
 	assert.ok(existsSync(join(publicProject, "node_modules/@types/bun/package.json")), "public template install task did not install dependencies");
 	await invoke("public-build", ["electrobun", "build"], publicProject);
 	await invoke("public-launch", ["electrobun", "run"], publicProject, {}, { timeout: 90_000, startupMarker: "Hello Electrobun app started!" });
+	await invoke("spark-init", ["electrobun", "init", "spark-app", "--template=spark-bunny", ...channelArgs]);
+	const sparkProject = join(scratch, "spark-app");
+	verifyProject(sparkProject, version, pins);
+	await checkSparkRebuild(sparkProject, invoke);
 	const fixture = await fixtureCatalog(scratch, version, pins, catalog.revision);
 	const token = randomUUID();
 	const reportPath = join(work, "app-report.json");
