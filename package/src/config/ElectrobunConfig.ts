@@ -510,13 +510,18 @@ export interface ElectrobunConfig {
 		 * macOS-specific build configuration
 		 */
 		mac?: {
-			/** Build a sandboxed Mac App Store package instead of a direct release. */
-			packageTarget?: "pkg";
+			/**
+			 * For canary and stable, ship a portable expanded app or a sandboxed
+			 * Mac App Store package. Both skip install registration and direct updates.
+			 * Dev builds ignore this option.
+			 */
+			packageTarget?: "portable" | "pkg";
 			/** Provisioning profile for the signed Store application. */
 			provisioningProfile?: string;
 			/**
-			 * Release bundle layout. "expanded" ships the runnable app directly,
+			 * Direct installer layout. "expanded" ships the runnable app directly,
 			 * with no first-launch self-extraction. Update archives are still built.
+			 * Portable apps always use the expanded layout and omit update archives.
 			 * @default "self-extracting"
 			 */
 			bundleMode?: "self-extracting" | "expanded";
@@ -527,8 +532,8 @@ export interface ElectrobunConfig {
 			codesign?: boolean;
 
 			/**
-			 * Create a DMG artifact for macOS builds.
-			 * Disable this for local prototype builds that only need the app bundle and update archive.
+			 * Create a DMG for direct and portable macOS releases. Set to false
+			 * to emit the portable .app directly or skip the direct installer's DMG.
 			 * @default true
 			 */
 			createDmg?: boolean;
@@ -625,9 +630,9 @@ export interface ElectrobunConfig {
 		 * Windows-specific build configuration
 		 */
 		win?: {
-			/** Replace Setup and update artifacts with one external distribution. */
+			/** Replace Setup and update artifacts for canary and stable. Dev builds ignore this option. */
 			packageTarget?: "portable" | "msix";
-			/** Retain bspatch and zig-zstd in portable folders. Defaults to false. */
+			/** Retain bspatch and zig-zstd in Windows portable folders. Does not enable updates. Defaults to false. */
 			portableUpdateTools?: boolean;
 			/** Store manifest file and directory copied to the MSIX Assets folder. */
 			msixManifest?: string;
@@ -720,6 +725,14 @@ export interface ElectrobunConfig {
 		 * Linux-specific build configuration
 		 */
 		linux?: {
+			/**
+			 * For canary and stable, emit an unpacked -portable folder without
+			 * install registration or direct updates. Run bin/launcher inside it.
+			 * Choose either portable packaging or flatpak.enabled for a release.
+			 * Dev builds ignore this option.
+			 */
+			packageTarget?: "portable";
+
 			/**
 			 * Bundle CEF (Chromium Embedded Framework) instead of using GTKWebKit
 			 * Recommended on Linux for advanced layer compositing features

@@ -152,7 +152,7 @@ The cube lives in `cube.ts`. Thumper builds the scene and Thunder draws it into 
 const config = {
   build: {
     mainProcess: "spark",
-    spark: { entrypoint: "main.ts", managedUpdateControls: true },
+    spark: { entrypoint: "main.ts", treeshake: true, managedUpdateControls: true },
     mac: { bundleThunder: false },
     win: { bundleThunder: false },
     linux: { bundleThunder: false },
@@ -173,7 +173,7 @@ export default {
   app: { name: "Sketch", identifier: "com.example.sketch", version: "1.0.0" },
   build: {
     mainProcess: "spark",
-    spark: { entrypoint: "main.ts", managedUpdateControls: true, optimize: "releaseFast" },
+    spark: { entrypoint: "main.ts", treeshake: true, managedUpdateControls: true, optimize: "releaseFast" },
   },
 } satisfies ElectrobunConfig;
 ```
@@ -193,6 +193,20 @@ Use AOT only for trusted application code. The native guest uses memory and
 stack checks, but has no interpreter instruction budget. Sign the native
 library with the rest of the app. Spark OS previews continue to run Wasm.
 The choice of renderer and `bundleThunder` are independent of the guest engine.
+
+## Trim the desktop runtime
+
+New desktop templates enable `build.spark.treeshake`. Hutch inspects the
+compiled module and view on each build, including watch rebuilds. It can
+drop unused Thunder support from a UI app or select a small native host for
+a single full-window scene. Mixed apps like Hello Spark keep the full host.
+The build log names the selected runner or explains the fallback.
+
+Keep `releaseSmall` for fast edits. To measure a distribution, also try
+`releaseFast`. A native library can take more space than the Wasm yet produce
+a smaller installer because it needs no interpreter. Compare the same channel,
+architecture and package format. See [host selection](/electrobun/guides/spark-bundling/#native-host-selection)
+for the supported features and limits.
 
 ## Package the app
 

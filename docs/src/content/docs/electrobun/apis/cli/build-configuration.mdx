@@ -287,6 +287,12 @@ value indicates failure. Register a callback with `onLaunch` and read
 | `go` | `build.go` | `go.mod`, package `./src/go` |
 | `odin` | `build.odin` | package containing `src/odin/main.odin` |
 
+`build.spark.treeshake` is a desktop-only boolean. It defaults to `false`.
+New Spark desktop templates set it to `true`. Hutch picks a prebuilt
+[host for the features the app uses](/electrobun/guides/spark-bundling/#native-host-selection).
+It works with `build.spark.optimize` set to either `"releaseSmall"` or
+`"releaseFast"`. Set it to `false` to compare against the regular bundle.
+
 For Spark desktop apps, `build.spark.managedUpdateControls` is an optional
 boolean. New desktop Spark templates set it to `true` to offer a native
 [Updates command](/electrobun/guides/spark-updates/#built-in-update-controls)
@@ -704,10 +710,17 @@ export default {
 
 ## Platform Options
 
+`packageTarget` selects a [portable or store distribution](/electrobun/guides/bundling-and-distribution/#portable-folders-and-store-packages)
+for canary and stable builds with any desktop main process. Dev builds
+ignore it. Omit the field for the standard installer and update feed.
+Portable apps skip install registration and updater tools. Replace the
+entire app or folder to upgrade.
+
 ### macOS
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `packageTarget` | `"portable" \| "pkg"` | standard installer |
 | `codesign` | `boolean` | `false` |
 | `createDmg` | `boolean` | `true` |
 | [`dmg`](#custom-dmg-artwork) | object | Finder defaults |
@@ -720,6 +733,12 @@ export default {
 | `chromiumFlags` | `Record<string, string \| boolean>` | none |
 | `entitlements` | `Record<string, boolean \| string \| string[]>` | JIT defaults |
 | `icons` | `string` | `icon.iconset` |
+
+`build.mac.packageTarget: "portable"` ships an expanded `.app` in a
+drag-and-drop DMG by default. Set `build.mac.createDmg: false` to emit the `.app`
+directly. Signing and notarization still run when enabled. For an expanded
+app that retains managed installation and updates, omit `packageTarget` and
+set `bundleMode: "expanded"`.
 
 On macOS, `bundleWGPU` also bundles the [Electrobun UI](/electrobun/guides/electrobun-ui/)
 engine (`libElectrobunUI.dylib`) next to Dawn.
@@ -778,6 +797,8 @@ Set `createDmg: false` to skip the disk image and its layout.
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `packageTarget` | `"portable" \| "msix"` | standard installer |
+| `portableUpdateTools` | `boolean` | `false` |
 | `codesign` | `boolean` | `false` |
 | `signing` | certificate-store or Azure signing configuration | none |
 | `bundleCEF` | `boolean` | `false` |
@@ -788,6 +809,10 @@ Set `createDmg: false` to skip the disk image and its layout.
 | `webview2PasswordAutosave` | `boolean` | `false` |
 | `autoGrantPermissions` | `WindowsWebView2Permission[]` | `[]` |
 | `icon` | `string` | none |
+
+Only Windows portable folders support `build.win.portableUpdateTools`.
+Set it to `true` to include `bspatch` and `zig-zstd` for your own use.
+The managed updater remains disabled.
 
 Enable `build.win.webview2PasswordAutosave` to let WebView2 offer to save
 credentials in the default and `persist:` profiles. Every view sharing a profile
@@ -823,6 +848,7 @@ for complete examples, build-machine setup, and local test instructions.
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `packageTarget` | `"portable"` | standard installer |
 | `bundleCEF` | `boolean` | `false` |
 | `bundleThunder` | `boolean` | `true` for Spark. Set to `false` for GPU UI without a scene surface. |
 | `bundleWGPU` | `boolean` | `false` |
@@ -831,8 +857,11 @@ for complete examples, build-machine setup, and local test instructions.
 | `icon` | `string` | none |
 | `flatpak` | `FlatpakConfig` | disabled |
 
-Flatpak mode writes an expanded `flatpak-builder` manifest and `/app` payload;
-Hutch does not invoke `flatpak-builder` itself.
+`build.linux.packageTarget: "portable"` emits an unpacked `-portable`
+folder. Run `./bin/launcher` inside it. A release build rejects portable
+packaging together with `build.linux.flatpak.enabled: true`. To generate
+a Flatpak recipe, omit `packageTarget` and enable `flatpak`. Hutch writes
+the manifest and `/app` payload. Run `flatpak-builder` separately.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";

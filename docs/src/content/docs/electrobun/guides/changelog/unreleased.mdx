@@ -11,6 +11,15 @@ below describe earlier builds. Use matching Electrobun, devkit and Hutch
 builds when trying the new options. The 2.5.0 beta pairs with Hutch
 `0.32.0-canary.17` for the updated bundler, installer and release handling.
 
+### Smaller Spark desktop bundles
+
+Desktop Spark templates now enable [native host selection](/electrobun/guides/spark-bundling/#native-host-selection).
+Existing projects can opt in with `build.spark.treeshake: true`. Both
+interpreted and AOT apps can use a UI-only runner or a compact single-scene
+runner on macOS, Windows and Linux. Mixed apps keep the full runtime.
+This requires newer builds of Hutch and the Electrobun devkit than
+`0.32.0-canary.17` and `2.5.0-beta.5` respectively.
+
 ### Migration notes
 
 - **Bun apps.** Omit `build.bun.version` to keep the devkit default or
@@ -47,10 +56,14 @@ builds when trying the new options. The 2.5.0 beta pairs with Hutch
 - Windows offline Setup accepts [`--silent`](/electrobun/guides/bundling-and-distribution/#silent-windows-installation)
   for unattended installation without launching the app. Keep the
   `.installer` directory alongside Setup.
-- The opt-in [portable folder, MSIX and Mac App Store PKG targets](/electrobun/guides/bundling-and-distribution/#portable-folders-and-store-packages)
-  skip the direct update feed. Move a portable app’s entire folder together.
-  Store packages require your own identity and platform-specific signing
-  setup. Verify installation and updates on your target devices.
+- [Portable releases](/electrobun/guides/bundling-and-distribution/#portable-apps)
+  now support all desktop platforms. Set `packageTarget: "portable"` in
+  `build.mac`, `build.win` or `build.linux` to skip install registration and
+  the direct update feed. macOS ships a drag-and-drop DMG or a standalone
+  `.app`. Windows and Linux ship unpacked folders.
+- [MSIX and Mac App Store PKG targets](/electrobun/guides/bundling-and-distribution/#portable-folders-and-store-packages)
+  leave updates to the store. Supply your own identity and platform-specific
+  signing setup. Verify installation and updates on your target devices.
 - The [native updater](/electrobun/apis/updater/) reports downloaded bytes
   for patches and full bundles. Counters restart when a patch falls back to
   a full download. For managed networks, see the

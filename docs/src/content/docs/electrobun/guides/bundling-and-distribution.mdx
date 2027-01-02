@@ -3,11 +3,10 @@ title: "Bundling And Distribution"
 description: "Create stable and canary installers, update archives, and patches."
 ---
 
-When your app is ready to leave your machine, one command produces everything
-distribution needs: the application bundle, a compressed update archive, a
-platform installer, update metadata, and optionally a delta patch from your
-previous release. This page explains what those artifacts are, what they're
-named, and where to put them.
+By default a release build produces the application bundle, a compressed
+update archive, a platform installer, update metadata and optionally a delta
+patch from your previous release. For a standalone app or an app store,
+choose a [portable or store package](#portable-folders-and-store-packages).
 
 Hutch builds for the current host platform. Use canary builds for testing and
 stable builds for user-facing releases — the two channels are
@@ -110,27 +109,55 @@ installed uninstaller. The separate headless installer downloads its payload.
 
 ## Portable folders and store packages
 
-These opt-in targets require matching Electrobun and Hutch builds with
-`packageTarget` support. A canary or stable build emits one distribution in
-the artifacts directory. It skips Setup, DMG, uninstall registration, the
-headless installer, and the direct update feed. Dev builds are unchanged.
-Use a separate application identifier for each distribution if you want to
-isolate app data from a direct installation.
+Set `packageTarget` on any desktop platform in `electrobun.config.ts`.
+It works with every main process. Use matching Hutch and Electrobun builds
+that support your target. Dev builds ignore this option.
 
-### Windows portable folder
+Canary and stable builds emit the selected distribution in the artifacts
+directory. Hutch skips installer registration, the uninstall manager, the
+headless installer and the direct update feed. App data and webview profiles
+still use their normal locations. Give each distribution a separate application
+identifier if you want to keep that data separate.
 
-```typescript docs=syntax
+### Portable apps
+
+Choose the platforms you need and keep your existing main process settings.
+
+```typescript
+import type { ElectrobunConfig } from "electrobun";
+
 export default {
-  build: { win: { packageTarget: "portable" } },
-};
+  app: { name: "Meadow", identifier: "com.example.meadow", version: "1.0.0" },
+  build: {
+    mac: { packageTarget: "portable" },
+    win: { packageTarget: "portable" },
+    linux: { packageTarget: "portable" },
+  },
+} satisfies ElectrobunConfig;
 ```
 
-Move the entire folder anywhere and run the branded EXE at its root. Keep
-`bin` and `Resources` together. This does not install the app under LocalAppData.
-WebView profiles and application data still use their normal locations.
-Replace the folder to upgrade, or delete it to remove the binaries.
-Set `build.win.portableUpdateTools` to `true` to retain the bundled patch and
-compression tools. The managed updater remains disabled.
+| Platform | Output | How to run |
+| --- | --- | --- |
+| macOS | A DMG containing the expanded `.app`. Set `build.mac.createDmg: false` to emit the `.app` directly. | Drag the app to Applications and open it. |
+| Windows | An unpacked `-portable` folder. | Run the branded EXE at the root of the folder. |
+| Linux | An unpacked `-portable` folder. | Open the folder in a terminal and run `./bin/launcher`. |
+
+On macOS, signing and notarization still run when configured. If you want
+the same expanded layout **with** install registration and updates, omit
+`packageTarget` and use [`build.mac.bundleMode: "expanded"`](#macos-bundle-layout-and-installer-progress).
+
+Keep the entire app or folder together. On Linux, preserve execute permissions
+when transferring it. Build [Flatpak](#linux) separately. Hutch rejects
+`packageTarget: "portable"` together with `flatpak.enabled: true` in a Linux release.
+
+Replace the app or folder to upgrade, or delete it to remove the binaries.
+Portable and store packages omit the patch and compression tools by default.
+Only Windows portable builds support `build.win.portableUpdateTools: true`
+to retain `bspatch` and `zig-zstd`. The managed updater remains disabled.
+
+On a regular installer, setting `release.updateAuthority` to `"external"`
+or `"none"` also omits the patch and compression tools. The installer keeps
+its uninstall manager. Build-time tools remain available in the devkit.
 
 ### Microsoft Store MSIX
 
@@ -414,6 +441,9 @@ uninstaller included with installer builds and how it treats application data.
 
 ## Platform Packaging
 
+The following outputs apply to the default installer builds. For other
+formats, see [portable folders and store packages](#portable-folders-and-store-packages).
+
 ### macOS
 
 Hutch emits a DMG by default and an `.app.tar.zst` update archive. Release
@@ -435,8 +465,11 @@ to the invoking console.
 
 Hutch emits a `.tar.gz` installer containing a self-extracting setup and a
 `.tar.zst` update archive. Optional Flatpak configuration emits a separate
-expanded payload and `flatpak-builder` manifest; Hutch does not run
-`flatpak-builder`.
+expanded payload and `flatpak-builder` manifest. Hutch leaves the direct
+installer intact and strips its unmodified patch, compression and uninstall
+helpers from the Flatpak copy. Flatpak owns updates and removal. Run
+`flatpak-builder` separately. For Spark, include `--socket=x11` in your
+Flatpak finish arguments so XWayland remains available on Wayland desktops.
 
 #### Linux desktop dependencies
 
