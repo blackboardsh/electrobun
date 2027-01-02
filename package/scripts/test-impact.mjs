@@ -35,6 +35,9 @@ const ownerProbe = src + "core/test-sidecar-owner.py";
 const portableSidecars = files => files.has(sparkSidecarContract) || files.has(sparkLinger);
 const sparkCompact = "package/scripts/test-spark-compact.mjs";
 const compactDir = src + "hop/native/compact/";
+const compactAbi = compactDir + "host_test.cpp";
+const crossWorkflow = ".github/workflows/spark-cross-bundle.yml";
+const crossRunner = "scripts/accept-spark-bundles.mjs";
 const compactPlatforms = new Map([
 	[compactDir + "macos.mm", ["macos"]], [compactDir + "windows.cpp", ["win"]],
 	[compactDir + "linux.cpp", ["linux"]], [compactDir + "render.cpp", ["linux", "win"]],
@@ -756,7 +759,7 @@ function snapshot(cwd, commit) {
 			file.startsWith(uiData) || file.startsWith(webviewFixture) || workflowEntry.test(file)) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === packageManifest ||
-		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow ||
+		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow || file === packagedWorkflow || file === crossWorkflow ||
 		file === uiWorkflow || file === launcherWorkflow || file === perfWorkflow || file === cefAction || file === cefWarmer ||
 		file === namespaceAction || file === managedAction || file === desktopPythonAction ||
 		file === warmWorkflow || file === webviewWorkflow) && mode.startsWith("100"));
@@ -941,6 +944,27 @@ function workflowChecks(files, consumers, edge) {
 	if (launcher.some(line => /^\(cd package\/src\/core && zig build test-sidecars\b/.test(line)))
 		register(launcherWorkflow, "core-sidecars", ["linux", "macos"]);
 
+	// These real template probes run only in the native devkit release job.
+	// Register their inputs directly so importing the shared compact fixture
+	// from the cross-bundle runner doesn't claim those probes. The normal
+	// TypeScript walk follows imports from main.ts (e.g. artwork and cube).
+	if (consumers.get(releaseWorkflow)?.has(sparkCompact)) {
+		const driver = (files.get(sparkCompact) ?? "").replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "");
+		const templates = new Set(Array.from(driver.matchAll(/["'](spark-[\w-]+)["']/g), hit => hit[1]));
+		for (const name of ["spark-bunny", "spark-cursor-bunny", "spark-ui-kitchen-sink", "spark-hello-world"]) {
+			if (!templates.has(name)) continue;
+			for (const part of ["main.ts", "view.html", "style.css"])
+				register("templates/" + name + "/" + part, "spark-compact", platforms, sparkCompact);
+		}
+	}
+
+	// Both the Linux producer and the native consumers execute this script.
+	// A standalone cross-bundle run does not require the release job.
+	if (files.has(crossRunner) && commands(crossWorkflow).some(line =>
+		/^node scripts\/accept-spark-bundles\.mjs (build|run)\b/.test(line))) {
+		register(crossWorkflow, "spark-cross-bundle", platforms, crossRunner);
+		register(crossRunner, "spark-cross-bundle", platforms, crossRunner);
+	}
 	const perfCommands = commands(perfWorkflow);
 	webviewChecks(files, commands(webviewWorkflow), perfCommands, register, edge);
 	linkCommands(perfWorkflow, perfCommands, [zigBench, perf + "windows/zig-build.test.mjs", appBench + "published.mjs", rpcBench]);
@@ -1404,7 +1428,10 @@ function reverseGraph(files, inputPaths, includes) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
-		if (file.startsWith(compactDir) && files.has(sparkCompact)) edge(file, sparkCompact);
+		if (file === compactAbi) {
+			// This translation unit is compiled only by the portable SDK fixture.
+			if (files.get(nativeBuildTest)?.includes("compact/host_test.cpp")) edge(file, nativeBuildTest);
+		} else if (file.startsWith(compactDir) && files.has(sparkCompact)) edge(file, sparkCompact);
 		// Zig imports are parsed below. Go compiles sibling files, and the other
 		// Kitchen mains import native observation modules by package name.
 		const kitchen = /^kitchen\/src\/(go|rust|odin)\/(.+)\.(go|rs|odin)$/.exec(file);
@@ -1855,7 +1882,8 @@ function analyzeTrees(base, head, changed, singleGraph) {
 				const probe = (suite, targets) => suggest(suite, targets, true);
 				for (const { suite, targets, fixture } of graph.checks.get(file) ?? []) {
 					probe(suite, targets);
-					if (fixture && (input === file || parents.has(fixture))) tests.add(fixture);
+					// A driver that compiles a template exercises its imported modules too.
+					if (fixture && (input === file || parents.has(fixture) || file.startsWith("templates/"))) tests.add(fixture);
 				}
 				if (file === asarBench) {
 					// The manual comparison and the Windows suite both execute the
@@ -1994,11 +2022,21 @@ function analyzeTrees(base, head, changed, singleGraph) {
 						suggest("test:vm", ["linux"], true, vmRunner);
 					}
 				}
-				if (file === sparkCompact && graph.consumers.get(releaseWorkflow)?.has(file)) {
-					tests.add(file);
-					probe("spark-compact", compactPlatforms.get(input) ?? platforms);
-					if (tree.files.get("scripts/accept-spark-bundles.mjs")?.includes("test-spark-compact.mjs"))
+				if (file === sparkCompact) {
+					if (graph.consumers.get(releaseWorkflow)?.has(file)) {
+						tests.add(file);
+						probe("spark-compact", compactPlatforms.get(input) ?? platforms);
+					}
+					if (graph.checks.has(crossRunner) && graph.consumers.get(file)?.has(crossRunner))
 						probe("spark-cross-bundle", compactPlatforms.get(input) ?? platforms);
+				}
+				if (file === compactAbi) {
+					tests.add(file);
+					if (consumers?.has(nativeBuildTest)) {
+						tests.add(nativeBuildTest);
+						suggest("spark-sdk", ["linux"], true, nativeBuildTest);
+					}
+					continue;
 				}
 				if (file.startsWith(compactDir)) probe("spark-native-build", compactPlatforms.get(input) ?? platforms);
 				if (file === sceneIdle) {

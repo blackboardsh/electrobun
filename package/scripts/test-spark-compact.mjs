@@ -3,7 +3,7 @@
 import { strict as assert } from 'node:assert'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -23,6 +23,40 @@ export function compileCompact(host, work) {
   writeFileSync(join(resources, 'view.html'), '<gpuview id="scene"></gpuview>\n')
   node(join(host, 'hop-compiler.mjs'), src, join(resources, 'main.wasm'))
   return resources
+}
+
+// Real SDK changes can introduce an import even when a starter's own source
+// stays unchanged. Check both paths that consume the compiled module: the
+// selector invoked by Hutch and the runner copied by the portable bundler.
+function checkTemplateHosts(kit, work, os) {
+  const templates = fileURLToPath(new URL('../../templates/', import.meta.url))
+  const suffix = os === 'windows' ? '.exe' : ''
+  const cases = [
+    ['spark-bunny', 0, 'spark-compact'],
+    ['spark-cursor-bunny', 0, 'spark-compact'],
+    ['spark-ui-kitchen-sink', 3, 'hop-ui'],
+    ['spark-hello-world', 2, 'hop'],
+  ]
+  for (const [template, expectedExit, expectedHost] of cases) {
+    const src = join(templates, template)
+    const dest = join(work, template)
+    const res = join(dest, 'Resources')
+    mkdirSync(res, { recursive: true })
+    for (const file of ['view.html', 'style.css'])
+      copyFileSync(join(src, file), join(res, file))
+    const wasm = join(res, 'main.wasm')
+    node(join(kit, 'hop-compiler.mjs'), join(src, 'main.ts'), wasm)
+    const selected = spawnSync(process.execPath, [join(kit, 'spark-treeshake.mjs'), wasm, res],
+      { encoding: 'utf8', timeout: 30000 })
+    if (selected.error) throw selected.error
+    assert.equal(selected.status, expectedExit, template + ': ' + selected.stderr)
+    const config = join(dest, 'app.json')
+    writeFileSync(config, JSON.stringify(app))
+    const { dest: output, bin } = paths(dest, os, 'releaseSmall')
+    node(join(kit, 'spark-bundle.mjs'), kit, res, output, config)
+    assert.equal(sha(join(bin, 'spark' + suffix)), sha(join(kit, expectedHost + suffix)), template)
+    console.log(template, expectedHost)
+  }
 }
 
 function paths(out, os, optimize) {
@@ -46,7 +80,13 @@ export function bundleCompact(host, kit, resources, out, key) {
     node(join(host, 'spark-bundle.mjs'), kit, resources, dest, config)
     // Tie the actual runner to the compact executable in the verified archive.
     // A full-host fallback on a supported scene must fail acceptance.
-    receipt[optimize] = sha(join(kit, 'spark-compact' + (optimize === 'releaseFast' ? '-fast' : '') + exe))
+    const suffix = (optimize === 'releaseFast' ? '-fast' : '') + exe
+    const compact = join(kit, 'spark-compact' + suffix)
+    const sceneBytes = statSync(compact).size
+    const fullBytes = statSync(join(kit, 'hop' + suffix)).size
+    console.log(key, optimize, { sceneBytes, fullBytes })
+    assert.ok(sceneBytes < fullBytes, key + ' ' + optimize + ': compact runner must be smaller than the full runner')
+    receipt[optimize] = sha(compact)
   }
   rmSync(config)
   return receipt
@@ -92,6 +132,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === imp
   assert.equal(key, native, 'Run with a native devkit')
   const work = mkdtempSync(join(tmpdir(), 'spark-compact-'))
   try {
+    checkTemplateHosts(kit, work, key.split('-')[0])
     const resources = compileCompact(kit, work)
     launchCompact(work, key, bundleCompact(kit, kit, resources, work, key))
   } finally {

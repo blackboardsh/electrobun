@@ -2713,7 +2713,7 @@ test("compact Spark smoke follows shipped hosts, interpreter bindings and the de
 	]) };
 	const shipped = { revision: "release", files: new Map([...old.files,
 		[workflow, readFileSync(new URL("../../" + workflow, import.meta.url), "utf8")],
-		["scripts/accept-spark-bundles.mjs", "import '../package/scripts/test-spark-compact.mjs'"],
+		...trackedFiles(".github/workflows/spark-cross-bundle.yml", "scripts/accept-spark-bundles.mjs").files,
 	]) };
 	for (const input of [...shared, test, workflow]) {
 		assert.deepEqual(targets(analyze(old, old, [input]), "spark-compact"), []);
@@ -2728,6 +2728,62 @@ test("compact Spark smoke follows shipped hosts, interpreter bindings and the de
 		assert.deepEqual(targets(report, "spark-compact"), systems, input);
 		assert.deepEqual(targets(report, "spark-native-build"), systems, input);
 	}
+});
+
+test("compact template probes follow the devkit driver and only the sources it compiles", () => {
+	const workflow = ".github/workflows/release.yml";
+	const smoke = "package/scripts/test-spark-compact.mjs";
+	const templates = ["spark-bunny", "spark-cursor-bunny", "spark-ui-kitchen-sink", "spark-hello-world"];
+	const entries = templates.map(name => "templates/" + name + "/main.ts");
+	const assets = templates.flatMap(name => ["view.html", "style.css"].map(file => "templates/" + name + "/" + file));
+	const imports = ["templates/spark-bunny/artwork.ts", "templates/spark-cursor-bunny/artwork.ts", "templates/spark-hello-world/cube.ts"];
+	const unrelated = ["templates/spark-bunny/electrobun.config.ts", "templates/spark-hello-world/theme.e2e.ts",
+		"templates/spark-clouds/main.ts", "templates/spark-clouds/style.css", "templates/spark-clouds/view.html"];
+	const current = trackedFiles(workflow, smoke, ...entries);
+	for (const file of imports) current.files.set(file, "");
+	current.inputPaths = new Set([...assets, ...unrelated]);
+	const absent = { ...current, revision: "absent", files: new Map(current.files) };
+	absent.files.set(smoke, "// 'spark-bunny'");
+	for (const input of [...entries, ...imports, ...assets]) {
+		assert.deepEqual(targets(analyze(absent, absent, [input]), "spark-compact"), [], input);
+		const report = analyze(absent, current, [input]);
+		assert.deepEqual(targets(report, "spark-compact"), ["linux", "macos", "win"], input);
+		assert.ok(report.testFiles.includes(smoke), input);
+	}
+	for (const input of unrelated)
+		assert.deepEqual(targets(analyze(current, current, [input]), "spark-compact"), [], input);
+	absent.files.set(smoke, current.files.get(smoke));
+	absent.files.delete(workflow);
+	assert.deepEqual(targets(analyze(absent, absent, entries), "spark-compact"), []);
+});
+
+test("independent Spark cross-bundle checks and compact ABI fixture follow their actual drivers", () => {
+	const hop = src + "hop/native/";
+	const runner = "scripts/accept-spark-bundles.mjs";
+	const workflow = ".github/workflows/spark-cross-bundle.yml";
+	const smoke = "package/scripts/test-spark-compact.mjs";
+	const abi = hop + "compact/host_test.cpp";
+	const sdk = hop + "test-build-target.py";
+	const current = trackedFiles(workflow, runner, smoke, abi, sdk, hop + "compact/host.cpp");
+	const absent = { revision: "absent", files: new Map(current.files) };
+	absent.files.set(workflow, "# node scripts/accept-spark-bundles.mjs run");
+	absent.files.set(sdk, "");
+	for (const input of [workflow, runner, smoke]) {
+		assert.deepEqual(targets(analyze(absent, absent, [input]), "spark-cross-bundle"), [], input);
+		for (const [before, after] of [[absent, current], [current, absent]]) {
+			const r = analyze(before, after, [input]);
+			assert.deepEqual(targets(r, "spark-cross-bundle"), ["linux", "macos", "win"], input);
+			assert.deepEqual(targets(r, "spark-compact"), [], input);
+			assert.equal(r.recommendations.find(x => x.suite === "spark-cross-bundle").revision, current.revision);
+		}
+	}
+	assert.deepEqual(targets(analyze(absent, absent, [abi]), "spark-sdk"), []);
+	const report = analyze(current, current, [abi]);
+	assert.deepEqual(targets(report, "spark-sdk"), ["linux"]);
+	assert.deepEqual(targets(report, "spark-native-build"), []);
+	assert.deepEqual(targets(report, "spark-cross-bundle"), []);
+	assert.ok(report.testFiles.includes(sdk));
+	assert.ok(analyze(current, current, [hop + "compact/host.cpp"]).testFiles.includes(abi));
 });
 
 test("Linux Spark idle checks follow the packaged guest and both host modes only in their own revision", () => {

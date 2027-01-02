@@ -683,6 +683,17 @@ test("release test gates and post-publication desktop smoke use the release bein
 		"          ref: main")), { code: "ERR_ASSERTION" }, "managed tests cannot accidentally validate the branch instead of the requested release");
 });
 
+test("compact Spark validation runs on native release kits and the published cross-bundle matrix", () => {
+	const step = namedStep(job(workflow, "build"), "Test compact Spark hosts in both optimization modes");
+	assert.match(step, /ZIG: .*package\/vendors\/zig\/zig.*Windows.*\.exe/);
+	assert.match(step, /dbus-run-session -- xvfb-run -a .*node package\/scripts\/test-spark-compact\.mjs package\/dist/);
+	assert.doesNotMatch(step, /continue-on-error: true|^        if: .*runner\.os/m);
+	const acceptance = job(workflow, "spark-cross-bundle");
+	assert.match(acceptance, /needs: \[release\]/);
+	assert.match(acceptance, /uses: \.\/\.github\/workflows\/spark-cross-bundle\.yml/);
+	assert.match(acceptance, /tag: \$\{\{ github\.event\.inputs\.tag \|\| github\.ref_name \}\}/);
+});
+
 test("Spark relaunch runs both optimization modes with the vendored compiler on every release host", () => {
 	const build = job(workflow, "build");
 	const zig = "${{ github.workspace }}/package/vendors/zig/zig";
