@@ -90,6 +90,8 @@ Call `Dock.bounce()` for a brief informational bounce in the background. Use
 cancel it. Keep the returned ID so you can cancel when the task is resolved.
 
 ```ts
+import { Dock } from "electrobun/main";
+
 const id = Dock.bounce("critical");
 // Later, when attention is no longer needed
 if (id >= 0) Dock.cancelBounce(id);

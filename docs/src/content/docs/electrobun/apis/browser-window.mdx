@@ -180,6 +180,8 @@ rejects the request, leaving ordinary transparency. Windows uses the system
 backdrop on WebView2. OS accessibility and power settings can suppress effects.
 
 ```ts
+import { BrowserWindow } from "electrobun/main";
+
 const widget = new BrowserWindow({
   transparent: true,
   backgroundMaterial: process.platform === "darwin" ? "vibrancy" : "mica",
@@ -323,7 +325,9 @@ Wayland or `DESKTOP_STARTUP_ID` for X11. Send the value from the **new**
 launch over your own single-instance channel.
 
 ```ts
-function presentExistingWindow(token?: string) {
+import type { BrowserWindow } from "electrobun/main";
+
+function presentExistingWindow(win: BrowserWindow, token?: string) {
   if (!token || !win.show(token)) win.show();
 }
 ```

@@ -102,6 +102,7 @@ const surface = document.querySelector("electrobun-wgpu");
 if (!surface) throw new Error("The WGPU surface was not found");
 
 surface.addMaskSelector(".context-menu");
+surface.addMaskSelector(".floating-button", { radius: 999 });
 surface.removeMaskSelector(".context-menu");
 ```
 
@@ -110,10 +111,6 @@ uniform corner radius in CSS pixels to round the cutout and its pointer
 target. The radius is capped at half the shorter side, so a large value
 makes a circle for a square or a pill for a wider element. CSS border radii
 and transparency are not read automatically.
-
-```ts
-surface.addMaskSelector(".floating-button", { radius: 999 });
-```
 
 On Linux, passthrough and masks are unavailable inside transparent
 `BrowserWindow`s because the transparent CEF host is rendered offscreen while

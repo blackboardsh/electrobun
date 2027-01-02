@@ -185,6 +185,7 @@ const webview = document.querySelector("electrobun-webview");
 if (!webview) throw new Error("The embedded webview was not found");
 
 webview.addMaskSelector(".autocomplete");
+webview.addMaskSelector(".floating-button", { radius: 999 });
 webview.removeMaskSelector(".autocomplete");
 console.log([...webview.maskSelectors]);
 ```
@@ -195,10 +196,6 @@ uniform corner radius in CSS pixels to round the cutout and its pointer
 target. The radius is capped at half the shorter side, so a large value
 makes a circle for a square or a pill for a wider element. CSS border radii
 and transparency are not read automatically.
-
-```ts
-webview.addMaskSelector(".floating-button", { radius: 999 });
-```
 
 On Linux, WebKitGTK supports cutouts in transparent windows
 on composited desktops. With CEF, use an opaque parent for passthrough

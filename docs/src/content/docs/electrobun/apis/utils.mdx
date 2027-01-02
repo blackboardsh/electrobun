@@ -19,6 +19,8 @@ In a Bun main process, call `Utils.getSystemInfo()` to read a local snapshot.
 The function returns a promise. RAM and dedicated GPU memory are in bytes.
 
 ```ts
+import { Utils } from "electrobun/main";
+
 const info = await Utils.getSystemInfo();
 console.log(info.os, info.osVersion, info.architecture, info.ramBytes);
 console.log(info.cpu.manufacturer, info.cpu.model,

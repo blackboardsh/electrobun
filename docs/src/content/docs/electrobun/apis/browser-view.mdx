@@ -210,11 +210,17 @@ a tab without reloading its page. Keep the returned window and the existing
 view reference. The destination's default view, if any, stays in place.
 
 ```ts
-const page = source.webview;
-const destination = new BrowserWindow({ skipDefaultWebview: true });
-page.moveToWindow(destination);
-destination.activate();
-page.focus();
+import { BrowserWindow } from "electrobun/main";
+
+function detachTab(source: BrowserWindow) {
+  const page = source.webview;
+  if (!page) throw new Error("No tab to detach");
+  const destination = new BrowserWindow({ skipDefaultWebview: true });
+  page.moveToWindow(destination);
+  destination.activate();
+  page.focus();
+  return { destination, page };
+}
 ```
 
 The move preserves the native view ID and page state. After success,
@@ -308,14 +314,16 @@ key appends commands after the standard browser entries. Leave the browser's
 `contextmenu` event uncancelled. Other renderers ignore the attribute.
 
 ```js
-const row = document.querySelector("#document");
-if (window.__electrobunContextMenu) {
+const row = document.getElementById("document");
+if (row && "__electrobunContextMenu" in window) {
   row.dataset.electrobunContextMenu = JSON.stringify([
     { command: "pin", label: "Pin document", payload: { id: 42 } },
     { command: "archive", label: "Archive", enabled: false },
   ]);
-  row.addEventListener("electrobun-context-menu-select", ({ detail }) => {
-    if (detail.command === "pin") console.log("Pin", detail.payload.id);
+  row.addEventListener("electrobun-context-menu-select", (event) => {
+    if (event instanceof CustomEvent && event.detail?.command === "pin") {
+      console.log("Pin", event.detail.payload?.id);
+    }
   });
 }
 ```
@@ -644,6 +652,8 @@ every navigation. Page scripts cannot read globals created in that world.
 Both worlds share the DOM, so treat DOM data and events as untrusted.
 
 ```ts
+import { BrowserWindow } from "electrobun/main";
+
 new BrowserWindow({
   renderer: "native",
   sandbox: true,
@@ -670,6 +680,8 @@ macOS WKWebView or Windows WebView2. Set the URL **before navigation** on
 a sandboxed BrowserWindow or BrowserView.
 
 ```ts
+import { BrowserWindow } from "electrobun/main";
+
 new BrowserWindow({
   renderer: "native",
   sandbox: true,
