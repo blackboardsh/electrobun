@@ -2,12 +2,16 @@
 
 #ifdef _WIN32
 
-#include <Windows.h>
+#include <windows.h>
+#include <math.h>
+#include <limits.h>
 
+#ifndef ELECTROBUN_DPI_NO_STL
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <vector>
+#endif
 
 namespace electrobun {
 
@@ -20,13 +24,13 @@ inline UINT normalizeWindowsDpi(UINT dpi) {
 inline LONG logicalToPhysicalPixel(double logical, UINT dpi) {
     const double scale =
         static_cast<double>(normalizeWindowsDpi(dpi)) / kWindowsDefaultDpi;
-    return static_cast<LONG>(std::lround(logical * scale));
+    return static_cast<LONG>(::lround(logical * scale));
 }
 
 inline LONG physicalToLogicalPixel(LONG physical, UINT dpi) {
     const double scale =
         static_cast<double>(kWindowsDefaultDpi) / normalizeWindowsDpi(dpi);
-    return static_cast<LONG>(std::lround(static_cast<double>(physical) * scale));
+    return static_cast<LONG>(::lround(static_cast<double>(physical) * scale));
 }
 
 inline double physicalToLogicalCoordinate(LONG physical, UINT dpi) {
@@ -135,34 +139,37 @@ struct WindowsLogicalMonitor {
 
 inline LONG physicalToLogicalSize(LONG physical, UINT dpi) {
     if (physical <= 0) return 0;
-    return static_cast<LONG>(std::ceil(
+    return static_cast<LONG>(::ceil(
         static_cast<double>(physical) * kWindowsDefaultDpi /
         normalizeWindowsDpi(dpi)));
 }
 
 inline LONG logicalToPhysicalSize(double logical, UINT dpi) {
     if (logical <= 0) return 0;
-    return static_cast<LONG>(std::ceil(
+    return static_cast<LONG>(::ceil(
         logical * normalizeWindowsDpi(dpi) / kWindowsDefaultDpi));
 }
 
 inline LONG physicalOffsetToLogicalFloor(LONG physical, UINT dpi) {
-    return static_cast<LONG>(std::floor(
+    return static_cast<LONG>(::floor(
         static_cast<double>(physical) * kWindowsDefaultDpi /
         normalizeWindowsDpi(dpi)));
 }
 
 inline LONG physicalOffsetToLogicalCeil(LONG physical, UINT dpi) {
-    return static_cast<LONG>(std::ceil(
+    return static_cast<LONG>(::ceil(
         static_cast<double>(physical) * kWindowsDefaultDpi /
         normalizeWindowsDpi(dpi)));
 }
 
+inline LONG monitorMin(LONG a, LONG b) { return a < b ? a : b; }
+inline LONG monitorMax(LONG a, LONG b) { return a > b ? a : b; }
+
 inline bool windowsMonitorBoundsTouch(const RECT& first, const RECT& second) {
     const bool verticalOverlap =
-        std::max(first.top, second.top) <= std::min(first.bottom, second.bottom);
+        monitorMax(first.top, second.top) <= monitorMin(first.bottom, second.bottom);
     const bool horizontalOverlap =
-        std::max(first.left, second.left) <= std::min(first.right, second.right);
+        monitorMax(first.left, second.left) <= monitorMin(first.right, second.right);
     return ((first.right == second.left || second.right == first.left) &&
             verticalOverlap) ||
         ((first.bottom == second.top || second.bottom == first.top) &&
@@ -191,10 +198,10 @@ inline WindowsMonitorPlacement windowsMonitorPlacement(
     const RECT& parent,
     const RECT& child
 ) {
-    const LONG maxLeft = std::max(parent.left, child.left);
-    const LONG maxTop = std::max(parent.top, child.top);
-    const LONG minRight = std::min(parent.right, child.right);
-    const LONG minBottom = std::min(parent.bottom, child.bottom);
+    const LONG maxLeft = monitorMax(parent.left, child.left);
+    const LONG maxTop = monitorMax(parent.top, child.top);
+    const LONG minRight = monitorMin(parent.right, child.right);
+    const LONG minBottom = monitorMin(parent.bottom, child.bottom);
     if (maxLeft == minRight && maxTop == minBottom) {
         if (parent.bottom == maxTop) return WindowsMonitorPlacement::Bottom;
         if (parent.left == maxLeft) return WindowsMonitorPlacement::Left;
@@ -314,13 +321,18 @@ inline void placeWindowsLogicalMonitor(
 // then preserve the touching edge with its already-placed parent. Dividing
 // absolute virtual-screen coordinates independently would introduce gaps or
 // overlaps whenever adjacent monitors use different scale factors.
+// Both scratch buffers must have space for count entries. The compact host
+// supplies these directly to avoid a dependency on the C++ standard library.
 inline void layoutWindowsLogicalMonitors(
-    std::vector<WindowsLogicalMonitor>& monitors
+    WindowsLogicalMonitor* monitors, size_t count,
+    unsigned char* placed, size_t* availableParents
 ) {
-    if (monitors.empty()) return;
+    if (!count) return;
+
+    for (size_t i = 0; i < count; ++i) placed[i] = 0;
 
     size_t primaryIndex = 0;
-    for (size_t index = 0; index < monitors.size(); ++index) {
+    for (size_t index = 0; index < count; ++index) {
         if (monitors[index].primary) {
             primaryIndex = index;
             break;
@@ -334,13 +346,12 @@ inline void layoutWindowsLogicalMonitors(
         primary.physicalBounds.top, primary.dpi);
     sizeWindowsLogicalMonitor(primary);
 
-    std::vector<bool> placed(monitors.size(), false);
     placed[primaryIndex] = true;
-    std::vector<size_t> availableParents = {primaryIndex};
-    while (!availableParents.empty()) {
-        const size_t parentIndex = availableParents.back();
-        availableParents.pop_back();
-        for (size_t childIndex = 0; childIndex < monitors.size(); ++childIndex) {
+    size_t pending = 0;
+    availableParents[pending++] = primaryIndex;
+    while (pending) {
+        const size_t parentIndex = availableParents[--pending];
+        for (size_t childIndex = 0; childIndex < count; ++childIndex) {
             if (placed[childIndex] ||
                 !windowsMonitorBoundsTouch(
                     monitors[parentIndex].physicalBounds,
@@ -350,13 +361,13 @@ inline void layoutWindowsLogicalMonitors(
             placeWindowsLogicalMonitor(
                 monitors[parentIndex], monitors[childIndex]);
             placed[childIndex] = true;
-            availableParents.push_back(childIndex);
+            availableParents[pending++] = childIndex;
         }
     }
 
     // Disconnected coordinates can occur transiently while Windows is applying
     // a display-layout change. Scale those relative to the virtual origin.
-    for (size_t index = 0; index < monitors.size(); ++index) {
+    for (size_t index = 0; index < count; ++index) {
         auto& monitor = monitors[index];
         if (!placed[index]) {
             monitor.logicalBounds.left = physicalToLogicalPixel(
@@ -383,6 +394,15 @@ inline void layoutWindowsLogicalMonitors(
                 monitor.physicalWorkArea.bottom - monitor.physicalBounds.top,
                 monitor.dpi);
     }
+}
+
+#ifndef ELECTROBUN_DPI_NO_STL
+inline void layoutWindowsLogicalMonitors(
+    std::vector<WindowsLogicalMonitor>& monitors
+) {
+    std::vector<unsigned char> placed(monitors.size());
+    std::vector<size_t> parents(monitors.size());
+    layoutWindowsLogicalMonitors(monitors.data(), monitors.size(), placed.data(), parents.data());
 }
 
 inline BOOL CALLBACK collectWindowsLogicalMonitor(
@@ -435,6 +455,8 @@ inline WindowsLogicalMonitor windowsMonitorForHandle(HMONITOR handle) {
     }
     return fallback;
 }
+
+#endif
 
 inline POINT physicalScreenPointToLogical(
     LONG x,
@@ -493,15 +515,16 @@ inline double physicalScreenToLogicalCoordinate(
 inline WindowsLogicalMonitor windowsMonitorForLogicalPoint(
     double x,
     double y,
-    HMONITOR preferred = nullptr
+    HMONITOR preferred,
+    const WindowsLogicalMonitor* monitors,
+    size_t count
 ) {
-    const LONG logicalX = static_cast<LONG>(std::lround(x));
-    const LONG logicalY = static_cast<LONG>(std::lround(y));
-    const auto monitors = windowsLogicalMonitors();
-
+    const LONG logicalX = static_cast<LONG>(::lround(x));
+    const LONG logicalY = static_cast<LONG>(::lround(y));
     const WindowsLogicalMonitor* primaryMatch = nullptr;
     const WindowsLogicalMonitor* firstMatch = nullptr;
-    for (const auto& monitor : monitors) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& monitor = monitors[i];
         if (!pointInRectInclusive(monitor.logicalBounds, logicalX, logicalY)) {
             continue;
         }
@@ -513,10 +536,10 @@ inline WindowsLogicalMonitor windowsMonitorForLogicalPoint(
     if (firstMatch) return *firstMatch;
 
     const WindowsLogicalMonitor* nearest = nullptr;
-    unsigned long long nearestDistance =
-        std::numeric_limits<unsigned long long>::max();
+    unsigned long long nearestDistance = ULLONG_MAX;
     int nearestPreference = -1;
-    for (const auto& monitor : monitors) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& monitor = monitors[i];
         const auto distance = squaredDistanceToRect(
             monitor.logicalBounds, logicalX, logicalY);
         const int preference = monitor.handle == preferred
@@ -537,6 +560,15 @@ inline WindowsLogicalMonitor windowsMonitorForLogicalPoint(
     fallback.primary = true;
     return fallback;
 }
+
+#ifndef ELECTROBUN_DPI_NO_STL
+inline WindowsLogicalMonitor windowsMonitorForLogicalPoint(
+    double x, double y, HMONITOR preferred = nullptr
+) {
+    const auto monitors = windowsLogicalMonitors();
+    return windowsMonitorForLogicalPoint(x, y, preferred, monitors.data(), monitors.size());
+}
+#endif
 
 } // namespace electrobun
 

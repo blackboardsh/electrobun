@@ -67,7 +67,7 @@ export function verifySparkFiles(root, manifest) {
 	const src = fileURLToPath(new URL("../src", import.meta.url));
 	const suffix = manifest.target.os === "win" ? ".exe" : "";
 	const entries = new Set([runtime.coreLibrary, runtime.nativeWrapper, runtime.nativeWrapperCef,
-		supervisor[manifest.target.os], "spark-worker" + suffix,
+		supervisor[manifest.target.os], "spark-worker" + suffix, "spark-compact" + suffix, "spark-compact-fast" + suffix,
 		"hop" + suffix, "hop-ui" + suffix, "hop-fast" + suffix, "hop-ui-fast" + suffix, "hop-compiler.mjs"]);
 	function source(from, file) {
 		if (!readFileSync(join(src, from)).equals(readFileSync(join(root, file)))) {
@@ -75,7 +75,7 @@ export function verifySparkFiles(root, manifest) {
 		}
 		entries.add(file);
 	}
-	source("hop/native/spark-bundle.mjs", "spark-bundle.mjs");
+	for (const name of ["spark-bundle.mjs", "spark-treeshake.mjs"]) source("hop/native/" + name, name);
 	for (const name of aotTools) source("hop/native/aot/" + name, "spark-aot/" + name);
 	for (const name of zigSdkFiles) source("sdks/zig/" + name, zig.root + "/" + name);
 	for (const name of componentFiles) source("hop/native/" + name, zig.root + "/spark-native/" + name);

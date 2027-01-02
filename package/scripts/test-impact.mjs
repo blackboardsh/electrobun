@@ -33,6 +33,12 @@ const ownerProbe = src + "core/test-sidecar-owner.py";
 // The original packaged witness only runs on macOS. A portable runner
 // adds both the Bun cancellation fixture and the staged bundle verifier.
 const portableSidecars = files => files.has(sparkSidecarContract) || files.has(sparkLinger);
+const sparkCompact = "package/scripts/test-spark-compact.mjs";
+const compactDir = src + "hop/native/compact/";
+const compactPlatforms = new Map([
+	[compactDir + "macos.mm", ["macos"]], [compactDir + "windows.cpp", ["win"]],
+	[compactDir + "linux.cpp", ["linux"]], [compactDir + "render.cpp", ["linux", "win"]],
+]);
 const sparkWorker = src + "hop/native/test-worker.mjs";
 const desktopRelaunch = "package/scripts/desktop-relaunch.test.mjs";
 const sparkRelaunch = src + "hop/native/test-relaunch.mjs";
@@ -205,6 +211,7 @@ const skipBasenames = new Map([
 	[sparkSidecarContract, ["index.js"]],
 	["package/scripts/perf/windows/zig-build.test.mjs", ["build.ts"]],
 	[sparkKitchen, ["main.ts", "artwork.ts", "compile.mjs"]],
+	[sparkCompact, ["main.ts", "compile.mjs", "main.wasm", "view.html"]],
 	[stageSdkTest, ["main.zig", "build.zig", "guest.zig", "component_vm_test.zig"]],
 	[shaderTest, ["main.zig", "build.zig", "root.zig"]],
 	["package/scripts/stage-spark-sdk.test.mjs", ["main.ts"]],
@@ -271,7 +278,7 @@ const cefAction = ".github/actions/cef-wrapper/action.yml";
 const cefKey = ".github/actions/cef-wrapper/key.mjs";
 const cefWarmer = ".github/workflows/cef-cache.yml";
 const cefCacheTest = ".github/actions/cef-wrapper/cache.test.mjs";
-const nativeReleaseProbes = new Set([bunAot, macLaunch, macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
+const nativeReleaseProbes = new Set([bunAot, sparkCompact, macLaunch, macResources, cefIsolated, cefFlags, cubeRunner, sceneIdle, spirvTest, shaderTest, linuxResize,
 	macSparkUpdates, linuxSpark, metalPresenters, sparkFuel, sparkTemplates, ...sceneTemplates.keys(), ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
@@ -560,7 +567,13 @@ featureEdges.push(
 	...browserFonts.map(asset => [asset, browserBuild]),
 	...["html", "css", "json"].map(ext => [uiData + "components/panels." + ext, uiPanels]),
 	[uiData + "fonts/Roboto-Subset.ttf", uiPanels],
-	...["aot/compile.mjs", "aot/gen-bridge.mjs", "aot/bridge.c", "spark-bundle.mjs"]
+	// The release smoke test builds both guest modes through the staged devkit.
+	...[nativeBuild, ...["launcher/main.zig", "hop/native/fixture/compact/main.ts", "hop/native/spark-treeshake.mjs", "hop/native/spark-bundle.mjs",
+		"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c",
+		"browser/hop/build-compiler.mjs", "browser/hop/compiler-cli.mjs",
+		"sdks/hop/index.ts", "sdks/hop/thunder.ts"].map(file => src + file)]
+		.map(input => [input, sparkCompact]),
+	...["aot/compile.mjs", "aot/gen-bridge.mjs", "aot/bridge.c", "spark-bundle.mjs", "spark-treeshake.mjs"]
 		.map(name => [src + "hop/native/" + name, "package/scripts/verify-spark-devkit.test.mjs"]),
 	[stageShaders, metalPresenters],
 	[stageShaders, nativePresenters],
@@ -1029,7 +1042,7 @@ function workflowProbeEdges(files, edge) {
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;
 			edge(releaseWorkflow, runner);
 			if ((winDllTasks.has(runner) && /^[ \t]*shell: node \.\.\/scripts\/ci-desktop-shell\.mjs\b/m.test(step)) ||
-				(runner === bunAot && /^[ \t]*shell: node scripts\/ci-desktop-shell\.mjs\b/m.test(step))) {
+				((runner === bunAot || runner === sparkCompact) && /^[ \t]*shell: node scripts\/ci-desktop-shell\.mjs\b/m.test(step))) {
 				edge(desktopShell, runner);
 				if (prepared) edge(desktopSetup, runner);
 			}
@@ -1391,6 +1404,7 @@ function reverseGraph(files, inputPaths, includes) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
+		if (file.startsWith(compactDir) && files.has(sparkCompact)) edge(file, sparkCompact);
 		// Zig imports are parsed below. Go compiles sibling files, and the other
 		// Kitchen mains import native observation modules by package name.
 		const kitchen = /^kitchen\/src\/(go|rust|odin)\/(.+)\.(go|rs|odin)$/.exec(file);
@@ -1980,6 +1994,13 @@ function analyzeTrees(base, head, changed, singleGraph) {
 						suggest("test:vm", ["linux"], true, vmRunner);
 					}
 				}
+				if (file === sparkCompact && graph.consumers.get(releaseWorkflow)?.has(file)) {
+					tests.add(file);
+					probe("spark-compact", compactPlatforms.get(input) ?? platforms);
+					if (tree.files.get("scripts/accept-spark-bundles.mjs")?.includes("test-spark-compact.mjs"))
+						probe("spark-cross-bundle", compactPlatforms.get(input) ?? platforms);
+				}
+				if (file.startsWith(compactDir)) probe("spark-native-build", compactPlatforms.get(input) ?? platforms);
 				if (file === sceneIdle) {
 					tests.add(sceneIdle);
 					probe("spark-scene-idle", ["linux"]);

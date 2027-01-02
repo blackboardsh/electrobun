@@ -22,15 +22,16 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 	const release = manifest(os);
 	const suffix = os === "win" ? ".exe" : "";
 	const host = fileURLToPath(new URL("../src/hop/native/", import.meta.url));
-	const runners = ["hop", "hop-ui", "hop-fast", "hop-ui-fast", "spark-worker"].map(name => name + suffix);
+	const runners = ["hop", "hop-ui", "hop-fast", "hop-ui-fast", "spark-worker", "spark-compact", "spark-compact-fast"].map(name => name + suffix);
 	runners.push(supervisor[os]);
 	mkdirSync(join(dir, "spark-aot"));
 	for (const name of aotTools) copyFileSync(join(host, "aot", name), join(dir, "spark-aot", name));
-	copyFileSync(join(host, "spark-bundle.mjs"), join(dir, "spark-bundle.mjs"));
+	for (const name of ["spark-bundle.mjs", "spark-treeshake.mjs"]) copyFileSync(join(host, name), join(dir, name));
 	for (const name of [...runners, "hop-compiler.mjs", "core", "wrapper", "cef-wrapper"]) {
 		writeFileSync(join(dir, name), name);
 	}
 	const required = verifySparkFiles(dir, release);
+	assert.ok(required.has("spark-treeshake.mjs"));
 	const archive = join(dir, "release.tar.gz");
 	const contents = [...required].filter(name => !name.startsWith("zig-sdk/"));
 	execFileSync("tar", ["-czf", archive, "zig-sdk", ...contents], { cwd: dir });

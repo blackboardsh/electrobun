@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve, basename } from 'node:path'
 import { promisify } from 'node:util'
+import { compileCompact, bundleCompact, launchCompact } from '../package/scripts/test-spark-compact.mjs'
 
 const [mode, tag, directory, target] = process.argv.slice(2)
 assert.match(tag, /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/)
@@ -38,6 +39,7 @@ function build() {
   const host = join(work, 'linux-x64')
   const config = join(work, 'app.json')
   mkdirSync(dir, { recursive: true })
+  let scene
   for (const key of targets) {
     const kit = join(work, key)
     const { url, sha256, size } = platforms[key].core
@@ -50,6 +52,7 @@ function build() {
     execFileSync('tar', ['-xzf', archive, '-C', kit])
     assert.equal(kitTarget(kit), key)
     if (key === 'linux-x64') {
+      scene = compileCompact(host, work)
       node('kitchen/src/spark/compile.mjs', resources, '--test', '--url',
         'http://127.0.0.1:' + port + '/ping', '--compiler', join(host, 'hop-compiler.mjs'))
     }
@@ -58,10 +61,11 @@ function build() {
       writeFileSync(config, JSON.stringify({ ...app, optimize }))
       node(join(host, 'spark-bundle.mjs'), kit, resources, join(out, optimize), config)
     }
+    const compact = bundleCompact(host, kit, scene, out, key)
     const wasm = sha(join(resources, 'main.wasm'))
     const tar = join(dir, key + '.tar.gz')
     execFileSync('tar', ['-czf', tar, '-C', out, '.'])
-    const receipt = { key, tag, wasm, archive: sha(tar), core: sha256 }
+    const receipt = { key, tag, wasm, compact, archive: sha(tar), core: sha256 }
     console.log(receipt)
     writeFileSync(join(dir, key + '.json'), JSON.stringify(receipt))
   }
@@ -78,6 +82,7 @@ async function run() {
   for (const optimize of ['releaseSmall', 'releaseFast']) {
     await launch(os, receipt, optimize)
   }
+  launchCompact(work, target, receipt.compact)
 }
 async function launch(os, receipt, optimize) {
   const root = join(work, optimize, app.name + (os === 'macos' ? '.app/Contents' : ''))

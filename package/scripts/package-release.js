@@ -124,9 +124,10 @@ if (platform === "darwin") {
 	);
 
 	const verifier = path.join(__dirname, "verify-macho-code-signing.js");
-	const signedRuntimeArtifacts = ["launcher", "extractor", "headless-installer", "libasar.dylib", "libElectrobunCore.dylib", "libElectrobunSidecars.dylib", "spark-worker"].map(
-		(filename) => path.join(distPath, filename),
-	);
+	const signedRuntimeArtifacts = [
+		"launcher", "extractor", "headless-installer", "libasar.dylib", "libElectrobunCore.dylib",
+		"libElectrobunSidecars.dylib", "spark-worker", "spark-compact", "spark-compact-fast",
+	].map(filename => path.join(distPath, filename));
 	execFileSync(process.execPath, [verifier, ...signedRuntimeArtifacts], {
 		stdio: "inherit",
 	});

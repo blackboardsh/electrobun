@@ -29,7 +29,7 @@ type SidecarLaunch = {
 
 // Only options that produce a standalone headless release artifact are supported.
 type SidecarOptions = {
-	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "managedUpdateControls" | "sourcemap" | "bytecode">
+	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "treeshake" | "managedUpdateControls" | "sourcemap" | "bytecode">
 		& (K extends "bun" ? { version?: never } : {})
 		& (K extends "spark" ? { optimize?: "releaseSmall" } : {})
 		& (K extends "bun" | "cottontail" ? { sourcemap?: false | "inline" } : {})
@@ -261,6 +261,12 @@ export interface ElectrobunConfig {
 			 * @default "releaseSmall"
 			 */
 			optimize?: "releaseSmall" | "releaseFast";
+			/**
+			 * Select a smaller native host for UI-only apps or a full-window Thunder scene.
+			 * Both guest modes are supported. Other apps retain the full runtime.
+			 * @default false
+			 */
+			treeshake?: boolean;
 			/** @default "main.ts" */
 			entrypoint?: string;
 			/** GPU UI template path relative to the project. Defaults to view.html beside the entrypoint. */

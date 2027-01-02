@@ -2697,6 +2697,39 @@ test("packaged resource checks use the platform helper and actual release regist
 	}
 });
 
+test("compact Spark smoke follows shipped hosts, interpreter bindings and the devkit selector", () => {
+	const hop = src + "hop/native/";
+	const dir = hop + "compact/";
+	const test = "package/scripts/test-spark-compact.mjs";
+	const workflow = ".github/workflows/release.yml";
+	const shared = ["platform.h", "host.cpp", "interpreter.zig"].map(name => dir + name);
+	shared.push(src + "launcher/main.zig", hop + "fixture/compact/main.ts", hop + "spark-treeshake.mjs", hop + "build-target.py", hop + "aot/compile.mjs");
+	const native = [
+		[dir + "windows.cpp", ["win"]], [dir + "linux.cpp", ["linux"]],
+		[dir + "render.cpp", ["linux", "win"]], [dir + "macos.mm", ["macos"]],
+	];
+	const old = { revision: "old", files: new Map([
+		...[...shared, ...native.map(([file]) => file), workflow, test].map(file => [file, ""]),
+	]) };
+	const shipped = { revision: "release", files: new Map([...old.files,
+		[workflow, readFileSync(new URL("../../" + workflow, import.meta.url), "utf8")],
+		["scripts/accept-spark-bundles.mjs", "import '../package/scripts/test-spark-compact.mjs'"],
+	]) };
+	for (const input of [...shared, test, workflow]) {
+		assert.deepEqual(targets(analyze(old, old, [input]), "spark-compact"), []);
+		const report = analyze(old, shipped, [input]);
+		assert.deepEqual(targets(report, "spark-compact"), ["linux", "macos", "win"], input);
+		assert.deepEqual(targets(report, "spark-cross-bundle"), ["linux", "macos", "win"], input);
+		assert.equal(report.recommendations.find(r => r.suite === "spark-compact").revision, "release");
+		assert.ok(report.testFiles.includes(test));
+	}
+	for (const [input, systems] of native) {
+		const report = analyze(shipped, shipped, [input]);
+		assert.deepEqual(targets(report, "spark-compact"), systems, input);
+		assert.deepEqual(targets(report, "spark-native-build"), systems, input);
+	}
+});
+
 test("Linux Spark idle checks follow the packaged guest and both host modes only in their own revision", () => {
 	const hop = src + "hop/native/";
 	const dir = hop + "fixture/scene/";

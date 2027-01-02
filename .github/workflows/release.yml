@@ -670,6 +670,14 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-bun-aot.mjs package/dist
 
+      - name: Test compact Spark hosts in both optimization modes
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-spark-compact.mjs') != ''
+        timeout-minutes: 8
+        shell: node scripts/ci-desktop-shell.mjs {0} 450
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/scripts/test-spark-compact.mjs package/dist
+
       # build-target.py tests the worker itself on each native host. Exercise
       # the packaged supervisor, guest handles, signing and app teardown here.
       - name: Test packaged Spark sidecars in both optimization modes
